@@ -411,11 +411,21 @@ int main() {
     CoUninitialize();
     return 1;
   }
-  const bool passed =
-      Profiles(kHigh, {kHigh}) && Profiles(kHigh, {kHigh, kMain}) &&
-      Profiles(kHigh, {kHigh, kMain, kBase}) && Profiles(kBase, {kBase}) && StreamChanges() &&
-      RateControl() && AsyncEventDelivery() && ReentrantEventDelivery() &&
-      TracksInputLifetime() && GpuCaptureToEncoder();
+  bool passed = true;
+  const auto check = [&](const char* name, bool result) {
+    std::fprintf(result ? stdout : stderr, "%s: %s\n", name, result ? "passed" : "failed");
+    passed &= result;
+  };
+  check("H.264 High profile", Profiles(kHigh, {kHigh}));
+  check("H.264 Main fallback", Profiles(kHigh, {kHigh, kMain}));
+  check("H.264 Baseline fallback", Profiles(kHigh, {kHigh, kMain, kBase}));
+  check("H.264 Baseline ceiling", Profiles(kBase, {kBase}));
+  check("Output type changes", StreamChanges());
+  check("Encoder rate control", RateControl());
+  check("Asynchronous event delivery", AsyncEventDelivery());
+  check("Inline event delivery", ReentrantEventDelivery());
+  check("Input lease lifetime", TracksInputLifetime());
+  check("GPU capture and encoding", GpuCaptureToEncoder());
   MFShutdown();
   CoUninitialize();
   std::puts(passed ? "Media Foundation profile negotiation passed."

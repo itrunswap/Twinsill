@@ -43,10 +43,6 @@ jobs:
           git clone --depth 1 --branch 3.47.0 https://github.com/flutter/flutter.git $flutter
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Join-Path $flutter 'bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-      - name: Check Media Foundation
-        run: |
-          .\tools\m1\test-windows-h264.ps1
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Check desktop client
         working-directory: apps/desktop
         run: |
@@ -64,6 +60,18 @@ jobs:
             flutter test --no-pub "--dart-define=NEXDESK_CORE_LIBRARY=$core"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
+
+  windows-media:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Check Media Foundation
+        run: |
+          .\tools\m1\test-windows-h264.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
   desktop-build:
     strategy:
