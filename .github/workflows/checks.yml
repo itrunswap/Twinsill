@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # audiopus_sys bundles an older Opus CMake project.
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+
 jobs:
   native:
     runs-on: windows-2025

@@ -46,6 +46,10 @@ on:
 permissions:
   contents: write
 
+env:
+  # audiopus_sys bundles an older Opus CMake project.
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+
 jobs:
   package:
     name: macOS ${{ matrix.arch }}

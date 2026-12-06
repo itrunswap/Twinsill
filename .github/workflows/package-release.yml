@@ -27,6 +27,8 @@ env:
   RUSTUP_TOOLCHAIN: 1.96.0
   FLUTTER_VERSION: 3.47.0
   RELEASE_TAG: ${{ inputs.tag }}
+  # audiopus_sys bundles an older Opus CMake project.
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
 
 jobs:
   version:
