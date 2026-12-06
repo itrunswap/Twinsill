@@ -332,6 +332,12 @@ bool GpuCaptureToEncoder() {
     std::puts("GPU integration skipped: no hardware video device.");
     return true;
   }
+  ComPtr<ID3D11VideoDevice> video;
+  ComPtr<ID3D11VideoContext1> video_context;
+  if (FAILED(device.As(&video)) || FAILED(context.As(&video_context))) {
+    std::puts("GPU integration skipped: the adapter lacks the D3D11 video interfaces required by capture.");
+    return true;
+  }
   constexpr UINT width = 640, height = 360, out_width = 320, out_height = 180;
   D3D11_TEXTURE2D_DESC desc{};
   desc.Width = width;
@@ -342,8 +348,15 @@ bool GpuCaptureToEncoder() {
   const D3D11_SUBRESOURCE_DATA initial{source_pixels.data(), width * 4, 0};
   ComPtr<ID3D11Texture2D> source;
   CaptureSurface capture;
-  if (FAILED(device->CreateTexture2D(&desc, &initial, &source)) ||
-      !capture.Retain(source.Get(), {nullptr, width, height, 0, 0, 0})) return false;
+  if (const auto status = device->CreateTexture2D(&desc, &initial, &source); FAILED(status)) {
+    std::fprintf(stderr, "Failed to allocate the capture test texture (HRESULT 0x%08lx).\n",
+                 static_cast<unsigned long>(status));
+    return false;
+  }
+  if (!capture.Retain(source.Get(), {nullptr, width, height, 0, 0, 0})) {
+    std::fputs("Failed to retain the capture test texture.\n", stderr);
+    return false;
+  }
 
   std::array<NexDeskGpuFrame, 4> leases;
   const auto convert = [&](NexDeskGpuFrame& frame) {
