@@ -25,6 +25,9 @@ jobs:
       - name: Set up Rust
         run: rustup toolchain install 1.96.0 --profile minimal --component clippy --component rustfmt
       - name: Check native code
+        env:
+          # Use standard coroutines in the Windows SDK's C++/WinRT headers.
+          CXXFLAGS_x86_64_pc_windows_msvc: /await:strict
         run: |
           cargo fmt --all -- --check
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

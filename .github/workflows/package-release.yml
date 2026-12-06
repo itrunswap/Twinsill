@@ -195,6 +195,9 @@ jobs:
           git clone --depth 1 --branch $env:FLUTTER_VERSION https://github.com/flutter/flutter.git "$env:RUNNER_TEMP/flutter"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Build Windows desktop and directory
+        env:
+          # Use standard coroutines in the Windows SDK's C++/WinRT headers.
+          CXXFLAGS_x86_64_pc_windows_msvc: /await:strict
         run: |
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
           $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -212,8 +215,10 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & './tools/m1/build-windows-preview.ps1' -FlutterRoot $flutter -Configuration Release -DesktopBundle twinsill-release -SkipCargo
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $crt = Join-Path $env:VCToolsRedistDir 'x64/Microsoft.VC143.CRT'
-          python tools/release/package-desktop.py apps/desktop/build/twinsill-release target/release --runtime $crt
+          $crt = Get-ChildItem -LiteralPath (Join-Path $env:VCToolsRedistDir 'x64') -Directory -Filter 'Microsoft.VC*.CRT' |
+            Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $crt) { throw 'The Visual C++ x64 redistributable files are missing.' }
+          python tools/release/package-desktop.py apps/desktop/build/twinsill-release target/release --runtime $crt.FullName
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tools/release/package-server.py target/release/twinsill-signaling.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
