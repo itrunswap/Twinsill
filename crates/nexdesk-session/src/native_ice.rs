@@ -1444,16 +1444,30 @@ mod tests {
             })
             .await
             .unwrap_or_else(|_| panic!("TURN did not accept permission refresh {cycle}"));
-            peer.send_to(&[cycle], relay_address).await.unwrap();
-            let (size, from) =
-                tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut buffer))
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    // Vnet uses wall-clock timestamps with paused Tokio timers.
+                    // A datagram enqueued in the router's current clock tick can
+                    // wait for the next push. Probe again without sending via TURN.
+                    peer.send_to(&[cycle], relay_address).await.unwrap();
+                    if let Ok(packet) = tokio::time::timeout(
+                        Duration::from_millis(20),
+                        relay.recv_from(&mut buffer),
+                    )
                     .await
-                    .unwrap_or_else(|_| {
-                        panic!("peer data missing after permission refresh {cycle}")
-                    })
-                    .unwrap();
-            assert_eq!(from, peer_address);
-            assert_eq!(&buffer[..size], &[cycle]);
+                    {
+                        let (size, from) = packet.unwrap();
+                        assert_eq!(from, peer_address);
+                        assert_eq!(size, 1);
+                        assert!((1..=cycle).contains(&buffer[0]));
+                        if buffer[0] == cycle {
+                            break;
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("peer data missing after permission refresh {cycle}"));
         }
         assert_eq!(audit.poisoned_batches.load(Relaxed), 0);
         assert_eq!(audit.blocked_requests.lock().unwrap().len(), 1);
