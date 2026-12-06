@@ -1,6 +1,9 @@
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
+
+import '../theme/nd_tokens.dart';
 
 /// Shared pointer, keyboard, and accessibility behavior for desktop controls.
 ///
@@ -36,13 +39,14 @@ class NdTappable extends StatefulWidget {
   final String? semanticLabel;
   final bool? selected, checked, toggled, expanded, inMutuallyExclusiveGroup;
 
+  /// Whether a focused control should paint its keyboard focus outline.
+  static final ValueListenable<bool> keyboardFocus = _FocusInput();
+
   @override
   State<NdTappable> createState() => _NdTappableState();
 }
 
 class _NdTappableState extends State<NdTappable> {
-  static final _input = _FocusInput();
-
   final _ownedFocus = FocusNode();
   final _states = WidgetStatesController();
   LogicalKeyboardKey? _activationKey;
@@ -56,7 +60,7 @@ class _NdTappableState extends State<NdTappable> {
   @override
   void initState() {
     super.initState();
-    _input.addListener(_updateFocus);
+    NdTappable.keyboardFocus.addListener(_updateFocus);
     _updateSelection();
   }
 
@@ -74,7 +78,7 @@ class _NdTappableState extends State<NdTappable> {
 
   @override
   void dispose() {
-    _input.removeListener(_updateFocus);
+    NdTappable.keyboardFocus.removeListener(_updateFocus);
     _states.dispose();
     _ownedFocus.dispose();
     super.dispose();
@@ -90,7 +94,7 @@ class _NdTappableState extends State<NdTappable> {
 
   void _updateFocus() => _states.update(
     WidgetState.focused,
-    _canFocus && _focus.hasPrimaryFocus && _input.showOutline,
+    _canFocus && _focus.hasPrimaryFocus && NdTappable.keyboardFocus.value,
   );
 
   void _focusChanged(bool focused) {
@@ -185,8 +189,8 @@ class _NdTappableState extends State<NdTappable> {
                   : bounce.begin!;
               return TweenAnimationBuilder<double>(
                 tween: Tween(begin: bounce.begin, end: scale),
-                duration: const Duration(milliseconds: 100),
-                curve: Curves.easeOutCubic,
+                duration: NdMotion.press,
+                curve: NdMotion.slide,
                 builder: (_, value, child) => Transform.scale(
                   scale: value,
                   transformHitTests: false,
@@ -202,10 +206,11 @@ class _NdTappableState extends State<NdTappable> {
   );
 }
 
-class _FocusInput extends ChangeNotifier {
+class _FocusInput extends ChangeNotifier implements ValueListenable<bool> {
   bool _keyboard = true;
 
-  bool get showOutline =>
+  @override
+  bool get value =>
       _keyboard &&
       FocusManager.instance.highlightMode == FocusHighlightMode.traditional;
 

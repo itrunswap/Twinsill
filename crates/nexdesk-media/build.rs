@@ -10,20 +10,41 @@ fn main() {
                 .expect("GIO development files are required for Linux desktop capture");
         }
         Ok("windows") => build_windows_media(),
-        Ok("macos") if cfg!(feature = "webrtc") => {
-            let source = "../../native/macos/event_capture.m";
-            println!("cargo:rerun-if-changed={source}");
-            println!("cargo:rerun-if-changed=../../native/video/event_capture.h");
-            cc::Build::new()
-                .file(source)
-                .flag("-fobjc-arc")
-                .compile("nexdesk_event_capture");
-            for framework in ["CoreGraphics", "CoreMedia", "Foundation"] {
-                println!("cargo:rustc-link-lib=framework={framework}");
-            }
-            println!("cargo:rustc-link-lib=framework=ScreenCaptureKit");
-        }
+        Ok("macos") => build_macos_media(),
         _ => {}
+    }
+}
+
+fn build_macos_media() {
+    let decoder = "../../native/macos/vt_decode.m";
+    println!("cargo:rerun-if-changed={decoder}");
+    println!("cargo:rerun-if-changed=../../native/macos/vt_decode.h");
+    cc::Build::new().file(decoder).compile("nexdesk_vt_decode");
+    for framework in [
+        "VideoToolbox",
+        "CoreMedia",
+        "CoreVideo",
+        "CoreFoundation",
+        "IOSurface",
+    ] {
+        println!("cargo:rustc-link-lib=framework={framework}");
+    }
+    let capture = "../../native/macos/event_capture.m";
+    let encoder = "../../native/macos/vt_encode.m";
+    for file in [
+        capture,
+        encoder,
+        "../../native/macos/vt_encode.h",
+        "../../native/video/event_capture.h",
+    ] {
+        println!("cargo:rerun-if-changed={file}");
+    }
+    cc::Build::new()
+        .files([capture, encoder])
+        .flag("-fobjc-arc")
+        .compile("nexdesk_macos_capture_encode");
+    for framework in ["CoreGraphics", "Foundation", "ScreenCaptureKit"] {
+        println!("cargo:rustc-link-lib=framework={framework}");
     }
 }
 
@@ -45,8 +66,6 @@ fn build_video_pixels() {
         let apple = Path::new("../../native/macos/video_pixels.c");
         println!("cargo:rerun-if-changed={}", apple.display());
         build.file(apple);
-        println!("cargo:rustc-link-lib=framework=CoreVideo");
-        println!("cargo:rustc-link-lib=framework=CoreFoundation");
     }
     build.compile("nexdesk_video_pixels");
 }

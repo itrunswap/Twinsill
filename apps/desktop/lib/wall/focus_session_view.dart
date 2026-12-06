@@ -241,9 +241,11 @@ class _FocusSessionViewState extends State<FocusSessionView> {
                 onFullscreen: () => _fullScreen(!_fullscreen),
                 onBack: _back,
                 onEnd: session.handoff ? null : _disconnect,
-                sync: SyncPopover(
+                sync: (compact) => SyncPopover(
                   wall: widget.wall,
                   onOpenChanged: _menuVisibilityChanged,
+                  compact: compact,
+                  size: NdButtonSize.sm,
                 ),
                 onFiles: () {
                   _release();
@@ -282,6 +284,7 @@ class _FocusSessionViewState extends State<FocusSessionView> {
       return Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
+          spacing: NdSpace.md,
           children: [
             Text(
               issue ??
@@ -292,6 +295,7 @@ class _FocusSessionViewState extends State<FocusSessionView> {
             ),
             if (issue != null)
               NdButton(
+                variant: NdButtonVariant.accent,
                 onPressed: session.retryTexture,
                 child: const Text('重新加载画面'),
               ),

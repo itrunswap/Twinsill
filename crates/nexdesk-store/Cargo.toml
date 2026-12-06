@@ -11,7 +11,8 @@ directories = "6.0.0"
 nexdesk-core.workspace = true
 nexdesk-directory.workspace = true
 nexdesk-platform.workspace = true
-nexdesk-session.workspace = true
+nexdesk-session = { workspace = true, features = ["native"] }
+ring.workspace = true
 rusqlite = { version = "=0.37.0", features = ["bundled"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -21,9 +22,6 @@ zeroize.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "=3.6.3", features = ["windows-native"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-keyring = { version = "=3.6.3", features = ["apple-native"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "=3.6.3", features = ["sync-secret-service", "crypto-rust", "vendored"] }

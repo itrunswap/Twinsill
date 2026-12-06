@@ -7,6 +7,7 @@ use crate::{
     capture::{CaptureSettings, GpuCaptureFallback},
     desktop_capture::FrameMetadata,
     h264::Profile,
+    native_send::{NativeEncoderOutput, NativePicture, can_encode_video},
 };
 #[cfg(feature = "webrtc")]
 use libwebrtc::{
@@ -17,16 +18,16 @@ use libwebrtc::{
     },
     video_source::{VideoResolution, native::NativeVideoSource},
 };
-use nexdesk_transport::{Endpoint, VideoCodec, VideoFlags, VideoFrame as TransportFrame};
+use nexdesk_transport::{VideoCodec, VideoFlags};
 #[cfg(feature = "webrtc")]
-use std::sync::Mutex;
+use std::sync::{Mutex, Weak};
 use std::{
     collections::VecDeque,
     ffi::c_void,
     ptr::NonNull,
     slice,
     sync::{
-        Arc, OnceLock, Weak,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, SyncSender},
     },
@@ -209,71 +210,7 @@ enum InputFrame {
     Gpu(GpuFrame, FrameSize, Option<FrameMetadata>),
 }
 
-pub(crate) struct NativeEncoderOutput {
-    endpoint: Weak<Endpoint>,
-    frame_id: AtomicU32,
-    keyframe: AtomicBool,
-    published_size: AtomicU64,
-    published_frames: AtomicU32,
-    negotiated: Codec,
-    force_h264: AtomicBool,
-    software: bool,
-    bt709_full: bool,
-    chroma_444: bool,
-    relayed: bool,
-    force_420: AtomicBool,
-}
-
 impl NativeEncoderOutput {
-    pub(crate) fn new(
-        endpoint: &Arc<Endpoint>,
-        negotiated: Codec,
-        software: bool,
-        bt709_full: bool,
-        chroma_444: bool,
-        relayed: bool,
-    ) -> Self {
-        Self {
-            endpoint: Arc::downgrade(endpoint),
-            frame_id: AtomicU32::new(0),
-            keyframe: AtomicBool::new(true),
-            published_size: AtomicU64::new(0),
-            published_frames: AtomicU32::new(0),
-            negotiated,
-            force_h264: AtomicBool::new(false),
-            software,
-            bt709_full,
-            chroma_444,
-            relayed,
-            force_420: AtomicBool::new(false),
-        }
-    }
-
-    pub(crate) fn published_frame(&self) -> Option<(FrameSize, Codec, u32, bool)> {
-        let size = self.published_size.load(Ordering::Acquire);
-        let codec = Codec::from_value((size >> 32) as u8)?;
-        Some((
-            FrameSize {
-                width: (size >> 16) as u16 as u32,
-                height: size as u16 as u32,
-            },
-            codec,
-            self.published_frames.load(Ordering::Relaxed),
-            size & (1 << 40) != 0,
-        ))
-    }
-
-    pub(crate) fn request_h264(&self) -> bool {
-        (self.negotiated != Codec::H264 || self.allows_444())
-            && !self.force_h264.swap(true, Ordering::AcqRel)
-    }
-
-    pub(crate) fn allows_444(&self) -> bool {
-        self.chroma_444
-            && !self.force_420.load(Ordering::Acquire)
-            && !self.force_h264.load(Ordering::Acquire)
-    }
-
     fn use_444(&self, settings: &CaptureSettings) -> bool {
         settings.chroma_444.load(Ordering::Relaxed) && self.allows_444()
     }
@@ -282,74 +219,6 @@ impl NativeEncoderOutput {
         self.force_420.store(true, Ordering::Release);
         self.request_keyframe();
         settings.revision.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(crate) fn request_keyframe(&self) {
-        self.keyframe.store(true, Ordering::Release);
-    }
-
-    fn publish(
-        &self,
-        unit: AccessUnit<'_>,
-        size: FrameSize,
-        metadata: Option<FrameMetadata>,
-        codec: HardwareCodec,
-    ) -> bool {
-        let Some(endpoint) = self.endpoint.upgrade() else {
-            return false;
-        };
-        if unit.payload.len() > nexdesk_transport::MAX_FRAME_BYTES - 20 {
-            self.request_keyframe();
-            return false;
-        }
-        let visible = crate::desktop_capture::visible_size(
-            size,
-            metadata.as_ref().and_then(|m| m.user_data.as_deref()),
-        );
-        let mut data = Vec::with_capacity(20 + unit.payload.len());
-        for dimension in [size.width, size.height, visible.width, visible.height] {
-            data.extend_from_slice(&(dimension as u16).to_be_bytes());
-        }
-        data.extend_from_slice(&unit.timestamp_us.to_be_bytes());
-        data.extend_from_slice(
-            &metadata
-                .and_then(|frame| frame.frame_id)
-                .unwrap_or(0)
-                .to_be_bytes(),
-        );
-        data.extend_from_slice(unit.payload);
-        if endpoint
-            .try_send_video(TransportFrame {
-                frame_id: self.frame_id.fetch_add(1, Ordering::Relaxed),
-                codec: codec.transport(),
-                flags: VideoFlags {
-                    key_frame: unit.is_key,
-                    has_metadata: true,
-                    bt709_full: unit.color_space == VideoColorSpace::Bt709Full,
-                    chroma_444: unit.chroma_444,
-                },
-                data,
-            })
-            .is_ok()
-        {
-            let codec = match codec {
-                HardwareCodec::H264(_) => Codec::H264,
-                HardwareCodec::Hevc => Codec::Hevc,
-                HardwareCodec::Av1 => Codec::Av1,
-            };
-            self.published_frames.fetch_add(1, Ordering::Relaxed);
-            self.published_size.store(
-                ((codec as u64) << 32)
-                    | (u64::from(unit.chroma_444) << 40)
-                    | (u64::from(visible.width) << 16)
-                    | u64::from(visible.height),
-                Ordering::Release,
-            );
-            true
-        } else {
-            self.request_keyframe();
-            false
-        }
     }
 }
 
@@ -774,7 +643,7 @@ impl Worker {
             self.bitrate = bitrate;
             self.last_rate_change = Some(Instant::now());
         }
-        if queued_video_frames >= 2 && !self.keyframe {
+        if !can_encode_video(queued_video_frames, self.keyframe) {
             // Skip the capture before the encoder references it. Deliberately
             // waiting for the transport must not trip the encoder watchdog.
             self.waiting_for_output = None;
@@ -853,7 +722,28 @@ impl Worker {
                     {
                         return Err(());
                     }
-                    native.publish(unit, size, metadata, codec)
+                    let visible = crate::desktop_capture::visible_size(
+                        size,
+                        metadata.as_ref().and_then(|m| m.user_data.as_deref()),
+                    );
+                    native.publish(NativePicture {
+                        payload: unit.payload,
+                        codec: match codec {
+                            HardwareCodec::H264(_) => Codec::H264,
+                            HardwareCodec::Hevc => Codec::Hevc,
+                            HardwareCodec::Av1 => Codec::Av1,
+                        },
+                        flags: VideoFlags {
+                            key_frame: unit.is_key,
+                            has_metadata: true,
+                            bt709_full: unit.color_space == VideoColorSpace::Bt709Full,
+                            chroma_444: unit.chroma_444,
+                        },
+                        coded: size,
+                        visible,
+                        timestamp_us: unit.timestamp_us,
+                        scene: metadata.and_then(|frame| frame.frame_id),
+                    })
                 } else {
                     #[cfg(not(feature = "webrtc"))]
                     return Err(());

@@ -1,4 +1,5 @@
 const mediaRecoveryNotice = '画面暂未更新，正在等待原连接恢复…';
+const _switchToWebRtc = '可在两端的「设置 → 网络与代理」手动切换为 WebRTC。';
 
 String? sessionError(int status, {required bool byId}) => switch (status) {
   1 || 2 || 9 || 11 || 12 => null,
@@ -18,6 +19,21 @@ String? sessionError(int status, {required bool byId}) => switch (status) {
   20 => '无法读取或创建本机设备授权。请在已登录的桌面会话中重试，并检查系统凭据库。',
   21 => '本机凭据库暂时不可用。请解锁凭据库或手动输入连接密码。',
   22 => '当前 ID 服务要求两端支持认证后的中继。请更新主控端和被控端的邻窗 Twinsill。',
+  23 => '两端的传输引擎不匹配。请在「设置 → 网络与代理」为两台设备选择同一个引擎。',
+  24 => '本机或被控端的当前版本未启用 WebRTC。请安装支持 WebRTC 的版本，或在两端选择 Native UDP。',
+  25 => '本机平台不支持 Native UDP。$_switchToWebRtc',
+  26 => '被控端不支持当前会话的 Native UDP。$_switchToWebRtc',
+  27 => '本机收集 Native UDP 候选失败。$_switchToWebRtc',
+  28 => '本机收集 Native UDP 候选超时。$_switchToWebRtc',
+  29 => '被控端未能收集 Native UDP 候选。$_switchToWebRtc',
+  30 => '被控端未提供可用的 Native UDP 候选地址。$_switchToWebRtc',
+  31 => '两端没有可用的共同 Native UDP 编解码器。$_switchToWebRtc',
+  32 => 'Native UDP 的 ICE 建连超时。$_switchToWebRtc',
+  33 => 'Native UDP 的 ICE 建连失败。$_switchToWebRtc',
+  34 => 'Native UDP 等待首帧超时。$_switchToWebRtc',
+  35 => 'Native UDP 媒体通道启动失败。$_switchToWebRtc',
+  36 => 'Native UDP 会话断开，重连未能恢复。$_switchToWebRtc',
+  37 => '无法读取本机传输引擎设置。请打开「设置 → 网络与代理」检查保存状态。',
   _ => '视频或控制通道未能建立。',
 };
 

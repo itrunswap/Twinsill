@@ -15,7 +15,7 @@ class _RecordShortcutState extends State<_RecordShortcut> {
   @override
   Widget build(BuildContext context) => NdModal(
     title: widget.action.label,
-    width: 380,
+    width: NdModal.sm,
     actions: [
       NdButton(
         variant: NdButtonVariant.ghost,
@@ -237,7 +237,7 @@ class _ProxySettingsState extends State<_ProxySettings> {
                 child: Text(_testing ? '正在测试…' : '测试已保存配置'),
               ),
               NdButton(
-                variant: NdButtonVariant.primary,
+                variant: NdButtonVariant.accent,
                 onPressed: widget.saving || _testing ? null : _save,
                 child: const Text('保存代理配置'),
               ),

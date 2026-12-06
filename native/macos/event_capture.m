@@ -2,6 +2,7 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
+#import <CoreVideo/CVPixelBufferIOSurface.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <math.h>
 
@@ -15,15 +16,46 @@ API_AVAILABLE(macos(12.3))
   CGRect bounds;
   uint32_t displayID;
   NSTimeInterval nextModeCheck;
+  BOOL nativePixels;
+  size_t sourceWidth, sourceHeight, maxWidth, maxHeight;
+  NexDeskMacDesktopFrame latestFrame;
 }
 @property(nonatomic, strong) NSCondition *condition;
 @property(nonatomic, strong) SCStream *stream;
 @property(nonatomic, strong) SCStreamConfiguration *config;
 @property(nonatomic, strong) dispatch_queue_t queue;
+- (BOOL)updateSize:(SCStream *)stream;
+- (int32_t)takeImage:(CVPixelBufferRef *)image timeout:(uint32_t)timeout info:(NexDeskMacDesktopFrame *)info;
 @end
 
 static BOOL validSize(size_t w, size_t h) {
   return w >= 2 && h >= 2 && w <= 8192 && h <= 8192 && w*h <= 8192ULL*4320;
+}
+
+static void fitNative(size_t *width, size_t *height, size_t maxWidth, size_t maxHeight) {
+  size_t w = *width, h = *height;
+  if (!maxWidth || !maxHeight) {
+    if (w <= 4096 && h <= 4096 && w * h <= 4096 * 2304) {
+      *width = w & ~(size_t)1; *height = h & ~(size_t)1;
+      return;
+    }
+    maxWidth = 4096; maxHeight = 2304;
+  }
+  if (h > w) {
+    size_t swap = maxWidth;
+    maxWidth = maxHeight; maxHeight = swap;
+  }
+  if (w > maxWidth || h > maxHeight) {
+    if (w * maxHeight >= h * maxWidth) {
+      h = h * maxWidth / w;
+      w = maxWidth;
+    } else {
+      w = w * maxHeight / h;
+      h = maxHeight;
+    }
+  }
+  *width = MAX(2, w & ~(size_t)1);
+  *height = MAX(2, h & ~(size_t)1);
 }
 
 @implementation NexDeskStreamOutput
@@ -34,6 +66,41 @@ static BOOL validSize(size_t w, size_t h) {
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
   [self.condition lock]; ended = YES; [self.condition signal]; [self.condition unlock];
+}
+
+- (BOOL)updateSize:(SCStream *)stream {
+  size_t w = sourceWidth, h = sourceHeight;
+  if (nativePixels) fitNative(&w, &h, maxWidth, maxHeight);
+  if (self.config.width == w && self.config.height == h) return NO;
+  self.config.width = w; self.config.height = h;
+  if (nativePixels) {
+    [self.condition lock];
+    if (latest) { CVPixelBufferRelease(latest); latest = NULL; }
+    invalidate = YES;
+    [self.condition signal]; [self.condition unlock];
+  }
+  [stream updateConfiguration:self.config completionHandler:^(NSError *error) {
+    if (error) { [self.condition lock]; self->ended = YES; [self.condition signal]; [self.condition unlock]; }
+  }];
+  return YES;
+}
+
+- (int32_t)takeImage:(CVPixelBufferRef *)image timeout:(uint32_t)timeout info:(NexDeskMacDesktopFrame *)info {
+  [self.condition lock];
+  NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout / 1000.0];
+  while (!ended && !latest && !invalidate && [self.condition waitUntilDate:deadline]) {}
+  CVPixelBufferRef next = latest;
+  latest = NULL;
+  int32_t result = ended ? -2 : invalidate ? 2 : next ? 1 : 0;
+  invalidate = NO;
+  if (info) *info = latestFrame;
+  [self.condition unlock];
+  if (result != 1) {
+    if (next) CVPixelBufferRelease(next);
+    next = NULL;
+  }
+  *image = next;
+  return result;
 }
 
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type {
@@ -52,7 +119,7 @@ static BOOL validSize(size_t w, size_t h) {
   }
   // Render the chosen source at its backing resolution after a mode change.
   // A window's contentScale changes when SCK scales it into the configured output.
-  size_t w = self.config.width, h = self.config.height;
+  size_t w = sourceWidth, h = sourceHeight;
   if (displayID) {
     const NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
     if (now >= nextModeCheck) {
@@ -70,28 +137,48 @@ static BOOL validSize(size_t w, size_t h) {
       h = lround(content.size.height * scale / contentScale);
     }
   }
-  if (validSize(w,h) && (self.config.width != w || self.config.height != h)) {
-    self.config.width = w; self.config.height = h;
-    [stream updateConfiguration:self.config completionHandler:^(NSError *error) {
-      if (error) { [self.condition lock]; self->ended = YES; [self.condition signal]; [self.condition unlock]; }
-    }];
+  if (validSize(w, h)) {
+    sourceWidth = w; sourceHeight = h;
+    if ([self updateSize:stream] && nativePixels) return;
+  }
+  size_t width = CVPixelBufferGetWidth(image), height = CVPixelBufferGetHeight(image);
+  if (nativePixels &&
+      (width != self.config.width || height != self.config.height ||
+       CVPixelBufferGetPixelFormatType(image) != self.config.pixelFormat ||
+       CVPixelBufferGetPlaneCount(image) != 2 ||
+       !CVPixelBufferGetIOSurface(image))) return;
+  NexDeskMacDesktopFrame frame = {0};
+  if (nativePixels) {
+    CGRect region = displayID ? CGDisplayBounds(displayID) : bounds;
+    frame = (NexDeskMacDesktopFrame){NULL, (uint32_t)width, (uint32_t)height,
+      (uint32_t)sourceWidth, (uint32_t)sourceHeight, (int32_t)region.origin.x, (int32_t)region.origin.y};
   }
   [self.condition lock];
   if (latest) CVPixelBufferRelease(latest);
   latest = CVPixelBufferRetain(image); invalidate = NO;
+  latestFrame = frame;
   [self.condition signal]; [self.condition unlock];
 }
 @end
 
-static void *openStream(uint32_t kind, uint64_t id, BOOL cursor) API_AVAILABLE(macos(12.3));
-static void *openStream(uint32_t kind, uint64_t id, BOOL cursor) {
-  if (id > UINT32_MAX || kind > 1) return NULL;
+static SCShareableContent *shareableContent(void) API_AVAILABLE(macos(12.3));
+static SCShareableContent *shareableContent(void) {
   dispatch_semaphore_t ready = dispatch_semaphore_create(0);
   __block SCShareableContent *content;
   [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *result, NSError *error) {
     content = result; dispatch_semaphore_signal(ready);
   }];
-  if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC)) || !content) return NULL;
+  if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC))) return nil;
+  return content;
+}
+
+static void *openStream(uint32_t kind, uint64_t id, BOOL cursor, OSType format,
+                        size_t maxWidth, size_t maxHeight) API_AVAILABLE(macos(12.3));
+static void *openStream(uint32_t kind, uint64_t id, BOOL cursor, OSType format,
+                        size_t maxWidth, size_t maxHeight) {
+  if (id > UINT32_MAX || kind > 1) return NULL;
+  SCShareableContent *content = shareableContent();
+  if (!content) return NULL;
   SCContentFilter *filter = nil;
   NexDeskStreamOutput *output = [NexDeskStreamOutput new];
   output.condition = [NSCondition new];
@@ -118,14 +205,23 @@ static void *openStream(uint32_t kind, uint64_t id, BOOL cursor) {
     }
   }
   if (!filter || !validSize(w,h)) return NULL;
+  output->nativePixels = format != kCVPixelFormatType_32BGRA;
+  output->sourceWidth = w; output->sourceHeight = h;
+  output->maxWidth = maxWidth; output->maxHeight = maxHeight;
+  if (output->nativePixels) fitNative(&w, &h, maxWidth, maxHeight);
   SCStreamConfiguration *config = [SCStreamConfiguration new];
-  config.width = w; config.height = h; config.pixelFormat = kCVPixelFormatType_32BGRA;
+  config.width = w; config.height = h; config.pixelFormat = format;
   config.showsCursor = cursor; config.queueDepth = 3;
   config.minimumFrameInterval = CMTimeMake(1, 120);
   config.colorSpaceName = kCGColorSpaceSRGB;
+  if (output->nativePixels) {
+    config.colorMatrix = format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        ? kCGDisplayStreamYCbCrMatrix_ITU_R_709_2 : kCGDisplayStreamYCbCrMatrix_ITU_R_601_4;
+  }
   output.config = config;
   SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:output];
   if (![stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:output.queue error:NULL]) return NULL;
+  dispatch_semaphore_t ready = dispatch_semaphore_create(0);
   __block NSError *startError;
   [stream startCaptureWithCompletionHandler:^(NSError *error) { startError = error; dispatch_semaphore_signal(ready); }];
   if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC)) || startError) {
@@ -139,7 +235,10 @@ static void *openStream(uint32_t kind, uint64_t id, BOOL cursor) {
 
 void *nexdesk_capture_open(uint32_t kind, uint64_t id, uint32_t cursor) {
   @autoreleasepool {
-    @try { if (@available(macOS 12.3, *)) return openStream(kind, id, cursor != 0); }
+    @try {
+      if (@available(macOS 12.3, *))
+        return openStream(kind, id, cursor != 0, kCVPixelFormatType_32BGRA, 0, 0);
+    }
     @catch (NSException *exception) { return NULL; }
   }
   return NULL;
@@ -148,15 +247,9 @@ int32_t nexdesk_capture_wait(void *handle, uint32_t timeout, NexDeskDesktopFrame
   @autoreleasepool {
     if (@available(macOS 12.3, *)) {
       NexDeskStreamOutput *s = (__bridge NexDeskStreamOutput *)handle;
-      [s.condition lock];
-      NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout / 1000.0];
-      while (!s->ended && !s->latest && !s->invalidate && [s.condition waitUntilDate:deadline]) {}
-      CVPixelBufferRef next = s->latest;
-      s->latest = NULL;
-      int result = s->ended ? -2 : s->invalidate ? 2 : next ? 1 : 0;
-      s->invalidate = NO;
-      [s.condition unlock];
-      if (result != 1) { if (next) CVPixelBufferRelease(next); return result; }
+      CVPixelBufferRef next = NULL;
+      int32_t result = [s takeImage:&next timeout:timeout info:NULL];
+      if (result != 1) return result;
       if (s->mapped) { CVPixelBufferUnlockBaseAddress(s->mapped,kCVPixelBufferLock_ReadOnly); CVPixelBufferRelease(s->mapped); s->mapped = NULL; }
       if (CVPixelBufferGetPixelFormatType(next) != kCVPixelFormatType_32BGRA ||
           CVPixelBufferLockBaseAddress(next, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
@@ -172,6 +265,67 @@ int32_t nexdesk_capture_wait(void *handle, uint32_t timeout, NexDeskDesktopFrame
   }
   return -1;
 }
+
+int32_t nexdesk_macos_capture_available(void) {
+  if (@available(macOS 12.3, *)) return 1;
+  return 0;
+}
+
+void *nexdesk_macos_capture_open(uint32_t kind, uint64_t id, uint32_t cursor,
+    uint32_t full_range, uint32_t max_width, uint32_t max_height) {
+  @autoreleasepool {
+    @try {
+      if (@available(macOS 12.3, *)) {
+        OSType format = full_range ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                                   : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        return openStream(kind, id, cursor != 0, format, max_width, max_height);
+      }
+    } @catch (NSException *exception) { return NULL; }
+  }
+  return NULL;
+}
+
+void nexdesk_macos_capture_limit(void *handle, uint32_t max_width, uint32_t max_height) {
+  if (@available(macOS 12.3, *)) {
+    NexDeskStreamOutput *s = (__bridge NexDeskStreamOutput *)handle;
+    dispatch_sync(s.queue, ^{
+      s->maxWidth = max_width; s->maxHeight = max_height;
+      [s updateSize:s.stream];
+    });
+  }
+}
+
+int32_t nexdesk_macos_capture_wait(void *handle, uint32_t timeout, NexDeskMacDesktopFrame *frame) {
+  @autoreleasepool {
+    if (@available(macOS 12.3, *)) {
+      NexDeskStreamOutput *s = (__bridge NexDeskStreamOutput *)handle;
+      CVPixelBufferRef image = NULL;
+      int32_t result = [s takeImage:&image timeout:timeout info:frame];
+      frame->pixel_buffer = image;
+      return result;
+    }
+  }
+  return -1;
+}
+
+int32_t nexdesk_macos_capture_sources(uint32_t kind, NexDeskMacCaptureSource callback, void *context) {
+  @autoreleasepool {
+    @try {
+      if (@available(macOS 12.3, *)) {
+        SCShareableContent *content = shareableContent();
+        if (!content || !callback || kind > 1) return 0;
+        if (!kind) {
+          for (SCDisplay *display in content.displays) callback(context, display.displayID, NULL);
+        } else {
+          for (SCWindow *window in content.windows) callback(context, window.windowID, window.title.UTF8String);
+        }
+        return 1;
+      }
+    } @catch (NSException *exception) { return 0; }
+  }
+  return 0;
+}
+
 void nexdesk_capture_close(void *handle) {
   @autoreleasepool {
     if (@available(macOS 12.3, *)) {

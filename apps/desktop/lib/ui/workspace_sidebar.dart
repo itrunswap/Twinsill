@@ -6,16 +6,15 @@ import 'brand.dart';
 import 'theme/nd_theme.dart';
 
 enum WorkspaceDestination {
-  wall('屏幕墙', Icons.grid_view_outlined, NdGlyph.wall),
-  devices('设备', Icons.desktop_windows_outlined, NdGlyph.desktop),
-  assist('远程协助', Icons.link, NdGlyph.link),
-  transfer('文件传输', Icons.swap_vert, NdGlyph.transfer),
-  settings('设置', Icons.settings_outlined, NdGlyph.settings),
-  feedback('诊断与反馈', Icons.chat_bubble_outline, NdGlyph.feedback);
+  assist('远程协助', NdGlyph.link),
+  wall('屏幕墙', NdGlyph.wall),
+  devices('设备', NdGlyph.desktop),
+  transfer('文件传输', NdGlyph.transfer),
+  settings('设置', NdGlyph.settings),
+  feedback('诊断与反馈', NdGlyph.feedback);
 
-  const WorkspaceDestination(this.label, this.icon, this.glyph);
+  const WorkspaceDestination(this.label, this.glyph);
   final String label;
-  final IconData icon;
   final NdGlyph glyph;
 }
 
@@ -116,21 +115,12 @@ class WorkspaceSidebar extends StatelessWidget {
             ),
           const SizedBox(height: NdSpace.md),
           Expanded(
-            child: ListView(
+            child: ListView.separated(
               padding: EdgeInsets.zero,
-              children: [
-                _group(context, '工作台', const [
-                  WorkspaceDestination.wall,
-                  WorkspaceDestination.devices,
-                  WorkspaceDestination.assist,
-                  WorkspaceDestination.transfer,
-                ]),
-                const SizedBox(height: NdSpace.md),
-                _group(context, '系统', const [
-                  WorkspaceDestination.settings,
-                  WorkspaceDestination.feedback,
-                ]),
-              ],
+              itemCount: WorkspaceDestination.values.length,
+              itemBuilder: (_, index) =>
+                  _navigation(WorkspaceDestination.values[index]),
+              separatorBuilder: (_, _) => const SizedBox(height: NdSpace.xs),
             ),
           ),
           const SizedBox(height: NdSpace.sm),
@@ -200,28 +190,6 @@ class WorkspaceSidebar extends StatelessWidget {
     value: receiverEnabled,
     label: '本机可被控',
     onChanged: onReceiverChanged,
-  );
-
-  Widget _group(
-    BuildContext context,
-    String heading,
-    List<WorkspaceDestination> items,
-  ) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    spacing: NdSpace.xs,
-    children: [
-      if (!compact)
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: NdSpace.sm),
-          child: Text(
-            heading,
-            style: NdTextStyle.caption.copyWith(
-              color: context.nd.textSecondary,
-            ),
-          ),
-        ),
-      for (final item in items) _navigation(item),
-    ],
   );
 
   Widget _navigation(WorkspaceDestination item) {

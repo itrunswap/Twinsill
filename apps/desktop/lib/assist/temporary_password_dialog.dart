@@ -19,8 +19,18 @@ class _TemporaryPasswordDialog extends StatefulWidget {
 }
 
 class _TemporaryPasswordDialogState extends State<_TemporaryPasswordDialog> {
+  static final _format = RegExp(r'^[A-Za-z0-9]{6}$');
   final _password = TextEditingController();
   bool _directory = true;
+  bool _obscure = true;
+
+  bool get _valid => _format.hasMatch(_password.text);
+
+  void _submit() {
+    if (_valid && ModalRoute.of(context)?.isCurrent == true) {
+      Navigator.pop(context, (_directory, _password.text));
+    }
+  }
 
   @override
   void dispose() {
@@ -31,7 +41,7 @@ class _TemporaryPasswordDialogState extends State<_TemporaryPasswordDialog> {
   @override
   Widget build(BuildContext context) => NdModal(
     title: '设置临时密码',
-    width: 360,
+    width: NdModal.sm,
     actions: [
       NdButton(
         variant: NdButtonVariant.ghost,
@@ -39,10 +49,8 @@ class _TemporaryPasswordDialogState extends State<_TemporaryPasswordDialog> {
         child: const Text('取消'),
       ),
       NdButton(
-        variant: NdButtonVariant.primary,
-        onPressed: RegExp(r'^[A-Za-z0-9]{6}$').hasMatch(_password.text)
-            ? () => Navigator.pop(context, (_directory, _password.text))
-            : null,
+        variant: NdButtonVariant.accent,
+        onPressed: _valid ? _submit : null,
         child: const Text('保存'),
       ),
     ],
@@ -60,13 +68,23 @@ class _TemporaryPasswordDialogState extends State<_TemporaryPasswordDialog> {
           ),
           NdInput(
             controller: _password,
-            obscureText: true,
+            autofocus: true,
+            label: '临时密码',
+            obscureText: _obscure,
             inputFormatters: [LengthLimitingTextInputFormatter(6)],
             mono: true,
             autocorrect: false,
             enableSuggestions: false,
             hint: '输入 6 位英文字母或数字',
+            textInputAction: TextInputAction.done,
+            suffix: NdIconButton(
+              size: NdButtonSize.sm,
+              tooltip: _obscure ? '显示输入的密码' : '隐藏输入的密码',
+              glyph: _obscure ? NdGlyph.eye : NdGlyph.eyeOff,
+              onPressed: () => setState(() => _obscure = !_obscure),
+            ),
             onChanged: (_) => setState(() {}),
+            onSubmitted: (_) => _submit(),
           ),
         ],
       ),

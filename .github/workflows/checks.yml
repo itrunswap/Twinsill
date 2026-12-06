@@ -91,6 +91,18 @@ jobs:
         run: |
           rustup toolchain install 1.96.0 --profile minimal
           cargo build --release --locked -p nexdesk-agent -p nexdesk-ffi -p nexdesk-cli
+      - name: Test macOS workspace and standalone Native UDP
+        if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        run: |
+          cargo test --release --workspace --locked
+          cargo check --release --locked --no-default-features -p nexdesk-agent -p nexdesk-ffi
+          cargo test --release --locked --no-default-features -p nexdesk-media videotoolbox -- --nocapture
+          cargo test --release --locked --no-default-features -p nexdesk-agent --test desktop_transport -- --nocapture
+          xcrun swiftc apps/desktop/macos/Runner/SessionPresentation.swift \
+            tools/release/check-macos-presentation.swift -o "$RUNNER_TEMP/check-presentation"
+          "$RUNNER_TEMP/check-presentation"
       - name: Build Flutter desktop runner
         working-directory: apps/desktop
         env:

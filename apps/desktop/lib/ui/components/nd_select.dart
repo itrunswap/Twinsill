@@ -10,9 +10,10 @@ class NdSelect<T> extends StatefulWidget {
     this.errorText,
     this.width,
     this.prefixIcon,
+    this.glyph,
     this.suffix,
     this.mono = false,
-  });
+  }) : assert(prefixIcon == null || glyph == null);
 
   final T value;
   final Map<T, String> options;
@@ -20,6 +21,7 @@ class NdSelect<T> extends StatefulWidget {
   final String? label, errorText;
   final double? width;
   final IconData? prefixIcon;
+  final NdGlyph? glyph;
   final Widget? suffix;
   final bool mono;
 
@@ -51,7 +53,7 @@ class _NdSelectState<T> extends State<NdSelect<T>>
       ..addStatusListener((status) {
         if (status == AnimationStatus.dismissed && !_open) _portal.hide();
       });
-    _progress = CurvedAnimation(parent: _animation, curve: NdMotion.ease);
+    _progress = CurvedAnimation(parent: _animation, curve: NdMotion.slide);
   }
 
   @override
@@ -189,12 +191,15 @@ class _NdSelectState<T> extends State<NdSelect<T>>
               },
               builder: (context, states) => _FieldSurface(
                 focused: states.contains(WidgetState.focused),
+                keyboardFocused: states.contains(WidgetState.focused),
                 hovered: states.contains(WidgetState.hovered),
                 hasError: widget.errorText != null,
                 child: Row(
                   spacing: NdSpace.sm,
                   children: [
-                    if (widget.prefixIcon case final icon?)
+                    if (widget.glyph case final glyph?)
+                      NdIcon(glyph, size: 16, color: p.textSecondary)
+                    else if (widget.prefixIcon case final icon?)
                       Icon(icon, size: 16, color: p.textSecondary),
                     Expanded(
                       child: Text(
@@ -250,7 +255,6 @@ class _NdSelectState<T> extends State<NdSelect<T>>
     final left = anchor.left
         .clamp(margin, window.width - margin - width)
         .toDouble();
-    final p = context.nd;
     return Stack(
       children: [
         Positioned(
@@ -260,52 +264,20 @@ class _NdSelectState<T> extends State<NdSelect<T>>
           height: height,
           child: IgnorePointer(
             ignoring: !_open || !_enabled,
-            child: FadeTransition(
-              opacity: _progress,
-              child: SlideTransition(
-                position: Tween<Offset>(
-                  begin: Offset(0, (flip ? gap : -gap) / height),
-                  end: Offset.zero,
-                ).animate(_progress),
-                child: ScaleTransition(
-                  scale: Tween(begin: .97, end: 1.0).animate(_progress),
-                  alignment: flip
-                      ? Alignment.bottomCenter
-                      : Alignment.topCenter,
-                  child: TapRegion(
-                    groupId: _tapRegion,
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: p.bgElevated,
-                        border: Border.all(color: p.borderStrong),
-                        borderRadius: BorderRadius.circular(NdRadius.md),
-                        boxShadow: [
-                          BoxShadow(
-                            color: p.shadow,
-                            blurRadius: 12,
-                            offset: const Offset(0, 4),
-                          ),
-                        ],
-                      ),
-                      child: Padding(
-                        padding: const EdgeInsets.all(NexDeskPalette.line),
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(
-                            NdRadius.md - NexDeskPalette.line,
-                          ),
-                          child: ListView.builder(
-                            controller: _scroll,
-                            primary: false,
-                            padding: const EdgeInsets.all(_panelPadding),
-                            itemCount: entries.length,
-                            itemExtent: _optionHeight,
-                            itemBuilder: (context, index) =>
-                                _buildOption(context, entries[index], index),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
+            child: NdPopoverRegion(
+              groupId: _tapRegion,
+              child: NdPopoverSurface(
+                progress: _progress,
+                alignment: flip ? Alignment.bottomCenter : Alignment.topCenter,
+                enterOffset: Offset(0, (flip ? gap : -gap) / height),
+                child: ListView.builder(
+                  controller: _scroll,
+                  primary: false,
+                  padding: const EdgeInsets.all(_panelPadding),
+                  itemCount: entries.length,
+                  itemExtent: _optionHeight,
+                  itemBuilder: (context, index) =>
+                      _buildOption(context, entries[index], index),
                 ),
               ),
             ),
@@ -322,35 +294,44 @@ class _NdSelectState<T> extends State<NdSelect<T>>
   ) {
     final p = context.nd;
     final selected = entry.key == widget.value;
-    return NdTappable(
+    final highlighted = _highlighted == null ? selected : index == _highlighted;
+    return MouseRegion(
       key: ValueKey(entry.key),
-      onPressed: () => _choose(entry.key),
-      selected: selected,
-      focusable: false,
-      builder: (context, states) => AnimatedContainer(
-        duration: NdMotion.feedback,
-        curve: NdMotion.ease,
-        padding: const EdgeInsets.symmetric(horizontal: NdSpace.sm),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(NdRadius.sm),
-          color: index == _highlighted || states.contains(WidgetState.hovered)
-              ? p.bgHover
-              : selected
-              ? p.accentSoft
-              : NexDeskPalette.clear,
-        ),
-        child: Row(
-          spacing: NdSpace.xs,
-          children: [
-            Expanded(
-              child: Text(
-                entry.value,
-                style: _style(selected ? p.accentText : p.text),
-                overflow: TextOverflow.ellipsis,
+      onEnter: (_) {
+        if (_open && _highlighted != index) {
+          setState(() => _highlighted = index);
+        }
+      },
+      child: NdTappable(
+        onPressed: () => _choose(entry.key),
+        selected: selected,
+        focusable: false,
+        builder: (context, states) => Container(
+          padding: const EdgeInsets.symmetric(horizontal: NdSpace.sm),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(NdRadius.sm),
+            color: !highlighted
+                ? p.accentSoft.withValues(alpha: 0)
+                : states.contains(WidgetState.hovered)
+                ? Color.alphaBlend(p.bgHover, p.accentSoft)
+                : p.accentSoft,
+          ),
+          child: Row(
+            spacing: NdSpace.xs,
+            children: [
+              Expanded(
+                child: Text(
+                  entry.value,
+                  style: _style(
+                    selected || highlighted ? p.accentText : p.text,
+                  ),
+                  overflow: TextOverflow.ellipsis,
+                ),
               ),
-            ),
-            if (selected) NdIcon(NdGlyph.check, size: 14, color: p.accentText),
-          ],
+              if (selected)
+                NdIcon(NdGlyph.check, size: 14, color: p.accentText),
+            ],
+          ),
         ),
       ),
     );

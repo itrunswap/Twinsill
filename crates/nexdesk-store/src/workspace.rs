@@ -1,12 +1,13 @@
 use std::net::IpAddr;
 
+use nexdesk_core::TransportPreference;
 use nexdesk_directory::DirectoryProxy;
 use nexdesk_session::{collaboration::Quality, pairing::HostIdentity};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use zeroize::Zeroizing;
 
-use crate::{Store, StoreError, delete_secret, entry, read_secret};
+use crate::{Store, StoreError, vault::LockedVault};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -17,6 +18,14 @@ pub enum WorkspaceThemeMode {
     System,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionWindowChrome {
+    #[default]
+    Floating,
+    TopBar,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkspacePreferences {
@@ -24,6 +33,8 @@ pub struct WorkspacePreferences {
     #[serde(rename = "theme_preset", skip_serializing)]
     _legacy_theme_preset: IgnoredAny,
     pub theme_mode: WorkspaceThemeMode,
+    pub transport_engine: TransportPreference,
+    pub session_window_chrome: SessionWindowChrome,
     pub fullscreen: bool,
     pub remember_presets: bool,
     pub quality: Option<u8>,
@@ -58,6 +69,8 @@ impl Default for WorkspacePreferences {
         Self {
             _legacy_theme_preset: IgnoredAny,
             theme_mode: WorkspaceThemeMode::default(),
+            transport_engine: TransportPreference::default(),
+            session_window_chrome: SessionWindowChrome::default(),
             fullscreen: false,
             remember_presets: true,
             quality: None,
@@ -178,6 +191,11 @@ impl WorkspacePreferences {
 }
 
 impl Store {
+    // The viewer and receiver use the same persisted engine preference.
+    pub fn transport_engine(&self) -> Result<TransportPreference, StoreError> {
+        Ok(self.workspace_preferences()?.transport_engine)
+    }
+
     pub fn workspace_preferences(&self) -> Result<WorkspacePreferences, StoreError> {
         let saved: Option<String> = self
             .db
@@ -214,7 +232,7 @@ impl Store {
         if !settings.valid() {
             return Err(StoreError::Invalid);
         }
-        let _lock = self.lock_credentials()?;
+        let vault = self.lock_credentials()?;
         let value = serde_json::to_string(&settings).map_err(|_| StoreError::Invalid)?;
         if let Some(password) = password {
             settings.proxy.validate_password(password)?;
@@ -224,48 +242,31 @@ impl Store {
         let old_account = previous.account();
         let retire = !previous.username.is_empty()
             && (old_account != next_account || previous.enabled && !settings.proxy.enabled);
-        let mut changes = Vec::with_capacity(2);
-        if retire {
-            let backup = read_secret(&old_account)?;
-            if backup.is_some() {
-                changes.push((old_account, backup, ""));
-            }
-        }
-        if let Some(password) = password
-            && (settings.proxy.enabled || !retire)
-        {
-            let backup = read_secret(&next_account)?;
-            changes.push((next_account, backup, password));
-        }
+        let password = password.filter(|_| settings.proxy.enabled || !retire);
         let write = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         write.execute(
             "INSERT INTO workspace_preferences VALUES (1,?1)
              ON CONFLICT(id) DO UPDATE SET json=excluded.json",
             [value],
         )?;
-        let mut applied = 0;
-        let result = (|| {
-            for (account, _, password) in &changes {
-                applied += 1;
-                write_proxy_password(account, password)?;
-            }
-            write.commit().map_err(StoreError::from)
-        })();
-        if result.is_err() {
-            for (account, backup, _) in changes.into_iter().take(applied).rev() {
-                let _ = match backup {
-                    Some(bytes) => entry(&account)
-                        .and_then(|entry| entry.set_secret(&bytes).map_err(StoreError::from)),
-                    None => delete_secret(&account),
-                };
-            }
+        if retire {
+            vault.delete_secret(&old_account)?;
         }
-        result?;
+        if let Some(password) = password {
+            write_proxy_password(&vault, &next_account, password)?;
+        }
+        write.commit()?;
+        if retire {
+            vault.retire_legacy_secret(&old_account);
+        }
+        if password.is_some() {
+            vault.retire_legacy_secret(&next_account);
+        }
         Ok(settings)
     }
 
     pub fn directory_proxy(&self) -> Result<Option<DirectoryProxy>, StoreError> {
-        let _lock = self.lock_credentials()?;
+        let vault = self.lock_credentials()?;
         let proxy = self.workspace_preferences()?.proxy;
         if !proxy.enabled {
             return Ok(None);
@@ -273,7 +274,7 @@ impl Store {
         let bytes = if proxy.username.is_empty() {
             None
         } else {
-            read_secret(&proxy.account())?
+            vault.read_secret(&proxy.account())?
         };
         let password = Zeroizing::new(
             bytes
@@ -301,8 +302,13 @@ impl Store {
         password: &str,
     ) -> Result<(), StoreError> {
         proxy.validate_password(password)?;
-        let _lock = self.lock_credentials()?;
-        write_proxy_password(&proxy.account(), password)
+        let vault = self.lock_credentials()?;
+        let account = proxy.account();
+        write_proxy_password(&vault, &account, password)?;
+        if !password.is_empty() {
+            vault.retire_legacy_secret(&account);
+        }
+        Ok(())
     }
 
     pub fn session_preset(
@@ -379,13 +385,15 @@ impl WorkspaceProxy {
     }
 }
 
-fn write_proxy_password(account: &str, password: &str) -> Result<(), StoreError> {
+fn write_proxy_password(
+    vault: &LockedVault<'_>,
+    account: &str,
+    password: &str,
+) -> Result<(), StoreError> {
     if password.is_empty() {
-        delete_secret(account)
+        vault.delete_secret(account)
     } else {
-        entry(account)?
-            .set_secret(password.as_bytes())
-            .map_err(StoreError::from)
+        vault.write_secret(account, password.as_bytes())
     }
 }
 
@@ -404,6 +412,85 @@ mod tests {
     use nexdesk_session::pairing::{AccessCode, HostPairing};
 
     #[test]
+    fn a_failed_proxy_secret_update_rolls_back_the_configuration_and_password()
+    -> Result<(), StoreError> {
+        let store = Store::open_at(std::path::Path::new(":memory:"))?;
+        let previous = WorkspacePreferences {
+            proxy: WorkspaceProxy {
+                enabled: true,
+                host: "proxy.test".into(),
+                port: Some(8080),
+                username: "fixture".into(),
+                ..WorkspaceProxy::default()
+            },
+            ..WorkspacePreferences::default()
+        };
+        let account = previous.proxy.account();
+        store.save_workspace_with_proxy(previous.clone(), Some("old fixture"))?;
+        store.db.execute_batch(
+            "CREATE TEMP TRIGGER reject_new_secret BEFORE INSERT ON encrypted_secrets
+             BEGIN SELECT RAISE(ABORT,'test write failure'); END;",
+        )?;
+        let mut next = previous;
+        next.proxy.host = "replacement.test".into();
+        assert!(
+            store
+                .save_workspace_with_proxy(next, Some("new fixture"))
+                .is_err()
+        );
+        assert_eq!(store.workspace_preferences()?.proxy.host, "proxy.test");
+        assert_eq!(
+            &**store.lock_credentials()?.read_secret(&account)?.unwrap(),
+            b"old fixture"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn transport_engine_is_shared_by_viewer_and_receiver_and_defaults_for_legacy_settings()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = tempfile::tempdir()?;
+        let workspace = Store::open_in(scratch.path())?;
+        let receiver = Store::open_in(scratch.path())?;
+        workspace
+            .db
+            .execute("INSERT INTO workspace_preferences VALUES (1,'{}')", [])?;
+        let old_receiver = receiver.desktop_preferences()?;
+        assert_eq!(
+            old_receiver.transport_engine,
+            TransportPreference::default()
+        );
+        assert_eq!(
+            workspace.transport_engine()?,
+            TransportPreference::default()
+        );
+
+        for (engine, value) in [
+            (TransportPreference::WebRtc, "webrtc"),
+            (TransportPreference::NativeUdp, "native_udp"),
+        ] {
+            let saved = workspace.save_workspace_preferences(WorkspacePreferences {
+                transport_engine: engine,
+                ..WorkspacePreferences::default()
+            })?;
+            assert_eq!(serde_json::to_value(saved)?["transport_engine"], value);
+            assert_eq!(receiver.desktop_preferences()?.transport_engine, engine);
+            assert_eq!(
+                receiver
+                    .save_desktop_preferences(old_receiver.clone())?
+                    .transport_engine,
+                engine
+            );
+            assert_eq!(workspace.transport_engine()?, engine);
+        }
+        assert_eq!(
+            Store::open_in(scratch.path())?.transport_engine()?,
+            TransportPreference::NativeUdp
+        );
+        Ok(())
+    }
+
+    #[test]
     fn workspace_preferences_roundtrip_without_changing_existing_defaults()
     -> Result<(), Box<dyn std::error::Error>> {
         let scratch = tempfile::tempdir()?;
@@ -417,6 +504,7 @@ mod tests {
         let legacy = serde_json::from_str::<WorkspacePreferences>("{}")?;
         assert!(!legacy.vsync);
         assert_eq!(legacy.theme_mode, WorkspaceThemeMode::System);
+        assert_eq!(legacy.session_window_chrome, SessionWindowChrome::Floating);
         let old_theme: WorkspacePreferences =
             serde_json::from_str(r#"{"theme_preset":"warm_paper","theme_mode":"dark"}"#)?;
         assert_eq!(old_theme.theme_mode, WorkspaceThemeMode::Dark);
@@ -427,6 +515,7 @@ mod tests {
         );
         let settings = WorkspacePreferences {
             theme_mode: WorkspaceThemeMode::System,
+            session_window_chrome: SessionWindowChrome::TopBar,
             vsync: true,
             fps: Some(240),
             save_passwords: false,
@@ -445,6 +534,11 @@ mod tests {
         let restored = Store::open_at(&path)?;
         let settings = restored.workspace_preferences()?;
         assert_eq!(settings.theme_mode, WorkspaceThemeMode::System);
+        assert_eq!(settings.session_window_chrome, SessionWindowChrome::TopBar);
+        assert_eq!(
+            serde_json::to_value(&settings)?["session_window_chrome"],
+            "top_bar"
+        );
         assert!(settings.vsync);
         assert_eq!(settings.fps, Some(240));
         assert_eq!(settings.wheel_speed, 140);

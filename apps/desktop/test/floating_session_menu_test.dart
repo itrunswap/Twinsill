@@ -13,7 +13,9 @@ import 'package:twinsill_desktop/lan/remote_surface.dart';
 import 'package:twinsill_desktop/lan/session_screen.dart';
 import 'package:twinsill_desktop/lan/session_window.dart';
 import 'package:twinsill_desktop/session/cascading_menu.dart';
+import 'package:twinsill_desktop/session/session_control_bar.dart';
 import 'package:twinsill_desktop/session/session_display_menu.dart';
+import 'package:twinsill_desktop/settings/workspace_preferences.dart';
 import 'package:twinsill_desktop/ui/nexdesk_theme.dart';
 
 import '../test_support/session_menu_fixture.dart';
@@ -33,6 +35,8 @@ Future<void> _open(
   WidgetTester tester,
   MenuDesktopFixture native, {
   Size size = const Size(1150, 780),
+  WorkspacePreferences preferences = const WorkspacePreferences(),
+  bool fromWall = false,
 }) async {
   await tester.binding.setSurfaceSize(size);
   addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -41,14 +45,16 @@ Future<void> _open(
       theme: nexdeskTheme(Brightness.light),
       home: LanSessionScreen(
         native: native,
-        launch: const SessionWindowLaunch(
+        launch: SessionWindowLaunch(
           viewer: 7,
           address: '123456789',
           port: 0,
           origin: 'https://example.test',
-          settings: DesktopSettings(),
+          settings: const DesktopSettings(),
           saved: false,
           identity: 'local-fixture-identity',
+          preferences: preferences,
+          fromWall: fromWall,
         ),
       ),
     ),
@@ -64,6 +70,187 @@ Future<void> _tap(WidgetTester tester, Finder target) async {
 }
 
 void main() {
+  testWidgets(
+    'independent window switches its one toolbar and remembers the choice',
+    (tester) async {
+      final native = MenuDesktopFixture();
+      const key = WorkspacePreferences.sessionWindowChromeKey;
+      final changes = <Object?>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(_channel, (call) async {
+        if (call.method != 'displayPreferences') return null;
+        final args = call.arguments as Map;
+        if (args['key'] == key) changes.add(args['value']);
+        return {if (changes.isNotEmpty) key: changes.last};
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(_channel, null));
+      await _open(tester, native);
+      expect(find.byType(SessionControlBar), findsNothing);
+      expect(_ball, findsOneWidget);
+      final surface = tester.element(find.byType(RemoteSurface));
+      await _tap(tester, _ball);
+      expect(find.text('收回屏幕墙'), findsNothing);
+      await _tap(tester, find.text('显示顶部控制栏'));
+      expect(find.byType(SessionControlBar), findsOneWidget);
+      expect(_ball, findsNothing);
+      expect(tester.element(find.byType(RemoteSurface)), same(surface));
+      await _tap(tester, find.byTooltip('隐藏顶部栏（切为悬浮球）'));
+      expect(find.byType(SessionControlBar), findsNothing);
+      expect(_ball, findsOneWidget);
+      expect(tester.element(find.byType(RemoteSurface)), same(surface));
+      expect(changes, ['top_bar', 'floating']);
+      expect(native.preview.attached, [7]);
+      expect(native.preview.stopped, isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'fullscreen temporarily uses the floating ball and restores the top bar',
+    (tester) async {
+      final native = MenuDesktopFixture();
+      await _open(
+        tester,
+        native,
+        preferences: const WorkspacePreferences().withSessionWindowChrome(
+          SessionWindowChrome.topBar,
+        ),
+      );
+      expect(find.byType(SessionControlBar), findsOneWidget);
+      await _tap(tester, find.byTooltip('全屏'));
+      expect(find.byType(SessionControlBar), findsNothing);
+      expect(_ball, findsOneWidget);
+      await _tap(tester, _ball);
+      await _tap(tester, find.byTooltip('退出全屏'));
+      expect(find.byType(SessionControlBar), findsOneWidget);
+      expect(_ball, findsNothing);
+      expect(native.preview.fullscreen, [true, false]);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  for (final mode in SessionWindowChrome.values) {
+    testWidgets(
+      'docking from ${mode.name} closes without stopping the viewer',
+      (tester) async {
+        final native = MenuDesktopFixture(control: true);
+        final calls = <MethodCall>[];
+        final messenger = tester.binding.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(_channel, (call) async {
+          calls.add(call);
+          if (call.method == 'dock') {
+            expect(native.preview.stopped, isEmpty);
+            expect(native.actions.last.action, DesktopAction.release);
+            if (mode == SessionWindowChrome.floating) {
+              expect(native.preview.fullscreen, [true, false]);
+            }
+            return true;
+          }
+          return null;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(_channel, null));
+        await _open(
+          tester,
+          native,
+          fromWall: true,
+          preferences: const WorkspacePreferences()
+              .withSessionWindowChrome(mode)
+              .withValue('fullscreen', mode == SessionWindowChrome.floating),
+        );
+        if (mode == SessionWindowChrome.floating) await _tap(tester, _ball);
+        await _tap(tester, find.text('收回屏幕墙'));
+        expect(calls.singleWhere((call) => call.method == 'dock').arguments, [
+          7,
+          false,
+        ]);
+        expect(calls.where((call) => call.method == 'close'), isEmpty);
+        await tester.pumpWidget(const SizedBox.shrink());
+        expect(native.preview.stopped, isEmpty);
+      },
+    );
+  }
+
+  testWidgets(
+    'wall shortcut requests docking and a denied close keeps control',
+    (tester) async {
+      final native = MenuDesktopFixture(control: true);
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final attempts = <Object?>[];
+      messenger.setMockMethodCallHandler(_channel, (call) async {
+        if (call.method == 'dock') attempts.add(call.arguments);
+        return false;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(_channel, null));
+      await _open(tester, native, fromWall: true);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyW);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pumpAndSettle();
+      expect(attempts, [
+        [7, false],
+      ]);
+      expect(native.preview.stopped, isEmpty);
+      expect(
+        tester.widget<RemoteSurface>(find.byType(RemoteSurface)).canInput,
+        isTrue,
+      );
+      expect(find.text('无法收回屏幕墙，远程会话仍在此窗口中。'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(native.preview.stopped, [7]);
+    },
+  );
+
+  testWidgets(
+    'top tools share combinations, masked info, and one stats entry',
+    (tester) async {
+      final native = MenuDesktopFixture(control: true);
+      String? copied;
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copied = (call.arguments as Map)['text'] as String?;
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+      await _open(
+        tester,
+        native,
+        preferences: const WorkspacePreferences().withSessionWindowChrome(
+          SessionWindowChrome.topBar,
+        ),
+      );
+      await _tap(tester, find.byTooltip('更多工具'));
+      for (final label in ['Alt + Tab', 'Ctrl + Esc', 'Command / Win + Tab']) {
+        expect(
+          tester
+              .widget<NdMenuItem>(find.widgetWithText(NdMenuItem, label))
+              .onPressed,
+          isNotNull,
+        );
+      }
+      expect(find.widgetWithText(NdMenuItem, '连接与媒体统计'), findsOneWidget);
+      await _tap(tester, find.text('Alt + Tab'));
+      expect(
+        native.actions
+            .where((e) => e.action == DesktopAction.key)
+            .map((e) => e.down),
+        [true, true, false, false],
+      );
+      await _tap(tester, find.byTooltip('更多工具'));
+      await _tap(tester, find.text('复制被控信息'));
+      expect(copied, contains('123 *** 789'));
+      expect(copied, isNot(contains('123456789')));
+      await _tap(tester, find.byKey(const ValueKey('session-display-trigger')));
+      expect(find.widgetWithText(NdMenuItem, '连接与媒体统计'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   test(
     'true color defaults follow the preset and serializes a manual override',
     () {
@@ -121,7 +308,13 @@ void main() {
     (tester) async {
       final native = MenuDesktopFixture();
       native.collaboration.grant |= CollaborationCapability.audio.bit;
-      await _open(tester, native);
+      await _open(
+        tester,
+        native,
+        preferences: const WorkspacePreferences().withSessionWindowChrome(
+          SessionWindowChrome.topBar,
+        ),
+      );
       final volume = find.byTooltip('音量与静音');
       await _tap(tester, volume);
       expect(find.byType(NdModal), findsNothing);
@@ -136,7 +329,9 @@ void main() {
       expect(
         find.descendant(
           of: volume,
-          matching: find.byIcon(Icons.volume_off_outlined),
+          matching: find.byWidgetPredicate(
+            (widget) => widget is NdIcon && widget.glyph == NdGlyph.mute,
+          ),
         ),
         findsOneWidget,
       );
@@ -169,6 +364,7 @@ void main() {
       addTearDown(() => messenger.setMockMethodCallHandler(_channel, null));
       await _open(tester, native);
       await _tap(tester, _ball);
+      expect(find.widgetWithText(NdMenuItem, '连接与媒体统计'), findsOneWidget);
       await _tap(tester, _branch('显示'));
       await _tap(tester, find.text('高级设置'));
       await _tap(tester, find.text('渲染加速'));
@@ -199,7 +395,9 @@ void main() {
 
       Finder chevron(String label) => find.descendant(
         of: _branch(label),
-        matching: find.byIcon(Icons.chevron_right),
+        matching: find.byWidgetPredicate(
+          (widget) => widget is NdIcon && widget.glyph == NdGlyph.chevronRight,
+        ),
       );
       expect(chevron('控制'), findsOneWidget);
       await _tap(tester, _branch('显示'));
@@ -292,7 +490,7 @@ void main() {
       expect(tester.getRect(surface), original);
       expect(tester.widget<RemoteSurface>(surface).canInput, isFalse);
       expect(find.text('被控本地外放'), findsNothing);
-      expect(find.text('阶段 2'), findsOneWidget);
+      expect(find.text('阶段 2'), findsNothing);
       expect(find.byType(SessionDisplayMenu), findsOneWidget);
       final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
       await mouse.addPointer();
@@ -365,13 +563,7 @@ void main() {
       await tester.ensureVisible(last);
       await tester.pumpAndSettle();
       expect(last.hitTestable(), findsOneWidget);
-      await _tap(tester, find.text('阶段 2'));
-      expect(
-        tester
-            .widget<NdMenuItem>(find.widgetWithText(NdMenuItem, '隐私屏 & 虚拟屏'))
-            .onPressed,
-        isNull,
-      );
+      expect(find.text('阶段 2'), findsNothing);
       await _tap(tester, _ball);
       expect(last, findsNothing);
       await tester.pumpWidget(const SizedBox.shrink());

@@ -9,10 +9,12 @@ import '../connection/desktop_settings.dart';
 import '../connection/directory_origin.dart';
 import '../connection/permission_profile_picker.dart';
 import '../connection/session_permissions.dart';
+import '../connection/transport_engine.dart';
 import '../connection/video_quality.dart';
 import '../connection/video_quality_fields.dart';
 import '../lan/host_controller.dart';
 import '../lan/native_collaboration.dart';
+import '../lan/remote_surface.dart';
 import '../preview/native_preview.dart';
 import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
@@ -23,15 +25,15 @@ part 'settings_editors.dart';
 part 'settings_receiver.dart';
 
 enum SettingsCategory {
-  appearance('外观', Icons.palette_outlined),
-  display('显示与画质', Icons.desktop_windows_outlined),
-  input('键鼠与快捷键', Icons.keyboard_outlined),
-  security('安全与授权', Icons.key_outlined),
-  network('网络与代理', Icons.lan_outlined);
+  appearance('外观', NdGlyph.palette),
+  display('显示与画质', NdGlyph.desktop),
+  input('键鼠与快捷键', NdGlyph.keyboard),
+  security('安全与授权', NdGlyph.key),
+  network('网络与代理', NdGlyph.lan);
 
-  const SettingsCategory(this.label, this.icon);
+  const SettingsCategory(this.label, this.glyph);
   final String label;
-  final IconData icon;
+  final NdGlyph glyph;
 }
 
 class SettingsPage extends StatelessWidget {
@@ -69,7 +71,7 @@ class SettingsPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.fromLTRB(NdSpace.xl, NdSpace.md, NdSpace.xl, 0),
+    padding: const EdgeInsets.fromLTRB(NdSpace.xxl, NdSpace.xl, NdSpace.xxl, 0),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       spacing: NdSpace.md,
@@ -84,7 +86,7 @@ class SettingsPage extends StatelessWidget {
               ),
             ),
             NdButton(
-              icon: Icons.refresh,
+              glyph: NdGlyph.refresh,
               onPressed: saving ? null : () => _restore(context),
               child: const Text('恢复默认设置'),
             ),
@@ -191,7 +193,7 @@ class SettingsPage extends StatelessWidget {
         size: compact ? NdButtonSize.sm : NdButtonSize.md,
         expand: !compact,
         active: item == category,
-        icon: item.icon,
+        glyph: item.glyph,
         onPressed: () => onCategory(item),
         child: Text(item.label, overflow: TextOverflow.ellipsis),
       ),
@@ -214,7 +216,7 @@ class SettingsPage extends StatelessWidget {
         !host.applying &&
         config != null;
     return switch (section) {
-      SettingsCategory.appearance => [_themeSettings()],
+      SettingsCategory.appearance => [_themeSettings(context)],
       SettingsCategory.display => [
         _group('全局连接设置', '为新会话配置默认窗口与单设备预设', [
           _toggle(
@@ -227,7 +229,7 @@ class SettingsPage extends StatelessWidget {
             '记住上次连接预设',
             '复用在该设备的会话中确认过的显示和画质偏好。',
             Wrap(
-              spacing: 8,
+              spacing: NdSpace.sm,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 NdButton(
@@ -256,9 +258,9 @@ class SettingsPage extends StatelessWidget {
           ),
           _toggle(
             '画面窗口适配',
-            '自动缩放适配窗口。原始比例按物理像素 1:1 显示。',
+            '选择自动适应窗口，或按本机物理像素 1:1 显示。',
             'actual_pixels',
-            selector: const ['自动缩放', '原始比例'],
+            selector: [SurfaceScale.fit.label, SurfaceScale.original.label],
           ),
           _select<int>(
             '画面刷新率',
@@ -280,7 +282,6 @@ class SettingsPage extends StatelessWidget {
             selector: const ['跟随被控分辨率', '自适应本机分辨率'],
           ),
           _toggle('极速刷新模式', '新会话优先实时视频，暂停静止画面的无损补传。', 'low_latency'),
-          _phase('被控静音运行', '保留远端音轨，同时静音被控电脑的本地扬声器。'),
           _toggle(
             '本机播放被控声音',
             '会话获得音频授权时，决定本机是否默认播放。',
@@ -296,10 +297,8 @@ class SettingsPage extends StatelessWidget {
                 (preferences.get<int>('quality') != null ||
                     config?.quality != 'smooth'),
           ),
-          _phase('虚拟屏幕', '启用具有独立分辨率的虚拟显示器。'),
         ]),
         _group('安全与交互', '远控期间的本地操作偏好', [
-          _phase('隐私屏', '远控期间遮蔽被控端物理画面，断开时恢复。'),
           _toggle(
             '同步剪贴板',
             '为新会话默认请求文本剪贴板权限，由被控端授权。',
@@ -309,13 +308,16 @@ class SettingsPage extends StatelessWidget {
                     CollaborationCapability.clipboard.bit !=
                 0,
           ),
-          _phase('缩放鼠标', '根据被控分辨率调整本机远控光标大小。'),
         ]),
         _group('高级设置', '视频路径与带宽上限', [
           _toggle('固定帧率', '新会话在被控画面静止时继续按目标帧率提交画面。', 'fixed_fps'),
-          _phase('渲染加速', '选择会话的本机渲染加速路径。'),
-          _phase('垂直同步', '按本机显示器的刷新时机呈现画面。'),
-          _phase('硬解优先', '选择本机作为主控端时的视频解码路径。'),
+          if (Platform.isWindows || Platform.isMacOS)
+            _toggle(
+              '渲染加速',
+              '新会话使用本机 GPU 进行色彩转换、锐化和缩放。',
+              'accelerated_rendering',
+              fallback: true,
+            ),
           _select<int>(
             '带宽限制',
             '限制单路远控视频的目标码率。自动时根据画质、分辨率和网络选择。',
@@ -385,17 +387,14 @@ class SettingsPage extends StatelessWidget {
           ]),
           if (canApply)
             _group('兼容画质参数', '工作台未指定的画质参数从这里读取', [
-              ExpansionTile(
-                tilePadding: EdgeInsets.zero,
-                title: const Text('传输分辨率、帧率和码率上限'),
-                children: [
-                  VideoQualityFields(
-                    value: config.videoQuality,
-                    onChanged: (value) => onReceiverChanged(
-                      config.withLanListener(videoQuality: value),
-                    ),
+              _SettingsDisclosure(
+                label: '传输分辨率、帧率和码率上限',
+                child: VideoQualityFields(
+                  value: config.videoQuality,
+                  onChanged: (value) => onReceiverChanged(
+                    config.withLanListener(videoQuality: value),
                   ),
-                ],
+                ),
               ),
             ]),
         ],
@@ -531,6 +530,33 @@ class SettingsPage extends StatelessWidget {
           ..._receiverGroups(context, host, config, canApply),
       ],
       SettingsCategory.network => [
+        _group('传输', '设置同时用于连接其他设备和接收新会话。', [
+          _row(
+            '传输引擎',
+            '${TransportEnginePreference.supportsNative ? '默认使用自研 Native UDP · FEC。' : '当前平台使用 WebRTC。'}'
+                '启用一项后另一项将完全停用，连接失败时不会自动切换。'
+                '仅启用 Native UDP 时，浏览器与移动端网页无法连接本机。',
+            NdSegmented<TransportEnginePreference>(
+              key: const ValueKey('settings-transport-engine'),
+              value: preferences.transportEngine,
+              options: {
+                for (final engine in TransportEnginePreference.values)
+                  engine: engine.label,
+              },
+              disabledOptions: {
+                if (!TransportEnginePreference.supportsNative)
+                  TransportEnginePreference.nativeUdp,
+              },
+              onChanged: saving
+                  ? null
+                  : (engine) async {
+                      if (engine != preferences.transportEngine) {
+                        await onSave(preferences.withTransportEngine(engine));
+                      }
+                    },
+            ),
+          ),
+        ]),
         if (suggestedDirectory == null)
           _group('网络代理设置', '代理密码保存在系统凭据库。', [
             _ProxySettings(
@@ -632,7 +658,7 @@ class SettingsPage extends StatelessWidget {
               ),
             ),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: NdSpace.md),
           PermissionProfilePicker(
             key: ValueKey((
               'incoming',
@@ -704,7 +730,7 @@ class SettingsPage extends StatelessWidget {
             host.settingsDraft.withLanListener(shareRoot: path),
           ),
         ),
-        const SizedBox(height: 12),
+        const SizedBox(height: NdSpace.md),
         _FolderSetting(
           key: ValueKey(('downloads', config.downloadRoot)),
           initial: config.downloadRoot,
@@ -719,7 +745,7 @@ class SettingsPage extends StatelessWidget {
     ];
   }
 
-  Widget _themeSettings() {
+  Widget _themeSettings(BuildContext context) {
     final blocked = appearanceSaving ?? saving;
     return _group('外观', '设置工作台与新打开的会话窗口的显示模式。', [
       _row(
@@ -744,7 +770,13 @@ class SettingsPage extends StatelessWidget {
                 },
         ),
       ),
-      const Text('界面使用 Inter 和 HarmonyOS Sans SC 字体。'),
+      Padding(
+        padding: const EdgeInsets.only(top: NdSpace.md),
+        child: Text(
+          '界面使用 Inter 和 HarmonyOS Sans SC 字体。',
+          style: NdTextStyle.caption.copyWith(color: context.nd.textMuted),
+        ),
+      ),
     ]);
   }
 
@@ -760,7 +792,7 @@ class SettingsPage extends StatelessWidget {
             child: const Text('取消'),
           ),
           NdButton(
-            variant: NdButtonVariant.primary,
+            variant: NdButtonVariant.accent,
             onPressed: () => Navigator.pop(context, true),
             child: const Text('恢复默认'),
           ),
@@ -839,13 +871,6 @@ class SettingsPage extends StatelessWidget {
               if (value != null) _set(field, value);
             },
     ),
-  );
-
-  Widget _phase(String name, String description) => _row(
-    name,
-    description,
-    NdSwitch(value: false, label: '$name 阶段 2', onChanged: null),
-    tag: '阶段 2',
   );
 
   Widget _slider(

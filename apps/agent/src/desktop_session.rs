@@ -9,6 +9,7 @@ use axum::{
     extract::{ConnectInfo, OriginalUri, State},
     http::{HeaderMap, StatusCode, header},
 };
+use nexdesk_core::TransportPreference;
 use nexdesk_directory::{IceConfiguration, RemoteIdentity};
 use nexdesk_media::{
     CaptureKind, CaptureRegion, CaptureTarget, ControlPipe, DesktopMediaSettings, DesktopPipes,
@@ -26,9 +27,10 @@ use nexdesk_session::{
     },
     ice_options,
     native_ice::PendingNative,
-    pairing::{LoginConfirmation, NativeSessionKey, ProtectedAnswer, ProtectedOffer},
+    pairing::{LoginConfirmation, NativeSessionKey, ProtectedAnswer, ProtectedOffer, SignalKey},
     transport::{
         NATIVE_DESCRIPTION, NativeCandidates, NativeFallbackReason, TransportCapabilities,
+        TransportRejection,
     },
 };
 use tokio::sync::{OwnedSemaphorePermit, watch};
@@ -83,6 +85,12 @@ struct NativeAnswer {
     key: NativeSessionKey,
 }
 
+enum HostTransport {
+    Native(Box<NativeAnswer>),
+    #[cfg(feature = "webrtc")]
+    WebRtc(Box<(HostPeer, DesktopPipes)>),
+}
+
 pub(crate) async fn finish_session(
     host: Arc<Host>,
     ip: IpAddr,
@@ -124,7 +132,10 @@ pub(crate) async fn finish_session(
     } else {
         LEGACY_DESKTOP_DIMENSION
     };
-    let native_key = login.native_session_key();
+    let engine = host.transport_engine().await?;
+    let native_key = (engine == TransportPreference::NativeUdp)
+        .then(|| login.native_session_key())
+        .flatten();
     let challenge = request.id.clone();
     let (clear, key, binding) = login
         .open_bound(request)
@@ -144,6 +155,38 @@ pub(crate) async fn finish_session(
     if offer.capabilities.is_some() != extended || offer.remote.as_ref() != remote {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let extension = TransportCapabilities::from_sdp(&offer.sdp);
+    if !TransportCapabilities::allows(extension.as_ref(), engine) {
+        return reject_transport(key, remote, TransportRejection::EngineMismatch);
+    }
+    if engine == TransportPreference::WebRtc && !cfg!(feature = "webrtc") {
+        return reject_transport(key, remote, TransportRejection::WebRtcUnavailable);
+    }
+    let mut media_settings = DesktopMediaSettings {
+        capture: target,
+        extended,
+        audio: false,
+        encoding: desktop.encoding(),
+        start_paused: false,
+    };
+    let native_request = if engine == TransportPreference::NativeUdp {
+        let Some((remote_candidates, native_key)) = extension
+            .as_ref()
+            .and_then(TransportCapabilities::native_candidates)
+            .cloned()
+            .zip(native_key)
+            .filter(|_| host.media.supports_native(&media_settings, engine))
+        else {
+            return reject_transport(
+                key,
+                remote,
+                TransportRejection::Native(NativeFallbackReason::RemoteUnsupported),
+            );
+        };
+        Some((remote_candidates, native_key))
+    } else {
+        None
+    };
     let wants_input = offer.request_input && desktop.allows_control() && is_screen(target);
     let (input, supports_modes, audio_supported) = tokio::task::spawn_blocking(move || {
         let input = wants_input.then(|| NativeInput::open().ok()).flatten();
@@ -188,120 +231,55 @@ pub(crate) async fn finish_session(
             capabilities: requested, remote: remote.cloned(), controller,
         }, offer.resume.as_deref()) => result?,
     };
-    let mut media_settings = DesktopMediaSettings {
-        capture: target,
-        extended,
-        audio: access.capabilities.includes(Capabilities::AUDIO),
-        encoding: desktop.encoding(),
-        start_paused: false,
-    };
+    media_settings.audio = access.capabilities.includes(Capabilities::AUDIO);
     let shell = access.capabilities.includes(Capabilities::SHELL);
     let ice = directory
         .as_ref()
         .map_or(IceOptions::Lan, |session| ice_options(session.ice.clone()));
-    let extension = TransportCapabilities::from_sdp(&offer.sdp);
-    let native_request = native_key.and_then(|key| {
-        if !host.media.supports_native(&media_settings) {
-            return None;
+    let loopback = directory.as_ref().map_or_else(
+        || ip.is_loopback(),
+        |session| session.remote.origin.starts_with("http://"),
+    );
+    let prepare = async {
+        if let Some((remote, key)) = native_request {
+            return prepare_native(&host.media, media_settings, ice, loopback, remote, key)
+                .await
+                .map_err(TransportRejection::Native);
         }
-        let extension = extension.as_ref()?;
-        Some((extension.native_candidates()?.clone(), key))
-    });
-    let can_web_rtc = cfg!(feature = "webrtc")
-        && extension
-            .as_ref()
-            .is_none_or(TransportCapabilities::web_rtc);
-    if !can_web_rtc && native_request.is_none() {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    // Keep the fallback capture unopened while the native engine probes the screen.
-    media_settings.start_paused = native_request.is_some();
-    let prepare_native = async {
-        let Some((remote, key)) = native_request else {
-            return Ok(None);
-        };
-        let loopback = directory.as_ref().map_or_else(
-            || ip.is_loopback(),
-            |session| session.remote.origin.starts_with("http://"),
-        );
-        let (local, codecs, chroma_444) = tokio::join!(
-            PendingNative::gather(ice.clone(), loopback),
-            host.media
-                .native_encode_codecs(&media_settings, &remote.codecs),
-            host.media
-                .native_encode_444(&media_settings, remote.chroma_444 && remote.bt709_full),
-        );
-        let mut local = local?;
-        local.set_codecs(codecs);
-        local.candidates.chroma_444 = chroma_444;
-        Ok::<_, NativeFallbackReason>(Some(NativeAnswer { local, remote, key }))
-    };
-    let negotiate = async {
         #[cfg(feature = "webrtc")]
-        if can_web_rtc && directory.is_some() {
-            host.media
-                .answer_routed(&offer.sdp, media_settings, ice.clone(), shell)
-                .await
-                .map(Some)
-        } else if can_web_rtc {
-            host.media
-                .answer_desktop(&offer.sdp, media_settings)
-                .await
-                .map(Some)
-        } else {
-            Ok(None)
+        {
+            let (peer, sdp, pipes) = if directory.is_some() {
+                host.media
+                    .answer_routed(&offer.sdp, media_settings, ice, shell)
+                    .await
+            } else {
+                host.media.answer_desktop(&offer.sdp, media_settings).await
+            }
+            .map_err(|_| TransportRejection::WebRtcStartupFailed)?;
+            Ok((HostTransport::WebRtc(Box::new((peer, pipes))), sdp))
         }
         #[cfg(not(feature = "webrtc"))]
-        Ok::<Option<(HostPeer, String, DesktopPipes)>, nexdesk_media::MediaError>(None)
+        Err(TransportRejection::WebRtcUnavailable)
     };
-    let (rtc, native) = tokio::select! {
+    let prepared = tokio::select! {
         biased;
         _ = revoked.changed() => return Err(StatusCode::FORBIDDEN),
         _ = shutdown.changed() => return Err(StatusCode::SERVICE_UNAVAILABLE),
         _ = closed.wait_for(|value| *value) => return Err(StatusCode::FORBIDDEN),
-        result = tokio::time::timeout(Duration::from_secs(8), async {
-            tokio::join!(negotiate, prepare_native)
-        }) => result.map_err(|_| StatusCode::GATEWAY_TIMEOUT)?,
+        result = tokio::time::timeout(Duration::from_secs(8), prepare) => result,
     };
-    let rtc = rtc.ok().flatten();
-    let (rtc, mut sdp) = if let Some((peer, sdp, pipes)) = rtc {
-        (Some((peer, pipes)), sdp)
-    } else {
-        let mut sdp = NATIVE_DESCRIPTION.to_owned();
-        nexdesk_media::advertise_native_media(&mut sdp, false, extended);
-        (None, sdp)
-    };
-    let native = match native {
-        Ok(Some(native)) => {
-            if TransportCapabilities::native_with_fallback(
-                native.local.candidates.clone(),
-                rtc.is_some(),
-            )
-            .advertise(&mut sdp)
-            .is_some()
-            {
-                Some(native)
-            } else {
-                native.local.diagnostics().fail(
-                    "native_startup_failed",
-                    "native ICE description exceeded the SDP extension limit",
-                );
-                native.local.close().await;
-                None
-            }
+    let (transport, sdp) = match prepared {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(reason)) => return reject_transport(key, remote, reason),
+        Err(_) if engine == TransportPreference::NativeUdp => {
+            return reject_transport(
+                key,
+                remote,
+                TransportRejection::Native(NativeFallbackReason::RemoteGatherFailed),
+            );
         }
-        Ok(None) => None,
-        Err(_) => {
-            if rtc.is_some() {
-                let _ = TransportCapabilities::web_rtc_after_native_gather_failure()
-                    .advertise(&mut sdp);
-            }
-            None
-        }
+        Err(_) => return Err(StatusCode::GATEWAY_TIMEOUT),
     };
-    if rtc.is_none() && native.is_none() {
-        return Err(StatusCode::BAD_REQUEST);
-    }
     let grant = access.input;
     let capabilities = access.capabilities;
     let service = FileService {
@@ -333,7 +311,7 @@ pub(crate) async fn finish_session(
             _ = revoked.changed() => None,
             _ = shutdown.changed() => None,
             _ = receiver_closed(&mut disconnected), if !directory => None,
-            selected = select_engine(rtc, native, &host, media_settings, &offer.sdp, shell) => selected,
+            selected = start_transport(transport, &host, media_settings, &offer.sdp, shell) => selected,
         };
         let Some((peer, pipes)) = selected else {
             desktop.end(id, false, directory);
@@ -372,32 +350,88 @@ pub(crate) async fn finish_session(
     Ok(ProtectedAnswer { answer })
 }
 
-async fn select_engine(
-    rtc: Option<(HostPeer, DesktopPipes)>,
-    native: Option<NativeAnswer>,
+fn reject_transport(
+    key: SignalKey,
+    remote: Option<&RemoteIdentity>,
+    reason: TransportRejection,
+) -> Result<ProtectedAnswer, StatusCode> {
+    let mut sdp = NATIVE_DESCRIPTION.to_owned();
+    TransportCapabilities::rejected(reason)
+        .advertise(&mut sdp)
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    // Rejections stay inside the authenticated answer. The directory forwards
+    // them without interpreting media policy, and no resume grant is issued.
+    let payload = Zeroizing::new(
+        serde_json::to_string(&DesktopAnswer {
+            sdp,
+            grant: Grant::View,
+            resume: String::new(),
+            capabilities: None,
+            remote: remote.cloned(),
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    );
+    let answer = key
+        .seal(&payload)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(ProtectedAnswer { answer })
+}
+
+async fn prepare_native(
+    media: &nexdesk_media::HostMedia,
+    settings: DesktopMediaSettings,
+    ice: IceOptions,
+    loopback: bool,
+    remote: NativeCandidates,
+    key: NativeSessionKey,
+) -> Result<(HostTransport, String), NativeFallbackReason> {
+    let (local, codecs, chroma_444) = tokio::join!(
+        PendingNative::gather(ice, loopback),
+        media.native_encode_codecs(&settings, &remote.codecs),
+        media.native_encode_444(&settings, remote.chroma_444 && remote.bt709_full),
+    );
+    let mut local = local.map_err(|_| NativeFallbackReason::RemoteGatherFailed)?;
+    if codecs.is_empty() {
+        local.diagnostics().fail(
+            "no_common_codec",
+            "No local Native UDP encoder is available.",
+        );
+        local.close().await;
+        return Err(NativeFallbackReason::NoCommonCodec);
+    }
+    local.set_codecs(codecs);
+    local.candidates.chroma_444 = chroma_444;
+    let mut sdp = NATIVE_DESCRIPTION.to_owned();
+    nexdesk_media::advertise_native_media(&mut sdp, false, settings.extended);
+    TransportCapabilities::native(local.candidates.clone())
+        .advertise(&mut sdp)
+        .ok_or(NativeFallbackReason::NativeStartupFailed)?;
+    Ok((
+        HostTransport::Native(Box::new(NativeAnswer { local, remote, key })),
+        sdp,
+    ))
+}
+
+async fn start_transport(
+    transport: HostTransport,
     host: &Host,
     settings: DesktopMediaSettings,
     offer: &str,
     shell: bool,
 ) -> Option<(HostPeer, DesktopPipes)> {
-    let Some(native) = native else {
-        let rtc = rtc?;
-        if settings.start_paused {
-            rtc.0.set_video_visible(true);
-        }
-        return Some(rtc);
+    let native = match transport {
+        #[cfg(feature = "webrtc")]
+        HostTransport::WebRtc(session) => return Some(*session),
+        HostTransport::Native(native) => *native,
     };
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        // The currently available native decoder and standalone encoder are Windows-only.
         native.local.close().await;
         let _ = (native.remote, native.key);
         let _ = (host, settings, offer, shell);
-        let rtc = rtc?;
-        rtc.0.set_video_visible(true);
-        Some(rtc)
+        None
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
         use nexdesk_media::NATIVE_ACTIVATE;
         use nexdesk_session::native_ice::Role;
@@ -418,8 +452,7 @@ async fn select_engine(
                 diagnostics.fail_if_empty("native_startup_failed", "host media could not start");
                 return None;
             };
-            // The control marker arrives after a decodable native frame. A
-            // controller that falls back never sends it, so input binds once.
+            // Bind input only once the controller has decoded a native frame.
             loop {
                 let Some(commit) = pipes.control.recv().await else {
                     diagnostics.fail_if_empty(
@@ -440,32 +473,9 @@ async fn select_engine(
                 }
             }
         };
-        let fallback = async {
-            if let Some((_, pipes)) = &rtc
-                && pipes.control.wait_open().await
-            {
-                return;
-            }
-            std::future::pending::<()>().await;
-        };
-        let selected = tokio::time::timeout(Duration::from_secs(14), async {
-            tokio::pin!(fallback);
-            tokio::select! {
-                biased;
-                selected = native => {
-                    if selected.is_some() || rtc.is_none() { return selected; }
-                    fallback.await;
-                }
-                _ = &mut fallback => {}
-            }
-            None
-        })
-        .await;
-        if matches!(selected, Ok(Some(_))) {
-            // The native path owns the session. Closing the unused Peer also
-            // releases its libwebrtc TURN allocations.
-            drop(rtc);
-            return selected.ok().flatten();
+        let selected = tokio::time::timeout(Duration::from_secs(14), native).await;
+        if let Ok(Some(session)) = selected {
+            return Some(session);
         }
         if let Some(link) = pending_link {
             link.close().await;
@@ -473,20 +483,10 @@ async fn select_engine(
         if selected.is_err() {
             diagnostics.fail_if_empty(
                 "host_activation_timeout",
-                "no engine committed before the host deadline",
+                "controller did not activate Native UDP before the host deadline",
             );
-            return None;
         }
-        let rtc = rtc?;
-        diagnostics.fail_if_empty(
-            "host_webrtc_fallback",
-            "controller opened the WebRTC control stream",
-        );
-        if !rtc.1.control.is_open() {
-            return None;
-        }
-        rtc.0.set_video_visible(true);
-        Some(rtc)
+        None
     }
 }
 

@@ -19,14 +19,14 @@ class ColumnPickerPopover extends StatelessWidget {
     width: 270,
     anchor: (_, menu) => compact
         ? NdIconButton(
-            icon: Icons.view_column_outlined,
+            glyph: NdGlyph.columns,
             tooltip: wall.columns == 0 ? '自动列数' : '${wall.columns} 列',
             onPressed: () => menu.isOpen ? menu.close() : menu.open(),
           )
         : NdButton(
             onPressed: () => menu.isOpen ? menu.close() : menu.open(),
-            icon: Icons.view_column_outlined,
-            trailing: const Icon(Icons.expand_more, size: 16),
+            glyph: NdGlyph.columns,
+            trailing: const NdIcon(NdGlyph.chevronDown, size: 16),
             child: Text(
               wall.columns == 0 ? '自动列数' : '${wall.columns} 列',
               style: NdTextStyle.tnum,

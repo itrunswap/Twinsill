@@ -1,6 +1,7 @@
 //! A single worker owns the capture session and any borrowed BGRA surface.
 //! Frame notifications wake it immediately; a quiet desktop only revisits the
 //! retained frame for still refinement, quality changes and receiver liveness.
+#[cfg(any(target_os = "windows", feature = "webrtc"))]
 use crate::{
     CaptureKind, CaptureRegion,
     capture::{CapturePacer, CaptureSettings},
@@ -9,17 +10,21 @@ use crate::{
 };
 use std::{
     ffi::c_void,
-    ptr::NonNull,
-    sync::atomic::Ordering::Relaxed,
     time::{Duration, Instant},
 };
+#[cfg(any(target_os = "windows", feature = "webrtc"))]
+use std::{ptr::NonNull, sync::atomic::Ordering::Relaxed};
 
 #[cfg(target_os = "windows")]
 #[path = "windows_capture.rs"]
 mod windows_capture;
 #[cfg(target_os = "windows")]
 pub(crate) use windows_capture::run as run_gpu;
+#[cfg(target_os = "macos")]
+#[path = "macos_capture.rs"]
+pub(crate) mod macos_capture;
 
+#[cfg(any(target_os = "windows", feature = "webrtc"))]
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct RawFrame {
@@ -31,11 +36,15 @@ struct RawFrame {
     top: i32,
 }
 unsafe extern "C" {
+    #[cfg(any(target_os = "windows", feature = "webrtc"))]
     fn nexdesk_capture_open(kind: u32, id: u64, cursor: u32) -> *mut c_void;
+    #[cfg(any(target_os = "windows", feature = "webrtc"))]
     fn nexdesk_capture_wait(handle: *mut c_void, timeout_ms: u32, frame: *mut RawFrame) -> i32;
     fn nexdesk_capture_close(handle: *mut c_void);
 }
+#[cfg(any(target_os = "windows", feature = "webrtc"))]
 struct Capture(NonNull<c_void>);
+#[cfg(any(target_os = "windows", feature = "webrtc"))]
 impl Capture {
     fn open(kind: CaptureKind, id: u64, separate_cursor: bool) -> Option<Self> {
         // SAFETY: The platform returns an owning handle for this worker.
@@ -49,6 +58,7 @@ impl Capture {
         .map(Self)
     }
 }
+#[cfg(any(target_os = "windows", feature = "webrtc"))]
 impl Drop for Capture {
     fn drop(&mut self) {
         // SAFETY: This worker is the sole owner, and the platform drains or detaches event callbacks.
@@ -126,6 +136,26 @@ const SETTLE: Duration = Duration::from_millis(100);
 const HEARTBEAT: Duration = Duration::from_millis(750);
 const MAX_WAIT: Duration = Duration::from_millis(150);
 
+struct SurfaceScene {
+    id: u32,
+    since: Instant,
+    read: bool,
+}
+
+impl SurfaceScene {
+    fn new(id: u32, since: Instant) -> Self {
+        Self {
+            id,
+            since,
+            read: false,
+        }
+    }
+
+    fn snapshot_due(&self, now: Instant, bytes_per_second: u32) -> bool {
+        !self.read && bytes_per_second != 0 && now.duration_since(self.since) >= SETTLE
+    }
+}
+
 struct FrameClock {
     next: Instant,
     revisit: Instant,
@@ -177,6 +207,7 @@ impl FrameClock {
     }
 }
 
+#[cfg(any(target_os = "windows", feature = "webrtc"))]
 pub(crate) fn run(
     kind: CaptureKind,
     id: u64,
@@ -195,6 +226,7 @@ pub(crate) fn run(
     }
 }
 
+#[cfg(any(target_os = "windows", feature = "webrtc"))]
 fn run_visible(
     kind: CaptureKind,
     id: u64,

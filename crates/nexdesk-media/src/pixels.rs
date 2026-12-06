@@ -5,16 +5,16 @@ use libwebrtc::video_frame::BoxVideoFrame;
 
 #[cfg(feature = "webrtc")]
 use crate::{MediaError, capture::valid_size};
-#[cfg(feature = "webrtc")]
+#[cfg(any(feature = "webrtc", target_os = "macos"))]
 use std::sync::Mutex;
 
 // Keep one idle allocation per viewer. Published frames and FFI leases retain
 // exclusive ownership of their storage until their last reader drops it.
-#[cfg(feature = "webrtc")]
+#[cfg(any(feature = "webrtc", target_os = "macos"))]
 #[derive(Clone, Default)]
 pub(crate) struct PixelPool(Arc<Mutex<Option<Vec<u8>>>>);
 
-#[cfg(feature = "webrtc")]
+#[cfg(any(feature = "webrtc", target_os = "macos"))]
 impl PixelPool {
     fn take(&self, len: usize) -> RgbaBytes {
         let reusable = self.0.lock().ok().and_then(|mut slot| slot.take());
@@ -29,13 +29,13 @@ impl PixelPool {
     }
 }
 
-#[cfg(feature = "webrtc")]
+#[cfg(any(feature = "webrtc", target_os = "macos"))]
 struct RgbaBytes {
     bytes: Vec<u8>,
     pool: PixelPool,
 }
 
-#[cfg(feature = "webrtc")]
+#[cfg(any(feature = "webrtc", target_os = "macos"))]
 impl Drop for RgbaBytes {
     fn drop(&mut self) {
         if let Ok(mut slot) = self.pool.0.lock() {
@@ -46,7 +46,7 @@ impl Drop for RgbaBytes {
 
 pub(crate) const EXACT_COLOR: &str = "RGB · 静止画面无损";
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[repr(u32)]
 pub enum VideoColorSpace {
@@ -71,12 +71,22 @@ struct DecodedPixels {
     pool: PixelPool,
 }
 
+#[cfg(target_os = "macos")]
+struct VideoToolboxPixels {
+    image: crate::macos_decode::Image,
+    visible: crate::FrameSize,
+    portable: std::sync::OnceLock<RgbaBytes>,
+    pool: PixelPool,
+}
+
 enum Storage {
     #[cfg(feature = "webrtc")]
     Video(DecodedPixels),
     Rgba(Arc<Vec<u8>>),
     #[cfg(target_os = "windows")]
     Windows(Box<crate::windows_decode::WindowsPixels>),
+    #[cfg(target_os = "macos")]
+    VideoToolbox(Box<VideoToolboxPixels>),
 }
 
 pub struct FramePixels(Storage);
@@ -91,6 +101,23 @@ impl Deref for FramePixels {
             Storage::Video(decoded) => decoded.bytes(),
             #[cfg(target_os = "windows")]
             Storage::Windows(decoded) => decoded.rgba(),
+            #[cfg(target_os = "macos")]
+            Storage::VideoToolbox(decoded) => {
+                &decoded
+                    .portable
+                    .get_or_init(|| {
+                        let stride = decoded.visible.width as usize * 4;
+                        let mut bytes = decoded.pool.take(stride * decoded.visible.height as usize);
+                        if !decoded
+                            .image
+                            .convert(decoded.visible, &mut bytes.bytes, stride, true)
+                        {
+                            bytes.bytes.fill(0);
+                        }
+                        bytes
+                    })
+                    .bytes
+            }
         }
     }
 }
@@ -141,6 +168,31 @@ pub struct PixelFrame {
 }
 
 impl PixelFrame {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn videotoolbox(image: crate::macos_decode::Image, pool: PixelPool) -> Self {
+        let size = image.size;
+        Self {
+            color: match image.color {
+                VideoColorSpace::Bt601Studio => "NV12 · BT.601 · 有限范围",
+                VideoColorSpace::Bt709Full => "NV12 · BT.709 Full (0–255)",
+            },
+            rgba: FramePixels(Storage::VideoToolbox(Box::new(VideoToolboxPixels {
+                image,
+                visible: size,
+                portable: std::sync::OnceLock::new(),
+                pool,
+            }))),
+            width: size.width,
+            height: size.height,
+            decoded_at: Instant::now(),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn is_videotoolbox(&self) -> bool {
+        matches!(self.rgba.0, Storage::VideoToolbox(_))
+    }
+
     #[cfg(target_os = "windows")]
     pub(crate) fn windows(decoded: crate::windows_decode::WindowsPixels) -> Self {
         let size = decoded.size();
@@ -160,10 +212,13 @@ impl PixelFrame {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub fn video_color_space(&self) -> VideoColorSpace {
         match &self.rgba.0 {
+            #[cfg(target_os = "windows")]
             Storage::Windows(pixels) => pixels.color_space(),
+            #[cfg(target_os = "macos")]
+            Storage::VideoToolbox(pixels) => pixels.image.color,
             _ => VideoColorSpace::Bt601Studio,
         }
     }
@@ -236,6 +291,11 @@ impl PixelFrame {
         match &self.rgba.0 {
             #[cfg(feature = "webrtc")]
             Storage::Video(decoded) => decoded.native.convert(destination, stride, false),
+            Storage::VideoToolbox(decoded) => {
+                return decoded
+                    .image
+                    .convert(decoded.visible, destination, stride as usize, false);
+            }
             Storage::Rgba(bytes) => {
                 let row = self.width as usize * 4;
                 for (src, dst) in bytes
@@ -251,12 +311,19 @@ impl PixelFrame {
         true
     }
 
-    /// On success the caller owns one CoreVideo reference.
+    /// On success the caller owns one CoreVideo reference. A renderer without
+    /// visible-size metadata can only use buffers that have no coded padding.
     #[cfg(target_os = "macos")]
-    pub fn retain_nv12(&self) -> Option<(*const std::ffi::c_void, i32)> {
+    pub fn retain_nv12(
+        &self,
+        supports_visible_size: bool,
+    ) -> Option<(*const std::ffi::c_void, i32)> {
         match &self.rgba.0 {
             #[cfg(feature = "webrtc")]
             Storage::Video(decoded) => decoded.native.retain_nv12(),
+            Storage::VideoToolbox(decoded) => decoded
+                .image
+                .retain_nv12((!supports_visible_size).then_some(decoded.visible)),
             Storage::Rgba(_) => None,
         }
     }
@@ -285,7 +352,10 @@ impl PixelFrame {
             video.portable.take();
         }
         #[cfg(target_os = "macos")]
-        {
+        if let Storage::VideoToolbox(decoded) = &mut self.rgba.0 {
+            decoded.visible = visible;
+            decoded.portable.take();
+        } else {
             let mut bytes = self.rgba.to_vec();
             trim_rgba(&mut bytes, self.width as usize * 4, visible);
             self.rgba = FramePixels(Storage::Rgba(Arc::new(bytes)));

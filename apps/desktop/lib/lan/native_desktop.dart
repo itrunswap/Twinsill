@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart' show listEquals;
 import '../preview/native_preview.dart';
 import 'connection_password.dart';
 import '../connection/password_policy.dart';
+import '../connection/transport_engine.dart';
 import 'native_collaboration.dart';
 import 'native_json.dart';
 
@@ -58,6 +59,12 @@ interface class NativeDesktop {
   static const _autoConfirmIdentity = 16;
   static const _securityPassword = 32;
   static const _rendersSystemCursor = 64;
+  static int _transportFlags(TransportEnginePreference? engine) =>
+      switch (engine) {
+        TransportEnginePreference.nativeUdp => 128,
+        TransportEnginePreference.webRtc => 256,
+        null => 0,
+      };
 
   NativeDesktop._(this.preview, ffi.DynamicLibrary library)
     : _cursorPort = _loadCursorPort(library),
@@ -181,6 +188,7 @@ interface class NativeDesktop {
     String? origin,
     ConnectionPassword password, {
     bool forceRelay = false,
+    TransportEnginePreference? transportEngine,
   }) => origin == null
       ? connect(
           address,
@@ -193,6 +201,7 @@ interface class NativeDesktop {
           capabilities: password.capabilities,
           deviceAuthorization: password.deviceAuthorization,
           autoConfirmIdentity: true,
+          transportEngine: transportEngine,
         )
       : connectDirectory(
           origin,
@@ -206,6 +215,7 @@ interface class NativeDesktop {
           deviceAuthorization: password.deviceAuthorization,
           autoConfirmIdentity: true,
           forceRelay: forceRelay,
+          transportEngine: transportEngine,
         );
 
   int connectDirectory(
@@ -220,6 +230,7 @@ interface class NativeDesktop {
     bool autoConfirmIdentity = false,
     bool security = false,
     bool forceRelay = false,
+    TransportEnginePreference? transportEngine,
   }) {
     final connect = _directory;
     if (connect == null ||
@@ -241,7 +252,8 @@ interface class NativeDesktop {
             (deviceAuthorization ? 8 : 0) |
             (autoConfirmIdentity ? _autoConfirmIdentity : 0) |
             (security ? _securityPassword : 0) |
-            (_cursorPort == null ? 0 : _rendersSystemCursor),
+            (_cursorPort == null ? 0 : _rendersSystemCursor) |
+            _transportFlags(transportEngine),
         'capabilities': capabilities,
         if (forceRelay) 'force_relay': true,
       }),
@@ -271,6 +283,7 @@ interface class NativeDesktop {
     bool deviceAuthorization = false,
     bool autoConfirmIdentity = false,
     bool security = false,
+    TransportEnginePreference? transportEngine,
   }) {
     final endpoint = utf8.encode(address);
     final secret = utf8.encode(code);
@@ -294,7 +307,8 @@ interface class NativeDesktop {
               (deviceAuthorization ? 8 : 0) |
               (autoConfirmIdentity ? _autoConfirmIdentity : 0) |
               (security ? _securityPassword : 0) |
-              (_cursorPort == null ? 0 : _rendersSystemCursor);
+              (_cursorPort == null ? 0 : _rendersSystemCursor) |
+              _transportFlags(transportEngine);
           if (capabilities != null && collaboration != null) {
             return collaboration!.connect(
               _bytes(arena, endpoint),

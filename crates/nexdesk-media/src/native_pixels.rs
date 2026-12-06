@@ -1,5 +1,4 @@
-//! CPU conversion for the standalone media path and full-range Windows readback.
-#[cfg(not(feature = "webrtc"))]
+//! CPU conversion for the standalone media path and native decoder readback.
 use crate::FrameSize;
 
 #[cfg(not(feature = "webrtc"))]
@@ -79,28 +78,54 @@ pub(crate) fn nv12_to_rgba(
     out: &mut [u8],
     color: crate::VideoColorSpace,
 ) {
+    nv12_to_rgb(
+        (y, width),
+        (uv, width),
+        FrameSize {
+            width: width as u32,
+            height: (out.len() / (width * 4)) as u32,
+        },
+        (out, width * 4),
+        color,
+        true,
+    );
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(crate) fn nv12_to_rgb(
+    (y, y_stride): (&[u8], usize),
+    (uv, uv_stride): (&[u8], usize),
+    size: FrameSize,
+    (out, rgb_stride): (&mut [u8], usize),
+    color: crate::VideoColorSpace,
+    rgba: bool,
+) {
     use crate::VideoColorSpace;
+    let width = size.width as usize;
     let (black, luma_gain, r_v, g_u, g_v, b_u, shift) = match color {
         VideoColorSpace::Bt601Studio => (16, 298, 409, 100, 208, 516, 8),
         VideoColorSpace::Bt709Full => (0, 16_384, 25_802, 3_069, 7_670, 30_402, 14),
     };
     let channel = |value: i32| ((value + (1 << (shift - 1))) >> shift).clamp(0, 255) as u8;
     for (row, (luma, rgb)) in y
-        .chunks_exact(width)
-        .zip(out.chunks_exact_mut(width * 4))
+        .chunks_exact(y_stride)
+        .zip(out.chunks_exact_mut(rgb_stride))
+        .take(size.height as usize)
         .enumerate()
     {
-        let chroma = &uv[row / 2 * width..][..width];
-        for (x, (y, dest)) in luma.iter().zip(rgb.chunks_exact_mut(4)).enumerate() {
+        let chroma = &uv[row / 2 * uv_stride..][..width.next_multiple_of(2)];
+        for (x, (y, dest)) in luma[..width]
+            .iter()
+            .zip(rgb.chunks_exact_mut(4))
+            .enumerate()
+        {
             let y = (i32::from(*y) - black) * luma_gain;
             let u = i32::from(chroma[x & !1]) - 128;
             let v = i32::from(chroma[(x & !1) + 1]) - 128;
-            dest.copy_from_slice(&[
-                channel(y + r_v * v),
-                channel(y - g_u * u - g_v * v),
-                channel(y + b_u * u),
-                255,
-            ]);
+            let r = channel(y + r_v * v);
+            let g = channel(y - g_u * u - g_v * v);
+            let b = channel(y + b_u * u);
+            dest.copy_from_slice(&if rgba { [r, g, b, 255] } else { [b, g, r, 255] });
         }
     }
 }
@@ -151,6 +176,31 @@ mod tests {
                 assert!(pixel[..3].iter().zip(rgb).all(|(&a, b)| a.abs_diff(b) <= 2));
                 assert_eq!(pixel[3], 255);
             }
+        }
+    }
+
+    #[test]
+    fn nv12_readback_respects_visible_pixels_and_bgra_row_padding() {
+        let y = [54, 54, 54, 255, 54, 54, 54, 255];
+        let uv = [99, 255, 99, 255, 0, 0, 0, 0];
+        let mut out = [0x33; 32];
+        nv12_to_rgb(
+            (&y, 4),
+            (&uv, 8),
+            FrameSize {
+                width: 3,
+                height: 2,
+            },
+            (&mut out, 16),
+            VideoColorSpace::Bt709Full,
+            false,
+        );
+        for row in out.chunks_exact(16) {
+            for pixel in row[..12].chunks_exact(4) {
+                assert!(pixel[0] <= 2 && pixel[1] <= 2 && pixel[2] >= 253);
+                assert_eq!(pixel[3], 255);
+            }
+            assert_eq!(&row[12..], &[0x33; 4]);
         }
     }
 }

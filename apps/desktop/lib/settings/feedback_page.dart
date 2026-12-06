@@ -189,11 +189,11 @@ class _FeedbackPageState extends State<FeedbackPage> {
       _ => '目录未配置',
     };
     return WorkspacePage(
-      title: '问题反馈与诊断',
+      title: '诊断与反馈',
       actions: NdButton(
         variant: NdButtonVariant.accent,
         onPressed: _working ? null : () => _collect(export: true),
-        icon: Icons.description_outlined,
+        glyph: NdGlyph.file,
         child: const Text('导出本地诊断包'),
       ),
       child: Column(
@@ -240,7 +240,14 @@ class _FeedbackPageState extends State<FeedbackPage> {
                 if (snapshot.hasError) return const Text('无法读取本机会话诊断。');
                 final events = snapshot.data;
                 if (events == null) return const NdProgress();
-                if (events.isEmpty) return const Text('暂无会话事件。');
+                if (events.isEmpty) {
+                  return Text(
+                    '暂无会话事件。',
+                    style: NdTextStyle.body.copyWith(
+                      color: context.nd.textMuted,
+                    ),
+                  );
+                }
                 return Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   spacing: NdSpace.xs,
@@ -271,7 +278,7 @@ class _FeedbackPageState extends State<FeedbackPage> {
                   alignment: Alignment.centerRight,
                   child: NdButton(
                     onPressed: _working ? null : () => _collect(export: false),
-                    icon: Icons.copy_outlined,
+                    glyph: NdGlyph.copy,
                     child: const Text('复制反馈摘要'),
                   ),
                 ),
@@ -315,7 +322,12 @@ class _Metric extends StatelessWidget {
           title,
           style: NdTextStyle.caption.copyWith(color: context.nd.textSecondary),
         ),
-        Text(value, style: NdTextStyle.title.copyWith(color: context.nd.text)),
+        Text(
+          value,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: NdTextStyle.title.copyWith(color: context.nd.text),
+        ),
         Text(detail, style: NdTextStyle.caption.merge(NdTextStyle.tnum)),
       ],
     ),

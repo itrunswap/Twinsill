@@ -9,7 +9,7 @@ use std::{
     sync::OnceLock,
 };
 
-use crate::{FrameSize, MediaError, PixelFrame, VideoColorSpace};
+use crate::{FrameSize, MediaError, PixelFrame, VideoColorSpace, native_receive::DecodeOutput};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -112,22 +112,6 @@ pub(crate) fn supports_444() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
     // SAFETY: The probe exclusively owns the driver objects it creates.
     *SUPPORTED.get_or_init(|| unsafe { nexdesk_nvdec_444_probe() != 0 })
-}
-
-pub enum DecodeOutput {
-    MoreInput,
-    NeedsKeyFrame,
-    /// The input was consumed and this output picture could not obtain a surface.
-    SurfaceBusy {
-        timestamp_us: i64,
-    },
-    Frame {
-        frame: PixelFrame,
-        timestamp_us: i64,
-        decode_us: u32,
-        /// Submit the same access unit again if the decoder emitted older output first.
-        consumed: bool,
-    },
 }
 
 pub struct WindowsDecoder {

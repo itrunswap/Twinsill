@@ -135,8 +135,8 @@ class _ConnectionSettingsState extends State<_ConnectionSettings> {
         ),
       ),
       Wrap(
-        spacing: 8,
-        runSpacing: 8,
+        spacing: NdSpace.sm,
+        runSpacing: NdSpace.sm,
         children: [
           NdButton(
             onPressed: _enabled ? _editDirectory : null,
@@ -150,7 +150,7 @@ class _ConnectionSettingsState extends State<_ConnectionSettings> {
       ),
       if (_testStatus case final status?)
         Padding(
-          padding: const EdgeInsets.only(top: 8),
+          padding: const EdgeInsets.only(top: NdSpace.sm),
           child: Semantics(liveRegion: true, child: Text(status)),
         ),
       _SettingRow(
@@ -202,20 +202,20 @@ class _ConnectionSettingsState extends State<_ConnectionSettings> {
       ),
       if (_issue case final issue?)
         Padding(
-          padding: const EdgeInsets.only(top: 8),
+          padding: const EdgeInsets.only(top: NdSpace.sm),
           child: Text(issue, style: TextStyle(color: context.nd.dangerText)),
         ),
-      const SizedBox(height: 12),
+      const SizedBox(height: NdSpace.md),
       Wrap(
-        spacing: 8,
-        runSpacing: 8,
+        spacing: NdSpace.sm,
+        runSpacing: NdSpace.sm,
         children: [
           NdButton(
             onPressed: _enabled ? widget.host.refreshDevices : null,
             child: const Text('刷新网卡和显示器'),
           ),
           NdButton(
-            variant: NdButtonVariant.primary,
+            variant: NdButtonVariant.accent,
             onPressed: _enabled ? _save : null,
             child: const Text('保存连接服务'),
           ),
@@ -276,7 +276,7 @@ class _FolderSettingState extends State<_FolderSetting> {
   Widget build(BuildContext context) => FocusTraversalGroup(
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
-      spacing: 8,
+      spacing: NdSpace.sm,
       children: [
         NdInput(
           controller: _path,
@@ -284,15 +284,16 @@ class _FolderSettingState extends State<_FolderSetting> {
           label: widget.label,
         ),
         Wrap(
-          spacing: 8,
-          runSpacing: 8,
+          spacing: NdSpace.sm,
+          runSpacing: NdSpace.sm,
           children: [
             NdButton(
+              variant: NdButtonVariant.secondary,
               onPressed: widget.enabled ? _browse : null,
               child: const Text('选择目录'),
             ),
             NdButton(
-              variant: NdButtonVariant.ghost,
+              variant: NdButtonVariant.accent,
               onPressed: widget.enabled
                   ? () => widget.onSave(_path.text.trim())
                   : null,
@@ -328,7 +329,7 @@ Future<bool> applyReceiverSettings(
             child: const Text('会话结束后应用'),
           ),
           NdButton(
-            variant: NdButtonVariant.primary,
+            variant: NdButtonVariant.accent,
             onPressed: () => Navigator.pop(context, false),
             child: const Text('立即应用'),
           ),
@@ -396,7 +397,7 @@ class _SelfHostedDialogState extends State<_SelfHostedDialog> {
   @override
   Widget build(BuildContext context) => NdModal(
     title: '自托管 ID 服务',
-    width: 392,
+    width: NdModal.sm,
     actions: [
       NdButton(
         variant: NdButtonVariant.ghost,
@@ -404,7 +405,7 @@ class _SelfHostedDialogState extends State<_SelfHostedDialog> {
         child: const Text('取消'),
       ),
       NdButton(
-        variant: NdButtonVariant.primary,
+        variant: NdButtonVariant.accent,
         onPressed: _confirm,
         child: const Text('确认'),
       ),
@@ -435,7 +436,7 @@ class _SelfHostedDialogState extends State<_SelfHostedDialog> {
             onSubmitted: (_) => _confirm(),
           ),
           if (_error case final error?) ...[
-            const SizedBox(height: 8),
+            const SizedBox(height: NdSpace.sm),
             Semantics(
               liveRegion: true,
               child: Text(

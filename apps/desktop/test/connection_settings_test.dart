@@ -1,5 +1,8 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:twinsill_desktop/assist/temporary_password_dialog.dart';
 import 'package:twinsill_desktop/connection/desktop_settings.dart';
 import 'package:twinsill_desktop/ui/components/nd_components.dart';
 import 'package:twinsill_desktop/connection/directory_origin.dart';
@@ -9,6 +12,7 @@ import 'package:twinsill_desktop/connection/video_quality_fields.dart';
 import 'package:twinsill_desktop/lan/connection_approval_dialog.dart';
 import 'package:twinsill_desktop/lan/connection_password.dart';
 import 'package:twinsill_desktop/lan/host_controller.dart';
+import 'package:twinsill_desktop/ui/theme/nd_theme.dart';
 
 void main() {
   test(
@@ -273,5 +277,68 @@ void main() {
     expect(find.text('信任此设备 30 天'), findsNothing);
     await tester.tap(find.text('允许 Shell'));
     expect(decision, ('view', 64, false));
+  });
+
+  testWidgets(
+    'temporary password is focused, revealable and submitted by IME',
+    (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: Text('主页'))),
+      );
+      final result = askTemporaryPassword(tester.element(find.text('主页')));
+      await tester.pumpAndSettle();
+      final editor = find.byType(EditableText);
+      expect(
+        tester.widget<EditableText>(editor).focusNode.hasPrimaryFocus,
+        isTrue,
+      );
+      expect(tester.widget<EditableText>(editor).obscureText, isTrue);
+      expect(find.text('临时密码'), findsOneWidget);
+      expect(tester.widget<NdModal>(find.byType(NdModal)).width, NdModal.sm);
+      await tester.enterText(find.byType(TextField), 'abc');
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      expect(editor, findsOneWidget);
+      await tester.enterText(find.byType(TextField), 'a1b2C3');
+      await tester.tap(find.byTooltip('显示输入的密码'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<EditableText>(editor).obscureText, isFalse);
+      await tester.tap(find.byTooltip('隐藏输入的密码'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<EditableText>(editor).obscureText, isTrue);
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      expect(await result, (true, 'a1b2C3'));
+    },
+  );
+
+  testWidgets('approval modal uses the shared transition and can be removed', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      const MaterialApp(home: Scaffold(body: Text('主页'))),
+    );
+    final context = tester.element(find.text('主页'));
+    final navigator = Navigator.of(context);
+    final route = NdModal.route<void>(
+      context,
+      barrierDismissible: false,
+      builder: (_) => ConnectionApprovalDialog(
+        request: const HostRequest(1, '访客', true, true, 63, false, null),
+        onDecision: (_, _, _) {},
+      ),
+    );
+    expect(route.barrierColor, NexDeskPalette.glassBase.withValues(alpha: .48));
+    expect(route.transitionDuration, NdMotion.feedback);
+    unawaited(navigator.push(route));
+    await tester.pumpAndSettle();
+    expect(find.byType(ScaleTransition), findsWidgets);
+    await tester.tapAt(const Offset(16, 16));
+    await tester.pumpAndSettle();
+    expect(route.isCurrent, isTrue);
+    navigator.removeRoute(route);
+    await tester.pumpAndSettle();
+    expect(find.byType(ConnectionApprovalDialog), findsNothing);
+    expect(find.text('主页'), findsOneWidget);
   });
 }

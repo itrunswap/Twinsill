@@ -68,7 +68,7 @@ extension _WorkspaceCommands on _AppShellState {
         NdCommand(
           id: 'go-${destination.name}',
           label: '前往${destination.label}',
-          icon: destination.icon,
+          glyph: destination.glyph,
           keywords: switch (destination) {
             WorkspaceDestination.transfer => const ['传输', 'transfer', 'files'],
             WorkspaceDestination.feedback => const [
@@ -84,7 +84,7 @@ extension _WorkspaceCommands on _AppShellState {
         NdCommand(
           id: 'toggle-receiver',
           label: _receiverEnabled ? '关闭本机被控' : '开启本机被控',
-          icon: Icons.desktop_access_disabled_outlined,
+          glyph: NdGlyph.power,
           keywords: const ['共享', '入站', '远控', 'receiving'],
           run: () => unawaited(_toggleReceiver(!_receiverEnabled)),
         ),
@@ -94,9 +94,7 @@ extension _WorkspaceCommands on _AppShellState {
   NdCommand _deviceCommand(RecentDevice device, String status) => NdCommand(
     id: recentTarget(device),
     label: formatDeviceId(device.label),
-    icon: device.origin == null
-        ? Icons.lan_outlined
-        : Icons.desktop_windows_outlined,
+    glyph: device.origin == null ? NdGlyph.lan : NdGlyph.desktop,
     detail: device.origin == null
         ? device.endpoint
         : formatDeviceId(device.address),
@@ -123,7 +121,7 @@ extension _WorkspaceCommands on _AppShellState {
     return NdCommand(
       id: target,
       label: isId ? '连接设备 ID' : '局域网直连',
-      icon: Icons.link,
+      glyph: NdGlyph.link,
       detail: isId ? formatDeviceId(id) : endpoint.endpoint,
       run: () => unawaited(
         _connect(

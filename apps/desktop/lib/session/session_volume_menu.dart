@@ -83,9 +83,7 @@ class _SessionVolumeMenuState extends State<SessionVolumeMenu> {
       },
       anchor: (menu) => NdIconButton(
         tooltip: '音量与静音',
-        icon: volume == 0
-            ? Icons.volume_off_outlined
-            : Icons.volume_up_outlined,
+        glyph: volume == 0 ? NdGlyph.mute : NdGlyph.audio,
         size: NdButtonSize.sm,
         onPressed: _available ? menu.toggle : null,
       ),
@@ -121,7 +119,7 @@ class _SessionVolumeMenuState extends State<SessionVolumeMenu> {
         ),
         NdMenuItem(
           '静音',
-          icon: Icons.volume_off_outlined,
+          glyph: NdGlyph.mute,
           toggle: volume == 0,
           onPressed: editable
               ? () => _apply(volume == 0 ? _lastAudible : 0)

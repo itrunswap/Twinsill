@@ -163,6 +163,23 @@ class SessionToolActions {
       ),
     ),
   );
+
+  Future<void> copyRemoteInfo() async {
+    final id = session.launch.address;
+    final masked =
+        session.launch.origin != null && RegExp(r'^\d{9}$').hasMatch(id)
+        ? '${id.substring(0, 3)} *** ${id.substring(6)}'
+        : '局域网设备（地址已隐藏）';
+    try {
+      await Clipboard.setData(
+        ClipboardData(text: '$masked · ${session.receivedSummary}'),
+      );
+      _notice('已复制脱敏设备信息。');
+    } on PlatformException {
+      _notice('系统无法访问剪贴板。');
+    }
+  }
+
   Future<void> requestControl() => _run((backend, viewer) async {
     await backend.request(viewer, {'operation': 'request_control'});
   });
@@ -290,7 +307,7 @@ class _DiagnosticsState extends State<_Diagnostics> {
     final negotiated = sender['negotiated_codec'] as String?;
     return NdModal(
       title: '连接与媒体统计',
-      width: 560,
+      width: NdModal.lg,
       closable: false,
       actions: [
         NdButton(
@@ -299,128 +316,180 @@ class _DiagnosticsState extends State<_Diagnostics> {
           child: const Text('关闭'),
         ),
       ],
-      child: DefaultTextStyle.merge(
-        style: NdTextStyle.tnum,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: [
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        spacing: NdSpace.lg,
+        children: [
+          _DiagnosticSection('画面与分辨率', [
             if (_senderAge.isRunning && _senderAge.elapsed.inSeconds >= 4)
-              Text('上次收到被控端统计距今 ${_senderAge.elapsed.inSeconds} 秒'),
-            Text('远端采集  ${_size(sender['source_size'])}'),
-            Text('送入编码  ${_size(sender['capture_size'])}'),
-            Text('实际发送  ${_size(sender['frame_size'])}'),
+              ('被控端统计更新', '${_senderAge.elapsed.inSeconds} 秒前'),
+            ('远端采集', _size(sender['source_size'])),
+            ('送入编码', _size(sender['capture_size'])),
+            ('实际发送', _size(sender['frame_size'])),
             if (sender['text_detail'] case final bool enhanced)
-              Text('采集帧文字增强  ${enhanced ? '已启用' : '已关闭'}'),
-            Text('本机解码  ${_size(decoded)}'),
+              ('采集帧文字增强', enhanced ? '已启用' : '已关闭'),
+            ('本机解码', _size(decoded)),
             if (geometry != null) ...[
-              Text('本地视口  ${mediaDimensions(geometry.viewport)} 物理像素'),
-              Text(
-                '本地绘制  ${mediaDimensions(geometry.drawn)} · ${(geometry.scale * 100).toStringAsFixed(1)}%',
+              ('本地视口', '${mediaDimensions(geometry.viewport)} 物理像素'),
+              (
+                '本地绘制',
+                '${mediaDimensions(geometry.drawn)} · ${(geometry.scale * 100).toStringAsFixed(1)}%',
               ),
-              Text(
-                '屏幕倍率  ${geometry.dpr} · ${geometry.filter == FilterQuality.none ? '像素对齐' : '重采样'}',
+              (
+                '屏幕倍率',
+                '${geometry.dpr} · ${geometry.filter == FilterQuality.none ? '像素对齐' : '重采样'}',
               ),
             ],
-            if (quality.isNotEmpty) ...[
-              Text(
-                '传输上限  ${configured.resolution.label} · ${configured.fps == 0 ? '自动帧率' : '${configured.fps} FPS'}',
+            if (quality.isNotEmpty)
+              (
+                '传输上限',
+                '${configured.resolution.label} · ${configured.fps == 0 ? '自动帧率' : '${configured.fps} FPS'}',
               ),
-              if (configured.maxMbps case final int maxMbps)
-                Text('码率上限  $maxMbps Mbps'),
-            ],
-            if (sender['prepare_ms'] case final num prepare)
-              Text('最近一帧转换与缩放  ${_number(prepare)} ms'),
-            if (sender['submit_ms'] case final num submit)
-              Text('提交给媒体引擎  ${_number(submit)} ms'),
-            if (sender['bitrate_ceiling_bps'] case final num cap)
-              Text('生效码率上限  ${_number(cap / 1000000)} Mbps'),
-            Text('编码限制  $reason'),
-            if (_qp case final qp?) Text('最近采样平均 QP  ${qp.toStringAsFixed(1)}'),
             if (received['still_rgb'] case final bool enabled)
-              Text(
-                '静帧无损  ${enabled ? (received['color_conversion'] == 'RGB · 静止画面无损' ? '正在显示原始 RGB' : '已协商，当前显示视频') : '本次连接未协商'}',
+              (
+                '静帧无损',
+                !enabled
+                    ? '本次连接未协商'
+                    : received['color_conversion'] == 'RGB · 静止画面无损'
+                    ? '正在显示原始 RGB'
+                    : '已协商，当前显示视频',
               ),
-            const SizedBox(height: NdSpace.md),
-            Text(
-              '网络  ${ice.isEmpty
+          ]),
+          _DiagnosticSection('传输与网络', [
+            (
+              '网络',
+              ice.isEmpty
                   ? '等待统计'
                   : ice['relayed'] == true
                   ? 'TURN 中继'
-                  : '点对点直连'}',
+                  : '点对点直连',
             ),
             if (engine == 'native-udp-v1') ...[
-              const Text('传输引擎  Native UDP · FEC'),
-              const Text('会话加密  ChaCha20-Poly1305'),
+              ('传输引擎', 'Native UDP · FEC'),
+              ('会话加密', 'ChaCha20-Poly1305'),
               if (received['loss_rate_permille'] case final num loss)
-                Text('接收丢包率  ${(loss / 10).toStringAsFixed(1)}%'),
+                ('接收丢包率', '${(loss / 10).toStringAsFixed(1)}%'),
               if (received['fec_recovered_shards'] case final int recovered)
-                Text('FEC 恢复分片  $recovered'),
+                ('FEC 恢复分片', '$recovered'),
             ] else if (engine == 'webrtc') ...[
-              const Text('传输引擎  WebRTC'),
-              if (fallback != null) Text('Native UDP 回退原因  $fallback'),
-              const Text('会话加密  DTLS / SRTP'),
+              ('传输引擎', 'WebRTC'),
+              if (fallback != null) ('Native UDP 回退原因', fallback),
+              ('会话加密', 'DTLS / SRTP'),
             ] else
-              const Text('传输引擎  等待统计'),
+              ('传输引擎', '等待统计'),
             if (nativeIssue case {
               'code': final String code,
               'detail': final String detail,
             })
-              Text('最近 Native UDP 诊断  $code · $detail'),
+              ('最近 Native UDP 诊断', '$code · $detail'),
             if (ice['protocol'] case final String protocol)
-              Text('ICE 候选协议  ${protocol.toUpperCase()}'),
+              ('ICE 候选协议', protocol.toUpperCase()),
             if (ice['relayed'] == true) ...[
-              Text('主控端到 TURN  ${turnTransport(ice)}'),
-              Text('被控端到 TURN  ${turnTransport(sender['ice'])}'),
+              ('主控端到 TURN', turnTransport(ice)),
+              ('被控端到 TURN', turnTransport(sender['ice'])),
             ],
-            Text('网络 RTT  ${_number(ice['rtt_ms'])} ms'),
-            Text(
-              '接收  ${_number(info['frames_per_second'])} FPS · ${_number(info['kilobits_per_second'])} kbit/s',
+            ('网络 RTT', '${_number(ice['rtt_ms'])} ms'),
+            (
+              '接收',
+              '${_number(info['frames_per_second'])} FPS · ${_number(info['kilobits_per_second'])} kbit/s',
             ),
-            if (bitrate is num)
-              Text('发送目标  ${_number(bitrate / 1000000)} Mbps'),
-            const SizedBox(height: NdSpace.md),
+            if (bitrate is num) ('发送目标', '${_number(bitrate / 1000000)} Mbps'),
+            if (configured.maxMbps case final int maxMbps)
+              ('码率上限', '$maxMbps Mbps'),
+            if (sender['bitrate_ceiling_bps'] case final num cap)
+              ('生效码率上限', '${_number(cap / 1000000)} Mbps'),
+            (
+              '丢帧 / 丢包',
+              '${received['dropped_frames'] ?? '—'} / ${received['lost_packets'] ?? '—'}',
+            ),
+            ('平均抖动缓冲', '${_number(received['average_jitter_ms'])} ms'),
+            if (received['retransmitted_packets'] case final num packets)
+              ('收到的视频重传包', '$packets'),
+          ]),
+          _DiagnosticSection('编解码与渲染', [
             if (received['chroma_444'] == true)
-              const Text('视频格式  HEVC 4:4:4 硬编')
+              ('视频格式', 'HEVC 4:4:4 硬编')
             else if (negotiated != null)
-              Text(
+              (
+                '视频格式',
                 preferred == null || negotiated == preferred
-                    ? '视频格式  ${negotiated.toUpperCase()}'
-                    : '视频格式  ${negotiated.toUpperCase()} · 对端偏好 ${preferred.toUpperCase()}',
+                    ? negotiated.toUpperCase()
+                    : '${negotiated.toUpperCase()} · 对端偏好 ${preferred.toUpperCase()}',
               )
             else if (received['video_codec'] case final String codec)
-              Text('视频格式  ${codec.split('/').last.toUpperCase()}'),
-            Text('编码  ${sender['codec_implementation'] ?? '—'}'),
+              ('视频格式', codec.split('/').last.toUpperCase()),
+            ('编码', '${sender['codec_implementation'] ?? '—'}'),
             if (sender['mf_software_fallback'] == true)
-              const Text('被控端 Media Foundation 编码已触发软件回退'),
-            Text('解码  ${received['codec_implementation'] ?? '—'}'),
+              ('被控端编码状态', 'Media Foundation 已回退到软件编码'),
+            ('编码限制', reason),
+            if (_qp case final qp?) ('最近采样平均 QP', qp.toStringAsFixed(1)),
+            if (sender['prepare_ms'] case final num prepare)
+              ('最近一帧转换与缩放', '${_number(prepare)} ms'),
+            if (sender['submit_ms'] case final num submit)
+              ('提交给媒体引擎', '${_number(submit)} ms'),
+            ('解码', '${received['codec_implementation'] ?? '—'}'),
             if (received['color_conversion'] case final String color)
-              Text('解码帧颜色  $color'),
-            if (_local['render_backend'] == 'gpu_native')
-              const Text('渲染路径  GPU 纹理直出'),
-            Text(
-              '平均编解码耗时  ${_number(sender['average_codec_ms'])} / ${_number(received['average_codec_ms'])} ms',
+              ('解码帧颜色', color),
+            if (_local['render_backend'] == 'gpu_native') ('渲染路径', 'GPU 纹理直出'),
+            (
+              '平均编解码耗时',
+              '${_number(sender['average_codec_ms'])} / ${_number(received['average_codec_ms'])} ms',
             ),
-            Text(
-              '丢帧  ${received['dropped_frames'] ?? '—'} · 丢包  ${received['lost_packets'] ?? '—'}',
+            (
+              '系统声音',
+              '${audio['available'] == true ? '采集中' : '未采集'} · 解码 ${sound['decoded'] ?? 0} 帧',
             ),
-            Text('平均抖动缓冲  ${_number(received['average_jitter_ms'])} ms'),
-            if (recovery.length > 1) ...[
-              const Divider(),
-              const Text('近期连接事件（距会话启动）'),
+          ]),
+          if (recovery.length > 1)
+            _DiagnosticSection('近期连接事件（距会话启动）', [
               for (final event in recovery.reversed.take(6))
                 if (event['at_ms'] case final num at)
-                  Text(
-                    '${(at / 1000).toStringAsFixed(1)} s  ${recoveryStageLabels[event['stage']] ?? '连接状态变化'}',
+                  (
+                    '${(at / 1000).toStringAsFixed(1)} s',
+                    recoveryStageLabels[event['stage']] ?? '连接状态变化',
                   ),
-            ],
-            if (received['retransmitted_packets'] case final num packets)
-              Text('收到的视频重传包  $packets'),
-            Text(
-              '系统声音  ${audio['available'] == true ? '采集中' : '未采集'} · 解码 ${sound['decoded'] ?? 0} 帧',
+            ]),
+        ],
+      ),
+    );
+  }
+}
+
+class _DiagnosticSection extends StatelessWidget {
+  const _DiagnosticSection(this.title, this.rows);
+
+  final String title;
+  final List<(String, String)> rows;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.nd;
+    final labelStyle = NdTextStyle.body.copyWith(color: p.textSecondary);
+    final valueStyle = NdTextStyle.body
+        .merge(NdTextStyle.tnum)
+        .copyWith(color: p.text);
+    return LayoutBuilder(
+      builder: (context, box) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: NdSpace.xs,
+        children: [
+          Text(title, style: NdTextStyle.heading.copyWith(color: p.text)),
+          for (final (label, value) in rows)
+            MergeSemantics(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                spacing: NdSpace.md,
+                children: [
+                  SizedBox(
+                    width: box.maxWidth >= 360 ? 150 : box.maxWidth * .42,
+                    child: Text(label, style: labelStyle),
+                  ),
+                  Expanded(child: Text(value, style: valueStyle)),
+                ],
+              ),
             ),
-          ],
-        ),
+        ],
       ),
     );
   }

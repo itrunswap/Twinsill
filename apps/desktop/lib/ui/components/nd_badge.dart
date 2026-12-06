@@ -38,7 +38,7 @@ class NdBadge extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: NdSpace.sm),
       decoration: BoxDecoration(
         color: fill,
-        borderRadius: BorderRadius.circular(NdRadius.filled),
+        borderRadius: BorderRadius.circular(NdRadius.pill),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,

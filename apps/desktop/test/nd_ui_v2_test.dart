@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -20,6 +21,29 @@ import 'package:twinsill_desktop/ui/window_title_bar.dart';
 import 'package:twinsill_desktop/ui/workspace_sidebar.dart';
 
 void main() {
+  test('polished type uses even leading and dark accent text meets AA', () {
+    for (final style in [
+      NdTextStyle.button,
+      NdTextStyle.label,
+      NdTextStyle.caption,
+      NdTextStyle.body,
+      NdTextStyle.heading,
+      NdTextStyle.tableHeader,
+    ]) {
+      expect(style.leadingDistribution, TextLeadingDistribution.even);
+    }
+    expect(NdTextStyle.heading.height, 1.35);
+    expect(NdTextStyle.tableHeader.height, 1.25);
+    const p = NexDeskPalette.obsidian;
+    expect(p.accentFg, const Color(0xFFFFFFFF));
+    for (final fill in [p.accent, p.accentHover]) {
+      final contrast =
+          (p.accentFg.computeLuminance() + .05) /
+          (fill.computeLuminance() + .05);
+      expect(contrast, greaterThanOrEqualTo(4.5));
+    }
+  });
+
   test('system mode and legacy launch preferences use two palettes', () {
     const initial = WorkspacePreferences();
     expect(initial.themeMode, ThemeMode.system);
@@ -298,6 +322,7 @@ void main() {
     final badge = decoration(blueBadge);
     expect(badge.color, const Color(0xFFEBF3FF));
     expect(badge.border, isNull);
+    expect(badge.borderRadius, BorderRadius.circular(NdRadius.pill));
     expect(decoration(neutralBadge).color, const Color(0xFFF2F4F7));
     expect(decoration(neutralBadge).border, isNull);
 
@@ -392,17 +417,38 @@ void main() {
     });
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
     Widget shell(TargetPlatform platform) => MaterialApp(
-      theme: buildNexDeskTheme(Brightness.light, platform: platform),
+      theme: buildNexDeskTheme(Brightness.dark, platform: platform),
       home: const AppShell(validator: null),
     );
 
     await tester.pumpWidget(shell(TargetPlatform.windows));
     await tester.pumpAndSettle();
-    expect(tester.getSize(find.byType(WindowTitleBar)).height, 36);
-    await tester.drag(
-      find.byKey(const ValueKey('window-drag-region')),
-      const Offset(80, 0),
+    const p = NexDeskPalette.obsidian;
+    final titleBar = find.byType(WindowTitleBar);
+    expect(tester.getSize(titleBar).height, 36);
+    expect(
+      tester
+          .widget<ColoredBox>(
+            find
+                .descendant(of: titleBar, matching: find.byType(ColoredBox))
+                .first,
+          )
+          .color,
+      p.bgShell,
     );
+    final dragRegion = find.byKey(const ValueKey('window-drag-region'));
+    final side =
+        tester
+                .widget<DecoratedBox>(
+                  find.descendant(
+                    of: dragRegion,
+                    matching: find.byType(DecoratedBox),
+                  ),
+                )
+                .decoration
+            as BoxDecoration;
+    expect(side.border, Border(right: BorderSide(color: p.border)));
+    await tester.drag(dragRegion, const Offset(80, 0));
     await tester.tap(find.byTooltip('最小化'));
     await tester.tap(find.byTooltip('最大化'));
     await tester.pump();
@@ -416,8 +462,36 @@ void main() {
     );
     await tester.pump();
     expect(find.byTooltip('还原窗口'), findsOneWidget);
-    await tester.tap(find.byTooltip('关闭窗口'));
+    final close = find.byTooltip('关闭窗口');
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: tester.getCenter(close));
+    await tester.pumpAndSettle();
+    final closeControl = find.descendant(
+      of: close,
+      matching: find.byType(NdTappable),
+    );
+    final hover =
+        tester
+                .widget<DecoratedBox>(
+                  find.descendant(
+                    of: closeControl,
+                    matching: find.byType(DecoratedBox),
+                  ),
+                )
+                .decoration
+            as BoxDecoration;
+    expect(hover.color, p.danger);
+    expect(
+      tester
+          .widget<NdIcon>(
+            find.descendant(of: close, matching: find.byType(NdIcon)),
+          )
+          .color,
+      p.accentFg,
+    );
+    await tester.tap(close);
     expect(calls.last, 'close');
+    await mouse.removePointer();
 
     for (final platform in [TargetPlatform.macOS, TargetPlatform.linux]) {
       await tester.pumpWidget(shell(platform));
@@ -605,12 +679,61 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('设置已保存'), findsOneWidget);
     await tester.pump(NdMotion.toast);
+    await tester.pumpAndSettle();
     expect(find.text('设置已保存'), findsNothing);
     await tester.tap(find.text('打开设置确认'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('应用设置'));
     await tester.pumpAndSettle();
     expect(confirmed, isTrue);
+  });
+
+  testWidgets('warning toast stays visible under the mouse and animates out', (
+    tester,
+  ) async {
+    const p = NexDeskPalette.obsidian;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildNexDeskTheme(Brightness.dark),
+        home: NdToastOverlay(
+          child: Scaffold(
+            body: Builder(
+              builder: (context) => NdButton(
+                onPressed: () => NdToastOverlay.show(
+                  context,
+                  '警告提示',
+                  tone: NdBadgeTone.amber,
+                ),
+                child: const Text('显示警告'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('显示警告'));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<NdIcon>(
+            find.byWidgetPredicate(
+              (widget) => widget is NdIcon && widget.glyph == NdGlyph.alert,
+            ),
+          )
+          .color,
+      p.amberText,
+    );
+    final warning = find.text('警告提示');
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: tester.getCenter(warning));
+    await tester.pump(NdMotion.toast * 2);
+    expect(warning, findsOneWidget);
+    await mouse.moveTo(Offset.zero);
+    await tester.pump(NdMotion.toast);
+    expect(warning, findsOneWidget);
+    await tester.pumpAndSettle();
+    expect(warning, findsNothing);
+    await mouse.removePointer();
   });
 
   testWidgets(
@@ -685,7 +808,7 @@ void main() {
       expect(find.text('[fd00::20]:49313'), findsOneWidget);
       await tester.enterText(search, '012 345 678');
       await tester.pump();
-      expect(find.widgetWithText(NdButton, '012 345 678'), findsOneWidget);
+      expect(find.widgetWithText(NdTappable, '012 345 678'), findsOneWidget);
       await tester.testTextInput.receiveAction(TextInputAction.done);
       await tester.pumpAndSettle();
       expect(find.byType(NdCommandPalette), findsNothing);
@@ -735,6 +858,42 @@ void main() {
     expect(await result, same(command));
     expect(find.byType(NdCommandPalette), findsNothing);
     expect(workspace, findsOneWidget);
+  });
+
+  testWidgets('command hover moves the single active row used by Enter', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: const Scaffold(body: Text('主页')),
+        theme: buildNexDeskTheme(Brightness.light),
+      ),
+    );
+    final commands = [
+      for (final label in ['命令一', '命令二', '命令三'])
+        NdCommand(id: label, label: label, run: () {}),
+    ];
+    final result = NdModal.show<NdCommand>(
+      tester.element(find.text('主页')),
+      builder: (_) => NdCommandPalette(commands: commands),
+    );
+    await tester.pumpAndSettle();
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pumpAndSettle();
+    bool selected(String label) => tester
+        .widget<NdTappable>(find.widgetWithText(NdTappable, label))
+        .selected!;
+    expect(selected('命令二'), isTrue);
+    await mouse.moveTo(tester.getCenter(find.text('命令三')));
+    await tester.pumpAndSettle();
+    expect(selected('命令二'), isFalse);
+    expect(selected('命令三'), isTrue);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(await result, same(commands.last));
+    await mouse.removePointer();
   });
 
   testWidgets('a lost shortcut key-up does not consume a later plain K', (

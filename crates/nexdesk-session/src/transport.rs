@@ -3,6 +3,7 @@
 //! Older peers reject unknown fields in the enclosing offer/answer. Unknown
 //! SDP attributes are ignored by the existing WebRTC engine.
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use nexdesk_core::TransportPreference;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -22,10 +23,20 @@ pub struct TransportCapabilities {
     pub native_transport: Option<NativeCandidates>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native_gather_failed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection: Option<TransportRejection>,
 }
 
-#[cfg(feature = "native")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, thiserror::Error)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportRejection {
+    EngineMismatch,
+    WebRtcUnavailable,
+    WebRtcStartupFailed,
+    Native(NativeFallbackReason),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize, thiserror::Error)]
 #[serde(rename_all = "snake_case")]
 pub enum NativeFallbackReason {
     #[error("the remote does not support Native UDP for this session")]
@@ -90,27 +101,42 @@ pub struct NativeCandidates {
 
 impl TransportCapabilities {
     pub fn native(candidates: NativeCandidates) -> Self {
-        Self::native_with_fallback(candidates, cfg!(feature = "webrtc"))
-    }
-
-    pub fn native_with_fallback(candidates: NativeCandidates, web_rtc: bool) -> Self {
         Self {
-            transport_engines: if web_rtc {
-                vec![NATIVE_UDP_V1.into(), WEBRTC.into()]
-            } else {
-                vec![NATIVE_UDP_V1.into()]
-            },
+            transport_engines: vec![NATIVE_UDP_V1.into()],
             native_transport: Some(candidates),
             native_gather_failed: false,
+            rejection: None,
         }
     }
 
-    #[cfg(feature = "native")]
+    #[cfg(all(feature = "native", test))]
     pub fn web_rtc_after_native_gather_failure() -> Self {
         Self {
             transport_engines: vec![WEBRTC.into()],
             native_transport: None,
             native_gather_failed: true,
+            rejection: None,
+        }
+    }
+
+    pub fn rejected(reason: TransportRejection) -> Self {
+        Self {
+            transport_engines: Vec::new(),
+            native_transport: None,
+            native_gather_failed: false,
+            rejection: Some(reason),
+        }
+    }
+
+    pub fn allows(offer: Option<&Self>, preference: TransportPreference) -> bool {
+        if offer.is_some_and(|capabilities| capabilities.rejection.is_some()) {
+            return false;
+        }
+        match preference {
+            TransportPreference::NativeUdp => {
+                offer.is_some_and(|offer| offer.native_candidates().is_some())
+            }
+            TransportPreference::WebRtc => offer.is_none_or(Self::web_rtc),
         }
     }
 
@@ -223,6 +249,7 @@ mod tests {
             transport_engines: vec![WEBRTC.into()],
             native_transport: None,
             native_gather_failed: false,
+            rejection: None,
         };
         browser.advertise(&mut sdp).unwrap();
         assert!(
@@ -245,10 +272,34 @@ mod tests {
         let mut sdp = SDP.to_owned();
         native.advertise(&mut sdp).unwrap();
         let extension = TransportCapabilities::from_sdp(&sdp).unwrap();
-        assert_eq!(extension.web_rtc(), cfg!(feature = "webrtc"));
+        assert!(!extension.web_rtc());
         assert!(!extension.native_gather_failed);
-        assert_eq!(extension.transport_engines[0], NATIVE_UDP_V1);
+        assert_eq!(extension.transport_engines, [NATIVE_UDP_V1]);
         assert!(extension.native_candidates().is_some());
+        assert!(TransportCapabilities::allows(
+            Some(&extension),
+            TransportPreference::NativeUdp
+        ));
+        assert!(!TransportCapabilities::allows(
+            Some(&extension),
+            TransportPreference::WebRtc
+        ));
+        assert!(TransportCapabilities::allows(
+            Some(&browser),
+            TransportPreference::WebRtc
+        ));
+        assert!(!TransportCapabilities::allows(
+            Some(&browser),
+            TransportPreference::NativeUdp
+        ));
+        assert!(TransportCapabilities::allows(
+            None,
+            TransportPreference::WebRtc
+        ));
+        assert!(!TransportCapabilities::allows(
+            None,
+            TransportPreference::NativeUdp
+        ));
         native.advertise(&mut sdp).unwrap();
         assert!(TransportCapabilities::from_sdp(&sdp).is_none());
     }

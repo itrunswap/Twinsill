@@ -1,7 +1,6 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../lan/native_collaboration.dart';
 import '../lan/session_tools.dart';
@@ -27,6 +26,8 @@ class FloatingControlMenu extends StatefulWidget {
     required this.onFullscreen,
     required this.onKeys,
     required this.onEnd,
+    this.onDockToWall,
+    this.onSwitchToTopBar,
   });
   final SessionDisplayController session;
   final SessionDisplayModes modes;
@@ -34,6 +35,7 @@ class FloatingControlMenu extends StatefulWidget {
   final bool paused, fullscreen;
   final ValueChanged<bool> onOpenChanged;
   final VoidCallback onToggleControl, onFullscreen, onEnd;
+  final VoidCallback? onDockToWall, onSwitchToTopBar;
   final ValueChanged<List<int>> onKeys;
   @override
   State<FloatingControlMenu> createState() => _FloatingControlMenuState();
@@ -57,27 +59,11 @@ class _FloatingControlMenuState extends State<FloatingControlMenu> {
     }
   }
 
-  Future<void> _copyInfo() async {
-    final id = session.launch.address;
-    final masked =
-        session.launch.origin != null && RegExp(r'^\d{9}$').hasMatch(id)
-        ? '${id.substring(0, 3)} *** ${id.substring(6)}'
-        : '局域网设备（地址已隐藏）';
-    try {
-      await Clipboard.setData(
-        ClipboardData(text: '$masked · ${session.receivedSummary}'),
-      );
-      _notice('已复制脱敏设备信息。');
-    } on PlatformException {
-      _notice('系统无法访问剪贴板。');
-    }
-  }
-
-  Widget _quick(IconData icon, String name, VoidCallback? action) =>
+  Widget _quick(NdGlyph glyph, String name, VoidCallback? action) =>
       NdIconButton(
         tooltip: name,
         size: NdButtonSize.sm,
-        icon: icon,
+        glyph: glyph,
         onPressed: action == null
             ? null
             : () {
@@ -105,7 +91,7 @@ class _FloatingControlMenuState extends State<FloatingControlMenu> {
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
           _quick(
-            Icons.monitor_outlined,
+            NdGlyph.desktop,
             '切换显示器 · ${index < 0 ? '—' : index + 1}/${displays.length}',
             displays.length > 1 && canSwitch
                 ? () => session.selectDisplay(
@@ -114,17 +100,15 @@ class _FloatingControlMenuState extends State<FloatingControlMenu> {
                 : null,
           ),
           _quick(
-            session.volume == 0
-                ? Icons.volume_off_outlined
-                : Icons.volume_up_outlined,
+            session.volume == 0 ? NdGlyph.mute : NdGlyph.audio,
             '音量与静音',
             session.allows(CollaborationCapability.audio) ? tools.audio : null,
           ),
-          _quick(Icons.remove, '最小化窗口', () async {
+          _quick(NdGlyph.minimize, '最小化窗口', () async {
             if (!await SessionWindow.minimize()) _notice('无法最小化此窗口。');
           }),
           _quick(
-            widget.fullscreen ? Icons.fullscreen_exit : Icons.fullscreen,
+            widget.fullscreen ? NdGlyph.fullscreenExit : NdGlyph.fullscreen,
             widget.fullscreen ? '退出全屏' : '切换全屏',
             widget.onFullscreen,
           ),
@@ -145,16 +129,11 @@ class _FloatingControlMenuState extends State<FloatingControlMenu> {
                 ? tools.requestControl
                 : null,
           ),
-        for (final (label, keys) in const [
-          ('发送 Ctrl + Alt + Del', windowsSecurityKeys),
-          ('Alt + Tab', [0x000700e2, 0x0007002b]),
-          ('Ctrl + Esc', [0x000700e0, 0x00070029]),
-          ('Command / Win + Tab', [0x000700e3, 0x0007002b]),
-        ])
+        for (final (label, keys, hint) in sessionKeyCombinations)
           NdMenuItem(
             label,
             onPressed: canInput ? () => widget.onKeys(keys) : null,
-            hint: label == '发送 Ctrl + Alt + Del' ? '发送普通组合键，受被控系统安全桌面限制' : null,
+            hint: hint,
           ),
         NdMenuItem(
           '输入文本',
@@ -170,41 +149,45 @@ class _FloatingControlMenuState extends State<FloatingControlMenu> {
             onPressed: clipboard ? () => tools.clipboard(send: false) : null,
           ),
         ]),
-      ], icon: Icons.mouse_outlined),
+      ], glyph: NdGlyph.mouse),
       widget.displayBranch,
       NdMenuItem(
         '远程终端',
-        icon: Icons.terminal,
+        glyph: NdGlyph.terminal,
         onPressed: tools.hasTerminal ? tools.terminal : null,
       ),
       NdMenuItem(
         '文件传输',
-        icon: Icons.folder_outlined,
+        glyph: NdGlyph.folder,
         onPressed: tools.hasFiles ? tools.files : null,
       ),
       NdMenuItem(
         '复制被控信息',
-        icon: Icons.copy_outlined,
-        onPressed: session.ready ? _copyInfo : null,
+        glyph: NdGlyph.copy,
+        onPressed: session.ready ? tools.copyRemoteInfo : null,
       ),
       NdMenuItem(
         '连接与媒体统计',
-        icon: Icons.monitor_heart_outlined,
+        glyph: NdGlyph.metrics,
         onPressed: session.displayAvailable && session.collaboration != null
             ? tools.diagnostics
             : null,
       ),
       menuDivider,
+      if (widget.onSwitchToTopBar case final show?)
+        NdMenuItem(
+          widget.fullscreen ? '退出全屏后显示顶部控制栏' : '显示顶部控制栏',
+          glyph: NdGlyph.desktop,
+          onPressed: show,
+        ),
+      if (widget.onDockToWall case final dock?)
+        NdMenuItem('收回屏幕墙', glyph: NdGlyph.wall, onPressed: dock),
       NdMenuItem(
         '结束远控',
-        icon: Icons.power_settings_new,
+        glyph: NdGlyph.power,
         danger: true,
         onPressed: widget.onEnd,
       ),
-      NdSubmenu('阶段 2', const [
-        NdMenuItem('被控本地外放', icon: Icons.volume_up_outlined),
-        NdMenuItem('隐私屏 & 虚拟屏', icon: Icons.visibility_off_outlined),
-      ]),
     ];
   }
 
@@ -235,7 +218,7 @@ class _FloatingControlMenuState extends State<FloatingControlMenu> {
                 ),
                 child: NdGlassChip(
                   label: '独立窗口悬浮控制菜单',
-                  icon: Icons.tune,
+                  glyph: NdGlyph.adjustments,
                   iconOnly: true,
                   onPressed: () => menu.toggle(),
                 ),

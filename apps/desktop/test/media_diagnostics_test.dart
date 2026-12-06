@@ -86,12 +86,20 @@ void main() {
     );
     await tester.tap(find.text('统计'));
     await tester.pumpAndSettle();
-    expect(find.text('传输引擎  WebRTC'), findsOneWidget);
-    expect(find.text('Native UDP 回退原因  等待首帧超时'), findsOneWidget);
+    expect(find.text('传输引擎'), findsOneWidget);
+    expect(find.text('WebRTC'), findsOneWidget);
+    expect(find.text('Native UDP 回退原因'), findsOneWidget);
+    expect(find.text('等待首帧超时'), findsOneWidget);
+    expect(find.text('ice_receive_closed · buffer: closed'), findsOneWidget);
     expect(
-      find.text('最近 Native UDP 诊断  ice_receive_closed · buffer: closed'),
-      findsOneWidget,
+      tester.getTopLeft(find.text('WebRTC')).dx,
+      tester.getTopLeft(find.text('等待首帧超时')).dx,
     );
+    expect(
+      tester.getTopLeft(find.text('传输引擎')).dx,
+      tester.getTopLeft(find.text('Native UDP 回退原因')).dx,
+    );
+    expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -111,8 +119,10 @@ void main() {
     );
     await tester.tap(find.text('统计'));
     await tester.pumpAndSettle();
-    expect(find.text('传输引擎  Native UDP · FEC'), findsOneWidget);
-    expect(find.text('解码帧颜色  NV12 · BT.709 Full (0–255)'), findsOneWidget);
+    expect(find.text('传输引擎'), findsOneWidget);
+    expect(find.text('Native UDP · FEC'), findsOneWidget);
+    expect(find.text('解码帧颜色'), findsOneWidget);
+    expect(find.text('NV12 · BT.709 Full (0–255)'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -196,8 +206,10 @@ void main() {
     );
     await tester.tap(find.text('统计'));
     await tester.pumpAndSettle();
-    expect(find.text('视频格式  HEVC 4:4:4 硬编'), findsOneWidget);
-    expect(find.text('渲染路径  GPU 纹理直出'), findsOneWidget);
+    expect(find.text('视频格式'), findsOneWidget);
+    expect(find.text('HEVC 4:4:4 硬编'), findsOneWidget);
+    expect(find.text('渲染路径'), findsOneWidget);
+    expect(find.text('GPU 纹理直出'), findsOneWidget);
     expect(find.textContaining('BT.709 全色域'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });

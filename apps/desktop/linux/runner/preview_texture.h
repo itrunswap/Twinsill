@@ -4,5 +4,6 @@
 #include <flutter_linux/flutter_linux.h>
 
 void nexdesk_register_texture_bridge(FlView* view);
+void nexdesk_unregister_texture_bridge(FlView* view);
 
 #endif

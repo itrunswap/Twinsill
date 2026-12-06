@@ -9,6 +9,8 @@ use tokio::sync::watch;
 
 #[cfg(feature = "webrtc")]
 use crate::View;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use crate::native_receive::NativeView;
 use crate::{
     Codec, DesktopPipes, IcePathStats, MediaError, MediaStats, PeerConnectionState, PixelFrame,
     ReceivedSound, TransportEngine,
@@ -39,7 +41,7 @@ impl NativeLink {
         let _ = tokio::time::timeout(std::time::Duration::from_millis(500), closed.changed()).await;
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(crate) fn connection_state(&self) -> PeerConnectionState {
         if self.endpoint.is_closed() {
             PeerConnectionState::Closed
@@ -48,7 +50,7 @@ impl NativeLink {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(crate) fn media_stats(&self, sending: bool) -> MediaStats {
         let sample = self.endpoint.stats();
         let mut path = self.path.clone();
@@ -95,7 +97,16 @@ pub async fn native_decode_capabilities() -> (Vec<Codec>, bool) {
         .await
         .unwrap_or_else(|_| (vec![Codec::H264], false))
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        (
+            tokio::task::spawn_blocking(crate::macos_decode::native_codecs)
+                .await
+                .unwrap_or_default(),
+            false,
+        )
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     (Vec::new(), false)
 }
 
@@ -111,32 +122,32 @@ pub fn advertise_native_media(sdp: &mut String, system_cursor: bool, extended: b
 pub enum DesktopView {
     #[cfg(feature = "webrtc")]
     WebRtc(Box<View>),
-    #[cfg(target_os = "windows")]
-    Native(Box<receiver::NativeView>),
-    #[cfg(not(any(feature = "webrtc", target_os = "windows")))]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    Native(Box<NativeView>),
+    #[cfg(not(any(feature = "webrtc", target_os = "windows", target_os = "macos")))]
     Unavailable,
 }
 
 impl DesktopView {
     pub async fn close_native(&self) {
         match self {
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             Self::Native(view) => view.link.close().await,
             #[cfg(feature = "webrtc")]
             Self::WebRtc(_) => {}
-            #[cfg(not(any(feature = "webrtc", target_os = "windows")))]
+            #[cfg(not(any(feature = "webrtc", target_os = "windows", target_os = "macos")))]
             Self::Unavailable => {}
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub async fn native(
         link: NativeLink,
         extended: bool,
         shell: bool,
         sdp: &str,
     ) -> Result<Self, MediaError> {
-        receiver::NativeView::start(link, extended, shell, crate::still::advertised(sdp))
+        NativeView::start(link, extended, shell, crate::still::advertised(sdp))
             .await
             .map(|view| Self::Native(Box::new(view)))
     }
@@ -145,9 +156,9 @@ impl DesktopView {
         match self {
             #[cfg(feature = "webrtc")]
             Self::WebRtc(_) => TransportEngine::WebRtc,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             Self::Native(_) => TransportEngine::NativeUdp,
-            #[cfg(not(any(feature = "webrtc", target_os = "windows")))]
+            #[cfg(not(any(feature = "webrtc", target_os = "windows", target_os = "macos")))]
             Self::Unavailable => TransportEngine::NativeUdp,
         }
     }
@@ -156,9 +167,9 @@ impl DesktopView {
         match self {
             #[cfg(feature = "webrtc")]
             Self::WebRtc(view) => view.take_pipes(),
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             Self::Native(view) => view.pipes.take(),
-            #[cfg(not(any(feature = "webrtc", target_os = "windows")))]
+            #[cfg(not(any(feature = "webrtc", target_os = "windows", target_os = "macos")))]
             Self::Unavailable => None,
         }
     }
@@ -167,12 +178,12 @@ impl DesktopView {
         match self {
             #[cfg(feature = "webrtc")]
             Self::WebRtc(view) => view.listen_sound(_volume),
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             Self::Native(view) => Some(ReceivedSound::start_native(
                 view.link.endpoint.clone(),
                 _volume,
             )),
-            #[cfg(not(any(feature = "webrtc", target_os = "windows")))]
+            #[cfg(not(any(feature = "webrtc", target_os = "windows", target_os = "macos")))]
             Self::Unavailable => None,
         }
     }
@@ -181,9 +192,9 @@ impl DesktopView {
         match self {
             #[cfg(feature = "webrtc")]
             Self::WebRtc(view) => view.next_frame().await,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             Self::Native(view) => view.next_frame().await,
-            #[cfg(not(any(feature = "webrtc", target_os = "windows")))]
+            #[cfg(not(any(feature = "webrtc", target_os = "windows", target_os = "macos")))]
             Self::Unavailable => Err(MediaError::NativeTransport),
         }
     }
@@ -192,9 +203,9 @@ impl DesktopView {
         match self {
             #[cfg(feature = "webrtc")]
             Self::WebRtc(view) => view.connection_state(),
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             Self::Native(view) => view.link.connection_state(),
-            #[cfg(not(any(feature = "webrtc", target_os = "windows")))]
+            #[cfg(not(any(feature = "webrtc", target_os = "windows", target_os = "macos")))]
             Self::Unavailable => PeerConnectionState::Failed,
         }
     }
@@ -212,14 +223,10 @@ impl DesktopView {
         match self {
             #[cfg(feature = "webrtc")]
             Self::WebRtc(view) => Box::pin(view.stats()),
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             Self::Native(view) => Box::pin(std::future::ready(Ok(view.stats()))),
-            #[cfg(not(any(feature = "webrtc", target_os = "windows")))]
+            #[cfg(not(any(feature = "webrtc", target_os = "windows", target_os = "macos")))]
             Self::Unavailable => Box::pin(std::future::ready(Err(MediaError::NativeTransport))),
         }
     }
 }
-
-#[cfg(target_os = "windows")]
-#[path = "windows_receive.rs"]
-mod receiver;

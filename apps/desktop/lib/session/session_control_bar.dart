@@ -10,6 +10,12 @@ import 'session_display_modes.dart';
 import 'session_volume_menu.dart';
 
 const windowsSecurityKeys = [0x000700e0, 0x000700e2, 0x0007004c];
+const sessionKeyCombinations = [
+  ('发送 Ctrl + Alt + Del', windowsSecurityKeys, '发送普通组合键，受被控系统安全桌面限制'),
+  ('Alt + Tab', [0x000700e2, 0x0007002b], null),
+  ('Ctrl + Esc', [0x000700e0, 0x00070029], null),
+  ('Command / Win + Tab', [0x000700e3, 0x0007002b], null),
+];
 
 class SessionControlBar extends StatelessWidget {
   const SessionControlBar({
@@ -26,6 +32,8 @@ class SessionControlBar extends StatelessWidget {
     required this.onFullscreen,
     required this.onEnd,
     this.onBack,
+    this.onDockToWall,
+    this.onSwitchToFloating,
     this.onFiles,
     this.onPopOut,
     this.sync,
@@ -40,7 +48,8 @@ class SessionControlBar extends StatelessWidget {
   final ValueChanged<List<int>> onKeys;
   final VoidCallback onToggleControl, onFullscreen;
   final VoidCallback? onEnd, onBack, onFiles, onPopOut;
-  final Widget? sync;
+  final VoidCallback? onDockToWall, onSwitchToFloating;
+  final Widget Function(bool compact)? sync;
 
   @override
   Widget build(BuildContext context) {
@@ -68,232 +77,299 @@ class SessionControlBar extends StatelessWidget {
     return Material(
       color: p.bgSidebar,
       shape: Border(bottom: BorderSide(color: p.border)),
-      child: SizedBox(
-        height: 44,
-        child: LayoutBuilder(
-          builder: (context, constraints) => SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: NdSpace.sm),
-            child: ConstrainedBox(
-              constraints: BoxConstraints(
-                minWidth: (constraints.maxWidth - 2 * NdSpace.sm).clamp(
-                  0.0,
-                  double.infinity,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final compact = constraints.maxWidth < 980;
+          final focused = onBack != null;
+          final split = focused && constraints.maxWidth < 776;
+          final leading = Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: NdSpace.sm,
+            children: [
+              if (onBack case final back?)
+                _action(
+                  compact: compact,
+                  glyph: NdGlyph.back,
+                  label: '返回',
+                  onPressed: back,
+                ),
+              if (onDockToWall case final dock?)
+                _action(
+                  compact: compact,
+                  glyph: NdGlyph.wall,
+                  label: '收回屏幕墙',
+                  onPressed: dock,
+                ),
+              ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: compact ? 104 : 156),
+                child: Tooltip(
+                  message: label,
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: NdTextStyle.heading.copyWith(color: p.text),
+                  ),
                 ),
               ),
-              child: Row(
-                spacing: NdSpace.md,
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Row(
-                    spacing: NdSpace.sm,
-                    children: [
-                      if (onBack case final back?)
-                        NdButton(
-                          icon: Icons.arrow_back,
-                          size: NdButtonSize.sm,
-                          onPressed: back,
-                          child: const Text('返回'),
-                        ),
-                      ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 156),
-                        child: Tooltip(
-                          message: label,
-                          child: Text(
-                            label,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: NdTextStyle.heading.copyWith(color: p.text),
+              SizedBox(
+                width: 52,
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: NdBadge(route, tone: NdBadgeTone.blue),
+                ),
+              ),
+            ],
+          );
+          final display = SizedBox(
+            key: const ValueKey('session-display-controls'),
+            width: split ? double.infinity : null,
+            child: Wrap(
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: NdSpace.xs,
+              runSpacing: NdSpace.xs,
+              children: [
+                ...displayActions,
+                Tooltip(
+                  message: '连接与媒体统计',
+                  child: SizedBox(
+                    key: const ValueKey('session-media-button'),
+                    width: 122,
+                    child: NdButton(
+                      onPressed: canInspect ? tools.diagnostics : null,
+                      size: NdButtonSize.sm,
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      expand: true,
+                      child: Row(
+                        spacing: NdSpace.xs,
+                        children: [
+                          NdStatusDot(
+                            color: session.ready ? p.green : p.iconMuted,
                           ),
-                        ),
-                      ),
-                      SizedBox(
-                        width: 52,
-                        child: Align(
-                          alignment: Alignment.centerLeft,
-                          child: NdBadge(route, tone: NdBadgeTone.blue),
-                        ),
-                      ),
-                    ],
-                  ),
-                  Row(
-                    spacing: NdSpace.xs,
-                    children: [
-                      ...displayActions,
-                      Tooltip(
-                        message: '连接与媒体统计',
-                        child: SizedBox(
-                          key: const ValueKey('session-media-button'),
-                          width: 122,
-                          child: NdButton(
-                            onPressed: canInspect ? tools.diagnostics : null,
-                            size: NdButtonSize.sm,
-                            padding: const EdgeInsets.symmetric(horizontal: 6),
-                            expand: true,
-                            child: Row(
-                              spacing: NdSpace.xs,
-                              children: [
-                                NdStatusDot(
-                                  color: session.ready ? p.green : p.iconMuted,
+                          Expanded(
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              alignment: Alignment.centerRight,
+                              child: Text(
+                                session.timing,
+                                style: NdTextStyle.caption.merge(
+                                  NdTextStyle.tnum,
                                 ),
-                                Expanded(
-                                  child: FittedBox(
-                                    fit: BoxFit.scaleDown,
-                                    alignment: Alignment.centerRight,
-                                    child: Text(
-                                      session.timing,
-                                      style: NdTextStyle.caption.merge(
-                                        NdTextStyle.tnum,
-                                      ),
-                                      maxLines: 1,
-                                    ),
-                                  ),
-                                ),
-                              ],
+                                maxLines: 1,
+                              ),
                             ),
-                          ),
-                        ),
-                      ),
-                      SessionVolumeMenu(
-                        session: session,
-                        onOpenChanged: onMenuChanged,
-                      ),
-                      NdMenu(
-                        width: 200,
-                        onOpenChanged: onMenuChanged,
-                        anchor: (menu) => NdIconButton(
-                          tooltip: '切换显示器',
-                          icon: Icons.monitor_outlined,
-                          size: NdButtonSize.sm,
-                          onPressed: canSwitch ? menu.toggle : null,
-                        ),
-                        items: [
-                          for (final display in displays)
-                            NdMenuItem(
-                              display.label,
-                              selected: display.id == session.info.selected,
-                              onPressed: canSwitch
-                                  ? () => session.selectDisplay(display.id)
-                                  : null,
-                            ),
-                        ],
-                      ),
-                      NdIconButton(
-                        tooltip: '远程终端',
-                        icon: Icons.terminal,
-                        size: NdButtonSize.sm,
-                        onPressed: tools.hasTerminal ? tools.terminal : null,
-                      ),
-                      NdIconButton(
-                        tooltip: !session.info.canInput && canInspect
-                            ? '申请控制'
-                            : paused
-                            ? '恢复控制'
-                            : '仅观看',
-                        icon: paused || !session.info.canInput
-                            ? Icons.visibility_outlined
-                            : Icons.mouse_outlined,
-                        size: NdButtonSize.sm,
-                        active: paused,
-                        onPressed: available && session.info.canInput
-                            ? onToggleControl
-                            : canInspect
-                            ? tools.requestControl
-                            : null,
-                      ),
-                      NdMenu(
-                        width: 200,
-                        onOpenChanged: onMenuChanged,
-                        anchor: (menu) => NdIconButton(
-                          tooltip: '更多工具',
-                          icon: Icons.more_horiz,
-                          size: NdButtonSize.sm,
-                          onPressed: canInspect ? menu.toggle : null,
-                        ),
-                        items: [
-                          NdMenuItem(
-                            '发送文本',
-                            icon: Icons.notes,
-                            onPressed: canInput && tools.canType
-                                ? tools.text
-                                : null,
-                          ),
-                          NdSubmenu('同步剪贴板', [
-                            NdMenuItem(
-                              '发送本机剪贴板文本',
-                              onPressed: clipboard
-                                  ? () => tools.clipboard(send: true)
-                                  : null,
-                            ),
-                            NdMenuItem(
-                              '取回远端剪贴板文本',
-                              onPressed: clipboard
-                                  ? () => tools.clipboard(send: false)
-                                  : null,
-                            ),
-                          ], icon: Icons.content_paste),
-                          NdMenuItem(
-                            '发送 Ctrl + Alt + Del',
-                            icon: Icons.keyboard_command_key,
-                            hint: '发送普通组合键，受被控系统安全桌面限制',
-                            onPressed: canInput
-                                ? () => onKeys(windowsSecurityKeys)
-                                : null,
-                          ),
-                          menuDivider,
-                          NdMenuItem(
-                            '连接与媒体统计',
-                            icon: Icons.monitor_heart_outlined,
-                            onPressed: canInspect ? tools.diagnostics : null,
                           ),
                         ],
                       ),
-                    ],
+                    ),
                   ),
-                  Row(
-                    spacing: NdSpace.xs,
-                    children: [
-                      ?sync,
-                      NdButton(
-                        icon: Icons.folder_outlined,
-                        size: NdButtonSize.sm,
-                        onPressed: tools.hasFiles
-                            ? onFiles ?? tools.files
+                ),
+                SessionVolumeMenu(
+                  session: session,
+                  onOpenChanged: onMenuChanged,
+                ),
+                NdMenu(
+                  width: 200,
+                  onOpenChanged: onMenuChanged,
+                  anchor: (menu) => NdIconButton(
+                    tooltip: '切换显示器',
+                    glyph: NdGlyph.desktop,
+                    size: NdButtonSize.sm,
+                    onPressed: canSwitch ? menu.toggle : null,
+                  ),
+                  items: [
+                    for (final display in displays)
+                      NdMenuItem(
+                        display.label,
+                        selected: display.id == session.info.selected,
+                        onPressed: canSwitch
+                            ? () => session.selectDisplay(display.id)
                             : null,
-                        child: const Text('传文件'),
                       ),
-                      NdIconButton(
-                        tooltip: fullscreen ? '退出全屏' : '全屏',
-                        icon: fullscreen
-                            ? Icons.fullscreen_exit
-                            : Icons.fullscreen,
-                        size: NdButtonSize.sm,
-                        onPressed: onFullscreen,
-                      ),
-                      if (onBack != null)
-                        NdIconButton(
-                          tooltip: '弹出独立窗口',
-                          icon: Icons.open_in_new,
-                          size: NdButtonSize.sm,
-                          onPressed: available && !previewing ? onPopOut : null,
-                        ),
-                      NdIconButton(
-                        tooltip: '断开连接',
-                        icon: Icons.link_off,
-                        variant: NdButtonVariant.danger,
-                        size: NdButtonSize.sm,
-                        onPressed: onEnd,
-                      ),
-                    ],
+                  ],
+                ),
+                NdIconButton(
+                  tooltip: '远程终端',
+                  glyph: NdGlyph.terminal,
+                  size: NdButtonSize.sm,
+                  onPressed: tools.hasTerminal ? tools.terminal : null,
+                ),
+                NdIconButton(
+                  tooltip: !session.info.canInput && canInspect
+                      ? '申请控制'
+                      : paused
+                      ? '恢复控制'
+                      : '仅观看',
+                  glyph: paused || !session.info.canInput
+                      ? NdGlyph.eye
+                      : NdGlyph.mouse,
+                  size: NdButtonSize.sm,
+                  active: paused,
+                  onPressed: available && session.info.canInput
+                      ? onToggleControl
+                      : canInspect
+                      ? tools.requestControl
+                      : null,
+                ),
+                NdMenu(
+                  width: 200,
+                  onOpenChanged: onMenuChanged,
+                  anchor: (menu) => NdIconButton(
+                    tooltip: '更多工具',
+                    glyph: NdGlyph.more,
+                    size: NdButtonSize.sm,
+                    onPressed: available ? menu.toggle : null,
                   ),
-                ],
+                  items: [
+                    NdMenuItem(
+                      '发送文本',
+                      glyph: NdGlyph.text,
+                      onPressed: canInput && tools.canType ? tools.text : null,
+                    ),
+                    NdSubmenu('同步剪贴板', [
+                      NdMenuItem(
+                        '发送本机剪贴板文本',
+                        onPressed: clipboard
+                            ? () => tools.clipboard(send: true)
+                            : null,
+                      ),
+                      NdMenuItem(
+                        '取回远端剪贴板文本',
+                        onPressed: clipboard
+                            ? () => tools.clipboard(send: false)
+                            : null,
+                      ),
+                    ], glyph: NdGlyph.paste),
+                    for (final (label, keys, hint) in sessionKeyCombinations)
+                      NdMenuItem(
+                        label,
+                        glyph: NdGlyph.keyboard,
+                        hint: hint,
+                        onPressed: canInput ? () => onKeys(keys) : null,
+                      ),
+                    NdMenuItem(
+                      '复制被控信息',
+                      glyph: NdGlyph.copy,
+                      onPressed: session.ready ? tools.copyRemoteInfo : null,
+                    ),
+                    menuDivider,
+                    NdMenuItem(
+                      '连接与媒体统计',
+                      glyph: NdGlyph.metrics,
+                      onPressed: canInspect ? tools.diagnostics : null,
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          );
+          final trailing = Wrap(
+            key: const ValueKey('session-window-actions'),
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: NdSpace.xs,
+            runSpacing: NdSpace.xs,
+            children: [
+              if (sync case final buildSync?) buildSync(compact),
+              _action(
+                compact: compact,
+                glyph: NdGlyph.folder,
+                label: '传文件',
+                onPressed: tools.hasFiles ? onFiles ?? tools.files : null,
+              ),
+              NdIconButton(
+                tooltip: fullscreen ? '退出全屏' : '全屏',
+                glyph: fullscreen ? NdGlyph.fullscreenExit : NdGlyph.fullscreen,
+                size: NdButtonSize.sm,
+                onPressed: onFullscreen,
+              ),
+              if (onBack != null)
+                NdIconButton(
+                  tooltip: '弹出独立窗口',
+                  glyph: NdGlyph.external,
+                  size: NdButtonSize.sm,
+                  onPressed: available && !previewing ? onPopOut : null,
+                ),
+              if (onSwitchToFloating case final hide?)
+                NdIconButton(
+                  tooltip: '隐藏顶部栏（切为悬浮球）',
+                  glyph: NdGlyph.adjustments,
+                  size: NdButtonSize.sm,
+                  onPressed: hide,
+                ),
+              NdIconButton(
+                tooltip: '断开连接',
+                glyph: NdGlyph.linkOff,
+                variant: NdButtonVariant.danger,
+                size: NdButtonSize.sm,
+                onPressed: onEnd,
+              ),
+            ],
+          );
+          if (focused) {
+            // At half-screen widths keep the window actions alongside the
+            // identity and give the display controls their own line.
+            return Padding(
+              padding: const EdgeInsets.all(NdSpace.sm),
+              child: SizedBox(
+                width: double.infinity,
+                child: Wrap(
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: NdSpace.md,
+                  runSpacing: NdSpace.xs,
+                  children: [
+                    leading,
+                    if (split) trailing,
+                    display,
+                    if (!split) trailing,
+                  ],
+                ),
+              ),
+            );
+          }
+          return SizedBox(
+            height: 44,
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: NdSpace.sm),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  minWidth: (constraints.maxWidth - 2 * NdSpace.sm).clamp(
+                    0.0,
+                    double.infinity,
+                  ),
+                ),
+                child: Row(
+                  spacing: NdSpace.md,
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [leading, display, trailing],
+                ),
               ),
             ),
-          ),
-        ),
+          );
+        },
       ),
     );
   }
+
+  Widget _action({
+    required bool compact,
+    required NdGlyph glyph,
+    required String label,
+    required VoidCallback? onPressed,
+  }) => compact
+      ? NdIconButton(
+          tooltip: label,
+          glyph: glyph,
+          size: NdButtonSize.sm,
+          onPressed: onPressed,
+        )
+      : NdButton(
+          glyph: glyph,
+          size: NdButtonSize.sm,
+          onPressed: onPressed,
+          child: Text(label),
+        );
 }
 
 Future<bool?> confirmSessionEnd(BuildContext context, String label) =>

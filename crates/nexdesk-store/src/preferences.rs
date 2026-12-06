@@ -1,6 +1,6 @@
 use std::{net::SocketAddr, path::Path};
 
-use nexdesk_core::{DEFAULT_LAN_PORT, LanEndpoint, local_listener_ip};
+use nexdesk_core::{DEFAULT_LAN_PORT, LanEndpoint, TransportPreference, local_listener_ip};
 use nexdesk_directory::ServerOrigin;
 use nexdesk_session::collaboration::{Capabilities, Codec, EncodingPreference, ResolutionLimit};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
@@ -72,6 +72,7 @@ pub struct DesktopPreferences {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub id_receive_disabled: bool,
     pub force_relay: bool,
+    pub transport_engine: TransportPreference,
     pub address: String,
     pub port: u16,
     pub source: String,
@@ -103,6 +104,7 @@ impl Default for DesktopPreferences {
             lan_discovery_disabled: false,
             id_receive_disabled: false,
             force_relay: false,
+            transport_engine: TransportPreference::default(),
             address: String::new(),
             port: DEFAULT_LAN_PORT,
             source: String::new(),
@@ -202,6 +204,7 @@ impl Store {
     }
 
     fn read_desktop_preferences(&self) -> Result<DesktopPreferences, StoreError> {
+        let transport_engine = self.transport_engine()?;
         let settings = self
             .db
             .query_row(
@@ -225,6 +228,7 @@ impl Store {
                         fps: row.get(10)?,
                         approval_policy: ApprovalPolicy::Manual,
                         force_relay: false,
+                        transport_engine,
                         id_receive_disabled: false,
                         video: DesktopVideoPreferences::default(),
                         permissions: DesktopPermissions::default(),
@@ -274,7 +278,10 @@ impl Store {
             directory,
         }) = self.host_preferences()?
         else {
-            return Ok(DesktopPreferences::default());
+            return Ok(DesktopPreferences {
+                transport_engine,
+                ..DesktopPreferences::default()
+            });
         };
         DesktopPreferences {
             use_self_hosted: !directory.is_empty(),
@@ -283,6 +290,7 @@ impl Store {
             port,
             source,
             share_root,
+            transport_engine,
             ..DesktopPreferences::default()
         }
         .validated()
@@ -342,8 +350,11 @@ impl Store {
         &self,
         settings: DesktopPreferences,
     ) -> Result<DesktopPreferences, StoreError> {
-        let settings = settings.validated()?;
+        let mut settings = settings.validated()?;
         let transaction = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        // Receiver settings may have been loaded before an engine change.
+        // Persist the shared engine only through the workspace settings API.
+        settings.transport_engine = self.transport_engine()?;
         transaction.execute(
             "INSERT INTO desktop_preferences VALUES (1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
              ON CONFLICT(id) DO UPDATE SET use_self_hosted=excluded.use_self_hosted,

@@ -323,7 +323,7 @@ impl PendingNative {
             relay_only,
             candidates: NativeCandidates {
                 codecs: vec!["h264".into()],
-                bt709_full: cfg!(target_os = "windows"),
+                bt709_full: cfg!(any(target_os = "windows", target_os = "macos")),
                 chroma_444: false,
                 disable_444_on_start: false,
                 frame_drop_feedback: true,

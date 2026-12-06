@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -221,26 +222,23 @@ class _FilePanelState extends State<FilePanel> {
 
   @override
   Widget build(BuildContext context) {
-    final panel = SizedBox(
-      height: 592,
-      child: LayoutBuilder(
-        builder: (context, viewport) {
-          final compact = viewport.maxWidth < 588;
-          final height = compact && _tasks.isNotEmpty ? 524.0 : 404.0;
-          final content = _content(compact: compact);
-          return viewport.maxHeight < height
-              ? SingleChildScrollView(
-                  child: SizedBox(height: height, child: content),
-                )
-              : content;
-        },
-      ),
+    final panel = LayoutBuilder(
+      builder: (context, viewport) {
+        final compact = viewport.maxWidth < 588;
+        final height = compact && _tasks.isNotEmpty ? 524.0 : 404.0;
+        final content = _content(compact: compact);
+        return viewport.maxHeight < height
+            ? SingleChildScrollView(
+                child: SizedBox(height: height, child: content),
+              )
+            : content;
+      },
     );
     if (widget.embedded) {
       return NdSectionCard(
         title: '文件传输',
         description: '选择项目后发送，或拖入另一侧当前目录。',
-        child: panel,
+        child: SizedBox(height: 592, child: panel),
       );
     }
     return NdModal(
@@ -255,7 +253,18 @@ class _FilePanelState extends State<FilePanel> {
           child: const Text('关闭文件面板'),
         ),
       ],
-      child: Padding(padding: const EdgeInsets.all(NdSpace.lg), child: panel),
+      child: Padding(
+        padding: const EdgeInsets.all(NdSpace.lg),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: math.max(
+              0,
+              math.min(592, MediaQuery.sizeOf(context).height - 160),
+            ),
+          ),
+          child: panel,
+        ),
+      ),
     );
   }
 
@@ -281,7 +290,7 @@ class _FilePanelState extends State<FilePanel> {
                 suffix: NdIconButton(
                   tooltip: '选择主控端目录',
                   size: NdButtonSize.sm,
-                  icon: Icons.folder_open_outlined,
+                  glyph: NdGlyph.folder,
                   onPressed: busy ? null : _pickRoot,
                 ),
                 onSubmitted: (_) => _chooseRoot(),
@@ -329,6 +338,7 @@ class _FilePanelState extends State<FilePanel> {
     onAcceptWithDetails: (details) => _send(details.data, side),
     builder: (context, candidates, _) {
       final canSend = side.remote ? _download : _upload;
+      final p = context.nd;
       return NdCard(
         active: candidates.isNotEmpty,
         padding: EdgeInsets.zero,
@@ -336,17 +346,34 @@ class _FilePanelState extends State<FilePanel> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            ListTile(
-              dense: true,
-              title: Text(side.remote ? '被控端' : '主控端'),
-              subtitle: Text(
-                _relative(side.path),
-                style: NdTextStyle.mono,
-                overflow: TextOverflow.ellipsis,
+            Container(
+              padding: const EdgeInsets.all(NdSpace.sm),
+              decoration: BoxDecoration(
+                color: p.bgSubtle,
+                border: Border(bottom: BorderSide(color: p.border)),
               ),
-              trailing: Wrap(
-                spacing: NdSpace.xs,
+              child: Row(
+                spacing: NdSpace.sm,
                 children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          side.remote ? '被控端' : '主控端',
+                          style: NdTextStyle.heading,
+                        ),
+                        Text(
+                          _relative(side.path),
+                          style: NdTextStyle.caption
+                              .merge(NdTextStyle.mono)
+                              .copyWith(color: p.textSecondary),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ],
+                    ),
+                  ),
                   NdIconButton(
                     tooltip: '上一级',
                     size: NdButtonSize.sm,
@@ -356,7 +383,7 @@ class _FilePanelState extends State<FilePanel> {
                             side,
                             side.path.sublist(0, side.path.length - 1),
                           ),
-                    icon: Icons.arrow_upward,
+                    glyph: NdGlyph.up,
                   ),
                   NdIconButton(
                     tooltip: '刷新',
@@ -364,7 +391,7 @@ class _FilePanelState extends State<FilePanel> {
                     onPressed: side.loading || !side.remote && !_rootOpen
                         ? null
                         : () => _open(side, side.path),
-                    icon: Icons.refresh,
+                    glyph: NdGlyph.refresh,
                   ),
                   NdMenu(
                     width: 124,
@@ -372,7 +399,7 @@ class _FilePanelState extends State<FilePanel> {
                     anchor: (menu) => NdIconButton(
                       tooltip: '排列项目',
                       size: NdButtonSize.sm,
-                      icon: Icons.sort,
+                      glyph: NdGlyph.sort,
                       onPressed: () => menu.toggle(),
                     ),
                     items: [
@@ -436,16 +463,9 @@ class _FilePanelState extends State<FilePanel> {
 
   Widget _entry(_Browser side, _FileEntry entry, bool canSend) {
     final selected = side.selected.contains(entry.name);
-    final row = ListTile(
-      dense: true,
-      leading: Icon(
-        entry.folder ? Icons.folder_outlined : Icons.insert_drive_file_outlined,
-      ),
-      title: Text(entry.name, overflow: TextOverflow.ellipsis),
-      subtitle: entry.folder
-          ? null
-          : Text(_size(entry.size), style: NdTextStyle.tnum),
-      onTap: entry.folder
+    final row = NdTappable(
+      selected: selected,
+      onPressed: entry.folder
           ? () => _open(side, [...side.path, entry.name])
           : canSend
           ? () => setState(
@@ -454,20 +474,70 @@ class _FilePanelState extends State<FilePanel> {
                   : side.selected.add(entry.name),
             )
           : null,
-      trailing: canSend
-          ? NdCheckbox(
-              iconOnly: true,
-              label: '选择 ${entry.name}',
-              value: selected,
-              onChanged: (value) => setState(() {
-                if (value) {
-                  side.selected.add(entry.name);
-                } else {
-                  side.selected.remove(entry.name);
-                }
-              }),
-            )
-          : null,
+      builder: (context, states) {
+        final p = context.nd;
+        return Container(
+          padding: const EdgeInsets.symmetric(
+            horizontal: NdSpace.sm,
+            vertical: NdSpace.xs,
+          ),
+          constraints: const BoxConstraints(minHeight: 40),
+          decoration: BoxDecoration(
+            color: selected
+                ? p.accentSoft
+                : states.contains(WidgetState.hovered)
+                ? p.bgHover
+                : NexDeskPalette.clear,
+            border: Border.all(
+              color: states.contains(WidgetState.focused)
+                  ? p.borderFocus
+                  : NexDeskPalette.clear,
+            ),
+          ),
+          child: Row(
+            spacing: NdSpace.sm,
+            children: [
+              NdIcon(
+                entry.folder ? NdGlyph.folder : NdGlyph.file,
+                size: 16,
+                color: p.textSecondary,
+              ),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      entry.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    if (!entry.folder)
+                      Text(
+                        _size(entry.size),
+                        style: NdTextStyle.caption
+                            .merge(NdTextStyle.tnum)
+                            .copyWith(color: p.textSecondary),
+                      ),
+                  ],
+                ),
+              ),
+              if (canSend)
+                NdCheckbox(
+                  iconOnly: true,
+                  label: '选择 ${entry.name}',
+                  value: selected,
+                  onChanged: (value) => setState(() {
+                    if (value) {
+                      side.selected.add(entry.name);
+                    } else {
+                      side.selected.remove(entry.name);
+                    }
+                  }),
+                ),
+            ],
+          ),
+        );
+      },
     );
     return canSend
         ? Draggable<_Dragged>(
@@ -508,8 +578,10 @@ class _FilePanelState extends State<FilePanel> {
           child: Row(
             spacing: NdSpace.xs,
             children: [
-              Icon(
-                task['direction'] == 'download' ? Icons.download : Icons.upload,
+              NdIcon(
+                task['direction'] == 'download'
+                    ? NdGlyph.download
+                    : NdGlyph.upload,
                 size: 16,
               ),
               Expanded(
@@ -551,7 +623,8 @@ class _FilePanelState extends State<FilePanel> {
             children: [
               NdIconButton(
                 tooltip: phase == 'paused' ? '继续' : '暂停',
-                icon: phase == 'paused' ? Icons.play_arrow : Icons.pause,
+                size: NdButtonSize.sm,
+                glyph: phase == 'paused' ? NdGlyph.play : NdGlyph.pause,
                 onPressed: () => _command({
                   'operation': 'task',
                   'task': id,
@@ -561,7 +634,7 @@ class _FilePanelState extends State<FilePanel> {
               NdIconButton(
                 tooltip: '取消任务',
                 size: NdButtonSize.sm,
-                icon: Icons.cancel_outlined,
+                glyph: NdGlyph.cancel,
                 onPressed: () => _command({
                   'operation': 'task',
                   'task': id,
@@ -573,6 +646,7 @@ class _FilePanelState extends State<FilePanel> {
         else if (phase == 'failed' || phase == 'canceled')
           NdButton(
             variant: NdButtonVariant.ghost,
+            size: NdButtonSize.sm,
             onPressed: () => _command({'operation': 'retry', 'task': id}),
             child: const Text('从头重试'),
           )

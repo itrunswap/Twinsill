@@ -191,7 +191,7 @@ class ConnectionModeMenu extends StatelessWidget {
         menuDivider,
         NdMenuItem(
           '修改安全密码',
-          icon: Icons.key_outlined,
+          glyph: NdGlyph.key,
           onPressed: () =>
               _changeMode(context, host, directory, current, edit: true),
         ),

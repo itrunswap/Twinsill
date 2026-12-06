@@ -1,20 +1,38 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:twinsill_desktop/assist/assist_page.dart';
 import 'package:twinsill_desktop/connection/desktop_settings.dart';
 import 'package:twinsill_desktop/connection/target_validator.dart';
+import 'package:twinsill_desktop/connection/transport_engine.dart';
 import 'package:twinsill_desktop/lan/host_controller.dart';
-import 'package:twinsill_desktop/lan/native_desktop.dart';
-import 'package:twinsill_desktop/preview/native_preview.dart';
+import 'package:twinsill_desktop/lan/session_window.dart';
 import 'package:twinsill_desktop/settings/feedback_page.dart';
 import 'package:twinsill_desktop/settings/settings_page.dart';
 import 'package:twinsill_desktop/settings/workspace_preferences.dart';
 import 'package:twinsill_desktop/ui/nexdesk_theme.dart';
 import 'package:twinsill_desktop/ui/components/nd_components.dart';
+
+import '../test_support/session_menu_fixture.dart';
+
+class _LanValidator extends Fake implements TargetValidator {
+  @override
+  int get defaultLanPort => 53980;
+
+  @override
+  TargetIssue? checkLan(String address, String port) {
+    if (InternetAddress.tryParse(address) == null) return TargetIssue.address;
+    final number = int.tryParse(port);
+    return number != null && number >= 1 && number <= 65535
+        ? null
+        : TargetIssue.port;
+  }
+}
 
 void main() {
   testWidgets(
@@ -27,7 +45,7 @@ void main() {
         MaterialApp(
           home: Scaffold(
             body: AssistPage(
-              validator: RustTargetValidator.tryLoad(),
+              validator: _LanValidator(),
               host: null,
               connecting: false,
               active: true,
@@ -167,8 +185,7 @@ void main() {
   testWidgets(
     'trusted-only switches off terminal requests without restoring them implicitly',
     (tester) async {
-      final native = NativeDesktop.tryLoad(NativePreview.tryLoad())!;
-      final host = HostController(native, defaultDirectory: '')
+      final host = HostController(MenuDesktopFixture(), defaultDirectory: '')
         ..loading = false
         ..settings = const DesktopSettings(allowShell: true);
       addTearDown(host.dispose);
@@ -252,9 +269,7 @@ void main() {
   testWidgets('masks credentials and only reveals them by request', (
     tester,
   ) async {
-    final native = NativeDesktop.tryLoad(NativePreview.tryLoad());
-    expect(native, isNotNull);
-    final host = HostController(native!, defaultDirectory: '')
+    final host = HostController(MenuDesktopFixture(), defaultDirectory: '')
       ..loading = false
       ..directoryDevice = '482071357'
       ..directoryCode = 'Ko9dQ7'
@@ -321,68 +336,182 @@ void main() {
     expect(find.text('t7EdJ8'), findsNothing);
   });
 
+  testWidgets('persists display preferences and omits unfinished controls', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(960, 620));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    var prefs = const WorkspacePreferences();
+    var category = SettingsCategory.display;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: nexdeskTheme(Brightness.dark),
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (context, update) => SettingsPage(
+              category: category,
+              onCategory: (value) => update(() => category = value),
+              preferences: prefs,
+              host: null,
+              saving: false,
+              onSave: (value) async {
+                update(() => prefs = value);
+              },
+              onReceiverChanged: (_) async {},
+              onResetPresets: () {},
+              onSaveProxy: (_, _) async => false,
+              onTemporaryPassword: () {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('窗口模式'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('全屏模式').last);
+    await tester.pumpAndSettle();
+    expect(prefs.enabled('fullscreen'), isTrue);
+    final trueColor = find.byWidgetPredicate(
+      (widget) => widget is NdSwitch && widget.label == '真彩 4:4:4',
+    );
+    expect(tester.widget<NdSwitch>(trueColor).value, isTrue);
+    await tester.ensureVisible(trueColor);
+    await tester.tap(trueColor);
+    await tester.pumpAndSettle();
+    expect(prefs.get<bool>('chroma_444'), isFalse);
+    expect(find.text('阶段 2'), findsNothing);
+    expect(find.text('虚拟屏幕'), findsNothing);
+    if (Platform.isWindows || Platform.isMacOS) {
+      final acceleration = find.byWidgetPredicate(
+        (widget) => widget is NdSwitch && widget.label == '渲染加速',
+      );
+      await tester.ensureVisible(acceleration);
+      await tester.tap(acceleration);
+      await tester.pumpAndSettle();
+      expect(prefs.get<bool>('accelerated_rendering'), isFalse);
+    }
+    await tester.tap(find.byKey(const ValueKey('settings-category-input')));
+    await tester.pumpAndSettle();
+    final invert = find.byWidgetPredicate(
+      (widget) => widget is NdSwitch && widget.label == '反转滚轮方向',
+    );
+    await tester.ensureVisible(invert);
+    await tester.tap(invert);
+    await tester.pumpAndSettle();
+    expect(prefs.enabled('invert_wheel'), isTrue);
+    await tester.tap(find.byKey(const ValueKey('settings-category-display')));
+    await tester.pumpAndSettle();
+    expect(find.text('全屏模式'), findsWidgets);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
-    'persists display controls and presents disabled phase two controls',
+    'transport engine defaults to Native UDP and changes after save',
     (tester) async {
-      await tester.binding.setSurfaceSize(const Size(960, 620));
+      await tester.binding.setSurfaceSize(const Size(1100, 730));
       addTearDown(() => tester.binding.setSurfaceSize(null));
-      var prefs = const WorkspacePreferences();
+
       var category = SettingsCategory.display;
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: nexdeskTheme(Brightness.dark),
-          home: Scaffold(
-            body: StatefulBuilder(
-              builder: (context, update) => SettingsPage(
-                category: category,
-                onCategory: (value) => update(() => category = value),
-                preferences: prefs,
-                host: null,
-                saving: false,
-                onSave: (value) async {
-                  update(() => prefs = value);
-                },
-                onReceiverChanged: (_) async {},
-                onResetPresets: () {},
-                onSaveProxy: (_, _) async => false,
-                onTemporaryPassword: () {},
-              ),
+      var persisted = <String, Object?>{};
+      var completion = Completer<bool>();
+      var saving = false;
+      Widget settings() => MaterialApp(
+        theme: nexdeskTheme(Brightness.light),
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (_, update) => SettingsPage(
+              category: category,
+              onCategory: (value) => update(() => category = value),
+              preferences: WorkspacePreferences.fromJson(persisted),
+              host: null,
+              saving: saving,
+              onSave: (value) async {
+                update(() => saving = true);
+                final success = await completion.future;
+                update(() {
+                  if (success) persisted = value.toJson();
+                  saving = false;
+                });
+              },
+              onReceiverChanged: (_) async {},
+              onResetPresets: () {},
+              onSaveProxy: (_, _) async => false,
+              onTemporaryPassword: () {},
             ),
           ),
         ),
       );
-      await tester.tap(find.text('窗口模式'));
+
+      await tester.pumpWidget(settings());
+      await tester.tap(find.byKey(const ValueKey('settings-category-network')));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('全屏模式').last);
-      await tester.pumpAndSettle();
-      expect(prefs.enabled('fullscreen'), isTrue);
-      final trueColor = find.byWidgetPredicate(
-        (widget) => widget is NdSwitch && widget.label == '真彩 4:4:4',
+      final selector = find.byKey(const ValueKey('settings-transport-engine'));
+      NdSegmented<TransportEnginePreference> engineControl() =>
+          tester.widget(selector);
+      expect(find.text('传输引擎'), findsOneWidget);
+      expect(engineControl().value, TransportEnginePreference.nativeUdp);
+
+      await tester.tap(
+        find.descendant(of: selector, matching: find.text('WebRTC')),
       );
-      expect(tester.widget<NdSwitch>(trueColor).value, isTrue);
-      await tester.ensureVisible(trueColor);
-      await tester.tap(trueColor);
+      await tester.pump();
+      expect(engineControl().value, TransportEnginePreference.nativeUdp);
+      expect(engineControl().onChanged, isNull);
+      completion.complete(false);
       await tester.pumpAndSettle();
-      expect(prefs.get<bool>('chroma_444'), isFalse);
-      final phase = find.byWidgetPredicate(
-        (widget) => widget is NdSwitch && widget.label == '虚拟屏幕 阶段 2',
+      expect(persisted, isEmpty);
+      expect(engineControl().value, TransportEnginePreference.nativeUdp);
+
+      completion = Completer<bool>();
+      await tester.tap(
+        find.descendant(of: selector, matching: find.text('WebRTC')),
       );
-      expect(tester.widget<NdSwitch>(phase).onChanged, isNull);
-      await tester.tap(find.byKey(const ValueKey('settings-category-input')));
+      completion.complete(true);
       await tester.pumpAndSettle();
-      final invert = find.byWidgetPredicate(
-        (widget) => widget is NdSwitch && widget.label == '反转滚轮方向',
+      expect(persisted['transport_engine'], 'webrtc');
+      expect(engineControl().value, TransportEnginePreference.webRtc);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpWidget(settings());
+      expect(engineControl().value, TransportEnginePreference.webRtc);
+      final launch = SessionWindowLaunch(
+        viewer: 1,
+        address: '127.0.0.1',
+        port: 53980,
+        origin: null,
+        settings: const DesktopSettings(),
+        preferences: WorkspacePreferences.fromJson(persisted),
+        saved: false,
       );
-      await tester.ensureVisible(invert);
-      await tester.tap(invert);
-      await tester.pumpAndSettle();
-      expect(prefs.enabled('invert_wheel'), isTrue);
-      await tester.tap(find.byKey(const ValueKey('settings-category-display')));
-      await tester.pumpAndSettle();
-      expect(find.text('全屏模式'), findsWidgets);
+      final restored = SessionWindowLaunch.decode(launch.encode());
+      expect(restored.transportEngine, TransportEnginePreference.webRtc);
+      expect(
+        restored.settings.transportEngine,
+        TransportEnginePreference.webRtc,
+      );
       expect(tester.takeException(), isNull);
     },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.windows,
+      TargetPlatform.macOS,
+    }),
   );
+
+  test('transport engine uses the platform default for older settings', () {
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    for (final platform in [
+      TargetPlatform.windows,
+      TargetPlatform.macOS,
+      TargetPlatform.linux,
+    ]) {
+      debugDefaultTargetPlatformOverride = platform;
+      final expected = platform == TargetPlatform.linux
+          ? TransportEnginePreference.webRtc
+          : TransportEnginePreference.nativeUdp;
+      expect(const WorkspacePreferences().transportEngine, expected);
+      expect(const DesktopSettings().transportEngine, expected);
+    }
+  });
 
   test('diagnostics only export approved fields and values', () {
     final result = sanitizedDesktopDiagnostics(

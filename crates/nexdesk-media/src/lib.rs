@@ -1,21 +1,35 @@
 #![deny(unsafe_code)]
 
+#[cfg(any(target_os = "macos", test))]
+mod annex_b;
 mod capture;
 mod channel;
 mod cursor;
 #[allow(unsafe_code)]
 mod desktop_capture;
-#[cfg(any(target_os = "windows", all(target_os = "macos", feature = "webrtc")))]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 #[allow(unsafe_code)]
 mod event_capture;
 mod h264;
 #[cfg(all(target_os = "macos", feature = "webrtc"))]
 #[allow(unsafe_code)]
 mod mac_pixels;
-#[cfg(any(target_os = "windows", not(feature = "webrtc")))]
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod macos_decode;
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod macos_encode;
+#[cfg(target_os = "macos")]
+mod macos_receive;
+#[cfg(any(target_os = "windows", target_os = "macos", not(feature = "webrtc")))]
 mod native_pixels;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+mod native_receive;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+mod native_send;
 mod native_transport;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 mod opus;
 mod peer;
 mod pixels;
@@ -31,6 +45,8 @@ mod windows_decode;
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 mod windows_h264;
+#[cfg(target_os = "windows")]
+mod windows_receive;
 
 pub use capture::{
     CaptureKind, CaptureRegion, CaptureSourceInfo, CaptureStatus, CaptureTarget,
@@ -56,6 +72,8 @@ pub struct IceServer {
     pub username: String,
     pub password: String,
 }
+#[cfg(target_os = "windows")]
+pub use native_receive::DecodeOutput;
 pub use native_transport::{
     DesktopView, NATIVE_ACTIVATE, NATIVE_FALLBACK_H264, NativeLink, advertise_native_media,
     native_decode_capabilities,
@@ -66,15 +84,13 @@ pub use peer::{
 };
 #[cfg(feature = "webrtc")]
 pub use peer::{ControllerOffer, View};
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub use pixels::VideoColorSpace;
 pub use pixels::{FramePixels, PixelFrame};
 pub use quality::{FrameSize, Preset, Quality, ResolutionLimit};
 pub use sound::{ReceivedSound, SoundStatus};
 #[cfg(target_os = "windows")]
-pub use windows_decode::{
-    DecodeOutput, Windows444Texture, WindowsCodec, WindowsDecoder, WindowsTexture,
-};
+pub use windows_decode::{Windows444Texture, WindowsCodec, WindowsDecoder, WindowsTexture};
 
 #[derive(Debug, thiserror::Error)]
 pub enum MediaError {
@@ -94,9 +110,12 @@ pub enum MediaError {
     InvalidFrame,
     #[error("the requested video codec is unavailable")]
     CodecUnavailable,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[error("the native decoder could not decode the access unit")]
     DecodeFailed,
+    #[cfg(target_os = "macos")]
+    #[error("VideoToolbox could not encode the captured surface")]
+    EncodeFailed,
     #[error("native WebRTC operation failed")]
     WebRtc,
     #[error("WebRTC is disabled in this build")]

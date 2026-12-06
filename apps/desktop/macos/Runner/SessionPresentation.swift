@@ -179,18 +179,21 @@ final class MacNativeVideoRenderer {
   var available: Bool { cache != nil }
 
   private struct Parameters {
-    var width, height, sharpness: Float
+    var width, height, cropX, cropY, sharpness: Float
     var color, scale, shadows: UInt32
   }
 
   func present(_ source: CVPixelBuffer, color: Int32, sharpness: UInt32,
+               visible: (width: Int, height: Int)? = nil,
                as settings: VideoPresentation) -> (CVPixelBuffer, UInt32)? {
     let format = CVPixelBufferGetPixelFormatType(source)
     guard let pipeline = Self.pipeline, let cache, !unavailable,
           format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
             format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-          CVPixelBufferGetPlaneCount(source) == 2 else { return nil }
-    let width = CVPixelBufferGetWidth(source), height = CVPixelBufferGetHeight(source)
+          (2...7).contains(color), CVPixelBufferGetPlaneCount(source) == 2 else { return nil }
+    let codedWidth = CVPixelBufferGetWidth(source), codedHeight = CVPixelBufferGetHeight(source)
+    let width = visible?.width ?? codedWidth, height = visible?.height ?? codedHeight
+    guard width > 0, height > 0, width <= codedWidth, height <= codedHeight else { return nil }
     let scale = settings.scales(width: width, height: height)
     let w = scale ? settings.targetWidth : width
     let h = scale ? settings.targetHeight : height
@@ -205,7 +208,7 @@ final class MacNativeVideoRenderer {
       return image
     }
     guard let destination = output.buffer(width: w, height: h),
-          let luma = texture(source, .r8Unorm, width, height, 0),
+          let luma = texture(source, .r8Unorm, codedWidth, codedHeight, 0),
           let chroma = texture(source, .rg8Unorm, CVPixelBufferGetWidthOfPlane(source, 1),
                                CVPixelBufferGetHeightOfPlane(source, 1), 1),
           let surface = texture(destination, .bgra8Unorm, w, h, 0, .renderTarget),
@@ -218,6 +221,8 @@ final class MacNativeVideoRenderer {
     pass.colorAttachments[0].storeAction = .store
     guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return nil }
     var parameters = Parameters(width: Float(width), height: Float(height),
+                                cropX: Float(width) / Float(codedWidth),
+                                cropY: Float(height) / Float(codedHeight),
                                 sharpness: (Float(min(sharpness, 300)) - 100) / 200,
                                 color: UInt32(color), scale: scale ? 1 : 0,
                                 shadows: settings.liftShadows ? 1 : 0)
@@ -251,13 +256,18 @@ final class MacNativeVideoRenderer {
     #include <metal_stdlib>
     using namespace metal;
     struct Vertex { float4 position [[position]]; float2 uv; };
-    struct Video { float width, height, sharpness; uint color, scale, shadows; };
+    struct Video { float width, height, cropX, cropY, sharpness; uint color, scale, shadows; };
     vertex Vertex videoVertex(uint i [[vertex_id]]) {
       float2 uv = float2((i << 1) & 2, i & 2);
       return { float4(uv * float2(2, -2) + float2(-1, 1), 0, 1), uv };
     }
-    float3 sampleVideo(texture2d<float> y, texture2d<float> uv, float2 p, uint color) {
+    float3 sampleVideo(texture2d<float> y, texture2d<float> uv, float2 p, constant Video& video) {
       constexpr sampler edge(coord::normalized, address::clamp_to_edge, filter::linear);
+      if (video.cropX != 1 || video.cropY != 1) {
+        float2 halfPixel = 0.5 / float2(video.width, video.height);
+        p = clamp(p, halfPixel, 1 - halfPixel) * float2(video.cropX, video.cropY);
+      }
+      uint color = video.color;
       bool fullRange = (color & 1) != 0;
       float l = y.sample(edge, p).r * 255;
       l = fullRange ? l / 255 : (l - 16) / 219;
@@ -284,18 +294,18 @@ final class MacNativeVideoRenderer {
       float3 sum = 0;
       for (uint row = 0; row < 3; ++row)
         for (uint col = 0; col < 3; ++col)
-          sum += wx[col] * wy[row] * sampleVideo(y, uv, float2(xx[col], yy[row]), video.color);
+          sum += wx[col] * wy[row] * sampleVideo(y, uv, float2(xx[col], yy[row]), video);
       return saturate(sum);
     }
     fragment float4 videoPixel(Vertex vertex [[stage_in]], texture2d<float> y [[texture(0)]],
                                texture2d<float> uv [[texture(1)]], constant Video& video [[buffer(0)]]) {
       const float2 p = vertex.uv, step = 1 / float2(video.width, video.height);
-      float3 center = video.scale ? cubic(y, uv, p, video) : sampleVideo(y, uv, p, video.color);
+      float3 center = video.scale ? cubic(y, uv, p, video) : sampleVideo(y, uv, p, video);
       if (video.sharpness != 0) {
-        float3 l = sampleVideo(y, uv, p - float2(step.x, 0), video.color);
-        float3 r = sampleVideo(y, uv, p + float2(step.x, 0), video.color);
-        float3 t = sampleVideo(y, uv, p - float2(0, step.y), video.color);
-        float3 b = sampleVideo(y, uv, p + float2(0, step.y), video.color);
+        float3 l = sampleVideo(y, uv, p - float2(step.x, 0), video);
+        float3 r = sampleVideo(y, uv, p + float2(step.x, 0), video);
+        float3 t = sampleVideo(y, uv, p - float2(0, step.y), video);
+        float3 b = sampleVideo(y, uv, p + float2(0, step.y), video);
         float3 lo = min(center, min(min(l, r), min(t, b)));
         float3 hi = max(center, max(max(l, r), max(t, b)));
         float3 weight = -0.12 * video.sharpness * sqrt(saturate(min(lo, 1 - hi) / max(hi, 1.0 / 255)));

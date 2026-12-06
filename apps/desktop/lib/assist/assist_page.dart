@@ -237,20 +237,17 @@ class _AssistPageState extends State<AssistPage> {
   }
 
   @override
-  Widget build(BuildContext context) => Align(
-    alignment: AlignmentDirectional.topStart,
-    child: ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: 760 + 2 * NdSpace.xxl),
-      child: WorkspacePage(
-        title: '远程协助',
-        actions: NdSegmented<AssistMode>(
-          value: _mode,
-          options: const {
-            AssistMode.deviceId: '设备 ID',
-            AssistMode.lan: '局域网直连',
-          },
-          onChanged: widget.connecting ? null : _select,
-        ),
+  Widget build(BuildContext context) => WorkspacePage(
+    title: '远程协助',
+    actions: NdSegmented<AssistMode>(
+      value: _mode,
+      options: const {AssistMode.deviceId: '设备 ID', AssistMode.lan: '局域网直连'},
+      onChanged: widget.connecting ? null : _select,
+    ),
+    child: Align(
+      alignment: AlignmentDirectional.topStart,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 760),
         child: LayoutBuilder(
           builder: (context, bounds) => Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -285,7 +282,7 @@ class _AssistPageState extends State<AssistPage> {
         : formatDeviceId(endpoint, maskMiddle: !_localAddressVisible);
     final split = width >= 568;
     final credentialWidth = split ? (width - 56) / 2 : width - 32;
-    final stackActions = credentialWidth < 240;
+    final stackActions = credentialWidth < 272;
     final addressBox = _CredentialBox(
       stackActions: stackActions,
       label: Text(_lan ? '本机局域网 IP' : '本机识别码'),

@@ -41,7 +41,7 @@ class _ConnectionApprovalDialogState extends State<ConnectionApprovalDialog> {
             child: const Text('拒绝'),
           ),
           NdButton(
-            variant: NdButtonVariant.primary,
+            variant: NdButtonVariant.accent,
             onPressed: () => decide('view', _shell, false),
             child: const Text('允许 Shell'),
           ),
@@ -60,7 +60,6 @@ class _ConnectionApprovalDialogState extends State<ConnectionApprovalDialog> {
     final scope = request.displays ? '本机显示器' : '当前共享画面';
     return NdModal(
       title: request.canControl ? '允许远程控制？' : '允许远程观看？',
-      width: 400,
       closable: false,
       actions: [
         NdButton(
@@ -74,7 +73,7 @@ class _ConnectionApprovalDialogState extends State<ConnectionApprovalDialog> {
             child: const Text('仅观看'),
           ),
         NdButton(
-          variant: NdButtonVariant.primary,
+          variant: NdButtonVariant.accent,
           onPressed: () => decide(
             request.canControl ? 'control' : 'view',
             permissions.effectiveCapabilities,
@@ -93,17 +92,15 @@ class _ConnectionApprovalDialogState extends State<ConnectionApprovalDialog> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: NdSpace.md,
           children: [
             Text('${request.peer} 请求连接$scope。'),
-            const SizedBox(height: NdSpace.sm),
             Text(
               permissions.summary,
               style: Theme.of(context).textTheme.bodySmall,
             ),
-            if (request.controlNotice case final notice?) ...[
-              const SizedBox(height: NdSpace.sm),
+            if (request.controlNotice case final notice?)
               Text(notice, style: Theme.of(context).textTheme.bodySmall),
-            ],
             if (request.controller != null)
               NdCheckbox(
                 label: '信任此设备 30 天',

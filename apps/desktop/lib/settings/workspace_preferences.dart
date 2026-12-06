@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart' show ThemeMode;
 import 'package:flutter/services.dart';
 
+import '../connection/transport_engine.dart';
 import '../connection/video_quality.dart';
 import '../lan/native_desktop.dart';
 
@@ -44,6 +45,20 @@ final class SessionHotkey {
   Map<String, int> toJson() => {'key': key, 'modifiers': modifiers};
 }
 
+enum SessionWindowChrome {
+  floating('floating'),
+  topBar('top_bar');
+
+  const SessionWindowChrome(this.value);
+  final String value;
+
+  static SessionWindowChrome? tryParse(Object? value) => switch (value) {
+    'floating' => floating,
+    'top_bar' => topBar,
+    _ => null,
+  };
+}
+
 final class WorkspacePreferences {
   const WorkspacePreferences([this._values = const {}]);
 
@@ -68,6 +83,15 @@ final class WorkspacePreferences {
   int get wheelSpeed => get<int>('wheel_speed') ?? 100;
   bool get rememberPresets => enabled('remember_presets', defaultValue: true);
   bool get savePasswords => enabled('save_passwords', defaultValue: true);
+  TransportEnginePreference? get configuredTransportEngine =>
+      TransportEnginePreference.tryParse(get<String>('transport_engine'));
+  TransportEnginePreference get transportEngine =>
+      configuredTransportEngine ?? TransportEnginePreference.platformDefault;
+  static const sessionWindowChromeKey = 'session_window_chrome';
+  SessionWindowChrome get sessionWindowChrome =>
+      SessionWindowChrome.tryParse(_values[sessionWindowChromeKey]) ??
+      SessionWindowChrome.floating;
+
   ThemeMode get themeMode => switch (get<String>('theme_mode')) {
     'light' => ThemeMode.light,
     'dark' => ThemeMode.dark,
@@ -80,8 +104,18 @@ final class WorkspacePreferences {
   WorkspacePreferences withThemeMode(ThemeMode mode) =>
       withValue('theme_mode', mode.name);
 
-  Map<String, Object?> toJson() =>
-      {..._values, 'theme_mode': themeMode.name}..remove('theme_preset');
+  WorkspacePreferences withTransportEngine(TransportEnginePreference engine) =>
+      withValue('transport_engine', engine.value);
+
+  WorkspacePreferences withSessionWindowChrome(SessionWindowChrome chrome) =>
+      withValue(sessionWindowChromeKey, chrome.value);
+
+  Map<String, Object?> toJson() => {
+    ..._values,
+    'theme_mode': themeMode.name,
+    'transport_engine': transportEngine.value,
+    sessionWindowChromeKey: sessionWindowChrome.value,
+  }..remove('theme_preset');
   Map<String, Object?> forSession() => toJson()..remove('proxy');
 
   SessionHotkey shortcut(SessionShortcut action) {

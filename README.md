@@ -6,18 +6,18 @@
 
 ## 下载
 
-当前版本为 **v0.1.14**。[发行页与 SHA-256 校验](https://github.com/itrunswap/Twinsill/releases/tag/v0.1.14)提供完整下载列表。
+当前版本为 **v0.1.15**。[发行页与 SHA-256 校验](https://github.com/itrunswap/Twinsill/releases/tag/v0.1.15)提供完整下载列表。
 
 | 平台 | 发行资产 | 使用方式 |
 | --- | --- | --- |
-| Windows x64 | [桌面 ZIP](https://github.com/itrunswap/Twinsill/releases/download/v0.1.14/Twinsill-0.1.14-Desktop-Windows-x64.zip) | 完整解压后运行 `twinsill_desktop.exe` |
-| macOS | [Apple Silicon](https://github.com/itrunswap/Twinsill/releases/download/v0.1.14/Twinsill-0.1.14-Desktop-macOS-arm64.zip) · [Intel](https://github.com/itrunswap/Twinsill/releases/download/v0.1.14/Twinsill-0.1.14-Desktop-macOS-x64.zip) | 解压后打开 `Twinsill.app`。[签名和系统权限](docs/build.md#macos) |
-| Linux x64 | [桌面 tar.gz](https://github.com/itrunswap/Twinsill/releases/download/v0.1.14/Twinsill-0.1.14-Desktop-Linux-x64.tar.gz) | 完整解压后运行 `./twinsill_desktop` |
-| Android ARM64 | [预览 APK](https://github.com/itrunswap/Twinsill/releases/download/v0.1.14/Twinsill-0.1.14-Android-ARM64-Preview.apk) | 使用预览签名，覆盖安装需要相同签名 |
-| iOS / iPadOS | [未签名原生构建](https://github.com/itrunswap/Twinsill/releases/download/v0.1.14/Twinsill-0.1.14-iOS-Unsigned.zip) | 原生应用须使用 Apple 开发团队签名。可直接在 Safari 使用 HTTPS 服务 |
-| Web | [静态包](https://github.com/itrunswap/Twinsill/releases/download/v0.1.14/Twinsill-0.1.14-Web.zip) | 与目录接口经同一个 HTTPS 来源提供 |
-| 终端与 Pi | 桌面包自带 `twinsill-cli` · [Pi 扩展](https://github.com/itrunswap/Twinsill/releases/download/v0.1.14/Twinsill-0.1.14-Pi-Extension.tgz) | 用 `twinsill-cli view` 连接，或在 Pi 内运行 `/twinsill` |
-| 自托管 | [Linux x64](https://github.com/itrunswap/Twinsill/releases/download/v0.1.14/Twinsill-0.1.14-SelfHost-Linux-x64.tar.gz) · [Windows x64](https://github.com/itrunswap/Twinsill/releases/download/v0.1.14/Twinsill-0.1.14-SelfHost-Windows-x64.zip) | 目录和 Web 界面随包附带 |
+| Windows x64 | [桌面 ZIP](https://github.com/itrunswap/Twinsill/releases/download/v0.1.15/Twinsill-0.1.15-Desktop-Windows-x64.zip) | 完整解压后运行 `twinsill_desktop.exe` |
+| macOS | [Apple Silicon](https://github.com/itrunswap/Twinsill/releases/download/v0.1.15/Twinsill-0.1.15-Desktop-macOS-arm64.zip) · [Intel](https://github.com/itrunswap/Twinsill/releases/download/v0.1.15/Twinsill-0.1.15-Desktop-macOS-x64.zip) | 解压后打开 `Twinsill.app`。[签名和系统权限](docs/build.md#macos) |
+| Linux x64 | [桌面 tar.gz](https://github.com/itrunswap/Twinsill/releases/download/v0.1.15/Twinsill-0.1.15-Desktop-Linux-x64.tar.gz) | 完整解压后运行 `./twinsill_desktop` |
+| Android ARM64 | [预览 APK](https://github.com/itrunswap/Twinsill/releases/download/v0.1.15/Twinsill-0.1.15-Android-ARM64-Preview.apk) | 使用预览签名，覆盖安装需要相同签名 |
+| iOS / iPadOS | [未签名原生构建](https://github.com/itrunswap/Twinsill/releases/download/v0.1.15/Twinsill-0.1.15-iOS-Unsigned.zip) | 原生应用须使用 Apple 开发团队签名。可直接在 Safari 使用 HTTPS 服务 |
+| Web | [静态包](https://github.com/itrunswap/Twinsill/releases/download/v0.1.15/Twinsill-0.1.15-Web.zip) | 与目录接口经同一个 HTTPS 来源提供 |
+| 终端与 Pi | 桌面包自带 `twinsill-cli` · [Pi 扩展](https://github.com/itrunswap/Twinsill/releases/download/v0.1.15/Twinsill-0.1.15-Pi-Extension.tgz) | 用 `twinsill-cli view` 连接，或在 Pi 内运行 `/twinsill` |
+| 自托管 | [Linux x64](https://github.com/itrunswap/Twinsill/releases/download/v0.1.15/Twinsill-0.1.15-SelfHost-Linux-x64.tar.gz) · [Windows x64](https://github.com/itrunswap/Twinsill/releases/download/v0.1.15/Twinsill-0.1.15-SelfHost-Windows-x64.zip) | 目录和 Web 界面随包附带 |
 
 ## 连接一台电脑
 

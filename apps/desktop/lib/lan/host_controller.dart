@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import '../connection/desktop_settings.dart';
 import '../connection/password_policy.dart';
 import '../connection/directory_origin.dart';
+import '../connection/transport_engine.dart';
 import '../ui/brand.dart';
 import 'native_desktop.dart';
 
@@ -76,6 +77,11 @@ final class HostController extends ChangeNotifier {
   bool get hasDeferredSettings => _deferred != null;
   String? get receiverExitStatus => _receiverExitStatus;
   DesktopSettings get settingsDraft => _deferred ?? settings;
+  void syncTransportEngine(TransportEnginePreference engine) {
+    settings = settings.withLanListener(transportEngine: engine);
+    _deferred = _deferred?.withLanListener(transportEngine: engine);
+  }
+
   bool get canConfigurePassword => _current != null && !applying && !_disposed;
   ConnectionPasswordMode passwordMode(bool directory) =>
       _passwordModes[directory] ?? ConnectionPasswordMode.temporary;

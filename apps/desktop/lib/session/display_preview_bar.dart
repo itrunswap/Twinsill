@@ -10,7 +10,12 @@ class DisplayPreviewBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final trial = modes.preview!;
-    return Padding(
+    final p = context.nd;
+    return Container(
+      decoration: BoxDecoration(
+        color: p.bgElevated,
+        border: Border(bottom: BorderSide(color: p.border)),
+      ),
       padding: const EdgeInsets.symmetric(
         horizontal: NdSpace.lg,
         vertical: NdSpace.xs,
@@ -32,6 +37,7 @@ class DisplayPreviewBar extends StatelessWidget {
           ),
           NdButton(
             variant: NdButtonVariant.accent,
+            size: NdButtonSize.sm,
             onPressed: !modes.busy && modes.canConfirm
                 ? () => modes.finish(confirm: true)
                 : null,
@@ -39,6 +45,7 @@ class DisplayPreviewBar extends StatelessWidget {
           ),
           NdButton(
             variant: NdButtonVariant.ghost,
+            size: NdButtonSize.sm,
             onPressed: modes.busy ? null : () => modes.finish(confirm: false),
             child: const Text('恢复'),
           ),

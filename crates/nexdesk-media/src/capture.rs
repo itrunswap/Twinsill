@@ -29,12 +29,12 @@ const STILL_INTERACTION_PAUSE: Duration = Duration::from_millis(350);
 
 pub(crate) struct CaptureSettings {
     pub(crate) separate_cursor: bool,
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", all(target_os = "macos", feature = "webrtc")))]
     pub(crate) native_capture_unavailable: bool,
     pub(crate) fps: AtomicU16,
     pub(crate) fixed_fps: AtomicBool,
     low_latency: AtomicBool,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(crate) encoder_bps: std::sync::atomic::AtomicU32,
     #[cfg(target_os = "windows")]
     pub(crate) encoder_max_qp: AtomicU8,
@@ -53,12 +53,12 @@ impl CaptureSettings {
     pub(crate) fn new(fps: u16) -> Self {
         Self {
             separate_cursor: false,
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            #[cfg(any(target_os = "windows", all(target_os = "macos", feature = "webrtc")))]
             native_capture_unavailable: false,
             fps: AtomicU16::new(fps),
             fixed_fps: AtomicBool::new(false),
             low_latency: AtomicBool::new(false),
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             encoder_bps: std::sync::atomic::AtomicU32::new(8_000_000),
             #[cfg(target_os = "windows")]
             encoder_max_qp: AtomicU8::new(28),
@@ -148,9 +148,12 @@ impl CaptureSettings {
         u64::try_from(now.duration_since(self.still_clock).as_nanos()).unwrap_or(u64::MAX)
     }
 
+    pub(crate) fn resolution_limit(&self) -> Option<ResolutionLimit> {
+        ResolutionLimit::from_value(self.resolution.load(Relaxed))
+    }
+
     pub(crate) fn output_size(&self, source: FrameSize) -> FrameSize {
-        let limit = ResolutionLimit::from_value(self.resolution.load(Relaxed));
-        match limit {
+        match self.resolution_limit() {
             Some(limit) => source.fit(limit.size()),
             None if valid_size(source.width, source.height) => source,
             None => source.fit(FrameSize {
@@ -215,7 +218,11 @@ pub fn capture_sources(_kind: CaptureKind) -> Result<Vec<CaptureSourceInfo>, Med
     {
         Ok(crate::event_capture::sources(_kind))
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::event_capture::macos_capture::sources(_kind)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     Err(MediaError::NativeTransport)
 }
 
@@ -228,12 +235,12 @@ struct Counters {
 }
 
 #[derive(Clone, Copy)]
-struct CaptureFrame {
-    region: Option<CaptureRegion>,
-    text_detail: Option<bool>,
-    size: FrameSize,
-    preparation: Duration,
-    submission: Duration,
+pub(crate) struct CaptureFrame {
+    pub(crate) region: Option<CaptureRegion>,
+    pub(crate) text_detail: Option<bool>,
+    pub(crate) size: FrameSize,
+    pub(crate) preparation: Duration,
+    pub(crate) submission: Duration,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -288,7 +295,9 @@ pub(crate) enum FrameSink {
     Raw(NativeVideoSource),
     #[cfg(target_os = "windows")]
     Hardware(HardwareSink),
-    #[cfg(not(any(feature = "webrtc", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    VideoToolbox(Arc<crate::native_send::NativeEncoderOutput>),
+    #[cfg(not(any(feature = "webrtc", target_os = "windows", target_os = "macos")))]
     #[allow(dead_code)]
     Unavailable,
 }
@@ -303,6 +312,8 @@ impl FrameSink {
             Self::Raw(source) => source.capture_frame(&frame),
             #[cfg(target_os = "windows")]
             Self::Hardware(sink) => sink.submit(frame),
+            #[cfg(target_os = "macos")]
+            Self::VideoToolbox(_) => false,
         }
     }
 
@@ -311,7 +322,9 @@ impl FrameSink {
         match self {
             #[cfg(target_os = "windows")]
             Self::Hardware(sink) => sink.submit(_frame),
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(target_os = "macos")]
+            Self::VideoToolbox(_) => false,
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             Self::Unavailable => false,
         }
     }
@@ -326,6 +339,8 @@ pub(crate) struct CaptureTask {
     counters: Arc<Counters>,
     #[cfg(target_os = "windows")]
     hardware: Option<crate::windows_h264::HardwareStats>,
+    #[cfg(target_os = "macos")]
+    videotoolbox: Option<Arc<crate::native_send::NativeEncoderOutput>>,
 }
 
 impl CaptureTask {
@@ -372,11 +387,45 @@ impl CaptureTask {
             FrameSink::Raw(_) => None,
             FrameSink::Hardware(sink) => Some(sink.stats()),
         };
+        #[cfg(target_os = "macos")]
+        let videotoolbox = match &source {
+            FrameSink::VideoToolbox(output) => Some(output.clone()),
+            #[cfg(feature = "webrtc")]
+            FrameSink::Raw(_) => None,
+        };
+        #[cfg(target_os = "macos")]
+        let native_encoder = videotoolbox.clone();
         let capture_settings = settings.clone();
         let worker = thread::Builder::new()
             .name("nexdesk-capture".into())
             .spawn(move || {
                 if !pacing.wait_for_frame(Duration::ZERO) {
+                    return;
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(output) = native_encoder {
+                    if let Err(error) = crate::macos_encode::run(
+                        target,
+                        &pacing,
+                        &settings,
+                        &output,
+                        |accepted, frame| {
+                            record_frame(&shared, accepted, frame);
+                        },
+                    ) {
+                        shared.failed.store(true, Relaxed);
+                        if !matches!(error, MediaError::NativeTransport) {
+                            let code = if matches!(error, MediaError::CaptureUnavailable) {
+                                "macos_native_capture_failed"
+                            } else {
+                                "videotoolbox_encoder_failed"
+                            };
+                            output.diagnostics.fail_if_empty(code, error.to_string());
+                        }
+                        if let Some(endpoint) = output.endpoint.upgrade() {
+                            endpoint.disconnect();
+                        }
+                    }
                     return;
                 }
                 match target {
@@ -418,6 +467,8 @@ impl CaptureTask {
             counters,
             #[cfg(target_os = "windows")]
             hardware,
+            #[cfg(target_os = "macos")]
+            videotoolbox,
         })
     }
 
@@ -425,8 +476,17 @@ impl CaptureTask {
         #[cfg(target_os = "windows")]
         let (hardware_encoded, encoder_failed) =
             self.hardware.as_ref().map_or((0, false), |s| s.read());
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         let (hardware_encoded, encoder_failed) = (0, false);
+        #[cfg(target_os = "macos")]
+        let (hardware_encoded, encoder_failed) = (
+            if self.videotoolbox.is_some() {
+                self.counters.submitted.load(Relaxed)
+            } else {
+                0
+            },
+            false,
+        );
         let frame = self.counters.frame.lock().ok().and_then(|frame| *frame);
         #[cfg(target_os = "windows")]
         let native_software = self.hardware.as_ref().is_some_and(|stats| stats.software());
@@ -441,8 +501,17 @@ impl CaptureTask {
                     s.profile_idc(),
                 )
             });
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         let (gpu_path, gpu_fallback, h264_profile_idc) = (false, None, None);
+        #[cfg(target_os = "macos")]
+        let (gpu_path, gpu_fallback, h264_profile_idc) = (
+            self.videotoolbox.is_some(),
+            None,
+            self.videotoolbox.as_ref().and_then(|output| {
+                let (_, codec, _, _) = output.published_frame()?;
+                (codec == crate::Codec::H264).then_some(crate::h264::Profile::High as u32)
+            }),
+        );
         let zero_copy = frame
             .filter(|frame| frame.region.is_some())
             .map(|_| gpu_path);
@@ -658,7 +727,11 @@ fn capture_desktop(
         }
     }
     #[cfg(not(feature = "webrtc"))]
-    counters.failed.store(true, Relaxed);
+    {
+        #[cfg(not(target_os = "windows"))]
+        let _ = (target, settings, deliver);
+        counters.failed.store(true, Relaxed);
+    }
 }
 
 fn record_frame(counters: &Counters, accepted: bool, frame: CaptureFrame) {

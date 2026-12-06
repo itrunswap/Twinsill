@@ -129,6 +129,8 @@ class SessionWindows {
     SessionWindows* owner;
     gint64 id;
     FlMethodChannel* channel;
+    gint64 returned_viewer = 0;
+    bool returned_paused = false;
   };
 
   bool Open(FlValue* args) {
@@ -229,12 +231,31 @@ class SessionWindows {
           }, g_object_ref(call));
       return;
     }
-    if (g_strcmp0(name, "close") != 0) {
+    if (g_strcmp0(name, "dock") == 0) {
+      auto* child = static_cast<Child*>(
+          g_object_get_data(G_OBJECT(data), "nexdesk-session-child"));
+      auto* args = fl_method_call_get_args(call);
+      if (!args || fl_value_get_type(args) != FL_VALUE_TYPE_LIST ||
+          fl_value_get_length(args) != 2 || child->owner->closing_) {
+        respond(call, false);
+        return;
+      }
+      const auto viewer = session_id(fl_value_get_list_value(args, 0));
+      auto* paused = fl_value_get_list_value(args, 1);
+      if (viewer <= 0 || fl_value_get_type(paused) != FL_VALUE_TYPE_BOOL) {
+        respond(call, false);
+        return;
+      }
+      child->returned_viewer = viewer;
+      child->returned_paused = fl_value_get_bool(paused);
+    } else if (g_strcmp0(name, "close") != 0) {
       fl_method_call_respond_not_implemented(call, nullptr);
       return;
     }
     respond(call, true);
     g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, [](gpointer window) -> gboolean {
+      auto* view = gtk_bin_get_child(GTK_BIN(window));
+      if (FL_IS_VIEW(view)) nexdesk_unregister_texture_bridge(FL_VIEW(view));
       gtk_widget_destroy(GTK_WIDGET(window));
       return G_SOURCE_REMOVE;
     }, g_object_ref(data), g_object_unref);
@@ -253,9 +274,21 @@ class SessionWindows {
     fl_method_channel_set_method_call_handler(child->channel, nullptr, nullptr, nullptr);
     owner->windows_.erase(child->id);
     if (!owner->closing_) {
-      g_autoptr(FlValue) id = fl_value_new_int(child->id);
-      fl_method_channel_invoke_method(owner->channel_, "closed", id,
-                                      nullptr, nullptr, nullptr);
+      if (child->returned_viewer > 0) {
+        gtk_widget_show(GTK_WIDGET(owner->home_));
+        gtk_window_deiconify(owner->home_);
+        gtk_window_present(owner->home_);
+        g_autoptr(FlValue) args = fl_value_new_list();
+        fl_value_append_take(args, fl_value_new_int(child->id));
+        fl_value_append_take(args, fl_value_new_int(child->returned_viewer));
+        fl_value_append_take(args, fl_value_new_bool(child->returned_paused));
+        fl_method_channel_invoke_method(owner->channel_, "docked", args,
+                                        nullptr, nullptr, nullptr);
+      } else {
+        g_autoptr(FlValue) id = fl_value_new_int(child->id);
+        fl_method_channel_invoke_method(owner->channel_, "closed", id,
+                                        nullptr, nullptr, nullptr);
+      }
     }
   }
 

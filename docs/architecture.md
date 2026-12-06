@@ -9,11 +9,11 @@
 | 领域核心和服务 | Rust，异步 I/O 使用 Tokio | 类型化状态、显式资源所有权，支持桌面、CLI、服务端共用规则 |
 | 桌面和移动界面 | Flutter / Dart，`dart:ffi` 调用 Rust，平台纹理呈现视频 | Flutter 复用界面；原生编码、解码、呈现分别按系统验证 |
 | 浏览器 | TypeScript / React，原生 `RTCPeerConnection`、`<video>` | 可自托管的标准 Web 媒体与输入通道 |
-| 原生媒体 | Windows 双端优先 Native UDP，保留 libwebrtc | 原生链路独立处理拥塞、重传与 FEC，WebRTC 提供跨平台和旧版本互通 |
+| 原生媒体 | Windows 和 macOS 默认 Native UDP，Linux 默认 WebRTC | 桌面端的传输引擎设置同时用于发起和接收会话。新会话只协商所选引擎，重连沿用本次会话的引擎 |
 | 编解码 | H.264 硬件优先、AV1 可选、VP8 兼容，音频使用 Opus | 双方按实际支持的编解码格式协商。会话统计显示当前使用的编码器、解码器和收发尺寸 |
 | 业务消息 | Protobuf 控制、带编号与长度的协作和文件消息 | Native UDP 可靠流和 WebRTC DataChannel 复用业务消息格式 |
 | 信令和中继 | Rust / Axum + HTTPS/WSS，coturn，部署自带配置 | ID 寻址和跨网路径可自托管，LAN 使用本地入口 |
-| 存储 | 跨平台 SQLite 和系统凭据存储 | SQLite 持久化配置和任务；密码、私钥和长期令牌进入凭据库 |
+| 存储 | 跨平台 SQLite 与加密凭据保险库 | SQLite 持久化配置和任务。密码与私钥经认证加密后持久化 |
 | 终端 | Rust CLI + Crossterm，ANSI / Kitty / Sixel，Pi 扩展使用 TypeScript | 原生核心和终端渲染可独立构建。Pi 通过本地子进程承载会话 |
 
 Flutter 的纹理接口允许原生更新触发显示。零拷贝取决于设备、图形资源格式及各平台插件。libwebrtc 工厂接口允许注入系统编解码实现，需按固定版本构建与验证。[Flutter Texture](https://api.flutter.dev/flutter/widgets/Texture-class.html) · [WebRTC 原生构建](https://webrtc.github.io/webrtc-org/native-code/development/) · [编码器工厂](https://webrtc.googlesource.com/src/+/refs/heads/main/api/video_codecs/video_encoder_factory.h) · [WebRTC 视频要求](https://www.rfc-editor.org/rfc/rfc7742)
@@ -55,7 +55,7 @@ flowchart LR
 | `apps/agent` | 被控进程、所选来源、回环浏览器邀请 | M3 能力仲裁、文件服务和显示模式事务 |
 | `crates/nexdesk-platform` | 系统权限与原生 API 适配 | 键鼠、Unicode 文本、剪贴板、音频和显示模式 |
 | `crates/nexdesk-files` | 根目录句柄、清单、文件指纹和接收提交 | 分块续传、SHA-256 校验、同目录提交 |
-| `crates/nexdesk-store` | 配置、历史、分辨率与凭据库接口 | 监听偏好、系统凭据、授权目录和分辨率记忆 |
+| `crates/nexdesk-store` | 配置、历史、分辨率与凭据库接口 | 监听偏好、加密凭据、授权目录和分辨率记忆 |
 | `crates/nexdesk-directory` | 目录来源、ICE 配置、注册与协商消息、原生客户端 | M4 |
 | `apps/signaling`、`apps/web`、`deploy/` | 自托管目录、同源浏览器入口、部署模板 | M4 |
 | `extensions/pi` | Pi TUI 与本地 CLI 的对接 | M5 |
@@ -177,7 +177,7 @@ Linux 和 macOS 的清理范围是远程 Shell 的 PTY 进程组及会话。独�
 | 状态 | 主键和处理 |
 | --- | --- |
 | 近期连接 | 模式与目标定位信息，记录对应已验证设备身份、别名、最后连接时间 |
-| 可信设备和密码 | 公钥与授权范围可存本地库；私钥、密码及长期令牌在凭据库中，仅存引用 |
+| 可信设备和密码 | 公钥与授权范围可存本地库。私钥、密码及长期令牌在保险库中按条目加密，主密钥由各平台单独保管 |
 | 显示偏好 | 本机主控配置 + 已验证远端身份 + 稳定显示器标识 + 模式 |
 | 文件任务 | 任务、主机身份、路径引用、清单摘要、已确认范围和临时文件状态 |
 | 策略 | 用户授权、监听设置和偏好；应用更改失败保留上一个有效配置 |

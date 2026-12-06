@@ -48,7 +48,7 @@ class NdSwitch extends StatelessWidget {
                 padding: const EdgeInsets.all(1),
                 decoration: BoxDecoration(
                   color: value ? p.accent : p.borderStrong,
-                  borderRadius: BorderRadius.circular(NdRadius.lg),
+                  borderRadius: BorderRadius.circular(NdRadius.pill),
                   border: Border.all(
                     color: focused
                         ? p.borderFocus

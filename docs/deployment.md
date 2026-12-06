@@ -1,6 +1,8 @@
 # 自托管部署
 
-一套服务提供设备目录、WebRTC 信令、浏览器页面和临时 TURN 凭据。桌面、浏览器、移动端和 CLI 使用同一个 HTTPS 地址。双方支持时优先协商 Native UDP，其余客户端使用 WebRTC。两种引擎均按可用路径选择直连或 TURN 中继。局域网的原生 IP 直连独立于这套服务。
+一套服务提供设备目录、会话信令、浏览器页面和临时 TURN 凭据。桌面、浏览器、移动端和 CLI 使用同一个 HTTPS 地址。两种引擎均按可用路径选择直连或 TURN 中继。局域网的原生 IP 直连独立于这套服务。
+
+桌面端在「设置 → 网络与代理」同时设置主控和被控使用的传输引擎。Windows 和 macOS 默认使用 Native UDP，Linux 默认使用 WebRTC。连接双方须选择相同引擎，连接失败时不会自动切换。接收浏览器、移动端网页或仅支持 WebRTC 的客户端时，请在被控端选择 WebRTC。
 
 ## 先在本机运行
 
@@ -43,7 +45,7 @@ curl -fsS https://desk.example.com/healthz
 适用于已有 Nginx 的服务器。下载并校验对应版本的 `Twinsill-<版本号>-SelfHost-Linux-x64.tar.gz`，放到当前目录。以下命令适用于 Debian/Ubuntu 上的首次部署。已有同名服务、目录或 Nginx 站点时，在复制前核对现有配置。
 
 ```sh
-version=0.1.14
+version=0.1.15
 sudo apt-get install nginx certbot
 getent passwd nexdesk >/dev/null || sudo useradd --system --no-create-home --user-group --shell /usr/sbin/nologin nexdesk
 sudo install -d -m 755 "/opt/nexdesk/releases/$version" /var/lib/nexdesk-acme

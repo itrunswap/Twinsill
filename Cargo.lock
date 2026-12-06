@@ -596,16 +596,6 @@ dependencies = [
 
 [[package]]
 name = "core-foundation"
-version = "0.9.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91e195e091a93c46f7102ec7818a2aa394e1e1771c3ab4825963fa03e45afb8f"
-dependencies = [
- "core-foundation-sys",
- "libc",
-]
-
-[[package]]
-name = "core-foundation"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b2a6cd9ae233e7f62ba4e9353e81a88df7fc8a5987b8d445b4d90c879bd156f6"
@@ -1762,8 +1752,6 @@ dependencies = [
  "log",
  "openssl",
  "secret-service",
- "security-framework 2.11.1",
- "security-framework 3.7.0",
  "windows-sys 0.60.2",
  "zeroize",
 ]
@@ -2003,7 +1991,7 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-agent"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2030,7 +2018,7 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-browser-core"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "nexdesk-session",
  "serde_json",
@@ -2040,7 +2028,7 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-cli"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "base64 0.22.1",
  "crossterm",
@@ -2061,11 +2049,14 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-core"
-version = "0.1.14"
+version = "0.1.15"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "nexdesk-directory"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "base64 0.22.1",
  "hyper-util",
@@ -2081,7 +2072,7 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-ffi"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "nexdesk-core",
  "nexdesk-directory",
@@ -2097,7 +2088,7 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-files"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -2109,7 +2100,7 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-media"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "cc",
  "cxx",
@@ -2133,7 +2124,7 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-platform"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "arboard",
  "block2",
@@ -2158,7 +2149,7 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-session"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "argon2",
  "async-trait",
@@ -2188,7 +2179,7 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-signaling"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2206,7 +2197,7 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-store"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "directories",
  "keyring",
@@ -2214,6 +2205,7 @@ dependencies = [
  "nexdesk-directory",
  "nexdesk-platform",
  "nexdesk-session",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2225,7 +2217,7 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-transport"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "rand 0.8.8",
  "reed-solomon-simd",
@@ -3222,7 +3214,7 @@ dependencies = [
  "openssl-probe",
  "rustls-pki-types",
  "schannel",
- "security-framework 3.7.0",
+ "security-framework",
 ]
 
 [[package]]
@@ -3322,25 +3314,12 @@ dependencies = [
 
 [[package]]
 name = "security-framework"
-version = "2.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "897b2245f0b511c87893af39b033e5ca9cce68824c4d7e7630b5a1d339658d02"
-dependencies = [
- "bitflags 2.13.2",
- "core-foundation 0.9.4",
- "core-foundation-sys",
- "libc",
- "security-framework-sys",
-]
-
-[[package]]
-name = "security-framework"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d"
 dependencies = [
  "bitflags 2.13.2",
- "core-foundation 0.10.1",
+ "core-foundation",
  "core-foundation-sys",
  "libc",
  "security-framework-sys",

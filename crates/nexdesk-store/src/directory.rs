@@ -4,7 +4,7 @@ use nexdesk_session::pairing::{AccessCode, ConnectionSecret, HostIdentity};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 
-use super::{Store, StoreError, delete_secret, entry, read_secret};
+use super::{Store, StoreError};
 
 #[derive(Serialize)]
 pub struct RecentDirectory {
@@ -67,12 +67,12 @@ impl Store {
         origin: &ServerOrigin,
         device: &DeviceId,
     ) -> Result<Option<(HostIdentity, ConnectionSecret)>, StoreError> {
-        let _lock = self.lock_credentials()?;
+        let vault = self.lock_credentials()?;
         let Some((identity, true)) = self.directory_row(origin, device)? else {
             return Ok(None);
         };
         let pin = identity.parse()?;
-        let secret = read_secret(&account(origin, device, pin))?;
+        let secret = vault.read_secret(&account(origin, device, pin))?;
         secret
             .map(|code| Ok((pin, ConnectionSecret::from_keyring(&code)?)))
             .transpose()
@@ -111,7 +111,7 @@ impl Store {
         pin: HostIdentity,
         remember: Option<&[u8]>,
     ) -> Result<bool, StoreError> {
-        let _lock = self.lock_credentials()?;
+        let vault = self.lock_credentials()?;
         let previous = self.directory_row(origin, device)?;
         if let Some((identity, _)) = &previous
             && identity.parse::<HostIdentity>()? != pin
@@ -121,9 +121,7 @@ impl Store {
         let had_password = previous.is_some_and(|(_, remembered)| remembered);
         let account = account(origin, device, pin);
         let credential = match remember {
-            Some(code) => {
-                entry(&account).and_then(|entry| entry.set_secret(code).map_err(StoreError::from))
-            }
+            Some(code) => vault.write_secret(&account, code),
             None => Ok(()),
         };
         let remembered = had_password || remember.is_some() && credential.is_ok();
@@ -165,9 +163,9 @@ impl Store {
         device: &DeviceId,
         remove: bool,
     ) -> Result<(), StoreError> {
-        let _lock = self.lock_credentials()?;
+        let vault = self.lock_credentials()?;
         if let Some((pin, true)) = self.directory_row(origin, device)? {
-            delete_secret(&account(origin, device, pin.parse()?))?;
+            vault.delete_secret(&account(origin, device, pin.parse()?))?;
         }
         let transaction = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         transaction.execute(

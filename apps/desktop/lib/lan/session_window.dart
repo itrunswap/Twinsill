@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import '../connection/desktop_settings.dart';
 import '../connection/device_id.dart';
 import '../connection/session_permissions.dart';
+import '../connection/transport_engine.dart';
 import '../settings/workspace_preferences.dart';
 
 final class SessionWindowLaunch {
@@ -61,6 +62,9 @@ final class SessionWindowLaunch {
   final bool fromWall, controlPaused;
   final SavedSessionPreset preset;
 
+  TransportEnginePreference get transportEngine =>
+      preferences.configuredTransportEngine ?? settings.transportEngine;
+
   String get label => formatDeviceId(
     displayName ??
         (origin == null
@@ -73,9 +77,13 @@ final class SessionWindowLaunch {
     'address': address,
     'port': port,
     'origin': origin,
-    'settings': settings.toJson(),
+    'settings': settings
+        .withLanListener(transportEngine: transportEngine)
+        .toJson(),
     'saved': saved,
-    'preferences': preferences.forSession(),
+    'preferences': preferences
+        .withTransportEngine(transportEngine)
+        .forSession(),
     'permissions': permissions?.toJson(),
     'identity': identity,
     'preset': preset.toJson(),
@@ -100,7 +108,10 @@ abstract final class SessionWindow {
   static Future<bool> requestClose(int viewer) =>
       _operation('requestClose', viewer);
 
-  static Future<bool> close() => _operation('close');
+  static Future<bool> close({int? returnViewer, bool controlPaused = false}) =>
+      returnViewer == null
+      ? _operation('close')
+      : _operation('dock', [returnViewer, controlPaused]);
   static Future<bool> minimize() => _operation('minimize');
   static Future<bool> fitFrame(int width, int height) =>
       _operation('fitFrame', [width, height]);
@@ -108,7 +119,7 @@ abstract final class SessionWindow {
   static Future<Map<String, Object?>?> Function(Map<Object?, Object?>)?
   _displayHandler;
 
-  /// Session engines send only a single local display preference to the home engine.
+  /// Session engines send one preference at a time to the home engine.
   static Future<Map<String, Object?>?> displayPreferences([
     String? key,
     Object? value,
@@ -132,6 +143,7 @@ abstract final class SessionWindow {
 
   static void onClosed(
     void Function(int)? callback, {
+    void Function(int window, int viewer, bool controlPaused)? onDocked,
     Future<Map<String, Object?>?> Function(Map<Object?, Object?>)?
     displayPreferences,
   }) {
@@ -147,16 +159,29 @@ abstract final class SessionWindow {
               if (call.method == 'closed' && call.arguments is int) {
                 callback(call.arguments as int);
               }
+              if ((call.method, call.arguments) case (
+                'docked',
+                [final int window, final int viewer, final bool controlPaused],
+              )) {
+                onDocked?.call(window, viewer, controlPaused);
+              }
             },
     );
   }
 
-  static void onCloseRequested(Future<void> Function()? callback) {
+  static void onCloseRequested(
+    Future<void> Function()? callback, {
+    void Function(bool)? onFullscreenChanged,
+  }) {
     _channel.setMethodCallHandler(
       callback == null
           ? null
           : (call) async {
               if (call.method == 'requestClose') await callback();
+              if (call.method == 'fullscreenChanged' &&
+                  call.arguments is bool) {
+                onFullscreenChanged?.call(call.arguments as bool);
+              }
             },
     );
   }

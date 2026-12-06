@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import '../theme/nd_theme.dart';
 import 'nd_icons.dart';
+import 'nd_popover.dart';
 import 'nd_tappable.dart';
 
 part 'nd_select.dart';
@@ -62,7 +63,20 @@ class NdInput extends StatefulWidget {
 
 class _NdInputState extends State<NdInput> {
   final _ownedFocus = FocusNode();
+  FocusNode get _focus => widget.focusNode ?? _ownedFocus;
+  late Listenable _visualFocus = _listenToFocus();
   bool _hovered = false;
+
+  Listenable _listenToFocus() =>
+      Listenable.merge([_focus, NdTappable.keyboardFocus]);
+
+  @override
+  void didUpdateWidget(NdInput oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.focusNode != widget.focusNode) {
+      _visualFocus = _listenToFocus();
+    }
+  }
 
   @override
   void dispose() {
@@ -73,7 +87,7 @@ class _NdInputState extends State<NdInput> {
   @override
   Widget build(BuildContext context) {
     final p = context.nd;
-    final focus = widget.focusNode ?? _ownedFocus;
+    final focus = _focus;
     return _FieldLayout(
       label: widget.label,
       error: widget.errorText,
@@ -90,10 +104,14 @@ class _NdInputState extends State<NdInput> {
             excludeFromSemantics: true,
             onTap: widget.enabled ? focus.requestFocus : null,
             child: ListenableBuilder(
-              listenable: focus,
+              listenable: _visualFocus,
               child: _editor(p, focus),
               builder: (_, child) => _FieldSurface(
                 focused: widget.enabled && focus.hasFocus,
+                keyboardFocused:
+                    widget.enabled &&
+                    focus.hasPrimaryFocus &&
+                    NdTappable.keyboardFocus.value,
                 hovered: widget.enabled && _hovered,
                 hasError: widget.errorText != null,
                 height: widget.lines == 1
@@ -239,6 +257,7 @@ class _FieldLayout extends StatelessWidget {
 class _FieldSurface extends StatelessWidget {
   const _FieldSurface({
     required this.focused,
+    required this.keyboardFocused,
     required this.hovered,
     required this.hasError,
     required this.child,
@@ -246,7 +265,7 @@ class _FieldSurface extends StatelessWidget {
     this.multiline = false,
   });
 
-  final bool focused, hovered, hasError, multiline;
+  final bool focused, keyboardFocused, hovered, hasError, multiline;
   final double height;
   final Widget child;
 
@@ -270,11 +289,10 @@ class _FieldSurface extends StatelessWidget {
               ? p.borderFocus
               : hasError
               ? p.danger
-              : p.isDark
-              ? p.border
-              : NexDeskPalette.clear,
-          strokeAlign: BorderSide.strokeAlignOutside,
+              : p.border,
+          strokeAlign: BorderSide.strokeAlignInside,
         ),
+        boxShadow: [p.keyboardFocusShadow(keyboardFocused)],
       ),
       child: child,
     );

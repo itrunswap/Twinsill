@@ -169,7 +169,12 @@ class _DevicesPageState extends State<DevicesPage> {
         final split = bounds.maxWidth >= _listWidth + _detailMinimum;
         final list = _list(context, localName, showLocal, entries, active);
         final details = empty
-            ? const Center(child: Text('没有匹配的设备。'))
+            ? Center(
+                child: Text(
+                  '没有匹配的设备。',
+                  style: NdTextStyle.body.copyWith(color: context.nd.textMuted),
+                ),
+              )
             : active == null
             ? _localDetails(context, localName)
             : _remoteDetails(active);
@@ -188,7 +193,7 @@ class _DevicesPageState extends State<DevicesPage> {
                       ),
                       child: NdButton(
                         variant: NdButtonVariant.ghost,
-                        icon: Icons.arrow_back,
+                        glyph: NdGlyph.back,
                         onPressed: () => setState(() => _showDetails = false),
                         child: const Text('返回设备列表'),
                       ),
@@ -315,9 +320,14 @@ class _DevicesPageState extends State<DevicesPage> {
                     _remoteRow(entry, active, group: 'mine'),
                 ],
                 if (!showLocal && entries.isEmpty)
-                  const Padding(
-                    padding: EdgeInsets.all(NdSpace.md),
-                    child: Text('没有匹配的设备。'),
+                  Padding(
+                    padding: const EdgeInsets.all(NdSpace.md),
+                    child: Text(
+                      '没有匹配的设备。',
+                      style: NdTextStyle.body.copyWith(
+                        color: context.nd.textMuted,
+                      ),
+                    ),
                   ),
               ],
             ),
@@ -399,7 +409,7 @@ class _DevicesPageState extends State<DevicesPage> {
         child: NdButton(
           variant: NdButtonVariant.accent,
           size: NdButtonSize.lg,
-          icon: Icons.copy_outlined,
+          glyph: NdGlyph.copy,
           onPressed: invitation == null
               ? null
               : () => _copy(invitation, '已复制邀请信息。'),
@@ -426,7 +436,7 @@ class _DevicesPageState extends State<DevicesPage> {
               ),
               NdButton(
                 variant: NdButtonVariant.danger,
-                icon: Icons.link_off,
+                glyph: NdGlyph.linkOff,
                 onPressed: host.revoke,
                 child: const Text('断开'),
               ),
@@ -434,7 +444,7 @@ class _DevicesPageState extends State<DevicesPage> {
           ),
         ),
         null => DefaultTextStyle.merge(
-          style: NdTextStyle.caption.copyWith(color: context.nd.textMuted),
+          style: NdTextStyle.body.copyWith(color: context.nd.textMuted),
           child: const Wrap(
             spacing: NdSpace.sm,
             children: [Text('正在访问本机'), Text('当前没有连入的会话。')],

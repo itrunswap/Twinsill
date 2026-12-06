@@ -661,6 +661,40 @@ pub unsafe extern "C" fn nexdesk_m1_acquire_cv_render_frame(
     color: *mut i32,
     sharpness: *mut u32,
 ) -> *const c_void {
+    // SAFETY: The caller supplies the destinations specified by this ABI.
+    unsafe { acquire_cv_render_frame(id, image, sequence, color, sharpness, ptr::null_mut()) }
+}
+
+/// # Safety
+/// All output pointers must be writable. Release the lease and the retained
+/// CVPixelBuffer separately. The packed size is visible width/height, not the
+/// padded dimensions of the decoder's IOSurface.
+#[cfg(target_os = "macos")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nexdesk_m1_acquire_cv_render_frame_v2(
+    id: u64,
+    image: *mut *const c_void,
+    sequence: *mut u64,
+    color: *mut i32,
+    sharpness: *mut u32,
+    visible_size: *mut u64,
+) -> *const c_void {
+    if visible_size.is_null() {
+        return ptr::null();
+    }
+    // SAFETY: The caller supplies all destinations, including the visible size.
+    unsafe { acquire_cv_render_frame(id, image, sequence, color, sharpness, visible_size) }
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn acquire_cv_render_frame(
+    id: u64,
+    image: *mut *const c_void,
+    sequence: *mut u64,
+    color: *mut i32,
+    sharpness: *mut u32,
+    visible_size: *mut u64,
+) -> *const c_void {
     crate::ffi_guard(ptr::null(), || {
         if image.is_null() || sequence.is_null() || color.is_null() || sharpness.is_null() {
             return ptr::null();
@@ -668,7 +702,7 @@ pub unsafe extern "C" fn nexdesk_m1_acquire_cv_render_frame(
         let Some((revision, frame, strength)) = original_frame(id) else {
             return ptr::null();
         };
-        let Some((retained, matrix)) = frame.retain_nv12() else {
+        let Some((retained, matrix)) = frame.retain_nv12(!visible_size.is_null()) else {
             return ptr::null();
         };
         // SAFETY: The caller owns all four destinations and accepts the CoreVideo reference.
@@ -677,6 +711,9 @@ pub unsafe extern "C" fn nexdesk_m1_acquire_cv_render_frame(
             sequence.write(revision);
             color.write(matrix);
             sharpness.write(strength);
+            if !visible_size.is_null() {
+                visible_size.write((u64::from(frame.width) << 32) | u64::from(frame.height));
+            }
         }
         Arc::into_raw(frame).cast()
     })

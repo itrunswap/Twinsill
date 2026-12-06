@@ -80,7 +80,7 @@ impl StillSource {
         Self::start_on(pipe, LinkEstimate::WebRtc(peer), routed, large_frames)
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(crate) fn start_native(pipe: ControlPipe, link: crate::NativeLink) -> (Self, Worker) {
         let relayed = link.path.relayed;
         Self::start_on(pipe, LinkEstimate::Native(link), relayed, true)
@@ -140,13 +140,13 @@ impl StillSource {
         )
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(crate) fn begin_surface_scene(&self) -> u32 {
         self.clear();
         self.next_id()
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(crate) fn publish_surface(
         &self,
         id: u32,
@@ -422,9 +422,9 @@ struct LinkBudget {
 enum LinkEstimate {
     #[cfg(feature = "webrtc")]
     WebRtc(PeerConnection),
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     Native(crate::NativeLink),
-    #[cfg(not(any(feature = "webrtc", target_os = "windows")))]
+    #[cfg(not(any(feature = "webrtc", target_os = "windows", target_os = "macos")))]
     #[allow(dead_code)]
     Unavailable,
 }
@@ -477,14 +477,14 @@ impl LinkBudget {
                     self.bytes_per_second = Self::rate(pair.available_outgoing_bitrate, relayed);
                 }
             }
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             LinkEstimate::Native(link) => {
                 let stats = link.endpoint.stats();
                 if stats.congestion != nexdesk_transport::CongestionState::Overuse {
                     self.bytes_per_second = Self::rate(f64::from(stats.target_bps), self.routed);
                 }
             }
-            #[cfg(not(any(feature = "webrtc", target_os = "windows")))]
+            #[cfg(not(any(feature = "webrtc", target_os = "windows", target_os = "macos")))]
             LinkEstimate::Unavailable => {}
         }
     }

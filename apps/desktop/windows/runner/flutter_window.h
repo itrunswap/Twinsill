@@ -13,6 +13,8 @@
 #include "win32_window.h"
 #include "preview_texture.h"
 
+UINT TwinsillActivateMessage();
+
 // A window that does nothing but host a Flutter view.
 class FlutterWindow : public Win32Window {
  public:
@@ -50,8 +52,10 @@ class FlutterWindow : public Win32Window {
       window_channel_;
   FlutterWindow* const home_;
   const int64_t session_id_;
+  int64_t returned_viewer_ = 0;
+  bool returned_paused_ = false;
   std::map<int64_t, std::unique_ptr<FlutterWindow>> sessions_;
-  bool tray_enabled_ = false;
+  HWND tray_window_ = nullptr;
   bool maximized_ = false;
   UINT taskbar_created_ = 0;
 };

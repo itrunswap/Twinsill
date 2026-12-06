@@ -5,7 +5,7 @@ use std::fmt::Display;
 use std::io::{self, IsTerminal};
 use std::process::ExitCode;
 
-use nexdesk_core::{DeviceId, LanEndpoint, TargetError};
+use nexdesk_core::{DeviceId, LanEndpoint, TargetError, TransportPreference};
 use nexdesk_directory::ServerOrigin;
 use nexdesk_session::{
     DesktopRequest,
@@ -105,7 +105,7 @@ impl Target {
                 controller: None,
                 force_relay: false,
                 system_cursor: false,
-                allow_native: true,
+                transport_engine: TransportPreference::default(),
                 start_chroma_444: self.start_chroma_444,
                 native_diagnostics: None,
             },

@@ -6,7 +6,7 @@ use nexdesk_session::{
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 
-use crate::{ApprovalPolicy, Store, StoreError, entry, read_secret};
+use crate::{ApprovalPolicy, Store, StoreError};
 
 const CONTROLLER_ACCOUNT: &str = "desktop-controller-ed25519-v1";
 const APPROVAL_DAYS: i64 = 30;
@@ -31,12 +31,12 @@ pub struct SessionEvent {
 
 pub fn controller_key() -> Result<ControllerKey, StoreError> {
     let store = Store::open()?;
-    let _guard = store.lock_credentials()?;
-    if let Some(secret) = read_secret(CONTROLLER_ACCOUNT)? {
+    let vault = store.lock_credentials()?;
+    if let Some(secret) = vault.read_secret(CONTROLLER_ACCOUNT)? {
         return Ok(ControllerKey::from_pkcs8(&secret)?);
     }
     let secret = ControllerKey::generate()?;
-    entry(CONTROLLER_ACCOUNT)?.set_secret(&secret)?;
+    vault.write_secret(CONTROLLER_ACCOUNT, &secret)?;
     Ok(ControllerKey::from_pkcs8(&secret)?)
 }
 

@@ -193,12 +193,9 @@ class _NdButton extends StatelessWidget {
         p.danger.withValues(alpha: .12),
       ),
     };
-    final radius = BorderRadius.circular(switch (variant) {
-      NdButtonVariant.accent ||
-      NdButtonVariant.subtle ||
-      NdButtonVariant.navigation => NdRadius.md,
-      _ => NdRadius.sm,
-    });
+    final radius = BorderRadius.circular(
+      size == NdButtonSize.sm ? NdRadius.sm : NdRadius.md,
+    );
     final enabled = onPressed != null && !loading;
     final insets =
         padding ??
@@ -222,6 +219,7 @@ class _NdButton extends StatelessWidget {
         semanticLabel: semanticLabel,
         builder: (context, states) {
           final hovered = states.contains(WidgetState.hovered);
+          final focused = states.contains(WidgetState.focused);
           final highlighted = hovered || states.contains(WidgetState.pressed);
           final decoration = BoxDecoration(
             color: navigation
@@ -229,8 +227,7 @@ class _NdButton extends StatelessWidget {
                 : (highlighted ? Color.alphaBlend(hover, fill) : fill),
             borderRadius: radius,
             border: Border.all(
-              color:
-                  states.contains(WidgetState.focused) || (active && outlined)
+              color: focused || (active && outlined)
                   ? p.borderFocus
                   : outlined
                   ? p.borderStrong
@@ -238,6 +235,7 @@ class _NdButton extends StatelessWidget {
                   ? NexDeskPalette.clear
                   : p.borderFocus.withValues(alpha: 0),
             ),
+            boxShadow: [p.keyboardFocusShadow(focused)],
           );
           final label = Builder(
             builder: (context) => IconTheme.merge(

@@ -70,7 +70,7 @@ Future<void> showSessionTerminal(
               notice('系统无法访问剪贴板。');
             }
           },
-          icon: Icons.copy_outlined,
+          glyph: NdGlyph.copy,
           child: const Text('复制命令'),
         ),
         if (bundled)

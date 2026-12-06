@@ -9,16 +9,16 @@ use libwebrtc::{
     peer_connection::PeerConnection,
     rtp_parameters::Priority,
 };
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use nexdesk_transport::{
     Endpoint, MAX_INPUT_PAYLOAD, MAX_STREAM_PAYLOAD, ReliableReceiver, ReliableSender,
     ReliableStream,
 };
 use tokio::sync::{Notify, mpsc};
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use tokio::task::JoinHandle;
 
-#[cfg(any(feature = "webrtc", target_os = "windows"))]
+#[cfg(any(feature = "webrtc", target_os = "windows", target_os = "macos"))]
 use crate::MediaError;
 
 pub use nexdesk_core::CONTROL_PACKET_LIMIT;
@@ -53,23 +53,23 @@ pub struct ControlPipe {
 enum PipeTransport {
     #[cfg(feature = "webrtc")]
     WebRtc(DataChannel),
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     Native {
         sender: mpsc::Sender<Vec<u8>>,
         tasks: [JoinHandle<()>; 2],
     },
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     Pointer {
         endpoint: Arc<Endpoint>,
         receive: JoinHandle<()>,
     },
-    #[cfg(not(any(feature = "webrtc", target_os = "windows")))]
+    #[cfg(not(any(feature = "webrtc", target_os = "windows", target_os = "macos")))]
     #[allow(dead_code)]
     Unavailable,
 }
 
 impl ControlPipe {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(crate) fn native_sender(&self) -> Option<mpsc::Sender<Vec<u8>>> {
         match &self.transport {
             PipeTransport::Native { sender, .. } => Some(sender.clone()),
@@ -77,7 +77,7 @@ impl ControlPipe {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(crate) fn native_still(endpoint: &Endpoint) -> Result<Self, MediaError> {
         endpoint
             .open_stream(nexdesk_transport::StreamId::Still)
@@ -85,7 +85,7 @@ impl ControlPipe {
             .map_err(|_| MediaError::NativeTransport)
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(crate) fn native(stream: ReliableStream) -> Self {
         let (sender, mut receiver) = stream.split();
         let (queue, mut outgoing) = mpsc::channel::<Vec<u8>>(16);
@@ -129,7 +129,7 @@ impl ControlPipe {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(crate) fn native_pointer(endpoint: Arc<Endpoint>) -> Self {
         let (deliver, receive) = mpsc::channel(4);
         let source = endpoint.clone();
@@ -294,9 +294,9 @@ impl ControlPipe {
             && match &self.transport {
                 #[cfg(feature = "webrtc")]
                 PipeTransport::WebRtc(channel) => channel.state() == DataChannelState::Open,
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
                 PipeTransport::Native { .. } | PipeTransport::Pointer { .. } => true,
-                #[cfg(not(any(feature = "webrtc", target_os = "windows")))]
+                #[cfg(not(any(feature = "webrtc", target_os = "windows", target_os = "macos")))]
                 PipeTransport::Unavailable => false,
             }
     }
@@ -304,13 +304,13 @@ impl ControlPipe {
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
             || match &self.transport {
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
                 PipeTransport::Native { sender, .. } => sender.is_closed(),
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
                 PipeTransport::Pointer { endpoint, .. } => endpoint.is_closed(),
                 #[cfg(feature = "webrtc")]
                 PipeTransport::WebRtc(_) => false,
-                #[cfg(not(any(feature = "webrtc", target_os = "windows")))]
+                #[cfg(not(any(feature = "webrtc", target_os = "windows", target_os = "macos")))]
                 PipeTransport::Unavailable => true,
             }
     }
@@ -324,14 +324,14 @@ impl ControlPipe {
             PipeTransport::WebRtc(channel) => {
                 has_space(channel, packet) && channel.send(packet, true).is_ok()
             }
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             PipeTransport::Native { sender, .. } => sender.try_send(packet.to_vec()).is_ok(),
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             PipeTransport::Pointer { endpoint, .. } => {
                 packet.len() <= 128.min(MAX_INPUT_PAYLOAD)
                     && endpoint.send_input(packet.to_vec()).is_ok()
             }
-            #[cfg(not(any(feature = "webrtc", target_os = "windows")))]
+            #[cfg(not(any(feature = "webrtc", target_os = "windows", target_os = "macos")))]
             PipeTransport::Unavailable => false,
         }
     }
@@ -342,11 +342,11 @@ impl ControlPipe {
             return false;
         }
         match &self.transport {
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             PipeTransport::Native { sender, .. } => {
                 !self.is_closed() && sender.send(packet.to_vec()).await.is_ok()
             }
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             PipeTransport::Pointer { .. } => self.send(packet),
             #[cfg(feature = "webrtc")]
             PipeTransport::WebRtc(channel) => loop {
@@ -359,7 +359,7 @@ impl ControlPipe {
                 }
                 writable.await;
             },
-            #[cfg(not(any(feature = "webrtc", target_os = "windows")))]
+            #[cfg(not(any(feature = "webrtc", target_os = "windows", target_os = "macos")))]
             PipeTransport::Unavailable => false,
         }
     }
@@ -399,15 +399,15 @@ impl Drop for ControlPipe {
                 channel.on_buffered_amount_change(None);
                 channel.close();
             }
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             PipeTransport::Native { tasks, .. } => {
                 for task in tasks {
                     task.abort();
                 }
             }
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             PipeTransport::Pointer { receive, .. } => receive.abort(),
-            #[cfg(not(any(feature = "webrtc", target_os = "windows")))]
+            #[cfg(not(any(feature = "webrtc", target_os = "windows", target_os = "macos")))]
             PipeTransport::Unavailable => {}
         }
     }
@@ -420,7 +420,7 @@ fn has_space(channel: &DataChannel, packet: &[u8]) -> bool {
 
 // Each record begins with its bounded application length. The stream already
 // guarantees ordering, so continuation shards need no separate identifiers.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 async fn send_record(sender: &ReliableSender, packet: &[u8]) -> bool {
     let first = packet.len().min(MAX_STREAM_PAYLOAD - 4);
     let mut header = Vec::with_capacity(first + 4);
@@ -437,7 +437,7 @@ async fn send_record(sender: &ReliableSender, packet: &[u8]) -> bool {
     true
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 async fn recv_record(receiver: &mut ReliableReceiver) -> Option<Vec<u8>> {
     let first = receiver.recv().await?;
     let (length, initial) = first.split_first_chunk::<4>()?;

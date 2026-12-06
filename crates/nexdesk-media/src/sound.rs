@@ -2,6 +2,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU8, AtomicU64, Ordering::Relaxed},
 };
+#[cfg(any(feature = "webrtc", target_os = "windows", target_os = "macos"))]
 use std::time::Duration;
 
 #[cfg(feature = "webrtc")]
@@ -13,13 +14,21 @@ use libwebrtc::{
 };
 #[cfg(feature = "webrtc")]
 use nexdesk_platform::AUDIO_RATE;
-use nexdesk_platform::{AUDIO_CHANNELS, AUDIO_SAMPLES, AudioCapture, AudioOutput, AudioStatus};
-#[cfg(target_os = "windows")]
-use nexdesk_transport::{Endpoint, packet::MAX_PAYLOAD};
+#[cfg(any(feature = "webrtc", target_os = "windows", target_os = "macos"))]
+use nexdesk_platform::AudioCapture;
+use nexdesk_platform::AudioStatus;
+#[cfg(any(feature = "webrtc", target_os = "windows", target_os = "macos"))]
+use nexdesk_platform::{AUDIO_CHANNELS, AUDIO_SAMPLES, AudioOutput};
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use nexdesk_transport::Endpoint;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use nexdesk_transport::packet::MAX_PAYLOAD;
 use serde::Serialize;
 #[cfg(feature = "webrtc")]
 use tokio::sync::mpsc;
-use tokio::{task::JoinHandle, time::MissedTickBehavior};
+use tokio::task::JoinHandle;
+#[cfg(any(feature = "webrtc", target_os = "windows", target_os = "macos"))]
+use tokio::time::MissedTickBehavior;
 #[cfg(feature = "webrtc")]
 use tokio_stream::StreamExt;
 
@@ -43,7 +52,7 @@ pub(crate) async fn send(source: NativeAudioSource, capture: Arc<Mutex<AudioCapt
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) async fn send_native(endpoint: Arc<Endpoint>, capture: Arc<Mutex<AudioCapture>>) {
     let Some(mut encoder) = crate::opus::OpusEncoder::new() else {
         return;
@@ -97,7 +106,7 @@ impl ReceivedSound {
         Self { counters, task }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(crate) fn start_native(endpoint: Arc<Endpoint>, gain: Arc<AtomicU8>) -> Self {
         let counters = Arc::new(Counters::default());
         let task = tokio::spawn(receive_native(endpoint, gain, counters.clone()));
@@ -147,7 +156,7 @@ async fn receive(
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 async fn receive_native(endpoint: Arc<Endpoint>, gain: Arc<AtomicU8>, counters: Arc<Counters>) {
     let Some(mut decoder) = crate::opus::OpusDecoder::new() else {
         return;
@@ -166,6 +175,7 @@ async fn receive_native(endpoint: Arc<Endpoint>, gain: Arc<AtomicU8>, counters: 
     }
 }
 
+#[cfg(any(feature = "webrtc", target_os = "windows", target_os = "macos"))]
 fn play(output: &mut Option<AudioOutput>, samples: &[i16], volume: u8, counters: &Counters) {
     counters.decoded.fetch_add(1, Relaxed);
     if samples.iter().any(|&value| value.unsigned_abs() > 24) {

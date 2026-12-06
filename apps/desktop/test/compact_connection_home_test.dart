@@ -5,9 +5,11 @@ import 'package:twinsill_desktop/connection/target_validator.dart';
 import 'package:twinsill_desktop/ui/components/nd_components.dart';
 import 'package:twinsill_desktop/lan/connection_password.dart';
 import 'package:twinsill_desktop/main.dart';
+import 'package:twinsill_desktop/ui/theme/nd_theme.dart';
+import 'package:twinsill_desktop/ui/workspace_sidebar.dart';
 
 void main() {
-  testWidgets('keeps the sidebar and navigates to all M-UI1 pages', (
+  testWidgets('keeps the same flat navigation order in both sidebar widths', (
     tester,
   ) async {
     await tester.binding.setSurfaceSize(const Size(1100, 690));
@@ -29,21 +31,64 @@ void main() {
         tester.getRect(find.byKey(const ValueKey('assist-local-card'))).left,
       ),
     );
-    for (final (navigation, content) in [
-      ('设备', '正在访问本机'),
-      ('设置', '全局连接设置'),
-      ('诊断与反馈', '导出本地诊断包'),
-      ('文件传输', '拖文件到这里'),
-      ('屏幕墙', '尚未打开远程桌面。'),
-      ('远程协助', '允许连接本机'),
-    ]) {
-      await tester.tap(find.text(navigation).first);
+    const items = [
+      (WorkspaceDestination.assist, '远程协助', '允许连接本机'),
+      (WorkspaceDestination.wall, '屏幕墙', '尚未打开远程桌面。'),
+      (WorkspaceDestination.devices, '设备', '正在访问本机'),
+      (WorkspaceDestination.transfer, '文件传输', '拖文件到这里'),
+      (WorkspaceDestination.settings, '设置', '全局连接设置'),
+      (WorkspaceDestination.feedback, '诊断与反馈', '导出本地诊断包'),
+    ];
+    Finder nav(WorkspaceDestination item) =>
+        find.byKey(ValueKey('workspace-nav-${item.name}'));
+
+    void expectSidebar({required bool compact}) {
+      final sidebar = find.byType(WorkspaceSidebar);
+      expect(tester.getSize(sidebar).width, compact ? 64 : 224);
+      for (final heading in ['工作台', '系统']) {
+        expect(
+          find.descendant(of: sidebar, matching: find.text(heading)),
+          findsNothing,
+        );
+      }
+      Rect? previous;
+      for (final (destination, label, _) in items) {
+        final item = nav(destination);
+        expect(
+          find.descendant(
+            of: item,
+            matching: compact ? find.byTooltip(label) : find.text(label),
+          ),
+          findsOneWidget,
+        );
+        final bounds = tester.getRect(item);
+        if (previous != null) {
+          expect(bounds.top - previous.bottom, NdSpace.xs);
+        }
+        previous = bounds;
+      }
+    }
+
+    expectSidebar(compact: false);
+    await tester.tap(find.byKey(const ValueKey('workspace-commands')));
+    await tester.pumpAndSettle();
+    final commands = tester.widget<NdCommandPalette>(
+      find.byType(NdCommandPalette),
+    );
+    expect(commands.commands.map((command) => command.label), [
+      for (final (_, label, _) in items) '前往$label',
+    ]);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+
+    for (final (destination, _, content) in items) {
+      await tester.tap(nav(destination));
       await tester.pumpAndSettle();
       expect(find.text(content), findsOneWidget);
     }
     await tester.binding.setSurfaceSize(const Size(300, 550));
     await tester.pumpAndSettle();
-    expect(find.byTooltip('设置'), findsOneWidget);
+    expectSidebar(compact: true);
   });
 
   testWidgets(

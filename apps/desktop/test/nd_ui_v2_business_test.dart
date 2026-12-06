@@ -99,6 +99,9 @@ void main() {
                 settings: DesktopSettings(),
                 saved: false,
                 identity: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+                preferences: WorkspacePreferences({
+                  WorkspacePreferences.sessionWindowChromeKey: 'top_bar',
+                }),
               ),
             ),
           ),
@@ -106,6 +109,7 @@ void main() {
         await tester.pump(const Duration(milliseconds: 110));
         await tester.pumpAndSettle();
         final bar = find.byType(SessionControlBar);
+        expect(find.byTooltip('独立窗口悬浮控制菜单'), findsNothing);
         expect(tester.getSize(bar).height, 44);
         expect(
           tester
@@ -210,7 +214,7 @@ void main() {
         await tester.tap(find.byTooltip('专注 工作站 2'));
         await tester.pumpAndSettle();
         expect(wall.focused?.viewer, 2);
-        await tester.tap(find.text('返回'));
+        await tester.tap(find.byTooltip('返回'));
         await tester.pumpAndSettle();
         await tester.tap(overflow);
         await tester.pumpAndSettle();

@@ -109,6 +109,12 @@ void nexdesk_m1_report_d3d11_render(uint64_t id, const void *frame, uint64_t seq
 // A successful call returns both an Arc lease and one retained CVPixelBuffer.
 const void *nexdesk_m1_acquire_cv_render_frame(uint64_t id, const void **image, uint64_t *sequence,
                                              int32_t *color, uint32_t *sharpness);
+// Same ownership. visible_size packs width in the high 32 bits and height in
+// the low 32 bits, from the same lease as image. Ignore the coded right/bottom
+// padding when drawing.
+const void *nexdesk_m1_acquire_cv_render_frame_v2(uint64_t id, const void **image, uint64_t *sequence,
+                                                int32_t *color, uint32_t *sharpness,
+                                                uint64_t *visible_size);
 #endif
 #if defined(_WIN32) || defined(__APPLE__)
 void nexdesk_m1_report_gpu_render(uint64_t id, const void *frame, uint64_t sequence, uint32_t render_us);
@@ -125,11 +131,15 @@ bool nexdesk_m1_copy_bgra(uint64_t id, uint32_t width, uint32_t height,
  * Routed connection errors include 17 (device offline), 18 (directory unavailable), and 19 (TURN unavailable).
  * Status 20 means the local device authorization key could not be loaded or created.
  * Status 21 means the OS password store is unavailable. Status 22 requires a protocol upgrade.
+ * Statuses 23 and 24 mean engine mismatch and WebRTC unavailable respectively.
+ * Statuses 25–36 identify Native UDP failures. Status 37 means engine settings are unavailable.
  * flags: 1 requests control, 2 remembers the credential, 4 uses a stored credential.
  * 32 selects the security credential when sending a manually entered password.
  * 64 advertises local cursor rendering. Use only if nexdesk_m2_cursor_port is present.
  * 16 accepts a password-authenticated host on first use when identity storage is available.
  * An existing host identity is always verified. Flag 8 uses device authorization with M3/M4.
+ * Choose at most one of 128 (Native UDP only) or 256 (WebRTC only) with M2/M3/M4.
+ * Omitting both uses the saved transport engine. Reconnects use the original engine.
  * JSON outputs are UTF-8 and not NUL terminated. Zero means no output.
  */
 uint64_t nexdesk_m2_connect(const uint8_t *address, size_t address_len,

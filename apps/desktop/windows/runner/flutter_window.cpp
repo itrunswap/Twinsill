@@ -30,9 +30,14 @@ constexpr UINT kExit = 2;
 bool TrayPreference() {
   DWORD value = 0;
   DWORD size = sizeof(value);
-  return RegGetValueW(HKEY_CURRENT_USER, kPreferences, L"Tray",
-                      RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS &&
-         value == 1;
+  const auto result = RegGetValueW(HKEY_CURRENT_USER, kPreferences, L"Tray",
+                                   RRF_RT_REG_DWORD, nullptr, &value, &size);
+  return result == ERROR_FILE_NOT_FOUND || (result == ERROR_SUCCESS && value != 0);
+}
+
+void ActivateWindow(HWND window) {
+  ShowWindow(window, IsIconic(window) ? SW_RESTORE : SW_SHOW);
+  SetForegroundWindow(window);
 }
 
 bool StoreTrayPreference(bool enabled) {
@@ -212,20 +217,20 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
-  if (home_ && session_channel_ && home_->GetHandle()) {
-    PostMessageW(home_->GetHandle(), kSessionClosed,
-                 static_cast<WPARAM>(session_id_), 0);
-  }
+  if (!home_) ConfigureTray(false);
+  const HWND home_window = home_ && session_channel_ ? home_->GetHandle() : nullptr;
   if (session_channel_) session_channel_->SetMethodCallHandler(nullptr);
   session_channel_.reset();
   if (window_channel_) window_channel_->SetMethodCallHandler(nullptr);
   window_channel_.reset();
   sessions_.clear();
-  ConfigureTray(false);
   background_channel_.reset();
   preview_texture_.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
+  }
+  if (home_window) {
+    PostMessageW(home_window, kSessionClosed, static_cast<WPARAM>(session_id_), 0);
   }
 
   Win32Window::OnDestroy();
@@ -296,6 +301,19 @@ void FlutterWindow::RegisterSessionChannel() {
               [reply](const std::string&, const std::string&, const Value*) { reply->Success(); },
               [reply]() { reply->NotImplemented(); }));
       return;
+    } else if (home_ && method == "dock") {
+      const auto* args = call.arguments()
+          ? std::get_if<flutter::EncodableList>(call.arguments()) : nullptr;
+      if (args && args->size() == 2 && home_->session_channel_) {
+        const auto viewer = SessionId(&(*args)[0]);
+        const auto* paused = std::get_if<bool>(&(*args)[1]);
+        if (viewer > 0 && paused &&
+            PostMessageW(GetHandle(), kCloseSession, 0, 0)) {
+          returned_viewer_ = viewer;
+          returned_paused_ = *paused;
+          success = true;
+        }
+      }
     } else if (home_ && method == "close") {
       // Let the channel reply before the message loop destroys this engine.
       success = PostMessageW(GetHandle(), kCloseSession, 0, 0) != 0;
@@ -344,10 +362,12 @@ bool FlutterWindow::FocusSession(int64_t id, bool request_close) {
 }
 
 bool FlutterWindow::ConfigureTray(bool enabled) {
-  if (enabled == tray_enabled_) return true;
+  if (enabled == (tray_window_ != nullptr)) return true;
   NOTIFYICONDATAW data{};
   data.cbSize = sizeof(data);
-  data.hWnd = GetHandle();
+  // The base window clears its handle before calling OnDestroy.
+  data.hWnd = enabled ? GetHandle() : tray_window_;
+  if (!data.hWnd) return false;
   data.uID = kTrayId;
   if (enabled) {
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
@@ -358,7 +378,7 @@ bool FlutterWindow::ConfigureTray(bool enabled) {
   if (!Shell_NotifyIconW(enabled ? NIM_ADD : NIM_DELETE, &data) && enabled) {
     return false;
   }
-  tray_enabled_ = enabled;
+  tray_window_ = enabled ? data.hWnd : nullptr;
   return true;
 }
 
@@ -375,8 +395,7 @@ void FlutterWindow::ShowTrayMenu(HWND window) {
       point.x, point.y, 0, window, nullptr);
   DestroyMenu(menu);
   if (chosen == kOpen) {
-    ShowWindow(window, SW_RESTORE);
-    SetForegroundWindow(window);
+    ActivateWindow(window);
   } else if (chosen == kExit) {
     DestroyWindow(window);
   }
@@ -397,7 +416,7 @@ void FlutterWindow::RegisterBackgroundChannel() {
     if (name == "status") {
       result->Success(flutter::EncodableValue(flutter::EncodableMap{
         {flutter::EncodableValue("traySupported"), flutter::EncodableValue(true)},
-        {flutter::EncodableValue("trayEnabled"), flutter::EncodableValue(tray_enabled_)},
+        {flutter::EncodableValue("trayEnabled"), flutter::EncodableValue(tray_window_ != nullptr)},
         {flutter::EncodableValue("startupSupported"), flutter::EncodableValue(true)},
         {flutter::EncodableValue("startupEnabled"), flutter::EncodableValue(StartsAtLogin())},
       }));
@@ -410,7 +429,7 @@ void FlutterWindow::RegisterBackgroundChannel() {
       if (ConfigureStartup(*enabled)) result->Success();
       else result->Error("startup");
     } else if (name == "setTray") {
-      const bool previous = tray_enabled_;
+      const bool previous = tray_window_ != nullptr;
       if (ConfigureTray(*enabled) && StoreTrayPreference(*enabled)) result->Success();
       else {
         ConfigureTray(previous);
@@ -422,10 +441,19 @@ void FlutterWindow::RegisterBackgroundChannel() {
   });
 }
 
+UINT TwinsillActivateMessage() {
+  static const UINT message = RegisterWindowMessageW(L"dev.nexdesk.twinsill.activate");
+  return message;
+}
+
 LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (!home_ && message != 0 && message == TwinsillActivateMessage()) {
+    ActivateWindow(hwnd);
+    return 0;
+  }
   if (message == kCloseSession && home_) {
     DestroyWindow(hwnd);
     return 0;
@@ -434,10 +462,18 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     const auto id = static_cast<int64_t>(wparam);
     const auto item = sessions_.find(id);
     if (item != sessions_.end() && !item->second->GetHandle()) {
+      const auto viewer = item->second->returned_viewer_;
+      const bool paused = item->second->returned_paused_;
       sessions_.erase(item);
       if (session_channel_) {
-        session_channel_->InvokeMethod(
-            "closed", std::make_unique<flutter::EncodableValue>(id));
+        using Value = flutter::EncodableValue;
+        if (viewer > 0) {
+          ActivateWindow(hwnd);
+          session_channel_->InvokeMethod("docked", std::make_unique<Value>(
+              flutter::EncodableList{Value(id), Value(viewer), Value(paused)}));
+        } else {
+          session_channel_->InvokeMethod("closed", std::make_unique<Value>(id));
+        }
       }
     }
     return 0;
@@ -447,22 +483,23 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       session_channel_->InvokeMethod("requestClose", nullptr);
       return 0;
     }
-    if (!home_ && (tray_enabled_ || !sessions_.empty())) {
-      ShowWindow(hwnd, tray_enabled_ ? SW_HIDE : SW_MINIMIZE);
+    if (!home_ && (tray_window_ || !sessions_.empty())) {
+      ShowWindow(hwnd, tray_window_ ? SW_HIDE : SW_MINIMIZE);
       return 0;
     }
   }
-  if (message == kTrayEvent && wparam == kTrayId) {
+  if (tray_window_ && message == kTrayEvent && wparam == kTrayId) {
     if (lparam == WM_RBUTTONUP) ShowTrayMenu(hwnd);
-    if (lparam == WM_LBUTTONDBLCLK) {
-      ShowWindow(hwnd, SW_RESTORE);
-      SetForegroundWindow(hwnd);
+    else if (lparam == WM_LBUTTONUP || lparam == WM_LBUTTONDBLCLK) {
+      ActivateWindow(hwnd);
     }
     return 0;
   }
-  if (taskbar_created_ != 0 && message == taskbar_created_ && tray_enabled_) {
-    tray_enabled_ = false;
-    if (!ConfigureTray(true)) ShowWindow(hwnd, SW_RESTORE);
+  if (taskbar_created_ != 0 && message == taskbar_created_) {
+    const bool was_in_tray = tray_window_ != nullptr;
+    tray_window_ = nullptr;
+    const bool restored = TrayPreference() && ConfigureTray(true);
+    if (was_in_tray && !restored) ActivateWindow(hwnd);
     return 0;
   }
   if (message == PreviewTexture::WM_APP_FRAME_READY && preview_texture_) {

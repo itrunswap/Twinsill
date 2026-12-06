@@ -1,19 +1,22 @@
-//! SQLite metadata and OS-protected LAN credentials.
+//! SQLite metadata and authenticated encryption for local credentials.
 #![forbid(unsafe_code)]
 
 mod directory;
 mod host_authentication;
 mod preferences;
 mod trusted;
+mod vault;
 mod workspace;
 pub use directory::RecentDirectory;
 pub use host_authentication::{HostAuthentication, PasswordMode};
 pub use preferences::{ApprovalPolicy, DesktopPermissions, DesktopPreferences};
 pub use trusted::{TrustedDevice, controller_key};
-pub use workspace::{SessionPreset, WorkspacePreferences, WorkspaceProxy, WorkspaceThemeMode};
+pub use workspace::{
+    SessionPreset, SessionWindowChrome, WorkspacePreferences, WorkspaceProxy, WorkspaceThemeMode,
+};
 
 use std::{
-    fs::{self, File, OpenOptions, TryLockError},
+    fs::{self, OpenOptions, TryLockError},
     io,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -27,9 +30,9 @@ use nexdesk_session::pairing::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use vault::{LockedVault, Vault};
 use zeroize::Zeroizing;
 
-const CREDENTIAL_SERVICE: &str = "dev.nexdesk.lan";
 const HOST_ACCOUNT: &str = "local-host-v2";
 const DIRECTORY_HOST_ACCOUNT: &str = "local-id-host-v1";
 const PROFILE_VERSION: u8 = 1;
@@ -134,8 +137,8 @@ pub enum StoreError {
     DataDirectory,
     #[error("the local database is unavailable")]
     Database(#[from] rusqlite::Error),
-    #[error("the system credential store is unavailable")]
-    Credentials(#[from] keyring::Error),
+    #[error("the local credential vault is unavailable")]
+    Credentials(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("the local credential lock is unavailable")]
     CredentialLock(#[source] io::Error),
     #[error("the saved device identity or credential is invalid")]
@@ -172,26 +175,35 @@ pub struct HostPreferences {
 pub struct Store {
     db: Connection,
     credential_lock_path: Option<PathBuf>,
+    vault: Vault,
 }
 
 impl Store {
     pub fn open() -> Result<Self, StoreError> {
         if let Some(path) = std::env::var_os("NEXDESK_DATA_DIR") {
-            let dir = std::path::PathBuf::from(path);
-            if !dir.is_absolute() {
-                return Err(StoreError::DataDirectory);
-            }
-            fs::create_dir_all(&dir).map_err(|_| StoreError::DataDirectory)?;
-            return Self::open_at(&dir.join("desktop.sqlite3"));
+            return Self::open_in(Path::new(&path));
         }
         let dirs = directories::ProjectDirs::from("dev", "NexDesk", "NexDesk")
             .ok_or(StoreError::DataDirectory)?;
-        let dir = dirs.data_local_dir();
+        Self::open_in(dirs.data_local_dir())
+    }
+
+    /// Open preferences for an explicit, isolated data directory.
+    pub fn open_in(dir: &Path) -> Result<Self, StoreError> {
+        if !dir.is_absolute() {
+            return Err(StoreError::DataDirectory);
+        }
         fs::create_dir_all(dir).map_err(|_| StoreError::DataDirectory)?;
         Self::open_at(&dir.join("desktop.sqlite3"))
     }
 
     fn open_at(path: &Path) -> Result<Self, StoreError> {
+        let namespace = std::env::var_os("NEXDESK_CREDENTIAL_NAMESPACE");
+        Self::open_at_with_vault(path, Vault::new(path, namespace.as_deref())?)
+    }
+
+    fn open_at_with_vault(path: &Path, vault: Vault) -> Result<Self, StoreError> {
+        vault.protect_directory()?;
         let db = Connection::open(path)?;
         db.busy_timeout(Duration::from_secs(2))?;
         // Query first so subsequent connections do not negotiate a journal-mode
@@ -278,6 +290,13 @@ impl Store {
              CREATE TABLE IF NOT EXISTS session_event (
                 id INTEGER PRIMARY KEY, time INTEGER NOT NULL, direction TEXT NOT NULL,
                 mode TEXT NOT NULL, outcome TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS encrypted_secrets (
+                service TEXT NOT NULL, account TEXT NOT NULL, nonce BLOB NOT NULL,
+                ciphertext BLOB NOT NULL, PRIMARY KEY(service, account)
+             );
+             CREATE TABLE IF NOT EXISTS vault_legacy_checked (
+                service TEXT NOT NULL, account TEXT NOT NULL, PRIMARY KEY(service, account)
              );",
         )?;
         let credential_lock_path =
@@ -285,13 +304,14 @@ impl Store {
         Ok(Self {
             db,
             credential_lock_path,
+            vault,
         })
     }
 
-    /// Serialize credential updates across the agent and clients without a SQLite write lock.
-    fn lock_credentials(&self) -> Result<Option<File>, StoreError> {
+    /// Serialize key initialization and credential updates across the agent and clients.
+    fn lock_credentials(&self) -> Result<LockedVault<'_>, StoreError> {
         let Some(path) = &self.credential_lock_path else {
-            return Ok(None);
+            return Ok(LockedVault::new(self, None));
         };
         let lock = OpenOptions::new()
             .read(true)
@@ -303,7 +323,7 @@ impl Store {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             match lock.try_lock() {
-                Ok(()) => return Ok(Some(lock)),
+                Ok(()) => return Ok(LockedVault::new(self, Some(lock))),
                 Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                     thread::sleep(Duration::from_millis(20));
                 }
@@ -378,12 +398,12 @@ impl Store {
         &self,
         addr: SocketAddr,
     ) -> Result<Option<(HostIdentity, ConnectionSecret)>, StoreError> {
-        let _lock = self.lock_credentials()?;
+        let vault = self.lock_credentials()?;
         let Some((identity, true)) = self.lan_row(addr)? else {
             return Ok(None);
         };
         let pin = identity.parse()?;
-        let secret = read_secret(&remote_account(addr, pin))?;
+        let secret = vault.read_secret(&remote_account(addr, pin))?;
         secret
             .map(|value| Ok((pin, ConnectionSecret::from_keyring(&value)?)))
             .transpose()
@@ -415,7 +435,7 @@ impl Store {
         pin: HostIdentity,
         remember: Option<&[u8]>,
     ) -> Result<bool, StoreError> {
-        let _lock = self.lock_credentials()?;
+        let vault = self.lock_credentials()?;
         let previous = self.lan_row(addr)?;
         if let Some((identity, _)) = &previous
             && identity.parse::<HostIdentity>()? != pin
@@ -425,9 +445,7 @@ impl Store {
         let had_password = previous.is_some_and(|(_, remembered)| remembered);
         let account = remote_account(addr, pin);
         let credential_result = match remember {
-            Some(code) => {
-                entry(&account).and_then(|entry| entry.set_secret(code).map_err(StoreError::from))
-            }
+            Some(code) => vault.write_secret(&account, code),
             None => Ok(()),
         };
         let remembered = had_password || remember.is_some() && credential_result.is_ok();
@@ -482,9 +500,9 @@ impl Store {
     }
 
     pub fn forget(&self, addr: SocketAddr, remove_recent: bool) -> Result<(), StoreError> {
-        let _lock = self.lock_credentials()?;
+        let vault = self.lock_credentials()?;
         if let Some((pin, true)) = self.lan_row(addr)? {
-            delete_secret(&remote_account(addr, pin.parse()?))?;
+            vault.delete_secret(&remote_account(addr, pin.parse()?))?;
         }
         let transaction = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         transaction.execute(
@@ -590,8 +608,8 @@ pub fn directory_host() -> Result<(AccessCode, HostPairing), StoreError> {
 
 fn host_credential(account: &str) -> Result<(AccessCode, HostPairing), StoreError> {
     let store = Store::open()?;
-    let _lock = store.lock_credentials()?;
-    if let Some(bytes) = read_secret(account)? {
+    let vault = store.lock_credentials()?;
+    if let Some(bytes) = vault.read_secret(account)? {
         let (version, payload) = bytes.split_first().ok_or(StoreError::Invalid)?;
         if *version != PROFILE_VERSION || payload.len() <= 6 {
             return Err(StoreError::Invalid);
@@ -603,23 +621,27 @@ fn host_credential(account: &str) -> Result<(AccessCode, HostPairing), StoreErro
     }
     let code = AccessCode::generate()?;
     let pairing = HostPairing::enroll(&code)?;
-    save_host_credential(account, &code, &pairing)?;
+    save_host_credential(&vault, account, &code, &pairing)?;
     Ok((code, pairing))
 }
 
 pub fn save_local_host(code: &AccessCode, pairing: &HostPairing) -> Result<(), StoreError> {
     let store = Store::open()?;
-    let _lock = store.lock_credentials()?;
-    save_host_credential(HOST_ACCOUNT, code, pairing)
+    save_host_credential(&store.lock_credentials()?, HOST_ACCOUNT, code, pairing)
 }
 
 pub fn save_directory_host(code: &AccessCode, pairing: &HostPairing) -> Result<(), StoreError> {
     let store = Store::open()?;
-    let _lock = store.lock_credentials()?;
-    save_host_credential(DIRECTORY_HOST_ACCOUNT, code, pairing)
+    save_host_credential(
+        &store.lock_credentials()?,
+        DIRECTORY_HOST_ACCOUNT,
+        code,
+        pairing,
+    )
 }
 
 fn save_host_credential(
+    vault: &LockedVault<'_>,
     account: &str,
     code: &AccessCode,
     pairing: &HostPairing,
@@ -629,43 +651,9 @@ fn save_host_credential(
     payload.push(PROFILE_VERSION);
     payload.extend_from_slice(code.as_bytes());
     payload.extend_from_slice(&setup);
-    entry(account)?.set_secret(&payload)?;
-    Ok(())
+    vault.write_secret(account, &payload)
 }
 
 fn remote_account(addr: SocketAddr, identity: HostIdentity) -> String {
     format!("remote:{addr}:{identity}")
-}
-
-fn entry(account: &str) -> Result<keyring::Entry, StoreError> {
-    let service = if let Some(namespace) = std::env::var_os("NEXDESK_CREDENTIAL_NAMESPACE") {
-        let namespace = namespace.to_str().ok_or(StoreError::Invalid)?;
-        if namespace.is_empty()
-            || namespace.len() > 48
-            || !namespace
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        {
-            return Err(StoreError::Invalid);
-        }
-        format!("{CREDENTIAL_SERVICE}.{namespace}")
-    } else {
-        CREDENTIAL_SERVICE.to_owned()
-    };
-    keyring::Entry::new(&service, account).map_err(StoreError::from)
-}
-
-fn read_secret(account: &str) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
-    match entry(account)?.get_secret() {
-        Ok(secret) => Ok(Some(Zeroizing::new(secret))),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn delete_secret(account: &str) -> Result<(), StoreError> {
-    match entry(account)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(error) => Err(error.into()),
-    }
 }

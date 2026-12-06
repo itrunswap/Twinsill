@@ -4,20 +4,24 @@ import 'package:flutter/material.dart';
 
 import '../theme/nd_theme.dart';
 import 'nd_button.dart';
+import 'nd_icons.dart';
 
 class NdGlassChip extends StatelessWidget {
   const NdGlassChip({
     super.key,
     required this.label,
     this.icon,
+    this.glyph,
     this.onPressed,
     this.mono = false,
     this.iconOnly = false,
     this.frosted = true,
-  });
+  }) : assert(icon == null || glyph == null),
+       assert(!iconOnly || icon != null || glyph != null);
 
   final String label;
   final IconData? icon;
+  final NdGlyph? glyph;
   final VoidCallback? onPressed;
   final bool mono, iconOnly, frosted;
 
@@ -57,7 +61,8 @@ class NdGlassChip extends StatelessWidget {
             child: iconOnly
                 ? NdIconButton(
                     tooltip: label,
-                    icon: icon!,
+                    icon: icon,
+                    glyph: glyph,
                     size: NdButtonSize.sm,
                     onPressed: onPressed,
                   )
@@ -65,6 +70,7 @@ class NdGlassChip extends StatelessWidget {
                     variant: NdButtonVariant.ghost,
                     size: NdButtonSize.sm,
                     icon: icon,
+                    glyph: glyph,
                     onPressed: onPressed,
                     child: Text(label, style: ink),
                   ),
@@ -79,7 +85,9 @@ class NdGlassChip extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               spacing: NdSpace.xs,
               children: [
-                if (icon case final leading?)
+                if (glyph case final leading?)
+                  NdIcon(leading, size: 14, color: NexDeskPalette.glassText)
+                else if (icon case final leading?)
                   Icon(leading, size: 14, color: NexDeskPalette.glassText),
                 Flexible(
                   child: Text(

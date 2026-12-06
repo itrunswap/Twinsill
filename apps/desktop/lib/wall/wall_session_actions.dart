@@ -6,10 +6,16 @@ import 'wall_controller.dart';
 import 'wall_session.dart';
 
 Widget wallIconButton({
-  required IconData icon,
+  IconData? icon,
+  NdGlyph? glyph,
   required String label,
   required VoidCallback? onPressed,
-}) => NdIconButton(tooltip: label, icon: icon, onPressed: onPressed);
+}) => NdIconButton(
+  tooltip: label,
+  icon: icon,
+  glyph: glyph,
+  onPressed: onPressed,
+);
 
 Future<void> showWallFiles(BuildContext context, WallSession session) async {
   final collaboration = session.collaboration;

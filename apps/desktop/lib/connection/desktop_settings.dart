@@ -1,5 +1,6 @@
 import 'directory_origin.dart';
 import 'session_permissions.dart';
+import 'transport_engine.dart';
 import 'video_quality.dart';
 
 enum ApprovalPolicy {
@@ -30,6 +31,7 @@ final class DesktopSettings {
     this.useSelfHosted = false,
     this.directory = '',
     this.forceRelay = false,
+    this._transportEngine,
     this.lanAllowed = true,
     this.lanDiscoveryDisabled = false,
     this.idReceiveDisabled = false,
@@ -62,6 +64,9 @@ final class DesktopSettings {
       useSelfHosted: json['use_self_hosted'] == true,
       directory: json['directory'] as String,
       forceRelay: json['force_relay'] == true,
+      transportEngine: TransportEnginePreference.tryParse(
+        json['transport_engine'],
+      ),
       lanAllowed: json['lan_allowed'] == true,
       lanDiscoveryDisabled: json['lan_discovery_disabled'] == true,
       idReceiveDisabled: json['id_receive_disabled'] == true,
@@ -101,6 +106,10 @@ final class DesktopSettings {
   final DesktopVideoCodec videoCodec;
   final int? maxVideoMbps;
   final DesktopPermissions permissions;
+  final TransportEnginePreference? _transportEngine;
+
+  TransportEnginePreference get transportEngine =>
+      _transportEngine ?? TransportEnginePreference.platformDefault;
 
   VideoQuality get videoQuality => VideoQuality(
     profile: VideoProfile.parse(quality),
@@ -116,6 +125,7 @@ final class DesktopSettings {
     bool? useSelfHosted,
     String? directory,
     bool? forceRelay,
+    TransportEnginePreference? transportEngine,
     String? address,
     int? port,
     bool? lanAllowed,
@@ -134,6 +144,7 @@ final class DesktopSettings {
     useSelfHosted: useSelfHosted ?? this.useSelfHosted,
     directory: directory ?? this.directory,
     forceRelay: forceRelay ?? this.forceRelay,
+    transportEngine: transportEngine ?? _transportEngine,
     lanAllowed: lanAllowed ?? this.lanAllowed,
     lanDiscoveryDisabled: lanDiscoveryDisabled ?? this.lanDiscoveryDisabled,
     idReceiveDisabled: idReceiveDisabled ?? this.idReceiveDisabled,
@@ -157,6 +168,7 @@ final class DesktopSettings {
     'use_self_hosted': useSelfHosted,
     'directory': directory,
     if (forceRelay) 'force_relay': true,
+    'transport_engine': transportEngine.value,
     'lan_allowed': lanAllowed,
     if (lanDiscoveryDisabled) 'lan_discovery_disabled': true,
     if (idReceiveDisabled) 'id_receive_disabled': true,

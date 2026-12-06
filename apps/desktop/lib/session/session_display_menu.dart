@@ -6,7 +6,6 @@ import 'package:flutter/material.dart';
 import '../connection/video_quality.dart';
 import '../lan/native_collaboration.dart';
 import '../lan/remote_surface.dart';
-import '../lan/session_tools.dart';
 import '../lan/session_window.dart';
 import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
@@ -192,7 +191,7 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
   List<Widget> _resolution(Size monitor) {
     if (!modes.supported) {
       return [
-        NdMenuItem(
+        NdMenuInfo(
           session.allows(CollaborationCapability.display)
               ? '当前显示器不可更改分辨率'
               : '未授予物理分辨率权限',
@@ -219,7 +218,7 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
       ),
       menuDivider,
       for (final mode in modes.distinctSizes) choice(mode.sizeLabel, mode),
-      if (modes.busy) const NdMenuItem('正在读取显示模式…'),
+      if (modes.busy) const NdMenuInfo('正在读取显示模式…'),
       if (modes.issue case final error?)
         NdMenuItem(error, onPressed: () => modes.load()),
     ];
@@ -286,7 +285,7 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
             ),
           if (resolvedPreset == null) const NdMenuItem('自定义', selected: true),
         ],
-        icon: Icons.tune,
+        glyph: NdGlyph.adjustments,
         value: resolvedPreset?.label ?? '自定义',
         width: 168,
       ),
@@ -308,9 +307,9 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
                   ? () => _quality(quality.withCaps(fps: n))
                   : null,
             ),
-          const NdMenuItem('360Hz · 上限 240Hz'),
+          const NdMenuInfo('360Hz · 上限 240Hz'),
         ],
-        icon: Icons.refresh,
+        glyph: NdGlyph.refresh,
         value: fps == 0 ? '自动' : '${fps}Hz',
         width: 168,
       ),
@@ -319,7 +318,7 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
       NdSubmenu(
         '屏幕分辨率',
         _resolution(monitor),
-        icon: Icons.monitor_outlined,
+        glyph: NdGlyph.desktop,
         width: 300,
         onOpen: () => unawaited(modes.load()),
       ),
@@ -328,7 +327,7 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
         [
           for (final mode in const [SurfaceScale.original, SurfaceScale.fit])
             NdMenuItem(
-              mode == SurfaceScale.fit ? '自动适应窗口' : '1:1 原始像素',
+              mode.label,
               selected: session.scale == mode && session.zoomPercent == null,
               onPressed: available ? () => session.setScale(mode) : null,
             ),
@@ -351,15 +350,11 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
                   : null,
             ),
         ],
-        icon: Icons.fit_screen_outlined,
+        glyph: NdGlyph.fitScreen,
         width: 232,
         value: session.zoomPercent != null
             ? '${session.zoomPercent}%'
-            : session.scale == SurfaceScale.fit
-            ? '适应窗口'
-            : session.scale == SurfaceScale.original
-            ? '原始比例'
-            : '放大',
+            : session.scale.label,
       ),
     ];
     final advancedItems = <Widget>[
@@ -375,7 +370,7 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
           ),
         )
       else
-        const NdMenuItem('真彩 4:4:4', hint: '当前连接使用兼容色度', toggle: false),
+        const NdMenuInfo('真彩 4:4:4 · 当前连接使用兼容色度'),
       _qualitySwitch(
         '极速刷新模式',
         lowLatency,
@@ -427,7 +422,7 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
                   ? () => _setRendering(!accelerated)
                   : null,
             ),
-          NdMenuItem('静帧无损 · $stillStatus', hint: '静止时补回原始 RGB 像素；活动时使用实时视频。'),
+          NdMenuInfo('静帧无损 · $stillStatus', hint: '静止时补回原始 RGB 像素，活动时使用实时视频。'),
           menuDivider,
           _Sharpness(
             value: sharpness,
@@ -472,7 +467,7 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
                   : null,
             ),
         ],
-        icon: Icons.settings_outlined,
+        glyph: NdGlyph.settings,
         width: 280,
       ),
       menuDivider,
@@ -481,15 +476,6 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
         toggle: session.showMediaStatus,
         onPressed: available
             ? () => session.setMediaStatusVisible(!session.showMediaStatus)
-            : null,
-      ),
-      NdMenuItem(
-        '连接与媒体统计',
-        icon: Icons.monitor_heart_outlined,
-        trailingIcon: Icons.chevron_right,
-        hint: session.receivedSummary,
-        onPressed: available && session.collaboration != null
-            ? SessionToolActions(context, session).diagnostics
             : null,
       ),
     ];
@@ -512,7 +498,7 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
               width: 92,
               child: NdButton(
                 onPressed: available ? menu.toggle : null,
-                icon: Icons.tune,
+                glyph: NdGlyph.adjustments,
                 size: NdButtonSize.sm,
                 padding: const EdgeInsets.symmetric(horizontal: 6),
                 trailing: const NdIcon(NdGlyph.chevronDown, size: 16),
@@ -526,7 +512,7 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
         '显示',
         items,
         width: 272,
-        icon: Icons.monitor_outlined,
+        glyph: NdGlyph.desktop,
         onOpen: _refresh,
       ),
     );

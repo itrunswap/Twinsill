@@ -113,7 +113,6 @@ class _PasswordDialogState extends State<_PasswordDialog> {
   @override
   Widget build(BuildContext context) => NdModal(
     title: '输入连接密码',
-    width: 400,
     actions: [
       NdButton(
         variant: NdButtonVariant.ghost,
@@ -121,7 +120,7 @@ class _PasswordDialogState extends State<_PasswordDialog> {
         child: const Text('取消'),
       ),
       NdButton(
-        variant: NdButtonVariant.primary,
+        variant: NdButtonVariant.accent,
         onPressed: _valid ? _submit : null,
         child: const Text('确认连接'),
       ),
@@ -130,12 +129,12 @@ class _PasswordDialogState extends State<_PasswordDialog> {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: NdSpace.md,
         children: [
           Text(
             formatDeviceId(widget.target),
             style: NdTextStyle.caption.merge(NdTextStyle.tnum),
           ),
-          const SizedBox(height: NdSpace.md),
           if (_stored)
             Wrap(
               spacing: NdSpace.sm,
@@ -172,9 +171,7 @@ class _PasswordDialogState extends State<_PasswordDialog> {
                   setState(() => _obscure = !_obscure);
                   _focus.requestFocus();
                 },
-                icon: _obscure
-                    ? Icons.visibility_outlined
-                    : Icons.visibility_off_outlined,
+                glyph: _obscure ? NdGlyph.eye : NdGlyph.eyeOff,
               ),
               onChanged: (_) => setState(() {}),
               onSubmitted: (_) => _submit(),
@@ -228,7 +225,7 @@ class SecurityPasswordChoice extends StatelessWidget {
       child: NdButton(
         size: NdButtonSize.sm,
         active: value,
-        icon: value ? Icons.check : Icons.lock_outline,
+        glyph: value ? NdGlyph.check : NdGlyph.lock,
         onPressed: onChanged == null ? null : () => onChanged!(!value),
         child: const Text('用安全密码验证'),
       ),

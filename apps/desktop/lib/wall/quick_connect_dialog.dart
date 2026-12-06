@@ -36,6 +36,7 @@ class _QuickConnectDialogState extends State<QuickConnectDialog> {
   late final _port = TextEditingController(text: widget.port.toString());
   bool _lan = false;
   bool _security = false;
+  bool _obscure = true;
 
   AssistTarget? get _target {
     final validator = widget.validator;
@@ -89,7 +90,6 @@ class _QuickConnectDialogState extends State<QuickConnectDialog> {
   @override
   Widget build(BuildContext context) => NdModal(
     title: '快速连接设备',
-    width: 416,
     actions: [
       NdButton(
         variant: NdButtonVariant.ghost,
@@ -97,7 +97,7 @@ class _QuickConnectDialogState extends State<QuickConnectDialog> {
         child: const Text('取消'),
       ),
       NdButton(
-        variant: NdButtonVariant.primary,
+        variant: NdButtonVariant.accent,
         onPressed: _target == null ? null : _submit,
         child: const Text('连接并加入屏幕墙'),
       ),
@@ -137,6 +137,7 @@ class _QuickConnectDialogState extends State<QuickConnectDialog> {
                   _password.clear();
                   _lan = lan;
                   _security = false;
+                  _obscure = true;
                 });
               },
             ),
@@ -158,10 +159,16 @@ class _QuickConnectDialogState extends State<QuickConnectDialog> {
             controller: _password,
             inputFormatters: [LengthLimitingTextInputFormatter(24)],
             mono: true,
-            obscureText: true,
+            obscureText: _obscure,
             enableSuggestions: false,
             autocorrect: false,
             label: '临时密码或安全密码',
+            suffix: NdIconButton(
+              size: NdButtonSize.sm,
+              tooltip: _obscure ? '显示输入的密码' : '隐藏输入的密码',
+              glyph: _obscure ? NdGlyph.eye : NdGlyph.eyeOff,
+              onPressed: () => setState(() => _obscure = !_obscure),
+            ),
             onChanged: (_) => setState(() {}),
             onSubmitted: (_) => _submit(),
           ),

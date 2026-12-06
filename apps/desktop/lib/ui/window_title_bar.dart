@@ -69,7 +69,7 @@ class _WindowTitleBarState extends State<WindowTitleBar> {
   Widget build(BuildContext context) => SizedBox(
     height: 36,
     child: ColoredBox(
-      color: context.nd.bgSurface,
+      color: context.nd.bgShell,
       child: Row(
         children: [
           Expanded(
@@ -84,7 +84,14 @@ class _WindowTitleBarState extends State<WindowTitleBar> {
                 child: SizedBox(
                   width: widget.sidebarWidth,
                   height: 36,
-                  child: ColoredBox(color: context.nd.bgSidebar),
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: context.nd.bgSidebar,
+                      border: Border(
+                        right: BorderSide(color: context.nd.border),
+                      ),
+                    ),
+                  ),
                 ),
               ),
             ),
@@ -118,24 +125,29 @@ class _WindowTitleBarState extends State<WindowTitleBar> {
         child: NdTappable(
           semanticLabel: label,
           onPressed: () => _send(method),
-          builder: (context, states) => AnimatedContainer(
-            duration: NdMotion.feedback,
-            curve: NdMotion.ease,
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              color: states.contains(WidgetState.hovered)
-                  ? (method == 'close'
-                        ? p.danger.withValues(alpha: .12)
-                        : p.bgHover)
-                  : NexDeskPalette.clear,
-              border: Border.all(
-                color: states.contains(WidgetState.focused)
-                    ? p.borderFocus
-                    : NexDeskPalette.clear,
+          builder: (context, states) {
+            final hovered = states.contains(WidgetState.hovered);
+            final close = method == 'close';
+            final hover = close ? p.danger : p.bgHover;
+            return AnimatedContainer(
+              duration: NdMotion.feedback,
+              curve: NdMotion.ease,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: hovered ? hover : hover.withValues(alpha: 0),
+                border: Border.all(
+                  color: states.contains(WidgetState.focused)
+                      ? p.borderFocus
+                      : NexDeskPalette.clear,
+                ),
               ),
-            ),
-            child: NdIcon(glyph, size: 18, color: p.textSecondary),
-          ),
+              child: NdIcon(
+                glyph,
+                size: 18,
+                color: hovered && close ? p.accentFg : p.textSecondary,
+              ),
+            );
+          },
         ),
       ),
     );

@@ -14,13 +14,16 @@ abstract final class NdSpace {
 }
 
 abstract final class NdRadius {
+  static const xs = 4.0;
   static const sm = 6.0;
   static const md = 8.0;
   static const filled = 10.0;
   static const lg = 12.0;
+  static const pill = 999.0;
 }
 
 abstract final class NdMotion {
+  static const press = Duration(milliseconds: 100);
   static const feedback = Duration(milliseconds: 120);
   static const selection = Duration(milliseconds: 150);
   static const toggle = Duration(milliseconds: 160);
@@ -140,12 +143,15 @@ abstract final class NdTextStyle {
     fontFamilyFallback: _fontFallback,
     fontSize: 14,
     fontWeight: FontWeight.w600,
+    height: 1.35,
+    leadingDistribution: TextLeadingDistribution.even,
   );
   static const body = TextStyle(
     fontFamily: NdFonts.latin,
     fontFamilyFallback: _fontFallback,
     fontSize: 13.5,
     height: 1.4,
+    leadingDistribution: TextLeadingDistribution.even,
     fontWeight: FontWeight.w400,
   );
   static const label = TextStyle(
@@ -153,6 +159,7 @@ abstract final class NdTextStyle {
     fontFamilyFallback: _fontFallback,
     fontSize: 13.5,
     height: 1.3,
+    leadingDistribution: TextLeadingDistribution.even,
     fontWeight: FontWeight.w400,
   );
   static const button = TextStyle(
@@ -160,6 +167,7 @@ abstract final class NdTextStyle {
     fontFamilyFallback: _fontFallback,
     fontSize: 13.5,
     height: 1.3,
+    leadingDistribution: TextLeadingDistribution.even,
     fontWeight: FontWeight.w500,
   );
   static const caption = TextStyle(
@@ -167,6 +175,7 @@ abstract final class NdTextStyle {
     fontFamilyFallback: _fontFallback,
     fontSize: 12.5,
     height: 1.35,
+    leadingDistribution: TextLeadingDistribution.even,
     fontWeight: FontWeight.w400,
   );
   static const tableHeader = TextStyle(
@@ -174,5 +183,7 @@ abstract final class NdTextStyle {
     fontFamilyFallback: _fontFallback,
     fontSize: 11.5,
     fontWeight: FontWeight.w600,
+    height: 1.25,
+    leadingDistribution: TextLeadingDistribution.even,
   );
 }

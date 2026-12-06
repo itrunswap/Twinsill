@@ -65,8 +65,8 @@ class WallPage extends StatelessWidget {
                             mainAxisSize: MainAxisSize.min,
                             spacing: NdSpace.md,
                             children: [
-                              Icon(
-                                Icons.grid_view_outlined,
+                              NdIcon(
+                                NdGlyph.wall,
                                 color: context.nd.accentText,
                                 size: 26,
                               ),
@@ -168,7 +168,7 @@ class _WallHeader extends StatelessWidget {
     ),
     child: LayoutBuilder(
       builder: (context, box) {
-        final compact = box.maxWidth < 716;
+        final compact = box.maxWidth < 920;
         final foldActions = box.maxWidth < 368;
         final actions = _WallActions(
           wall: wall,
@@ -190,7 +190,7 @@ class _WallHeader extends StatelessWidget {
               AnchoredPopover(
                 width: 204,
                 anchor: (_, menu) => NdIconButton(
-                  icon: Icons.tune,
+                  glyph: NdGlyph.adjustments,
                   tooltip: '屏幕墙操作',
                   onPressed: () => menu.isOpen ? menu.close() : menu.open(),
                 ),
@@ -208,7 +208,8 @@ class _WallHeader extends StatelessWidget {
 class _WallTabs extends StatelessWidget {
   const _WallTabs({required this.wall});
   final WallController wall;
-  static const _tabWidth = 156.0;
+  static const _minTabWidth = 140.0;
+  static const _maxTabWidth = 184.0;
   static const _gap = NdSpace.xs;
 
   @override
@@ -217,19 +218,30 @@ class _WallTabs extends StatelessWidget {
     if (sessions.isEmpty) return const SizedBox.shrink();
     return LayoutBuilder(
       builder: (context, box) {
-        final totalWidth = sessions.length * (_tabWidth + _gap) - _gap;
-        final capacity = totalWidth <= box.maxWidth
+        final totalWidth = sessions.length * (_minTabWidth + _gap) - _gap;
+        final fitsAll = totalWidth <= box.maxWidth;
+        final availableWidth = fitsAll
+            ? box.maxWidth
+            : box.maxWidth - NdButtonSize.sm.height - _gap;
+        final capacity = fitsAll
             ? sessions.length
-            : ((box.maxWidth - NdButtonSize.sm.height) / (_tabWidth + _gap))
-                  .floor()
-                  .clamp(0, sessions.length);
+            : ((availableWidth + _gap) / (_minTabWidth + _gap)).floor().clamp(
+                0,
+                sessions.length,
+              );
+        final tabWidth = capacity == 0
+            ? 0.0
+            : ((availableWidth - (capacity - 1) * _gap) / capacity).clamp(
+                _minTabWidth,
+                _maxTabWidth,
+              );
         final hidden = sessions.skip(capacity).toList(growable: false);
         return Row(
           spacing: _gap,
           children: [
             for (final session in sessions.take(capacity))
               SizedBox(
-                width: _tabWidth,
+                width: tabWidth,
                 child: _SessionTab(wall: wall, session: session),
               ),
             if (hidden.isNotEmpty)
@@ -238,7 +250,7 @@ class _WallTabs extends StatelessWidget {
                 anchor: (_, menu) => NdIconButton(
                   key: const ValueKey('wall-tab-overflow'),
                   tooltip: '更多会话（${hidden.length}）',
-                  icon: Icons.more_horiz,
+                  glyph: NdGlyph.more,
                   size: NdButtonSize.sm,
                   active: hidden.contains(wall.selected),
                   onPressed: () => menu.isOpen ? menu.close() : menu.open(),
@@ -323,13 +335,13 @@ class _SessionTab extends StatelessWidget {
             ),
             NdIconButton(
               size: NdButtonSize.sm,
-              icon: session.inWindow ? Icons.open_in_new : Icons.open_in_full,
+              glyph: session.inWindow ? NdGlyph.external : NdGlyph.fullscreen,
               tooltip: session.inWindow ? '打开独立窗口' : '专注 ${session.label}',
               onPressed: session.handoff ? null : _open,
             ),
             NdIconButton(
               size: NdButtonSize.sm,
-              icon: Icons.close,
+              glyph: NdGlyph.close,
               tooltip: '断开 ${session.label}',
               onPressed: session.handoff
                   ? null
@@ -372,19 +384,24 @@ class _WallActions extends StatelessWidget {
           ? () => showWallFiles(context, session)
           : null;
       final actions = [
-        _action(Icons.link, '连接', wall.isFull ? null : onConnect, accent: true),
+        _action(
+          NdGlyph.link,
+          '连接',
+          wall.isFull ? null : onConnect,
+          accent: true,
+        ),
         ColumnPickerPopover(wall: wall, compact: compact && !wrap),
         SyncPopover(wall: wall, compact: compact && !wrap),
-        _action(Icons.upload_outlined, '传文件', transfer),
+        _action(NdGlyph.upload, '传文件', transfer),
         wallIconButton(
-          icon: Icons.open_in_new,
+          glyph: NdGlyph.external,
           label: '弹出独立窗口',
           onPressed: current && session.ready
               ? () => popOutWallSession(context, wall, session)
               : null,
         ),
         wallIconButton(
-          icon: Icons.power_settings_new,
+          glyph: NdGlyph.power,
           label: '断开屏幕墙内所有会话',
           onPressed: wall.tiles.isNotEmpty
               ? () => _disconnectAll(context)
@@ -402,7 +419,7 @@ class _WallActions extends StatelessWidget {
   );
 
   Widget _action(
-    IconData icon,
+    NdGlyph glyph,
     String label,
     VoidCallback? onPressed, {
     bool accent = false,
@@ -410,13 +427,13 @@ class _WallActions extends StatelessWidget {
     final variant = accent ? NdButtonVariant.accent : NdButtonVariant.secondary;
     return compact && !wrap
         ? NdIconButton(
-            icon: icon,
+            glyph: glyph,
             tooltip: label,
             onPressed: onPressed,
             variant: variant,
           )
         : NdButton(
-            icon: icon,
+            glyph: glyph,
             onPressed: onPressed,
             variant: variant,
             child: Text(label),

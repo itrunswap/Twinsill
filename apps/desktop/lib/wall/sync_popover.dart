@@ -11,11 +11,13 @@ class SyncPopover extends StatelessWidget {
     required this.wall,
     this.onOpenChanged,
     this.compact = false,
+    this.size = NdButtonSize.md,
   });
 
   final WallController wall;
   final ValueChanged<bool>? onOpenChanged;
   final bool compact;
+  final NdButtonSize size;
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
@@ -25,16 +27,18 @@ class SyncPopover extends StatelessWidget {
       onOpenChanged: onOpenChanged,
       anchor: (menu) => compact
           ? NdIconButton(
-              icon: Icons.sync,
+              glyph: NdGlyph.sync,
+              size: size,
               tooltip: wall.syncEnabled ? '同步已开启' : '群控同步',
               active: wall.syncEnabled,
               onPressed: wall.tiles.isEmpty ? null : menu.toggle,
             )
           : NdButton(
               onPressed: wall.tiles.isEmpty ? null : menu.toggle,
-              icon: Icons.sync,
+              glyph: NdGlyph.sync,
+              size: size,
               active: wall.syncEnabled,
-              trailing: const Icon(Icons.expand_more, size: 16),
+              trailing: const NdIcon(NdGlyph.chevronDown, size: 16),
               child: const Text('同步'),
             ),
       items: [

@@ -203,13 +203,12 @@ class _TransferPageState extends State<TransferPage> {
 
   Widget _buildPage(BuildContext context, Widget? fileButtons) {
     final queue = widget.queue;
-    final p = context.nd;
     final groups = <TransferTarget, List<BulkTransfer>>{};
     for (final job in queue.jobs) {
       (groups[job.target] ??= []).add(job);
     }
     return WorkspacePage(
-      title: '传输',
+      title: '文件传输',
       subtitle: '把文件拖进来，发送到已授权的设备',
       actions: Wrap(
         spacing: NdSpace.sm,
@@ -217,14 +216,14 @@ class _TransferPageState extends State<TransferPage> {
         children: [
           NdButton(
             onPressed: _openFolder,
-            icon: Icons.folder_outlined,
+            glyph: NdGlyph.folder,
             child: const Text('打开接收文件夹'),
           ),
           NdButton(
             onPressed: queue.jobs.any((job) => job.terminal)
                 ? queue.clearFinished
                 : null,
-            icon: Icons.delete_outline,
+            glyph: NdGlyph.delete,
             child: const Text('清空已完成'),
           ),
         ],
@@ -233,50 +232,11 @@ class _TransferPageState extends State<TransferPage> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         spacing: NdSpace.lg,
         children: [
-          NdCard(
-            padding: EdgeInsets.zero,
-            clipBehavior: Clip.antiAlias,
-            child: NdTappable(
-              onPressed: queue.available ? _choose : null,
-              builder: (context, states) => AnimatedContainer(
-                duration: NdMotion.feedback,
-                curve: NdMotion.ease,
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(NdRadius.lg),
-                  color: states.contains(WidgetState.hovered)
-                      ? p.bgHover
-                      : NexDeskPalette.clear,
-                  border: Border.all(
-                    color: states.contains(WidgetState.focused)
-                        ? p.borderFocus
-                        : NexDeskPalette.clear,
-                  ),
-                ),
-                padding: const EdgeInsets.symmetric(
-                  vertical: 44,
-                  horizontal: NdSpace.lg,
-                ),
-                child: Column(
-                  spacing: NdSpace.sm,
-                  children: [
-                    Icon(
-                      Icons.cloud_upload_outlined,
-                      size: 32,
-                      color: p.accentText,
-                    ),
-                    Text(
-                      '拖文件到这里',
-                      style: NdTextStyle.heading.copyWith(color: p.text),
-                    ),
-                    Text(
-                      '或点击选择文件',
-                      style: NdTextStyle.caption.copyWith(
-                        color: p.textSecondary,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
+          ListenableBuilder(
+            listenable: widget.wall,
+            builder: (context, _) => ListenableBuilder(
+              listenable: Listenable.merge(widget.wall.sessions),
+              builder: (context, _) => _dropZone(context),
             ),
           ),
           ?fileButtons,
@@ -292,6 +252,63 @@ class _TransferPageState extends State<TransferPage> {
               ),
             ),
         ],
+      ),
+    );
+  }
+
+  Widget _dropZone(BuildContext context) {
+    final p = context.nd;
+    final canUpload = widget.wall.sessions.any(
+      (session) => session.allows(CollaborationCapability.fileWrite),
+    );
+    final enabled = canUpload && widget.queue.available;
+    return NdCard(
+      padding: EdgeInsets.zero,
+      clipBehavior: Clip.antiAlias,
+      child: NdTappable(
+        onPressed: enabled ? _choose : null,
+        builder: (context, states) => AnimatedContainer(
+          duration: NdMotion.feedback,
+          curve: NdMotion.ease,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(NdRadius.lg),
+            color: states.contains(WidgetState.hovered)
+                ? p.bgHover
+                : p.bgHover.withValues(alpha: 0),
+            border: Border.all(
+              color: states.contains(WidgetState.focused)
+                  ? p.borderFocus
+                  : p.borderFocus.withValues(alpha: 0),
+            ),
+          ),
+          padding: const EdgeInsets.symmetric(
+            vertical: 44,
+            horizontal: NdSpace.lg,
+          ),
+          child: Column(
+            spacing: NdSpace.sm,
+            children: [
+              NdIcon(
+                NdGlyph.uploadCloud,
+                size: 32,
+                color: enabled ? p.accentText : p.iconMuted,
+              ),
+              Text(
+                '拖文件到这里',
+                style: NdTextStyle.heading.copyWith(color: p.text),
+              ),
+              Text(
+                !canUpload
+                    ? '请先连接设备并获得上传权限。'
+                    : enabled
+                    ? '或点击选择文件'
+                    : '当前构建不支持批量上传。',
+                textAlign: TextAlign.center,
+                style: NdTextStyle.body.copyWith(color: p.textMuted),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -349,7 +366,7 @@ class _DeviceFilesState extends State<_DeviceFiles> {
                               : session.viewer,
                         );
                       },
-                      icon: Icons.folder_open_outlined,
+                      glyph: NdGlyph.folder,
                       child: Text(
                         '浏览 ${session.label} 的文件',
                         maxLines: 1,
@@ -399,11 +416,7 @@ NdTableRow _transferRow(
           mainAxisSize: MainAxisSize.min,
           spacing: NdSpace.sm,
           children: [
-            Icon(
-              Icons.insert_drive_file_outlined,
-              size: 16,
-              color: p.textSecondary,
-            ),
+            NdIcon(NdGlyph.file, size: 16, color: p.textSecondary),
             Flexible(
               child: Text(
                 job.name,
@@ -445,14 +458,14 @@ NdTableRow _transferRow(
           onPressed: job.canceling ? null : () => queue.cancel(job),
           size: NdButtonSize.sm,
           tooltip: '取消发送',
-          icon: Icons.close,
+          glyph: NdGlyph.close,
         )
       else if (job.phase != 'complete')
         NdIconButton(
           onPressed: () => queue.retry(job),
           size: NdButtonSize.sm,
           tooltip: '重试',
-          icon: Icons.refresh,
+          glyph: NdGlyph.refresh,
         )
       else
         const SizedBox.shrink(),

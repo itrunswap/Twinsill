@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../connection/desktop_settings.dart';
 import '../connection/device_id.dart';
 import '../connection/session_permissions.dart';
+import '../connection/transport_engine.dart';
 import '../settings/workspace_preferences.dart';
 import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
@@ -61,6 +62,7 @@ class _ConnectDialogState extends State<ConnectDialog> {
       widget.origin,
       password,
       forceRelay: widget.settings.forceRelay,
+      transportEngine: widget.preferences.configuredTransportEngine,
     );
     if (id == 0) {
       _fail('无法发起连接，请核对连接信息。');
@@ -102,7 +104,13 @@ class _ConnectDialogState extends State<ConnectDialog> {
     _timer?.cancel();
     final id = _viewer;
     setState(() => _opening = true);
-    final identity = widget.native.inspect(id).identity;
+    final info = widget.native.inspect(id);
+    final identity = info.identity;
+    final transportEngine = switch (info.transportEngine) {
+      'native-udp-v1' => TransportEnginePreference.nativeUdp,
+      'webrtc' => TransportEnginePreference.webRtc,
+      _ => widget.preferences.transportEngine,
+    };
     var preset = const SavedSessionPreset();
     if (widget.preferences.rememberPresets) {
       try {
@@ -124,7 +132,7 @@ class _ConnectDialogState extends State<ConnectDialog> {
       origin: widget.origin,
       saved: remembered,
       settings: widget.settings,
-      preferences: widget.preferences,
+      preferences: widget.preferences.withTransportEngine(transportEngine),
       permissions: widget.permissions,
       identity: identity,
       preset: preset,
@@ -191,7 +199,7 @@ class _ConnectDialogState extends State<ConnectDialog> {
     canPop: !_opening,
     child: NdModal(
       title: _error == null ? '正在连接' : '连接失败',
-      width: 376,
+      width: NdModal.sm,
       closable: false,
       actions: [
         NdButton(
@@ -201,13 +209,13 @@ class _ConnectDialogState extends State<ConnectDialog> {
         ),
         if (_retryPassword)
           NdButton(
-            variant: NdButtonVariant.primary,
+            variant: NdButtonVariant.accent,
             onPressed: _enterPassword,
             child: const Text('重新输入密码'),
           ),
         if (_error == null && _fingerprint != null)
           NdButton(
-            variant: NdButtonVariant.primary,
+            variant: NdButtonVariant.accent,
             onPressed: () => widget.native.trust(_viewer),
             child: const Text('指纹一致，继续连接'),
           ),

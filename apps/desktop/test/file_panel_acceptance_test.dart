@@ -9,11 +9,72 @@ import 'package:twinsill_desktop/lan/file_panel.dart';
 import 'package:twinsill_desktop/lan/native_collaboration.dart';
 import 'package:twinsill_desktop/lan/native_desktop.dart';
 import 'package:twinsill_desktop/preview/native_preview.dart';
+import 'package:twinsill_desktop/ui/components/nd_components.dart';
+
+import '../test_support/session_menu_fixture.dart';
 
 void main() {
   const library = String.fromEnvironment('NEXDESK_CORE_LIBRARY');
   final agent = Platform.environment['NEXDESK_FILE_PANEL_TEST_AGENT'];
   final data = Platform.environment['NEXDESK_DATA_DIR'];
+
+  testWidgets('file dialog fits the default window with both panes and tasks', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1060, 680));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final native = MenuCollaborationFixture()
+      ..mediaSample = const {
+        'local_root': r'C:\Users\local\Downloads',
+        'tasks': [
+          {
+            'id': 1,
+            'direction': 'upload',
+            'phase': 'paused',
+            'label': '传输样本.txt',
+          },
+        ],
+      };
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => NdButton(
+              onPressed: () => NdModal.show<void>(
+                context,
+                builder: (_) => FilePanel(
+                  native: native,
+                  viewer: 1,
+                  capabilities:
+                      CollaborationCapability.fileRead.bit |
+                      CollaborationCapability.fileWrite.bit,
+                ),
+              ),
+              child: const Text('打开文件面板'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('打开文件面板'));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text('主控端'), findsOneWidget);
+    expect(find.text('被控端'), findsOneWidget);
+    expect(find.text('传输样本.txt'), findsOneWidget);
+    for (final label in ['继续', '取消任务']) {
+      final button = find.byTooltip(label);
+      expect(button.hitTestable(), findsOneWidget);
+      expect(tester.getSize(button).height, 28);
+    }
+    final close = find.text('关闭文件面板');
+    expect(close.hitTestable(), findsOneWidget);
+    expect(tester.getRect(close).bottom, lessThan(680));
+    expect(tester.takeException(), isNull);
+    await tester.tap(close);
+    await tester.pumpAndSettle();
+    expect(find.byType(FilePanel), findsNothing);
+  });
 
   testWidgets(
     'dragging a file to the remote folder previews and transfers it',

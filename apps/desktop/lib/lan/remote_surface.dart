@@ -9,8 +9,8 @@ import 'package:flutter/services.dart';
 import 'native_desktop.dart';
 
 enum SurfaceScale {
-  fit('适配窗口'),
-  original('原始像素（物理 1:1）'),
+  fit('自动适应窗口'),
+  original('1:1 原始像素'),
   enlarge('放大到 200%');
 
   const SurfaceScale(this.label);

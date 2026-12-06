@@ -95,7 +95,7 @@ class _ScreenTileState extends State<ScreenTile> {
                       alignment: AlignmentDirectional.centerStart,
                       child: NdGlassChip(
                         label: session.label,
-                        icon: Icons.desktop_windows_outlined,
+                        glyph: NdGlyph.desktop,
                         frosted: false,
                       ),
                     ),
@@ -106,9 +106,7 @@ class _ScreenTileState extends State<ScreenTile> {
                     child: NdGlassChip(
                       iconOnly: true,
                       frosted: false,
-                      icon: session.volume == 0
-                          ? Icons.volume_off_outlined
-                          : Icons.volume_up_outlined,
+                      glyph: session.volume == 0 ? NdGlyph.mute : NdGlyph.audio,
                       label: session.volume == 0 ? '恢复声音' : '静音',
                       onPressed:
                           session.allows(CollaborationCapability.audio) &&
@@ -126,17 +124,19 @@ class _ScreenTileState extends State<ScreenTile> {
                         spacing: NdSpace.xs,
                         children: [
                           Expanded(
-                            child: Align(
-                              alignment: AlignmentDirectional.centerStart,
-                              child: Tooltip(
-                                message: _engine(session),
-                                child: NdGlassChip(
-                                  label: _engine(session),
-                                  mono: true,
-                                  frosted: false,
-                                ),
-                              ),
-                            ),
+                            child: size.maxWidth < 200
+                                ? const SizedBox.shrink()
+                                : Align(
+                                    alignment: AlignmentDirectional.centerStart,
+                                    child: Tooltip(
+                                      message: _engine(session),
+                                      child: NdGlassChip(
+                                        label: _engine(session),
+                                        mono: true,
+                                        frosted: false,
+                                      ),
+                                    ),
+                                  ),
                           ),
                           ConstrainedBox(
                             constraints: BoxConstraints(
@@ -158,7 +158,7 @@ class _ScreenTileState extends State<ScreenTile> {
                           NdGlassChip(
                             iconOnly: true,
                             frosted: false,
-                            icon: Icons.open_in_full,
+                            glyph: NdGlyph.fullscreen,
                             label: '打开专注视图',
                             onPressed: session.handoff
                                 ? null

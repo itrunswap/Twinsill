@@ -17,6 +17,23 @@ void *nexdesk_capture_open(uint32_t kind, uint64_t id, uint32_t cursor);
 // BGRA is borrowed until the next nonzero result or close on the same worker.
 int32_t nexdesk_capture_wait(void *capture, uint32_t timeout_ms, NexDeskDesktopFrame *frame);
 void nexdesk_capture_close(void *capture);
+#ifdef __APPLE__
+typedef struct {
+  void *pixel_buffer;  // Owned CVPixelBufferRef, released by the caller.
+  uint32_t width, height;
+  uint32_t source_width, source_height;
+  int32_t left, top;
+} NexDeskMacDesktopFrame;
+int32_t nexdesk_macos_capture_available(void);
+void *nexdesk_macos_capture_open(uint32_t kind, uint64_t id, uint32_t cursor,
+    uint32_t full_range, uint32_t max_width, uint32_t max_height);
+// Limits are the landscape bounds; both zero request the native size within
+// NMP limits. Updates and waits run only on the capture owner.
+void nexdesk_macos_capture_limit(void *capture, uint32_t max_width, uint32_t max_height);
+int32_t nexdesk_macos_capture_wait(void *capture, uint32_t timeout_ms, NexDeskMacDesktopFrame *frame);
+typedef void (*NexDeskMacCaptureSource)(void *context, uint32_t id, const char *name);
+int32_t nexdesk_macos_capture_sources(uint32_t kind, NexDeskMacCaptureSource source, void *context);
+#endif
 #ifdef _WIN32
 // GPU wait returns geometry only. Convert leases an NV12 surface, while
 // Snapshot borrows BGRA until unmap. Use Capture close for both kinds.

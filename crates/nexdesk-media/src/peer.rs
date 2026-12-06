@@ -247,12 +247,12 @@ impl Drop for HostPeer {
 enum HostLink {
     #[cfg(feature = "webrtc")]
     WebRtc { peer: Peer, sender: Arc<RtpSender> },
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     Native {
         link: crate::NativeLink,
-        output: Arc<crate::windows_h264::NativeEncoderOutput>,
+        output: Arc<crate::native_send::NativeEncoderOutput>,
     },
-    #[cfg(not(any(feature = "webrtc", target_os = "windows")))]
+    #[cfg(not(any(feature = "webrtc", target_os = "windows", target_os = "macos")))]
     #[allow(dead_code)]
     Unavailable,
 }
@@ -335,7 +335,7 @@ pub struct DesktopPipes {
 }
 
 impl DesktopPipes {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(crate) fn native(
         endpoint: &Arc<nexdesk_transport::Endpoint>,
         extended: bool,
@@ -399,8 +399,25 @@ impl HostMedia {
         false
     }
 
-    pub fn supports_native(&self, settings: &DesktopMediaSettings) -> bool {
-        cfg!(target_os = "windows")
+    pub fn supports_native(
+        &self,
+        settings: &DesktopMediaSettings,
+        engine: nexdesk_core::TransportPreference,
+    ) -> bool {
+        use nexdesk_core::TransportPreference;
+        if engine != TransportPreference::NativeUdp {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        if match settings.capture {
+            CaptureTarget::SystemPicker => true,
+            CaptureTarget::Source { .. } => !crate::event_capture::macos_capture::available(),
+            CaptureTarget::Pattern => false,
+        } || settings.encoding.is_some_and(|encoding| encoding.software)
+        {
+            return false;
+        }
+        TransportPreference::NATIVE_SUPPORTED
             && (!cfg!(feature = "webrtc")
                 || settings.encoding.is_none_or(|encoding| !encoding.software))
             && settings
@@ -447,12 +464,33 @@ impl HostMedia {
                 .unwrap_or_else(|_| vec![Codec::H264]);
             }
         }
-        #[cfg(not(target_os = "windows"))]
-        let _ = (settings, remote);
-        vec![Codec::H264]
+        #[cfg(target_os = "macos")]
+        {
+            let hevc = settings
+                .encoding
+                .map_or(self.cfg.codec == Codec::Hevc, |encoding| {
+                    encoding.codec.is_none_or(|codec| codec == Codec::Hevc)
+                })
+                && remote.iter().any(|codec| codec == "hevc");
+            tokio::task::spawn_blocking(move || {
+                crate::macos_encode::native_encoder_codecs()
+                    .iter()
+                    .copied()
+                    .filter(|codec| *codec != Codec::Hevc || hevc)
+                    .collect()
+            })
+            .await
+            .unwrap_or_default()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            #[cfg(not(target_os = "windows"))]
+            let _ = (settings, remote);
+            vec![Codec::H264]
+        }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub async fn native_desktop(
         &self,
         link: crate::NativeLink,
@@ -460,7 +498,7 @@ impl HostMedia {
         offer: &str,
         shell: bool,
     ) -> Result<(HostPeer, DesktopPipes), MediaError> {
-        use crate::windows_h264::{HardwareSink, NativeEncoderOutput};
+        use crate::native_send::NativeEncoderOutput;
 
         let pipes = DesktopPipes::native(&link.endpoint, options.extended, shell)?;
         let cursor = if matches!(
@@ -477,6 +515,7 @@ impl HostMedia {
         };
         let mut settings = CaptureSettings::new(self.cfg.fps);
         settings.separate_cursor = cursor.is_some();
+        #[cfg(target_os = "windows")]
         settings.chroma_444.store(link.start_chroma_444, Relaxed);
         let cap = Quality::new(crate::Preset::Auto, self.cfg.fps)
             .bitrate_limit_for(None)
@@ -499,18 +538,14 @@ impl HostMedia {
         let software = options
             .encoding
             .is_some_and(|preference| preference.software);
-        let output = Arc::new(NativeEncoderOutput::new(
-            &link.endpoint,
-            codec,
-            software,
-            link.bt709_full,
-            link.chroma_444,
-            link.path.relayed,
-        ));
-        let sink = FrameSink::Hardware(HardwareSink::start_native(
+        let output = Arc::new(NativeEncoderOutput::new(&link, software));
+        #[cfg(target_os = "windows")]
+        let sink = FrameSink::Hardware(crate::windows_h264::HardwareSink::start_native(
             settings.clone(),
             output.clone(),
         )?);
+        #[cfg(target_os = "macos")]
+        let sink = FrameSink::VideoToolbox(output.clone());
         let capture = CaptureTask::spawn(options.capture, sink.clone(), settings.clone(), true)?;
         let system_sound = options
             .audio
@@ -567,8 +602,9 @@ impl HostMedia {
     fn with_web_rtc(cfg: MediaConfig) -> Result<Self, MediaError> {
         let factory = PeerConnectionFactory::with_zero_playout_delay();
         let codecs = factory.get_rtp_sender_capabilities(MediaType::Video).codecs;
-        let native_codec =
-            cfg!(target_os = "windows") && matches!(cfg.codec, Codec::Hevc | Codec::Av1);
+        let native_codec = cfg!(target_os = "windows")
+            && matches!(cfg.codec, Codec::Hevc | Codec::Av1)
+            || cfg!(target_os = "macos") && cfg.codec == Codec::Hevc;
         let rtc_codec = codecs
             .iter()
             .any(|codec| codec.mime_type.eq_ignore_ascii_case(cfg.codec.mime()));
@@ -772,6 +808,8 @@ impl HostMedia {
             FrameSink::Raw(source) => source,
             #[cfg(target_os = "windows")]
             FrameSink::Hardware(hardware) => hardware.source.as_ref().ok_or(MediaError::WebRtc)?,
+            #[cfg(target_os = "macos")]
+            FrameSink::VideoToolbox(_) => return Err(MediaError::WebRtc),
         };
         let still_worker = if wants_still {
             let handler =
@@ -1030,17 +1068,17 @@ impl HostMedia {
 impl HostPeer {
     pub fn native_link(&self) -> Option<&crate::NativeLink> {
         match &self.link {
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             HostLink::Native { link, .. } => Some(link),
             #[cfg(feature = "webrtc")]
             HostLink::WebRtc { .. } => None,
-            #[cfg(not(any(feature = "webrtc", target_os = "windows")))]
+            #[cfg(not(any(feature = "webrtc", target_os = "windows", target_os = "macos")))]
             HostLink::Unavailable => None,
         }
     }
 
     pub fn accept_native_codec_fallback(&self, packet: &[u8]) -> bool {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         if packet == crate::NATIVE_FALLBACK_H264 {
             match &self.link {
                 HostLink::Native { output, .. } => {
@@ -1067,26 +1105,26 @@ impl HostPeer {
         match &self.link {
             #[cfg(feature = "webrtc")]
             HostLink::WebRtc { sender, .. } => sender,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             HostLink::Native { .. } => panic!("expected a WebRTC test peer"),
         }
     }
 
     fn apply_quality(&self, _quality: Quality, _bitrate: Option<u64>) -> Result<(), MediaError> {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         let cap = _bitrate.unwrap_or(64_000_000).min(80_000_000) as u32;
         let applied = match &self.link {
             #[cfg(feature = "webrtc")]
             HostLink::WebRtc { sender, .. } => _quality.apply(sender, _bitrate),
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             HostLink::Native { link, .. } => {
                 link.endpoint.set_bitrate_limit(cap);
                 Ok(())
             }
-            #[cfg(not(any(feature = "webrtc", target_os = "windows")))]
+            #[cfg(not(any(feature = "webrtc", target_os = "windows", target_os = "macos")))]
             HostLink::Unavailable => Err(MediaError::NativeTransport),
         };
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         if applied.is_ok() {
             self.feed.settings.encoder_bps.store(cap, Relaxed);
         }
@@ -1153,14 +1191,14 @@ impl HostPeer {
             match &self.link {
                 #[cfg(feature = "webrtc")]
                 HostLink::WebRtc { sender, .. } => state.refresh.poll(sender),
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
                 HostLink::Native { output, .. } if state.refresh != PictureRefresh::Idle => {
                     output.request_keyframe();
                     state.refresh = PictureRefresh::Idle;
                 }
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
                 HostLink::Native { .. } => {}
-                #[cfg(not(any(feature = "webrtc", target_os = "windows")))]
+                #[cfg(not(any(feature = "webrtc", target_os = "windows", target_os = "macos")))]
                 HostLink::Unavailable => {}
             }
         }
@@ -1192,13 +1230,13 @@ impl HostPeer {
                     return;
                 }
             }
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             HostLink::Native { output, .. } => {
                 if visible {
                     output.request_keyframe();
                 }
             }
-            #[cfg(not(any(feature = "webrtc", target_os = "windows")))]
+            #[cfg(not(any(feature = "webrtc", target_os = "windows", target_os = "macos")))]
             HostLink::Unavailable => {}
         }
         capture.set_visible(visible);
@@ -1260,7 +1298,7 @@ impl HostPeer {
                 return Err(error);
             }
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         match &self.link {
             HostLink::Native { output, .. } => output.request_keyframe(),
             #[cfg(feature = "webrtc")]
@@ -1273,7 +1311,7 @@ impl HostPeer {
         match &self.link {
             #[cfg(feature = "webrtc")]
             HostLink::WebRtc { peer, .. } => peer.connection.connection_state(),
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             HostLink::Native { link, .. } => {
                 let capture = self.status();
                 if capture.mf_software_fallback || capture.unavailable {
@@ -1282,7 +1320,7 @@ impl HostPeer {
                     link.connection_state()
                 }
             }
-            #[cfg(not(any(feature = "webrtc", target_os = "windows")))]
+            #[cfg(not(any(feature = "webrtc", target_os = "windows", target_os = "macos")))]
             HostLink::Unavailable => PeerConnectionState::Failed,
         }
     }
@@ -1295,9 +1333,9 @@ impl HostPeer {
         let mut stats: MediaStats = match &self.link {
             #[cfg(feature = "webrtc")]
             HostLink::WebRtc { peer, .. } => peer.stats(true).await,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             HostLink::Native { link, .. } => Ok(link.media_stats(true)),
-            #[cfg(not(any(feature = "webrtc", target_os = "windows")))]
+            #[cfg(not(any(feature = "webrtc", target_os = "windows", target_os = "macos")))]
             HostLink::Unavailable => Err(MediaError::NativeTransport),
         }?;
         let capture = self.status();
@@ -1354,6 +1392,36 @@ impl HostPeer {
                     stats.encoded_format = Some(format);
                 }
             }
+        }
+        #[cfg(target_os = "macos")]
+        match &self.link {
+            HostLink::Native { link, output } => {
+                if let Some((size, codec, frames, _)) = output.published_frame() {
+                    stats.frame_size = Some(size);
+                    stats.video_codec = Some(codec.mime().into());
+                    stats.video_frames = frames;
+                    stats.negotiated_codec = Some(codec);
+                    stats.power_efficient = Some(true);
+                    stats.encoded_format = Some(
+                        match codec {
+                            Codec::Hevc => "HEVC Main 4:2:0",
+                            _ => "H.264 High",
+                        }
+                        .into(),
+                    );
+                    stats.codec_implementation = Some("VideoToolbox".into());
+                    stats.color_conversion = Some(
+                        if link.bt709_full {
+                            "NV12 · BT.709 Full (0–255)"
+                        } else {
+                            "NV12 · BT.601 Studio (16–235)"
+                        }
+                        .into(),
+                    );
+                }
+            }
+            #[cfg(feature = "webrtc")]
+            HostLink::WebRtc { .. } => {}
         }
         stats.zero_copy = capture.zero_copy;
         stats.gpu_capture_fallback = capture.gpu_fallback;
@@ -2834,6 +2902,8 @@ mod tests {
             FrameSink::Raw(source) => source,
             #[cfg(target_os = "windows")]
             FrameSink::Hardware(_) => panic!("expected raw desktop input"),
+            #[cfg(target_os = "macos")]
+            FrameSink::VideoToolbox(_) => panic!("expected raw desktop input"),
         };
         let (w, h) = (PROBE_WIDTH, PROBE_HEIGHT);
         let mut bgra = vec![0; (w * h * 4) as usize];

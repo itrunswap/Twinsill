@@ -41,6 +41,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     with WidgetsBindingObserver
     implements SessionDisplayController {
   final _focus = FocusNode(debugLabel: 'remote desktop');
+  final _surfaceKey = GlobalKey();
   int? _viewer, _texture;
   final _poller = SessionPoller();
   late final _session = SessionController(
@@ -85,21 +86,34 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   bool _volumeApplied = false;
   final _localShortcuts = <PhysicalKeyboardKey>{};
   Future<void> _presetWrites = Future.value();
+  Future<void>? _fullscreenChange;
   bool _full = false;
   bool _showMediaStatus = false;
   bool _menuOpen = false;
+  late SessionWindowChrome _chrome = _preferences.sessionWindowChrome;
+  bool _savingChrome = false;
   late bool _controlPaused = widget.launch.controlPaused;
   late bool _ownsViewer = !widget.launch.fromWall;
   bool _videoVisible = true;
   bool _confirmingClose = false;
   bool _closing = false;
   WorkspacePreferences get _preferences => widget.launch.preferences;
+  bool get _canDock =>
+      widget.launch.fromWall && _ownsViewer && _texture != null;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    SessionWindow.onCloseRequested(_confirmClose);
+    SessionWindow.onCloseRequested(
+      _confirmClose,
+      onFullscreenChanged: (enabled) {
+        if (mounted && enabled != _full) {
+          _setMenu(false);
+          setState(() => _full = enabled);
+        }
+      },
+    );
     _viewer = widget.launch.viewer;
     _session.attach(widget.launch.viewer);
     _startModes();
@@ -113,7 +127,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state != AppLifecycleState.resumed) {
+    if (!_closing && state != AppLifecycleState.resumed) {
       _focus.unfocus();
       _release();
     }
@@ -125,7 +139,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     };
     if (_videoVisible != visible) {
       _videoVisible = visible;
-      if (_viewer case final viewer?) {
+      if (_viewer case final viewer? when !_closing) {
         widget.native.preview.setVideoVisible(viewer, visible);
         if (_texture != null) _pollSession(viewer);
       }
@@ -152,6 +166,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
       widget.launch.origin,
       password,
       forceRelay: widget.launch.settings.forceRelay,
+      transportEngine: widget.launch.transportEngine,
     );
     if (id == 0) {
       setState(() => _issue = '请输入有效的连接密码。');
@@ -422,6 +437,55 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     }
   }
 
+  Future<void> _dockToWall() async {
+    final viewer = _viewer;
+    if (viewer == null || !_canDock || _closing || _confirmingClose) return;
+    setState(() {
+      _closing = true;
+      _menuOpen = false;
+    });
+    _focus.unfocus();
+    _release();
+    _poller.stop();
+    _resetQualityDefaults(confirmed: _qualityDefaultsDone);
+    _modes.removeListener(_modesChanged);
+    _modes.leaveView();
+    await _fullscreenChange;
+    if (!mounted) return;
+    if (_full) await _fullscreen(false);
+    if (!mounted) return;
+    // The runner releases this engine's video texture before notifying the wall.
+    _ownsViewer = false;
+    if (await SessionWindow.close(
+          returnViewer: viewer,
+          controlPaused: _controlPaused,
+        ) ||
+        !mounted) {
+      return;
+    }
+    _ownsViewer = true;
+    _modes.addListener(_modesChanged);
+    setState(() => _closing = false);
+    widget.native.preview.setVideoVisible(viewer, _videoVisible);
+    _pollSession(viewer);
+    _focus.requestFocus();
+    NdToastOverlay.show(context, '无法收回屏幕墙，远程会话仍在此窗口中。');
+  }
+
+  Future<void> _switchChrome(SessionWindowChrome chrome) async {
+    if (_chrome == chrome || _savingChrome || _closing) return;
+    _setMenu(false);
+    _savingChrome = true;
+    setState(() => _chrome = chrome);
+    const key = WorkspacePreferences.sessionWindowChromeKey;
+    final saved = await SessionWindow.displayPreferences(key, chrome.value);
+    if (!mounted) return;
+    _savingChrome = false;
+    if (saved?[key] != chrome.value && !_closing) {
+      NdToastOverlay.show(context, '无法保存控制栏偏好，本窗口仍使用当前模式。');
+    }
+  }
+
   void _selectDisplay(String? display) {
     if (display == null ||
         _viewer == null ||
@@ -459,7 +523,13 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     }
   }
 
-  Future<void> _fullscreen(bool enabled, {bool remember = false}) async {
+  Future<void> _fullscreen(bool enabled, {bool remember = false}) =>
+      _fullscreenChange ??= _applyFullscreen(
+        enabled,
+        remember: remember,
+      ).whenComplete(() => _fullscreenChange = null);
+
+  Future<void> _applyFullscreen(bool enabled, {required bool remember}) async {
     _release();
     try {
       await widget.native.preview.setFullscreen(enabled);
@@ -488,7 +558,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
       _modes.dispose();
     }
     _poller.stop();
-    _release();
+    if (!_closing) _release();
     _session.clear();
     if (_full) {
       unawaited(
@@ -511,6 +581,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     final viewer = _viewer;
     final texture = _texture;
     final active = _frames.status == 2;
+    final showTopBar = _chrome == SessionWindowChrome.topBar && !_full;
     return Scaffold(
       body: SafeArea(
         child: viewer == null
@@ -526,42 +597,59 @@ class _LanSessionScreenState extends State<LanSessionScreen>
                   modes: _modes,
                   independentWindow: true,
                   onOpenChanged: _setMenu,
-                  layout: (context, actions, displayBranch) => Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      SessionControlBar(
-                        session: this,
-                        modes: _modes,
-                        label: _targetLabel,
-                        displayActions: actions,
-                        paused: _controlPaused,
-                        fullscreen: _full,
-                        onMenuChanged: _setMenu,
-                        onToggleControl: _toggleControl,
-                        onKeys: _shortcut,
-                        onFullscreen: _toggleFullscreen,
-                        onEnd: _confirmClose,
-                      ),
-                      if (_modes.preview != null) DisplayPreviewBar(_modes),
-                      Expanded(
-                        child: FloatingControlMenu(
-                          session: this,
-                          modes: _modes,
-                          displayBranch: displayBranch,
-                          paused: _controlPaused,
-                          fullscreen: _full,
-                          onOpenChanged: _setMenu,
-                          onFullscreen: _toggleFullscreen,
-                          onKeys: _shortcut,
-                          onEnd: _confirmClose,
-                          onToggleControl: _toggleControl,
-                          surface: active && texture != null
-                              ? _surface(viewer, texture)
-                              : _waiting(viewer),
+                  layout: (context, actions, displayBranch) {
+                    final surface = active && texture != null
+                        ? _surface(viewer, texture)
+                        : _waiting(viewer);
+                    final dock = _canDock ? _dockToWall : null;
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        if (showTopBar)
+                          SessionControlBar(
+                            session: this,
+                            modes: _modes,
+                            label: _targetLabel,
+                            displayActions: actions,
+                            paused: _controlPaused,
+                            fullscreen: _full,
+                            onMenuChanged: _setMenu,
+                            onToggleControl: _toggleControl,
+                            onKeys: _shortcut,
+                            onFullscreen: _toggleFullscreen,
+                            onEnd: _confirmClose,
+                            onDockToWall: dock,
+                            onSwitchToFloating: () =>
+                                _switchChrome(SessionWindowChrome.floating),
+                          ),
+                        if (_modes.preview != null) DisplayPreviewBar(_modes),
+                        Expanded(
+                          child: showTopBar
+                              ? surface
+                              : FloatingControlMenu(
+                                  session: this,
+                                  modes: _modes,
+                                  displayBranch: displayBranch,
+                                  paused: _controlPaused,
+                                  fullscreen: _full,
+                                  onOpenChanged: _setMenu,
+                                  onFullscreen: _toggleFullscreen,
+                                  onKeys: _shortcut,
+                                  onEnd: _confirmClose,
+                                  onToggleControl: _toggleControl,
+                                  onDockToWall: dock,
+                                  onSwitchToTopBar:
+                                      _chrome == SessionWindowChrome.floating
+                                      ? () => _switchChrome(
+                                          SessionWindowChrome.topBar,
+                                        )
+                                      : null,
+                                  surface: surface,
+                                ),
                         ),
-                      ),
-                    ],
-                  ),
+                      ],
+                    );
+                  },
                 ),
               ),
       ),
@@ -574,29 +662,31 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   }
 
   void _setMenu(bool open) {
-    if (!mounted || _viewer == null || open == _menuOpen) return;
+    if (!mounted || _closing || _viewer == null || open == _menuOpen) return;
     if (open) _focus.unfocus();
     _release();
     setState(() => _menuOpen = open);
   }
 
   void _toggleFullscreen() {
+    if (_closing) return;
     _setMenu(false);
     unawaited(_fullscreen(!_full, remember: true));
   }
 
   bool _onShortcut(KeyEvent event) {
-    if (_menuOpen) return false;
+    if (_menuOpen || _closing) return false;
     if (event is KeyUpEvent) return _localShortcuts.remove(event.physicalKey);
     if (event is! KeyDownEvent) {
       return _localShortcuts.contains(event.physicalKey);
     }
     _localShortcuts.remove(event.physicalKey);
     final modifiers = SessionHotkey.activeModifiers();
-    for (final action in const [
+    for (final action in [
       SessionShortcut.fullscreen,
       SessionShortcut.windowsSecurity,
       SessionShortcut.nextDisplay,
+      if (_canDock) SessionShortcut.wall,
     ]) {
       final binding = _preferences.shortcut(action);
       if (binding.modifiers != modifiers ||
@@ -618,7 +708,9 @@ class _LanSessionScreenState extends State<LanSessionScreen>
               _info.displays[(current + 1) % _info.displays.length].id,
             );
           }
-        case SessionShortcut.wall || SessionShortcut.synchronize:
+        case SessionShortcut.wall:
+          unawaited(_dockToWall());
+        case SessionShortcut.synchronize:
           break;
       }
       _localShortcuts.add(event.physicalKey);
@@ -642,7 +734,8 @@ class _LanSessionScreenState extends State<LanSessionScreen>
         ColoredBox(
           color: NexDeskPalette.videoBackdrop,
           child: RemoteSurface(
-            send: widget.native.send,
+            key: _surfaceKey,
+            send: _sendSurfaceInput,
             cursorChanges: widget.native.cursorChanges,
             viewer: viewer,
             texture: texture,
@@ -693,6 +786,28 @@ class _LanSessionScreenState extends State<LanSessionScreen>
       ],
     );
   }
+
+  bool _sendSurfaceInput(
+    int viewer,
+    DesktopAction action, {
+    int generation = 0,
+    int x = 0,
+    int y = 0,
+    int code = 0,
+    bool down = false,
+    String display = '',
+  }) =>
+      !_closing &&
+      widget.native.send(
+        viewer,
+        action,
+        generation: generation,
+        x: x,
+        y: y,
+        code: code,
+        down: down,
+        display: display,
+      );
 
   Widget _waiting(int viewer) => Center(
     child: SingleChildScrollView(

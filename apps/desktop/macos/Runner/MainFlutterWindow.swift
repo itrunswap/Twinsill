@@ -8,7 +8,7 @@ class MainFlutterWindow: NSWindow {
   private var background: NexDeskBackground?
   private var sessions: SessionWindows?
 
-  override func awakeFromNib() {
+  func startFlutter() {
     let flutterViewController = FlutterViewController()
     let windowFrame = self.frame
     self.contentViewController = flutterViewController
@@ -31,8 +31,6 @@ class MainFlutterWindow: NSWindow {
       window: self, messenger: messenger,
       hasSessions: { [weak sessions] in sessions?.hasWindows == true },
       dropFiles: { [weak self] urls in self?.remoteTexture?.drop(urls) ?? false })
-
-    super.awakeFromNib()
   }
 }
 
@@ -55,10 +53,19 @@ private final class SessionWindows {
               let title = values["title"] as? String, !title.isEmpty, title.utf8.count <= 1024,
               let launch = values["launch"] as? String, !launch.isEmpty, launch.utf8.count <= 16384,
               self.windows[id] == nil else { reply(false); return }
-        let window = SessionFlutterWindow(title: title, launch: launch, screen: self.homeWindow?.screen, homeChannel: self.channel) { [weak self] in
+        let window = SessionFlutterWindow(title: title, launch: launch, screen: self.homeWindow?.screen, homeChannel: self.channel) { [weak self] returned in
           guard let self else { return }
           self.windows.removeValue(forKey: id)
-          self.channel.invokeMethod("closed", arguments: id)
+          if let returned {
+            if let home = self.homeWindow {
+              if home.isMiniaturized { home.deminiaturize(nil) }
+              home.makeKeyAndOrderFront(nil)
+              NSApp.activate(ignoringOtherApps: true)
+            }
+            self.channel.invokeMethod("docked", arguments: [id] + returned)
+          } else {
+            self.channel.invokeMethod("closed", arguments: id)
+          }
         }
         self.windows[id] = window
         window.show()
@@ -82,9 +89,12 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
   private let window: NSWindow
   private let channel: FlutterMethodChannel
   private var remoteTexture: RemoteTextureChannel?
-  private let onClosed: () -> Void
+  private let onClosed: ([Any]?) -> Void
+  private var pendingDock: (viewer: Int64, paused: Bool, reply: FlutterResult)?
+  private var returned: [Any]?
+  private var transitioningFullscreen = false
 
-  init(title: String, launch: String, screen: NSScreen?, homeChannel: FlutterMethodChannel, onClosed: @escaping () -> Void) {
+  init(title: String, launch: String, screen: NSScreen?, homeChannel: FlutterMethodChannel, onClosed: @escaping ([Any]?) -> Void) {
     let project = FlutterDartProject()
     project.dartEntrypointArguments = ["--nexdesk-session-window", launch]
     let controller = FlutterViewController(project: project)
@@ -131,6 +141,15 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
         reply(true)
         return
       }
+      if call.method == "dock" {
+        guard let self, self.pendingDock == nil,
+              let args = call.arguments as? [Any], args.count == 2,
+              let viewer = (args[0] as? NSNumber)?.int64Value, viewer > 0,
+              let paused = args[1] as? Bool else { reply(false); return }
+        self.pendingDock = (viewer, paused, reply)
+        DispatchQueue.main.async { [weak self] in self?.finishDock() }
+        return
+      }
       guard call.method == "close" else { reply(FlutterMethodNotImplemented); return }
       reply(true)
       DispatchQueue.main.async { [weak self] in self?.window.close() }
@@ -160,11 +179,48 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
 
   func requestClose() { window.performClose(nil) }
 
+  private func finishDock() {
+    guard let pending = pendingDock, !transitioningFullscreen else { return }
+    if window.styleMask.contains(.fullScreen) {
+      window.toggleFullScreen(nil)
+      return
+    }
+    pendingDock = nil
+    returned = [pending.viewer, pending.paused]
+    pending.reply(true)
+    DispatchQueue.main.async { [weak self] in self?.window.close() }
+  }
+
+  func windowWillEnterFullScreen(_ notification: Notification) {
+    transitioningFullscreen = true
+  }
+
+  func windowWillExitFullScreen(_ notification: Notification) {
+    transitioningFullscreen = true
+  }
+
+  func windowDidEnterFullScreen(_ notification: Notification) { fullscreenTransitionEnded() }
+  func windowDidExitFullScreen(_ notification: Notification) { fullscreenTransitionEnded() }
+  func windowDidFailToEnterFullScreen(_ window: NSWindow) { fullscreenTransitionEnded() }
+
+  func windowDidFailToExitFullScreen(_ window: NSWindow) {
+    let pending = pendingDock
+    pendingDock = nil
+    pending?.reply(false)
+    fullscreenTransitionEnded()
+  }
+
+  private func fullscreenTransitionEnded() {
+    transitioningFullscreen = false
+    channel.invokeMethod("fullscreenChanged", arguments: window.styleMask.contains(.fullScreen))
+    DispatchQueue.main.async { [weak self] in self?.finishDock() }
+  }
+
   func windowWillClose(_ notification: Notification) {
     channel.setMethodCallHandler(nil)
     window.unregisterDraggedTypes()
     remoteTexture = nil
-    onClosed()
+    onClosed(returned)
   }
 }
 
@@ -183,7 +239,7 @@ private final class NexDeskBackground: NSObject, NSWindowDelegate, NSDraggingDes
     self.channel = FlutterMethodChannel(name: "dev.nexdesk/background", binaryMessenger: messenger)
     super.init()
     window.delegate = self
-    configureTray(UserDefaults.standard.bool(forKey: "nexdesk.tray"))
+    configureTray(AppDelegate.trayEnabled)
     channel.setMethodCallHandler { [weak self] call, reply in
       guard let self = self else {
         reply(FlutterMethodNotImplemented)
@@ -209,7 +265,7 @@ private final class NexDeskBackground: NSObject, NSWindowDelegate, NSDraggingDes
           return
         }
         self.configureTray(enabled)
-        UserDefaults.standard.set(enabled, forKey: "nexdesk.tray")
+        UserDefaults.standard.set(enabled, forKey: AppDelegate.trayPreference)
         reply(nil)
       case "setStartup":
         guard let enabled = call.arguments as? Bool, #available(macOS 13.0, *) else {
@@ -283,8 +339,7 @@ private final class NexDeskBackground: NSObject, NSWindowDelegate, NSDraggingDes
   }
 
   @objc private func showWindow() {
-    window?.makeKeyAndOrderFront(nil)
-    NSApp.activate(ignoringOtherApps: true)
+    showTwinsillWindow(window)
   }
 
   @objc private func exitApp() { NSApp.terminate(nil) }
@@ -302,6 +357,9 @@ private final class FrameLibrary {
   typealias CopyBGRA = @convention(c) (UInt64, UInt32, UInt32, UnsafeMutableRawPointer, UInt32, Int) -> Bool
   typealias AcquireCV = @convention(c) (UInt64, UnsafeMutablePointer<UnsafeMutableRawPointer?>,
     UnsafeMutablePointer<UInt64>, UnsafeMutablePointer<Int32>, UnsafeMutablePointer<UInt32>) -> UnsafeRawPointer?
+  typealias AcquireCVV2 = @convention(c) (UInt64, UnsafeMutablePointer<UnsafeMutableRawPointer?>,
+    UnsafeMutablePointer<UInt64>, UnsafeMutablePointer<Int32>, UnsafeMutablePointer<UInt32>,
+    UnsafeMutablePointer<UInt64>) -> UnsafeRawPointer?
   typealias Release = @convention(c) (UnsafeRawPointer) -> Void
   typealias ReportRender = @convention(c) (UInt64, UnsafeRawPointer, UInt64, UInt32) -> Void
 
@@ -311,6 +369,7 @@ private final class FrameLibrary {
   let setCallback: SetCallback?
   let copyBGRA: CopyBGRA
   let acquireCV: AcquireCV?
+  let acquireCVV2: AcquireCVV2?
   let release: Release?
   let reportRender: ReportRender?
 
@@ -332,6 +391,9 @@ private final class FrameLibrary {
     self.copyBGRA = unsafeBitCast(copyBGRA, to: CopyBGRA.self)
     acquireCV = dlsym(library, "nexdesk_m1_acquire_cv_render_frame").map {
       unsafeBitCast($0, to: AcquireCV.self)
+    }
+    acquireCVV2 = dlsym(library, "nexdesk_m1_acquire_cv_render_frame_v2").map {
+      unsafeBitCast($0, to: AcquireCVV2.self)
     }
     release = dlsym(library, "nexdesk_m1_release_frame").map {
       unsafeBitCast($0, to: Release.self)
@@ -383,7 +445,7 @@ private final class RemoteTexture: NSObject, FlutterTexture {
   }
 
   func setAcceleration(_ enabled: Bool) -> Bool {
-    if enabled && backend.acquireCV == nil { return false }
+    if enabled && backend.acquireCVV2 == nil && backend.acquireCV == nil { return false }
     if accelerated != enabled {
       accelerated = enabled
       delivered = 0
@@ -452,17 +514,27 @@ private final class RemoteTexture: NSObject, FlutterTexture {
   }
 
   private func presentNative(_ settings: VideoPresentation) -> (CVPixelBuffer, UInt64)? {
-    guard let acquire = backend.acquireCV, let release = backend.release,
+    guard let release = backend.release,
           let report = backend.reportRender, nativeRenderer.available else { return nil }
     var image: UnsafeMutableRawPointer?
     var sequence: UInt64 = 0
     var color: Int32 = 0
     var sharpness: UInt32 = 100
-    guard let lease = acquire(viewer, &image, &sequence, &color, &sharpness) else { return nil }
+    var dimensions: UInt64 = 0
+    let frame: UnsafeRawPointer?
+    if let acquire = backend.acquireCVV2 {
+      frame = acquire(viewer, &image, &sequence, &color, &sharpness, &dimensions)
+    } else {
+      frame = backend.acquireCV?(viewer, &image, &sequence, &color, &sharpness)
+    }
+    guard let lease = frame else { return nil }
     defer { release(lease) }
     guard let image else { return nil }
     let source = Unmanaged<CVPixelBuffer>.fromOpaque(image).takeRetainedValue()
+    let visible: (width: Int, height: Int)? = dimensions == 0 ? nil : (
+      width: Int(dimensions >> 32), height: Int(UInt32(truncatingIfNeeded: dimensions)))
     guard let (pixels, renderUS) = nativeRenderer.present(source, color: color, sharpness: sharpness,
+                                                          visible: visible,
                                                           as: settings) else { return nil }
     report(viewer, lease, sequence, renderUS)
     return (pixels, sequence)

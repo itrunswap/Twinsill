@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../ui/components/nd_components.dart';
+import '../ui/components/nd_popover.dart';
 import '../ui/theme/nd_theme.dart';
 
 class NdMenuController {
@@ -55,14 +56,16 @@ class NdSubmenu extends StatelessWidget {
     this.items, {
     super.key,
     this.icon,
+    this.glyph,
     this.value,
     this.width = 200,
     this.onOpen,
-  });
+  }) : assert(icon == null || glyph == null);
 
   final String label;
   final List<Widget> items;
   final IconData? icon;
+  final NdGlyph? glyph;
   final String? value;
   final double width;
   final VoidCallback? onOpen;
@@ -85,6 +88,7 @@ class NdSubmenu extends StatelessWidget {
         child: _MenuRow(
           label: label,
           icon: icon,
+          glyph: glyph,
           value: value,
           expanded: menu.isOpen,
           onPressed: menu.toggle,
@@ -114,16 +118,20 @@ class NdMenuItem extends StatelessWidget {
     super.key,
     this.onPressed,
     this.icon,
+    this.glyph,
     this.selected,
     this.hint,
     this.danger = false,
     this.toggle,
     this.trailingIcon,
-  });
+    this.trailingGlyph,
+  }) : assert(icon == null || glyph == null),
+       assert(trailingIcon == null || trailingGlyph == null);
 
   final String label;
   final VoidCallback? onPressed;
   final IconData? icon, trailingIcon;
+  final NdGlyph? glyph, trailingGlyph;
   final bool? selected, toggle;
   final String? hint;
   final bool danger;
@@ -137,7 +145,9 @@ class NdMenuItem extends StatelessWidget {
       child: _MenuRow(
         label: label,
         icon: icon,
+        glyph: glyph,
         trailingIcon: trailingIcon,
+        trailingGlyph: trailingGlyph,
         selected: selected,
         toggle: toggle,
         danger: danger,
@@ -162,6 +172,28 @@ class NdMenuItem extends StatelessWidget {
   }
 }
 
+class NdMenuInfo extends StatelessWidget {
+  const NdMenuInfo(this.label, {super.key, this.hint});
+
+  final String label;
+  final String? hint;
+
+  @override
+  Widget build(BuildContext context) {
+    final row = Padding(
+      padding: const EdgeInsets.symmetric(
+        horizontal: NdSpace.sm,
+        vertical: NdSpace.xs,
+      ),
+      child: Text(
+        label,
+        style: NdTextStyle.caption.copyWith(color: context.nd.textMuted),
+      ),
+    );
+    return hint == null ? row : Tooltip(message: hint, child: row);
+  }
+}
+
 const menuDivider = Divider(
   height: NdSpace.sm,
   indent: NdSpace.xs,
@@ -174,7 +206,9 @@ class _MenuRow extends StatelessWidget {
     required this.onPressed,
     this.onKeyEvent,
     this.icon,
+    this.glyph,
     this.trailingIcon,
+    this.trailingGlyph,
     this.value,
     this.expanded,
     this.selected,
@@ -186,6 +220,7 @@ class _MenuRow extends StatelessWidget {
   final VoidCallback? onPressed;
   final FocusOnKeyEventCallback? onKeyEvent;
   final IconData? icon, trailingIcon;
+  final NdGlyph? glyph, trailingGlyph;
   final String? value;
   final bool? expanded, selected, toggle;
   final bool danger;
@@ -237,9 +272,11 @@ class _MenuRow extends StatelessWidget {
                       SizedBox(
                         width: 16,
                         child: selected!
-                            ? Icon(Icons.check, size: 15, color: ink)
+                            ? NdIcon(NdGlyph.check, size: 15, color: ink)
                             : null,
                       )
+                    else if (glyph case final leading?)
+                      NdIcon(leading, size: 16, color: ink)
                     else if (icon != null)
                       Icon(icon, size: 16, color: ink),
                     Expanded(
@@ -262,8 +299,10 @@ class _MenuRow extends StatelessWidget {
                         ),
                       ),
                     if (expanded != null)
-                      Icon(Icons.chevron_right, size: 16, color: ink),
-                    if (trailingIcon != null)
+                      NdIcon(NdGlyph.chevronRight, size: 16, color: ink),
+                    if (trailingGlyph case final trailing?)
+                      NdIcon(trailing, size: 16, color: ink)
+                    else if (trailingIcon != null)
                       Icon(trailingIcon, size: 16, color: ink),
                     if (toggle case final enabled?)
                       ExcludeFocus(
@@ -486,7 +525,6 @@ class _MenuPopupState extends State<_MenuPopup>
   );
 
   Widget _panel(BuildContext context, OverlayChildLayoutInfo info) {
-    final p = context.nd;
     final anchor = MatrixUtils.transformRect(
       info.childPaintTransform,
       Offset.zero & info.childSize,
@@ -521,51 +559,26 @@ class _MenuPopupState extends State<_MenuPopup>
         ignoring: !_open,
         child: ExcludeFocus(
           excluding: !_open,
-          child: FadeTransition(
-            opacity: _progress,
-            child: ScaleTransition(
-              scale: Tween(begin: .97, end: 1.0).animate(_progress),
-              alignment: Alignment.topLeft,
-              child: TapRegion(
-                groupId: _root._tapGroup,
-                child: MouseRegion(
-                  onEnter: (_) => widget.parent?._cancelHover(),
-                  child: DecoratedBox(
-                    key: const ValueKey('nd-menu-panel'),
-                    decoration: BoxDecoration(
-                      color: p.bgElevated,
-                      border: Border.all(color: p.borderStrong),
-                      borderRadius: BorderRadius.circular(NdRadius.lg),
-                      boxShadow: [
-                        BoxShadow(
-                          color: p.shadow,
-                          blurRadius: 12,
-                          offset: const Offset(0, 4),
-                        ),
-                      ],
-                    ),
-                    child: FocusScope(
-                      node: _scope,
-                      onKeyEvent: _navigate,
-                      child: _MenuScope(
-                        this,
-                        child: Padding(
-                          padding: const EdgeInsets.all(NexDeskPalette.line),
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(
-                              NdRadius.lg - NexDeskPalette.line,
-                            ),
-                            child: SingleChildScrollView(
-                              primary: false,
-                              padding: const EdgeInsets.all(NdSpace.xs),
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: widget.items,
-                              ),
-                            ),
-                          ),
-                        ),
+          child: NdPopoverRegion(
+            groupId: _root._tapGroup,
+            child: MouseRegion(
+              onEnter: (_) => widget.parent?._cancelHover(),
+              child: NdPopoverSurface(
+                surfaceKey: const ValueKey('nd-menu-panel'),
+                progress: _progress,
+                radius: NdRadius.lg,
+                child: FocusScope(
+                  node: _scope,
+                  onKeyEvent: _navigate,
+                  child: _MenuScope(
+                    this,
+                    child: SingleChildScrollView(
+                      primary: false,
+                      padding: const EdgeInsets.all(NdSpace.xs),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: widget.items,
                       ),
                     ),
                   ),

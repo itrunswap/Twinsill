@@ -22,7 +22,7 @@ class NdCheckbox extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = context.nd;
-    const radius = BorderRadius.all(Radius.circular(NdSpace.xs));
+    const radius = BorderRadius.all(Radius.circular(NdRadius.xs));
     final checkbox = NdTappable(
       onPressed: onChanged == null ? null : () => onChanged!(!value),
       button: false,

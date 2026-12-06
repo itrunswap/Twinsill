@@ -131,6 +131,7 @@ void main() {
             ),
           ),
         );
+        expect(find.text('请先连接设备并获得上传权限。'), findsOneWidget);
         for (var id = 1; id <= 3; id++) {
           wall.add(
             SessionWindowLaunch(
@@ -148,6 +149,11 @@ void main() {
           session.poll();
         }
         await tester.pump();
+        expect(find.text('请先连接设备并获得上传权限。'), findsOneWidget);
+        native.collaboration.grant |= CollaborationCapability.fileWrite.bit;
+        wall.sessions.first.poll();
+        await tester.pump();
+        expect(find.text('或点击选择文件'), findsOneWidget);
         Finder browse(int id) =>
             find.widgetWithText(NdButton, '浏览 工作站 $id 的文件');
         final first = tester.getRect(browse(1));
@@ -176,6 +182,7 @@ void main() {
         expect(browse(1), findsNothing);
         expect(browse(2), findsOneWidget);
         expect(browser, findsNothing);
+        expect(find.text('请先连接设备并获得上传权限。'), findsOneWidget);
 
         const target = (viewer: 2, label: '工作站 2');
         queue.enqueue(['example.txt'], [target]);

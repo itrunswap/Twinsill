@@ -1,14 +1,13 @@
 use std::{net::SocketAddr, time::Duration};
 
-use nexdesk_core::{DeviceId, PAIRING_HEADER, SCOPED_PAIRING_VERSION};
+use nexdesk_core::{DeviceId, PAIRING_HEADER, SCOPED_PAIRING_VERSION, TransportPreference};
 use nexdesk_directory::{
     DirectoryClient, DirectoryError, IceConfiguration, PairStep, RemoteIdentity, ServerOrigin,
 };
 #[cfg(feature = "webrtc")]
 use nexdesk_media::ControllerOffer;
-use nexdesk_media::{Codec, DesktopView, IceOptions, IceServer, MediaError};
+use nexdesk_media::{DesktopView, IceOptions, IceServer, MediaError};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -21,7 +20,9 @@ use crate::{
         HostIdentity, LoginChallenge, LoginConfirmation, NativeSessionKey, PairingError,
         PairingScope, ProtectedAnswer, SignalKey,
     },
-    transport::{NATIVE_DESCRIPTION, NativeFallbackReason, TransportCapabilities},
+    transport::{
+        NATIVE_DESCRIPTION, NativeFallbackReason, TransportCapabilities, TransportRejection,
+    },
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -50,6 +51,20 @@ pub enum SessionError {
         "this ID service requires both devices to support authenticated TURN; update NexDesk on both devices"
     )]
     ProtocolUpgrade,
+    #[error(
+        "the two devices selected different transport engines. Select the same engine in Settings → Network & Proxy"
+    )]
+    TransportMismatch,
+    #[error("WebRTC is unavailable in this build or on the remote device")]
+    WebRtcUnavailable,
+    #[error(
+        "Native UDP is unavailable on this platform. Select WebRTC in Settings → Network & Proxy"
+    )]
+    NativeUnavailable,
+    #[error(
+        "Native UDP connection failed ({0}). You can select WebRTC manually in Settings → Network & Proxy"
+    )]
+    Native(#[from] NativeFallbackReason),
     #[error("the LAN host returned an invalid response")]
     InvalidResponse,
     #[error(transparent)]
@@ -111,114 +126,153 @@ pub struct DesktopRequest<'a> {
     pub controller: Option<&'a ControllerKey>,
     pub force_relay: bool,
     pub system_cursor: bool,
-    pub allow_native: bool,
+    pub transport_engine: TransportPreference,
     pub start_chroma_444: bool,
     pub native_diagnostics: Option<&'a NativeDiagnostics>,
 }
 
-type NativeOffer = (PendingNative, NativeSessionKey);
-type NativePreparation = Result<Option<NativeOffer>, NativeFallbackReason>;
-#[cfg(feature = "webrtc")]
-type RtcOffer = ControllerOffer;
-#[cfg(not(feature = "webrtc"))]
-type RtcOffer = ();
+enum PreparedTransport {
+    Native(PendingNative),
+    #[cfg(feature = "webrtc")]
+    WebRtc(Box<ControllerOffer>),
+}
 
-type NativeDecoderCapabilities = (Vec<Codec>, bool);
+impl PreparedTransport {
+    fn native_key(
+        &self,
+        pairing: &ClientConfirmation,
+    ) -> Result<Option<NativeSessionKey>, SessionError> {
+        match self {
+            Self::Native(_) => pairing
+                .native_session_key()
+                .map(Some)
+                .ok_or(SessionError::Native(
+                    NativeFallbackReason::RemoteUnsupported,
+                )),
+            #[cfg(feature = "webrtc")]
+            Self::WebRtc(_) => Ok(None),
+        }
+    }
 
-fn probe_native_decoder(allow_native: bool) -> Option<JoinHandle<NativeDecoderCapabilities>> {
-    (cfg!(target_os = "windows") && allow_native)
-        .then(|| tokio::spawn(nexdesk_media::native_decode_capabilities()))
+    fn offer_error(&self, error: SessionError) -> SessionError {
+        if matches!(self, Self::Native(_))
+            && matches!(
+                error,
+                SessionError::Unsupported | SessionError::InvalidResponse
+            )
+        {
+            return NativeFallbackReason::RemoteUnsupported.into();
+        }
+        error
+    }
+}
+
+fn check_transport(engine: TransportPreference) -> Result<(), SessionError> {
+    match engine {
+        TransportPreference::NativeUdp if !TransportPreference::NATIVE_SUPPORTED => {
+            Err(SessionError::NativeUnavailable)
+        }
+        TransportPreference::WebRtc if !cfg!(feature = "webrtc") => {
+            Err(SessionError::WebRtcUnavailable)
+        }
+        _ => Ok(()),
+    }
+}
+
+async fn prepare_transport(
+    options: DesktopRequest<'_>,
+    route: Option<(IceOptions, bool)>,
+    loopback: bool,
+) -> Result<PreparedTransport, SessionError> {
+    match options.transport_engine {
+        TransportPreference::NativeUdp => Ok(PreparedTransport::Native(
+            gather_native(
+                nexdesk_media::native_decode_capabilities(),
+                route.map_or(IceOptions::Lan, |(ice, _)| ice),
+                loopback,
+                options.start_chroma_444,
+                options.native_diagnostics,
+            )
+            .await?,
+        )),
+        #[cfg(feature = "webrtc")]
+        TransportPreference::WebRtc => {
+            let relay_only = route.as_ref().is_some_and(|(ice, _)| {
+                matches!(
+                    ice,
+                    IceOptions::Routed {
+                        relay_only: true,
+                        ..
+                    }
+                )
+            });
+            let offer = match route {
+                Some((ice, shell)) => ControllerOffer::routed(ice, shell).await,
+                None if options.capabilities.is_some() => ControllerOffer::collaboration().await,
+                None => ControllerOffer::desktop().await,
+            }
+            .map_err(|error| match error {
+                MediaError::IceTimeout if relay_only => SessionError::RelayUnavailable,
+                error => error.into(),
+            })?;
+            Ok(PreparedTransport::WebRtc(Box::new(
+                offer.with_system_cursor(options.system_cursor),
+            )))
+        }
+        #[cfg(not(feature = "webrtc"))]
+        TransportPreference::WebRtc => Err(SessionError::WebRtcUnavailable),
+    }
 }
 
 async fn gather_native(
-    decoder: Option<JoinHandle<NativeDecoderCapabilities>>,
+    decoder: impl Future<Output = (Vec<nexdesk_media::Codec>, bool)>,
     ice: IceOptions,
     loopback: bool,
     start_chroma_444: bool,
     diagnostics: Option<&NativeDiagnostics>,
-) -> Result<Option<PendingNative>, NativeFallbackReason> {
-    let Some(decoder) = decoder else {
-        return Ok(None);
+) -> Result<PendingNative, NativeFallbackReason> {
+    let diagnostics = diagnostics.cloned().unwrap_or_default();
+    let capabilities = async {
+        let (codecs, chroma_444) = decoder.await;
+        if codecs.is_empty() {
+            let reason = NativeFallbackReason::NoCommonCodec;
+            diagnostics.fail_if_empty(reason.code(), "No local Native UDP decoder is available.");
+            return Err(reason);
+        }
+        Ok((codecs, chroma_444))
     };
-    let (pending, codecs) = tokio::join!(
-        PendingNative::gather_with_diagnostics(
-            ice,
-            loopback,
-            diagnostics.cloned().unwrap_or_default()
-        ),
-        decoder,
-    );
-    let mut pending = pending?;
-    let (codecs, chroma_444) = codecs.unwrap_or_else(|_| (vec![Codec::H264], false));
+    let ((codecs, chroma_444), mut pending) = tokio::try_join!(
+        capabilities,
+        PendingNative::gather_with_diagnostics(ice, loopback, diagnostics.clone()),
+    )?;
     pending.set_codecs(codecs);
     pending.candidates.chroma_444 = chroma_444;
     pending.candidates.disable_444_on_start = chroma_444 && !start_chroma_444;
-    Ok(Some(pending))
-}
-
-async fn native_offer(
-    pending: Result<Option<PendingNative>, NativeFallbackReason>,
-    key: Option<NativeSessionKey>,
-) -> NativePreparation {
-    let Some(pending) = pending? else {
-        return Ok(None);
-    };
-    if let Some(key) = key {
-        return Ok(Some((pending, key)));
-    }
-    let reason = NativeFallbackReason::RemoteUnsupported;
-    pending
-        .diagnostics()
-        .fail(reason.code(), reason.to_string());
-    pending.close().await;
-    Err(reason)
-}
-
-async fn prepare_rtc(
-    _route: Option<(IceOptions, bool)>,
-    _options: DesktopRequest<'_>,
-) -> Result<Option<RtcOffer>, MediaError> {
-    #[cfg(feature = "webrtc")]
-    {
-        let rtc = match _route {
-            Some((ice, shell)) => ControllerOffer::routed(ice, shell).await,
-            None if _options.capabilities.is_some() => ControllerOffer::collaboration().await,
-            None => ControllerOffer::desktop().await,
-        }?;
-        Ok(Some(rtc.with_system_cursor(_options.system_cursor)))
-    }
-    #[cfg(not(feature = "webrtc"))]
-    Ok(None)
+    Ok(pending)
 }
 
 fn desktop_sdp(
-    rtc: Option<&RtcOffer>,
-    native: Option<&NativeOffer>,
+    transport: &PreparedTransport,
     options: DesktopRequest<'_>,
 ) -> Result<Zeroizing<String>, SessionError> {
-    if rtc.is_none() && native.is_none() {
-        return Err(SessionError::Unsupported);
+    match transport {
+        PreparedTransport::Native(pending) => {
+            let mut sdp = Zeroizing::new(NATIVE_DESCRIPTION.to_owned());
+            nexdesk_media::advertise_native_media(
+                &mut sdp,
+                options.system_cursor,
+                options.capabilities.is_some(),
+            );
+            TransportCapabilities::native(pending.candidates.clone())
+                .advertise(&mut sdp)
+                .ok_or(SessionError::Native(
+                    NativeFallbackReason::NativeStartupFailed,
+                ))?;
+            Ok(sdp)
+        }
+        #[cfg(feature = "webrtc")]
+        PreparedTransport::WebRtc(offer) => Ok(Zeroizing::new(offer.sdp().to_owned())),
     }
-    #[cfg(feature = "webrtc")]
-    let mut sdp = Zeroizing::new(
-        rtc.map_or(NATIVE_DESCRIPTION, ControllerOffer::sdp)
-            .to_owned(),
-    );
-    #[cfg(not(feature = "webrtc"))]
-    let mut sdp = Zeroizing::new(NATIVE_DESCRIPTION.to_owned());
-    if rtc.is_none() {
-        nexdesk_media::advertise_native_media(
-            &mut sdp,
-            options.system_cursor,
-            options.capabilities.is_some(),
-        );
-    }
-    if let Some((pending, _)) = native {
-        TransportCapabilities::native_with_fallback(pending.candidates.clone(), rtc.is_some())
-            .advertise(&mut sdp)
-            .ok_or(SessionError::InvalidResponse)?;
-    }
-    Ok(sdp)
 }
 
 pub async fn connect_desktop<F: Future<Output = bool>>(
@@ -229,6 +283,7 @@ pub async fn connect_desktop<F: Future<Output = bool>>(
     confirm_identity: impl FnOnce(HostIdentity) -> F,
     waiting_for_consent: impl FnOnce(),
 ) -> Result<ConnectedDesktop, SessionError> {
+    check_transport(options.transport_engine)?;
     let http = client()?;
     let base = format!("http://{address}");
     let capabilities = options.capabilities;
@@ -238,7 +293,6 @@ pub async fn connect_desktop<F: Future<Output = bool>>(
         ("m2", PairingScope::Desktop)
     };
     let (client, request) = ClientPairing::start_in(code, scope)?;
-    let decoder = probe_native_decoder(options.allow_native);
     let pair = async {
         let challenge = post(&http, &format!("{base}/{path}/pair/start"), &request, None).await?;
         let pairing = confirm_peer(client, challenge, trusted_host).await?;
@@ -249,34 +303,14 @@ pub async fn connect_desktop<F: Future<Output = bool>>(
     };
     // LAN preparation only binds local sockets and probes local codecs. The
     // media offer leaves this process after the host identity is confirmed.
-    let prepare = async {
-        let candidates = tokio::join!(
-            prepare_rtc(None, options),
-            gather_native(
-                decoder,
-                IceOptions::Lan,
-                address.ip().is_loopback(),
-                options.start_chroma_444,
-                options.native_diagnostics,
-            ),
-        );
-        Ok(candidates)
-    };
-    let (pairing, (rtc, pending)) = tokio::try_join!(pair, prepare)?;
-    let identity = pairing.identity;
-    let native = native_offer(pending, pairing.native_session_key()).await;
-    let candidates = native.as_ref().ok().and_then(Option::as_ref);
-    let rtc = match rtc {
-        Ok(rtc) => rtc,
-        Err(_) if candidates.is_some() => None,
-        Err(error) => return Err(error.into()),
-    };
-    let (proof, answer_key) = protect_desktop(
-        &desktop_sdp(rtc.as_ref(), candidates, options)?,
-        pairing,
-        options,
-        None,
+    let (pairing, transport) = tokio::try_join!(
+        pair,
+        prepare_transport(options, None, address.ip().is_loopback()),
     )?;
+    let identity = pairing.identity;
+    let native_key = transport.native_key(&pairing)?;
+    let (proof, answer_key) =
+        protect_desktop(&desktop_sdp(&transport, options)?, pairing, options, None)?;
     waiting_for_consent();
     let response: ProtectedAnswer = post(
         &http,
@@ -284,8 +318,12 @@ pub async fn connect_desktop<F: Future<Output = bool>>(
         &proof,
         Some(Duration::from_secs(40)),
     )
-    .await?;
-    finish_desktop(rtc, native, answer_key, response, identity, options, None).await
+    .await
+    .map_err(|error| transport.offer_error(error))?;
+    finish_desktop(
+        transport, native_key, answer_key, response, identity, options, None,
+    )
+    .await
 }
 
 pub async fn connect_routed<F: Future<Output = bool>>(
@@ -319,10 +357,8 @@ pub async fn connect_via_directory<F: Future<Output = bool>>(
     confirm_identity: impl FnOnce(HostIdentity) -> F,
     waiting_for_consent: impl FnOnce(),
 ) -> Result<ConnectedDesktop, SessionError> {
+    check_transport(options.transport_engine)?;
     let remote = RemoteIdentity::new(directory.origin(), &device);
-    // Codec probing is local. Routed ICE still waits for authenticated TURN
-    // credentials from the directory before contacting any server.
-    let decoder = probe_native_decoder(options.allow_native);
     let route = directory.open(&device).await.map_err(directory_error)?;
     let (client, request) = ClientPairing::start_in(code, PairingScope::Directory)?;
     let challenge: LoginChallenge = directory
@@ -352,37 +388,17 @@ pub async fn connect_via_directory<F: Future<Output = bool>>(
     let shell = options
         .capabilities
         .is_some_and(|bits| bits.includes(Capabilities::SHELL));
-    let relay_only = ice.relay_only;
     let ice = ice_options(ice);
     // ServerOrigin only accepts cleartext HTTP for local development.
     let loopback = directory.origin().as_str().starts_with("http://");
-    let (rtc, pending) = tokio::join!(
-        prepare_rtc(Some((ice.clone(), shell)), options),
-        gather_native(
-            decoder,
-            ice,
-            loopback,
-            options.start_chroma_444,
-            options.native_diagnostics
-        ),
-    );
-    let native = native_offer(pending, pairing.native_session_key()).await;
-    let candidates = native.as_ref().ok().and_then(Option::as_ref);
-    let rtc = match rtc {
-        Ok(rtc) => rtc,
-        Err(_) if candidates.is_some() => None,
-        Err(MediaError::IceTimeout) if relay_only => return Err(SessionError::RelayUnavailable),
-        Err(error) => return Err(error.into()),
-    };
-    if relay_only && rtc.is_none() && candidates.is_none() {
-        return Err(SessionError::RelayUnavailable);
-    }
+    let transport = prepare_transport(options, Some((ice, shell)), loopback).await?;
+    let native_key = transport.native_key(&pairing)?;
     let options = DesktopRequest {
         capabilities: Some(options.capabilities.unwrap_or_default()),
         ..options
     };
     let (proof, answer_key) = protect_desktop(
-        &desktop_sdp(rtc.as_ref(), candidates, options)?,
+        &desktop_sdp(&transport, options)?,
         pairing,
         options,
         Some(&remote),
@@ -395,10 +411,10 @@ pub async fn connect_via_directory<F: Future<Output = bool>>(
     } else {
         directory.pair(&route, PairStep::Finish, &proof).await
     }
-    .map_err(directory_error)?;
+    .map_err(|error| transport.offer_error(directory_error(error)))?;
     finish_desktop(
-        rtc,
-        native,
+        transport,
+        native_key,
         answer_key,
         response,
         identity,
@@ -474,8 +490,8 @@ fn protect_desktop(
 }
 
 async fn finish_desktop(
-    _rtc: Option<RtcOffer>,
-    native: NativePreparation,
+    transport: PreparedTransport,
+    native_key: Option<NativeSessionKey>,
     answer_key: SignalKey,
     response: ProtectedAnswer,
     identity: HostIdentity,
@@ -485,8 +501,19 @@ async fn finish_desktop(
     let clear = Zeroizing::new(answer_key.open(&response.answer)?);
     let answer: DesktopAnswer =
         serde_json::from_str(&clear).map_err(|_| SessionError::InvalidResponse)?;
+    if answer.remote.as_ref() != remote {
+        return Err(SessionError::InvalidResponse);
+    }
+    let advertised = TransportCapabilities::from_sdp(&answer.sdp);
+    if let Some(rejection) = advertised.as_ref().and_then(|offer| offer.rejection) {
+        return Err(match rejection {
+            TransportRejection::EngineMismatch => SessionError::TransportMismatch,
+            TransportRejection::WebRtcUnavailable => SessionError::WebRtcUnavailable,
+            TransportRejection::WebRtcStartupFailed => MediaError::WebRtc.into(),
+            TransportRejection::Native(reason) => reason.into(),
+        });
+    }
     if answer.resume.len() != 43
-        || answer.remote.as_ref() != remote
         || (!options.input && answer.grant == Grant::Control)
         || match (options.capabilities, answer.capabilities) {
             (Some(requested), Some(grant)) => !requested.includes(grant),
@@ -496,77 +523,26 @@ async fn finish_desktop(
     {
         return Err(SessionError::InvalidResponse);
     }
-    let advertised = TransportCapabilities::from_sdp(&answer.sdp);
-    let webrtc_fallback = _rtc.is_some()
-        && advertised
-            .as_ref()
-            .is_none_or(TransportCapabilities::web_rtc);
-    #[cfg(target_os = "windows")]
-    let view = async {
-        let Some((pending, key)) = native? else {
-            return Ok(None);
-        };
-        let remote = match answer_native_candidates(advertised.as_ref()) {
-            Ok(remote) => remote.clone(),
-            Err(reason) => {
-                pending
-                    .diagnostics()
-                    .fail(reason.code(), reason.to_string());
-                pending.close().await;
-                return Err(reason);
-            }
-        };
-        let link = pending
-            .connect(remote, key, crate::native_ice::Role::Controller)
-            .await?;
-        let shell = answer
-            .capabilities
-            .is_some_and(|grant| grant.includes(Capabilities::SHELL));
-        match DesktopView::native(
-            link.clone(),
-            answer.capabilities.is_some(),
-            shell,
-            &answer.sdp,
-        )
-        .await
-        {
-            Ok(view) => Ok(Some(view)),
-            Err(error) => {
-                let reason = match error {
-                    MediaError::VideoTimeout => NativeFallbackReason::FirstFrameTimeout,
-                    _ => NativeFallbackReason::NativeStartupFailed,
-                };
-                link.diagnostics
-                    .fail_if_empty(reason.code(), reason.to_string());
-                link.close().await;
-                Err(reason)
-            }
-        }
-    }
-    .await;
-    #[cfg(not(target_os = "windows"))]
-    let view = native.map(|_| None);
-    let (view, native_fallback_reason) = match view {
-        Ok(Some(view)) => {
-            // Peer::drop closes libwebrtc, including its unused TURN allocations.
-            #[cfg(feature = "webrtc")]
-            drop(_rtc);
-            (view, None)
+    let view = match transport {
+        PreparedTransport::Native(pending) => {
+            let key = native_key.ok_or(NativeFallbackReason::RemoteUnsupported)?;
+            let candidates = answer_native_candidates(advertised.as_ref())?.clone();
+            finish_native(pending, key, candidates, &answer).await?
         }
         #[cfg(feature = "webrtc")]
-        fallback if webrtc_fallback => {
-            let rtc = _rtc.ok_or(MediaError::WebRtcDisabled)?;
-            let view = DesktopView::WebRtc(Box::new(rtc.apply_answer(&answer.sdp).await?));
-            (view, fallback.err())
+        PreparedTransport::WebRtc(offer) => {
+            if !TransportCapabilities::allows(advertised.as_ref(), TransportPreference::WebRtc) {
+                return Err(SessionError::TransportMismatch);
+            }
+            DesktopView::WebRtc(Box::new(offer.apply_answer(&answer.sdp).await?))
         }
-        _ => return Err(MediaError::NativeTransport.into()),
     };
     Ok(ConnectedDesktop {
         connection: DesktopConnection {
             identity,
             view,
-            webrtc_fallback,
-            native_fallback_reason,
+            webrtc_fallback: false,
+            native_fallback_reason: None,
         },
         grant: answer.grant,
         resume: Zeroizing::new(answer.resume),
@@ -574,7 +550,51 @@ async fn finish_desktop(
     })
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+async fn finish_native(
+    pending: PendingNative,
+    key: NativeSessionKey,
+    candidates: crate::transport::NativeCandidates,
+    answer: &DesktopAnswer,
+) -> Result<DesktopView, SessionError> {
+    let link = pending
+        .connect(candidates, key, crate::native_ice::Role::Controller)
+        .await?;
+    let shell = answer
+        .capabilities
+        .is_some_and(|grant| grant.includes(Capabilities::SHELL));
+    match DesktopView::native(
+        link.clone(),
+        answer.capabilities.is_some(),
+        shell,
+        &answer.sdp,
+    )
+    .await
+    {
+        Ok(view) => Ok(view),
+        Err(error) => {
+            let reason = match error {
+                MediaError::VideoTimeout => NativeFallbackReason::FirstFrameTimeout,
+                _ => NativeFallbackReason::NativeStartupFailed,
+            };
+            link.diagnostics
+                .fail_if_empty(reason.code(), reason.to_string());
+            link.close().await;
+            Err(reason.into())
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+async fn finish_native(
+    _pending: PendingNative,
+    _key: NativeSessionKey,
+    _candidates: crate::transport::NativeCandidates,
+    _answer: &DesktopAnswer,
+) -> Result<DesktopView, SessionError> {
+    Err(SessionError::NativeUnavailable)
+}
+
 fn answer_native_candidates(
     advertised: Option<&TransportCapabilities>,
 ) -> Result<&crate::transport::NativeCandidates, NativeFallbackReason> {
@@ -683,6 +703,21 @@ mod tests {
     use super::*;
     use crate::pairing::HostPairing;
 
+    #[tokio::test]
+    async fn no_local_native_decoder_fails_the_selected_transport() {
+        let diagnostics = NativeDiagnostics::default();
+        let result = gather_native(
+            async { (Vec::new(), false) },
+            IceOptions::Lan,
+            true,
+            false,
+            Some(&diagnostics),
+        )
+        .await;
+        assert!(matches!(result, Err(NativeFallbackReason::NoCommonCodec)));
+        assert_eq!(diagnostics.latest().unwrap().code, "no_common_codec");
+    }
+
     #[test]
     fn distinguishes_missing_native_support_from_remote_gather_failure() {
         assert!(matches!(
@@ -709,7 +744,7 @@ mod tests {
             controller: Some(&controller),
             force_relay: false,
             system_cursor: false,
-            allow_native: true,
+            transport_engine: TransportPreference::NativeUdp,
             start_chroma_444: true,
             native_diagnostics: None,
         };

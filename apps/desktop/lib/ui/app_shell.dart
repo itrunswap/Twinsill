@@ -67,7 +67,7 @@ class _AppShellState extends State<AppShell> {
   final _connecting = ValueNotifier(false);
   WorkspacePreferences _preferences = const WorkspacePreferences();
   HostController? _host;
-  DialogRoute<void>? _consentDialog;
+  RawDialogRoute<void>? _consentDialog;
   int? _consentId;
   late final _history = DeviceHistory(widget.desktop);
   late final _discovery = LanDiscovery(
@@ -79,6 +79,7 @@ class _AppShellState extends State<AppShell> {
     widget.desktop,
     onEnded: _sessionEnded,
     appearance: () => _appearance.value,
+    windowChrome: () => _preferences.sessionWindowChrome,
   );
   late final _transfers = BulkTransferQueue(widget.desktop?.collaboration);
   int? _transferViewer;
@@ -101,6 +102,7 @@ class _AppShellState extends State<AppShell> {
     _location,
     _transfers,
   ]);
+  late final _sidebarWidthUpdates = Listenable.merge([_location, _wall]);
   late final _commandUpdates = Listenable.merge([
     _devicesUpdates,
     _settingsChanges,
@@ -125,6 +127,15 @@ class _AppShellState extends State<AppShell> {
     if (widget.desktop case final desktop?) {
       SessionWindow.onClosed(
         _wall.windowClosed,
+        onDocked: (window, viewer, controlPaused) {
+          if (_wall.windowClosed(
+            window,
+            returnedViewer: viewer,
+            controlPaused: controlPaused,
+          )) {
+            _selectPage(WorkspaceDestination.wall, keepFocus: true);
+          }
+        },
         displayPreferences: _sessionDisplayPreferences,
       );
       final host = HostController(
@@ -173,7 +184,7 @@ class _AppShellState extends State<AppShell> {
     final host = _host;
     final request = host?.request;
     final current = _consentDialog;
-    final navigator = Navigator.of(context);
+    final navigator = Navigator.of(context, rootNavigator: true);
     if (_consentId != request?.id && current != null) {
       _consentDialog = null;
       _consentId = null;
@@ -181,8 +192,8 @@ class _AppShellState extends State<AppShell> {
     }
     if (request == null || host == null || _consentDialog != null) return;
     var decided = false;
-    final dialog = DialogRoute<void>(
-      context: context,
+    final dialog = NdModal.route<void>(
+      context,
       barrierDismissible: false,
       builder: (_) => ConnectionApprovalDialog(
         request: request,
@@ -195,7 +206,11 @@ class _AppShellState extends State<AppShell> {
             rememberController: remember,
           );
           final route = _consentDialog;
-          if (route != null && route.isActive) navigator.removeRoute(route);
+          if (route?.isCurrent == true) {
+            navigator.pop();
+          } else if (route != null && route.isActive) {
+            navigator.removeRoute(route);
+          }
         },
       ),
     );
@@ -560,7 +575,7 @@ class _AppShellState extends State<AppShell> {
               child: const Text('取消'),
             ),
             NdButton(
-              variant: NdButtonVariant.accent,
+              variant: NdButtonVariant.danger,
               onPressed: () => Navigator.pop(context, true),
               child: const Text('移除'),
             ),
@@ -575,6 +590,7 @@ class _AppShellState extends State<AppShell> {
       final value = await desktop.local({'operation': 'workspace_preferences'});
       if (mounted) {
         _preferences = WorkspacePreferences.fromJson(value);
+        _host?.syncTransportEngine(_preferences.transportEngine);
         _appearance.apply(_preferences);
       }
     } on StateError {
@@ -604,6 +620,7 @@ class _AppShellState extends State<AppShell> {
       });
       if (mounted) {
         _preferences = WorkspacePreferences.fromJson(result);
+        _host?.syncTransportEngine(_preferences.transportEngine);
         _appearance.apply(_preferences);
         if (reloadProxy) {
           _host?.reloadDirectoryProxy();
@@ -630,10 +647,24 @@ class _AppShellState extends State<AppShell> {
     final host = _host;
     if (!mounted || _loadingPreferences || host == null) return null;
     if (change.isNotEmpty) {
-      final setting = DisplayPreference.values
-          .where((item) => item.key == change['key'])
-          .firstOrNull;
+      final key = change['key'];
       final value = change['value'];
+      if (key == WorkspacePreferences.sessionWindowChromeKey) {
+        final chrome = SessionWindowChrome.tryParse(value);
+        if (chrome == null ||
+            !await _savePreferences(
+              _preferences.withSessionWindowChrome(chrome),
+            )) {
+          return null;
+        }
+        return {
+          WorkspacePreferences.sessionWindowChromeKey:
+              _preferences.sessionWindowChrome.value,
+        };
+      }
+      final setting = DisplayPreference.values
+          .where((item) => item.key == key)
+          .firstOrNull;
       if (setting == null || !setting.accepts(value)) return null;
       if (setting == DisplayPreference.hardwareEncoder) {
         if (host.loading || host.hasDeferredSettings) return null;
@@ -839,7 +870,11 @@ class _AppShellState extends State<AppShell> {
         future: _version,
         builder: (context, version) => LayoutBuilder(
           builder: (context, size) {
-            final compact = size.maxWidth < 760;
+            bool compactSidebar() =>
+                size.maxWidth < 760 ||
+                size.maxWidth < 960 &&
+                    _page == WorkspaceDestination.wall &&
+                    _wall.focused != null;
             final desktop = Row(
               children: [
                 ListenableBuilder(
@@ -847,7 +882,7 @@ class _AppShellState extends State<AppShell> {
                   builder: (context, _) => WorkspaceSidebar(
                     destination: _page,
                     onSelect: _selectPage,
-                    compact: compact,
+                    compact: compactSidebar(),
                     online: _online,
                     status: _status,
                     identity: _host?.directoryDevice ?? _host?.endpoint,
@@ -878,10 +913,13 @@ class _AppShellState extends State<AppShell> {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                WindowTitleBar(
-                  sidebarWidth: compact
-                      ? WorkspaceSidebar.compactWidth
-                      : WorkspaceSidebar.wideWidth,
+                ListenableBuilder(
+                  listenable: _sidebarWidthUpdates,
+                  builder: (_, _) => WindowTitleBar(
+                    sidebarWidth: compactSidebar()
+                        ? WorkspaceSidebar.compactWidth
+                        : WorkspaceSidebar.wideWidth,
+                  ),
                 ),
                 Expanded(child: desktop),
               ],

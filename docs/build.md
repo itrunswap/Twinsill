@@ -48,7 +48,7 @@ Get-FileHash 'target\Twinsill-Desktop-Windows-x64.zip' -Algorithm SHA256
 
 ### Windows 纯 Native UDP 版
 
-默认版保留浏览器、旧客户端和 WebRTC 回退。纯 Native UDP 版用于两端均支持 Step 2.4 纯 Native 协商的 Windows 会话，支持局域网及 ID 连接的 UDP 打洞和 TURN UDP 中继。M1 浏览器预览及 WebRTC 会话由默认版提供。Flutter 使用同一套桌面界面，构建变体由随包分发的 Rust 文件决定。
+默认版包含 Native UDP 和 WebRTC，可在「设置 → 网络与代理」手动选择。纯 Native UDP 版支持局域网及 ID 连接的 UDP 打洞和 TURN UDP 中继。M1 浏览器预览及 WebRTC 会话由默认版提供。Flutter 使用同一套桌面界面，构建变体由随包分发的 Rust 文件决定。
 
 ```powershell
 cargo build --locked --release --no-default-features -p nexdesk-agent -p nexdesk-ffi -p nexdesk-cli --target-dir target/native-only
@@ -64,6 +64,8 @@ $flutterRoot = Split-Path (Split-Path (Get-Command flutter.bat).Source)
 
 安装完整的 Xcode、命令行工具、Rust 和 Flutter。在目标架构的 Mac 上运行下列命令。Apple Silicon 选 `arm64`，Intel 选 `x64`。同一脚本也在 GitHub Actions 的两种原生 runner 上运行。
 
+macOS 的 Native UDP 音频使用独立 Opus 编解码。构建前确认 `cmake --version` 可用。
+
 Flutter 3.47.0 的 macOS 发布构建使用专用 SDK 副本固定关闭 Flutter 实验性多窗口，以避开 AOT 崩溃。独立会话窗由 Twinsill 的原生 macOS Runner 管理。[Flutter AOT 问题记录](https://github.com/flutter/flutter/issues/191575)
 
 ```sh
@@ -77,8 +79,27 @@ bash tools/release/package-macos.sh
 
 输出在 `target/release-<版本号>/`，包括 `Twinsill.app` 的 ZIP 和独立 SHA-256 文件。首次作为被控端使用时，在「系统设置 → 隐私与安全性」授予屏幕录制和辅助功能权限。GitHub 预览包使用 ad hoc 签名，Gatekeeper 可能要求到「隐私与安全性」确认打开。用于正式分发时设置 `NEXDESK_MACOS_SIGN_IDENTITY` 和 `NEXDESK_NOTARY_PROFILE` 再执行同一脚本，完成 Developer ID 签名、公证和 stapling。[Apple 的应用打开说明](https://support.apple.com/102445)
 
-GitHub Actions 使用发行标签中的应用源码和本次工作流所在提交的打包脚本。发布前在签名后的包内启动接收程序，验证原生媒体初始化、临时钥匙串中的凭据写入和重启后设备身份恢复。
+GitHub Actions 使用发行标签中的应用源码和本次工作流所在提交的打包脚本。发布前在签名后的包内启动接收程序，验证原生媒体初始化、凭据持久化和重启后的设备身份恢复。
 两种 macOS 架构由发行工作流同时打包。也可以单独运行 `Package macOS`，选择 `archive_only` 先验收，或选择 `verify_download` 检查已发布的包。
+
+#### Native UDP 双向验收
+
+macOS 与 Windows 之间、两台 macOS 之间的原生会话按双端能力协商 H.264 或 HEVC 4:2:0。macOS 被控端在 12.3 或以上使用 ScreenCaptureKit，将选定屏幕或窗口的 NV12 IOSurface 直接交给 VideoToolbox。分辨率上限由 ScreenCaptureKit 调整，实时画面沿用传输层码率和背压。协商了 BT.709 全范围的会话会核对编码关键帧的色彩标记。开启静帧增强时，画面稳定后才按需读取一张 RGB 快照。系统选择器、旧端以及硬编或原生建连不可用时，可在两端手动选择 WebRTC 后重新连接。
+
+```sh
+cargo test --release --workspace --locked
+cargo check --release --locked --no-default-features -p nexdesk-agent -p nexdesk-ffi
+NEXDESK_REQUIRE_VIDEOTOOLBOX=1 cargo test --release --locked -p nexdesk-media videotoolbox -- --nocapture
+NEXDESK_REQUIRE_NATIVE_TEST=1 cargo test --release --locked -p nexdesk-agent --test desktop_transport -- --nocapture
+NEXDESK_REQUIRE_NATIVE_TEST=1 cargo test --release --locked -p nexdesk-agent --test desktop_transport macos_real_screen -- --ignored --nocapture
+xcrun swiftc apps/desktop/macos/Runner/SessionPresentation.swift \
+  tools/release/check-macos-presentation.swift -o target/check-macos-presentation
+NEXDESK_REQUIRE_VIDEOTOOLBOX=1 target/check-macos-presentation
+```
+
+硬件验收覆盖 H.264 High 和 HEVC 的编解码环回、在线调码率、强制关键帧、时间戳、IOSurface 租约和裁剪；实屏用例还检查采集零拷贝与会话中切换分辨率上限。Windows Media Foundation 编码的 320 × 184 黑白样本也用于复测 Mac 接收色准。探测不到相应硬件时，CI 会标记硬件用例跳过。设定 `NEXDESK_REQUIRE_VIDEOTOOLBOX=1` 可在具备两种编解码能力的真机上强制验收，实屏用例需要屏幕录制授权。
+
+按 Mac → Windows、Windows → Mac 和 Mac → Mac 分别连一次，在「连接与媒体统计」确认传输为 Native UDP · FEC。Mac 被控时「实际发送」应显示 VideoToolbox 和采集零拷贝，Mac 主控且开启渲染加速时应显示 VideoToolbox 和 GPU 纹理直出。启用全范围时，颜色显示 `NV12 · BT.709 Full (0–255)`。
 
 ## Linux
 
@@ -165,7 +186,9 @@ Pi 扩展用 `pi -e "$PWD/extensions/pi/index.ts"` 加载。扩展通过 PATH �
 
 ## 从 NexDesk 升级
 
-退出旧版后启动新包。桌面与移动端沿用原有应用标识，桌面数据库与系统凭据库继续读取既有设备身份、密码偏好、已授权设备和连接历史。协议兼容范围包括原有的 `nexdesk_*` C ABI、目录请求头、局域网发现以及 `NEXDESK_*` 环境变量。
+退出旧版后启动新包。桌面与移动端沿用原有应用标识，桌面数据库继续读取既有设置、已授权设备和连接历史。协议兼容范围包括原有的 `nexdesk_*` C ABI、目录请求头、局域网发现以及 `NEXDESK_*` 环境变量。
+
+桌面凭据统一保存在 SQLite 加密保险库。Windows 和 Linux 将主密钥放在系统凭据库，首次读取旧条目时自动迁移。macOS 将主密钥保存在数据库同目录的 `vault.key`，数据目录和密钥文件权限分别为 `0700` 和 `0600`。设置了 `NEXDESK_CREDENTIAL_NAMESPACE` 时，密钥文件名为 `vault.<namespace>.key`。从旧版 macOS 升级时，本机会生成新的配对身份，需要重新配对，并按需重新输入已保存的密码、重设安全密码和代理密码。备份或迁移数据目录时请同时保管数据库与对应的主密钥文件。
 
 新桌面入口为 `twinsill_desktop.exe`、`Twinsill.app` 或 `twinsill_desktop`。同目录升级时，Windows 与 Linux 会更新原先启用的自动启动入口。换到新的解压目录后，可从设置重新启用自动启动。旧的 Cargo 包名仍适用于源码构建，编译产物的代理、CLI 与目录程序名分别为 `twinsill-agent`、`twinsill-cli` 和 `twinsill-signaling`。
 
@@ -173,6 +196,6 @@ macOS 预览包使用 ad hoc 签名。遇到辅助功能或录屏授权失效时
 
 ## GitHub 发行
 
-在目标提交打版本标签，并创建同名 GitHub 草稿发行。运行 `Package Twinsill release`，传入例如 `v0.1.14`。工作流构建 Web、Pi、Windows x64、Linux x64、两种 macOS 架构、Android ARM64 预览及 iOS 未签名构建。预先打好 Windows 包时可在该工作流关闭重复构建，并把 Windows 桌面与自托管包附加到同一草稿。
+在目标提交打版本标签，并创建同名 GitHub 草稿发行。运行 `Package Twinsill release`，传入例如 `v0.1.15`。工作流构建 Web、Pi、Windows x64、Linux x64、两种 macOS 架构、Android ARM64 预览及 iOS 未签名构建。预先打好 Windows 包时可在该工作流关闭重复构建，并把 Windows 桌面与自托管包附加到同一草稿。
 
 发布前确认所有目标资产均已上传，按文件验证 SHA-256，并附上 `SHA256SUMS.txt`。macOS 脚本另外生成逐个资产的校验文件。

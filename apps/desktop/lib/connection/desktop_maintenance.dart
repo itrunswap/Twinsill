@@ -85,7 +85,7 @@ class _DesktopMaintenanceState extends State<DesktopMaintenance> {
         context,
         builder: (dialog) => NdModal(
           title: '本机诊断',
-          width: 480,
+          width: NdModal.md,
           closable: false,
           actions: [
             NdButton(
@@ -94,7 +94,7 @@ class _DesktopMaintenanceState extends State<DesktopMaintenance> {
               child: const Text('关闭'),
             ),
             NdButton(
-              variant: NdButtonVariant.primary,
+              variant: NdButtonVariant.accent,
               onPressed: () async {
                 await Clipboard.setData(ClipboardData(text: report));
                 if (dialog.mounted) Navigator.pop(dialog);
@@ -184,7 +184,7 @@ class _DesktopMaintenanceState extends State<DesktopMaintenance> {
           NdButton(
             variant: NdButtonVariant.ghost,
             expand: true,
-            icon: Icons.monitor_heart_outlined,
+            glyph: NdGlyph.metrics,
             onPressed: _working ? null : _diagnostics,
             child: const Text('查看和复制诊断'),
           ),
@@ -192,7 +192,7 @@ class _DesktopMaintenanceState extends State<DesktopMaintenance> {
           NdButton(
             variant: NdButtonVariant.danger,
             expand: true,
-            icon: Icons.delete_outline,
+            glyph: NdGlyph.delete,
             onPressed: _working ? null : _clearHistory,
             child: const Text('清除本机会话记录'),
           ),
@@ -262,7 +262,7 @@ class _TrustedDevicesDialogState extends State<TrustedDevicesDialog> {
   @override
   Widget build(BuildContext context) => NdModal(
     title: '已授权设备',
-    width: 520,
+    width: NdModal.lg,
     closable: false,
     actions: [
       NdButton(

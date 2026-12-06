@@ -2,6 +2,8 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:twinsill_desktop/session/cascading_menu.dart';
+import 'package:twinsill_desktop/ui/anchored_popover.dart';
 import 'package:twinsill_desktop/ui/components/nd_components.dart';
 import 'package:twinsill_desktop/ui/theme/nd_theme.dart';
 
@@ -135,6 +137,7 @@ void main() {
   testWidgets('input padding focuses the same editor without adding a halo', (
     tester,
   ) async {
+    const p = NexDeskPalette.porcelain;
     final focus = FocusNode();
     final controller = TextEditingController();
     addTearDown(focus.dispose);
@@ -161,6 +164,7 @@ void main() {
 
     final input = find.byType(NdInput);
     final idle = _decoration(tester, input);
+    expect(idle.border, Border.all(color: p.border));
     final mouse = await tester.startGesture(
       tester.getTopLeft(input) + const Offset(3, 16),
       kind: PointerDeviceKind.mouse,
@@ -169,12 +173,14 @@ void main() {
     await tester.pumpAndSettle();
     expect(focus.hasPrimaryFocus, isTrue);
     final focused = _decoration(tester, input);
-    expect(
-      (focused.border! as Border).top.color,
-      NexDeskPalette.porcelain.borderFocus,
-    );
+    expect((focused.border! as Border).top.color, p.borderFocus);
     expect((idle.border! as Border).dimensions, focused.border!.dimensions);
-    expect(focused.boxShadow, isNull);
+    expect(focused.boxShadow!.single.color.a, 0);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pumpAndSettle();
+    final halo = _decoration(tester, input).boxShadow!.single;
+    expect(halo.color, p.focusHalo);
+    expect(halo.spreadRadius, 2);
     await tester.enterText(find.byKey(field), '53980');
     await tester.tap(find.byTooltip('显示内容'));
     await tester.pumpAndSettle();
@@ -230,10 +236,11 @@ void main() {
       expect(
         _border(tester, select),
         Border.all(
-          color: NexDeskPalette.clear,
-          strokeAlign: BorderSide.strokeAlignOutside,
+          color: NexDeskPalette.porcelain.border,
+          strokeAlign: BorderSide.strokeAlignInside,
         ),
       );
+      expect(_decoration(tester, select).boxShadow!.first.color.a, 0);
       expect(find.text('清晰'), findsOneWidget);
       await tester.tap(find.text('清晰'));
       await tester.pumpAndSettle();
@@ -243,6 +250,10 @@ void main() {
 
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
       await tester.pumpAndSettle();
+      expect(
+        _decoration(tester, select).boxShadow!.first.color,
+        NexDeskPalette.porcelain.focusHalo,
+      );
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pumpAndSettle();
@@ -272,6 +283,177 @@ void main() {
       expect(outsideClicks, 1);
     },
   );
+
+  testWidgets('select has one highlight and Enter chooses the hovered option', (
+    tester,
+  ) async {
+    const p = NexDeskPalette.porcelain;
+    int? chosen;
+    await tester.pumpWidget(
+      _app(
+        NdSelect<int>(
+          width: 200,
+          value: 1,
+          options: const {1: '第一项', 2: '第二项', 3: '第三项'},
+          onChanged: (value) => chosen = value,
+        ),
+      ),
+    );
+    await tester.tap(find.byType(NdSelect<int>));
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pumpAndSettle();
+    final second = find.byKey(const ValueKey(2));
+    final third = find.byKey(const ValueKey(3));
+    expect(_decoration(tester, second).color, p.accentSoft);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: tester.getCenter(third));
+    await tester.pumpAndSettle();
+    expect(_decoration(tester, second).color!.a, 0);
+    expect(
+      _decoration(tester, third).color,
+      Color.alphaBlend(p.bgHover, p.accentSoft),
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(chosen, 3);
+    await mouse.removePointer();
+  });
+
+  testWidgets('segmented control aligns with fields in both palettes', (
+    tester,
+  ) async {
+    final controller = TextEditingController();
+    addTearDown(controller.dispose);
+    for (final p in [NexDeskPalette.porcelain, NexDeskPalette.obsidian]) {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildNexDeskTheme(p.brightness),
+          home: Scaffold(
+            body: Row(
+              children: [
+                SizedBox(width: 160, child: NdInput(controller: controller)),
+                NdSegmented<int>(
+                  value: 1,
+                  options: const {1: '自动', 2: '手动'},
+                  onChanged: (_) {},
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final segment = find.byType(NdSegmented<int>);
+      expect(tester.getSize(segment).height, 32);
+      expect(
+        tester.getSize(segment).height,
+        tester.getSize(find.byType(NdInput)).height,
+      );
+      expect(_border(tester, segment), Border.all(color: p.border));
+      final selected = _decoration(tester, find.byKey(const ValueKey(1)));
+      expect(selected.color, p.bgElevated);
+      if (p.isDark) expect(selected.border, Border.all(color: p.border));
+    }
+  });
+
+  testWidgets('anchored popovers fit and contain nested selects and menus', (
+    tester,
+  ) async {
+    const viewport = Size(520, 360);
+    await tester.binding.setSurfaceSize(viewport);
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    var opened = 0;
+    var closed = 0;
+    var outside = 0;
+    int? selection;
+    var actions = 0;
+    await tester.pumpWidget(
+      _app(
+        Stack(
+          children: [
+            Positioned(
+              left: 24,
+              top: 24,
+              child: NdButton(
+                onPressed: () => outside++,
+                child: const Text('外部操作'),
+              ),
+            ),
+            Positioned(
+              right: 4,
+              bottom: 4,
+              child: AnchoredPopover(
+                width: 220,
+                onOpen: () => opened++,
+                onClose: () => closed++,
+                anchor: (_, menu) => NdButton(
+                  onPressed: () => menu.isOpen ? menu.close() : menu.open(),
+                  child: const Text('打开浮层'),
+                ),
+                panel: (_, _) => Column(
+                  spacing: NdSpace.sm,
+                  children: [
+                    NdSelect<int>(
+                      value: 1,
+                      options: const {1: '自动适配', 2: '原始像素'},
+                      onChanged: (value) => selection = value,
+                    ),
+                    NdMenu(
+                      anchor: (menu) => NdButton(
+                        onPressed: menu.toggle,
+                        child: const Text('打开菜单'),
+                      ),
+                      items: [NdMenuItem('菜单操作', onPressed: () => actions++)],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    final trigger = find.text('打开浮层');
+    await tester.tap(trigger);
+    await tester.pumpAndSettle();
+    final select = find.byType(NdSelect<int>);
+    expect(
+      tester.getBottomRight(select).dy,
+      lessThan(tester.getTopRight(trigger).dy),
+    );
+    expect(
+      tester.getTopRight(select).dx,
+      lessThan(viewport.width - NdSpace.sm),
+    );
+    expect(find.byType(MenuAnchor), findsNothing);
+    await tester.tap(select);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('原始像素'));
+    await tester.pumpAndSettle();
+    expect(selection, 2);
+    expect(closed, 0);
+
+    await tester.tap(find.text('打开菜单'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('菜单操作'));
+    await tester.pumpAndSettle();
+    expect(actions, 1);
+    expect(closed, 0);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(closed, 1);
+    expect(select, findsNothing);
+
+    await tester.tap(trigger);
+    await tester.pumpAndSettle();
+    expect(opened, 2);
+    await tester.tap(find.text('外部操作'));
+    await tester.pumpAndSettle();
+    expect(closed, 2);
+    expect(outside, 0);
+  });
 
   testWidgets('select flips above a low anchor and reveals the active option', (
     tester,

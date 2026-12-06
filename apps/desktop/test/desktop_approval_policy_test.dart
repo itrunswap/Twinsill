@@ -4,11 +4,11 @@ import 'package:twinsill_desktop/connection/desktop_settings.dart';
 import 'package:twinsill_desktop/connection/session_permissions.dart';
 import 'package:twinsill_desktop/lan/connection_password.dart';
 import 'package:twinsill_desktop/lan/host_controller.dart';
-import 'package:twinsill_desktop/lan/native_desktop.dart';
-import 'package:twinsill_desktop/preview/native_preview.dart';
 import 'package:twinsill_desktop/settings/settings_page.dart';
 import 'package:twinsill_desktop/settings/workspace_preferences.dart';
 import 'package:twinsill_desktop/ui/components/nd_components.dart';
+
+import '../test_support/session_menu_fixture.dart';
 
 void main() {
   test(
@@ -46,9 +46,8 @@ void main() {
   testWidgets('sharing distinguishes approval and trusted-only admission', (
     tester,
   ) async {
-    final native = NativeDesktop.tryLoad(NativePreview.tryLoad());
-    expect(native, isNotNull);
-    final host = HostController(native!, defaultDirectory: '')..loading = false;
+    final host = HostController(MenuDesktopFixture(), defaultDirectory: '')
+      ..loading = false;
     addTearDown(host.dispose);
     await tester.binding.setSurfaceSize(const Size(1040, 770));
     addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -77,10 +76,8 @@ void main() {
   testWidgets(
     'edits a self-hosted draft while keeping the default service active',
     (tester) async {
-      final native = NativeDesktop.tryLoad(NativePreview.tryLoad());
-      expect(native, isNotNull);
       final host = HostController(
-        native!,
+        MenuDesktopFixture(),
         defaultDirectory: 'https://default.example.test',
       )..loading = false;
       addTearDown(host.dispose);

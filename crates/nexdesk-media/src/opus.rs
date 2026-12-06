@@ -1,6 +1,7 @@
 use nexdesk_platform::{AUDIO_RATE, AUDIO_SAMPLES};
 use nexdesk_transport::packet::MAX_PAYLOAD;
-use opus::{Application, Bitrate, Channels, Decoder, Encoder};
+use opus::{Application, Bitrate, Encoder};
+use opus::{Channels, Decoder};
 
 pub(crate) struct OpusEncoder(Encoder);
 

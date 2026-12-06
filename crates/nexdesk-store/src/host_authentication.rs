@@ -2,7 +2,7 @@ use nexdesk_session::pairing::{ConnectionSecret, CredentialKind, HostPairing};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use super::{Store, StoreError, delete_secret, entry, read_secret};
+use super::{Store, StoreError, vault::LockedVault};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,15 +51,15 @@ impl Store {
         directory: bool,
         temporary: &HostPairing,
     ) -> Result<HostAuthentication, StoreError> {
-        let _lock = self.lock_credentials()?;
+        let vault = self.lock_credentials()?;
         let (mode, slot) = self.authentication_metadata(directory)?;
-        let security = read_record(directory, slot.as_deref(), temporary)?;
-        // Keep the configured policy when an OS entry was removed. The
+        let security = read_record(&vault, directory, slot.as_deref(), temporary)?;
+        // Keep the configured policy when its secret is missing. The
         // receiver rejects that credential and the operator can enroll it again.
         Ok(HostAuthentication { mode, security })
     }
 
-    /// Commit metadata only after the corresponding OS credential is available.
+    /// Commit metadata only after the corresponding vault credential is available.
     pub fn save_host_authentication(
         &self,
         directory: bool,
@@ -67,7 +67,7 @@ impl Store {
         mode: PasswordMode,
         password: Option<&ConnectionSecret>,
     ) -> Result<HostAuthentication, StoreError> {
-        let _lock = self.lock_credentials()?;
+        let vault = self.lock_credentials()?;
         let (_, previous) = self.authentication_metadata(directory)?;
         let (security, staged) = if let Some(password) = password {
             let security = temporary.enroll_security(password)?;
@@ -75,11 +75,11 @@ impl Store {
             let slot: String =
                 self.db
                     .query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?;
-            entry(&account(directory, &slot))?.set_secret(&encoded)?;
+            vault.write_secret(&account(directory, &slot), &encoded)?;
             (Some(security), Some(slot))
         } else {
             (
-                read_record(directory, previous.as_deref(), temporary)?,
+                read_record(&vault, directory, previous.as_deref(), temporary)?,
                 None,
             )
         };
@@ -94,10 +94,10 @@ impl Store {
         );
         if saved.is_err() {
             if let Some(staged) = staged {
-                let _ = delete_secret(&account(directory, &staged));
+                let _ = vault.delete_secret(&account(directory, &staged));
             }
         } else if let (Some(_), Some(previous)) = (staged, previous) {
-            let _ = delete_secret(&account(directory, &previous));
+            let _ = vault.delete_secret(&account(directory, &previous));
         }
         saved?;
         Ok(HostAuthentication { mode, security })
@@ -128,12 +128,14 @@ impl Store {
 }
 
 fn read_record(
+    vault: &LockedVault<'_>,
     directory: bool,
     slot: Option<&str>,
     temporary: &HostPairing,
 ) -> Result<Option<HostPairing>, StoreError> {
     let Some(slot) = slot else { return Ok(None) };
-    read_secret(&account(directory, slot))?
+    vault
+        .read_secret(&account(directory, slot))?
         .map(|secret| {
             temporary
                 .restore_security(&secret)

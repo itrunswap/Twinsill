@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nexdesk_core::{DeviceId, LanEndpoint};
+use nexdesk_core::{DeviceId, LanEndpoint, TransportPreference};
 use nexdesk_directory::{DirectoryClient, ServerOrigin};
 use nexdesk_media::{PeerConnectionState, TransportEngine};
 use nexdesk_session::{
@@ -54,11 +54,28 @@ const RELAY_UNAVAILABLE: u32 = 19;
 const DEVICE_KEY_UNAVAILABLE: u32 = 20;
 const SAVED_CREDENTIAL_UNAVAILABLE: u32 = 21;
 const PROTOCOL_UPGRADE: u32 = 22;
+const TRANSPORT_MISMATCH: u32 = 23;
+const WEBRTC_UNAVAILABLE: u32 = 24;
+const NATIVE_UNAVAILABLE: u32 = 25;
+const NATIVE_REMOTE_UNSUPPORTED: u32 = 26;
+const NATIVE_LOCAL_GATHER_FAILED: u32 = 27;
+const NATIVE_LOCAL_GATHER_TIMEOUT: u32 = 28;
+const NATIVE_REMOTE_GATHER_FAILED: u32 = 29;
+const NATIVE_NO_REMOTE_CANDIDATES: u32 = 30;
+const NATIVE_NO_COMMON_CODEC: u32 = 31;
+const NATIVE_ICE_TIMEOUT: u32 = 32;
+const NATIVE_ICE_FAILED: u32 = 33;
+const NATIVE_FIRST_FRAME_TIMEOUT: u32 = 34;
+const NATIVE_STARTUP_FAILED: u32 = 35;
+const NATIVE_LINK_LOST: u32 = 36;
+const TRANSPORT_PREFERENCE_UNAVAILABLE: u32 = 37;
 const MAX_OUTPUT: usize = 64 * 1024;
 const DEVICE_AUTHORIZATION: u32 = 8;
 const AUTO_CONFIRM_IDENTITY: u32 = 16;
 const SECURITY_PASSWORD: u32 = 32;
 const RENDERS_SYSTEM_CURSOR: u32 = 64;
+const NATIVE_UDP_ONLY: u32 = 128;
+const WEBRTC_ONLY: u32 = 256;
 
 pub(crate) struct DesktopContext {
     actions: mpsc::Sender<QueuedAction>,
@@ -131,6 +148,7 @@ struct ConnectOptions {
     auto_confirm_identity: bool,
     renders_system_cursor: bool,
     force_relay: bool,
+    transport_engine: Option<TransportPreference>,
 }
 
 enum Target {
@@ -327,11 +345,24 @@ fn start_viewer(
     capabilities: Option<Capabilities>,
     force_relay: bool,
 ) -> u64 {
-    if flags & !(15 | AUTO_CONFIRM_IDENTITY | SECURITY_PASSWORD | RENDERS_SYSTEM_CURSOR) != 0
+    if flags
+        & !(15
+            | AUTO_CONFIRM_IDENTITY
+            | SECURITY_PASSWORD
+            | RENDERS_SYSTEM_CURSOR
+            | NATIVE_UDP_ONLY
+            | WEBRTC_ONLY)
+        != 0
         || flags & DEVICE_AUTHORIZATION != 0 && capabilities.is_none()
     {
         return 0;
     }
+    let transport_engine = match flags & (NATIVE_UDP_ONLY | WEBRTC_ONLY) {
+        0 => None,
+        NATIVE_UDP_ONLY => Some(TransportPreference::NativeUdp),
+        WEBRTC_ONLY => Some(TransportPreference::WebRtc),
+        _ => return 0,
+    };
     let manual = if code.is_empty() && flags & 4 != 0 {
         None
     } else {
@@ -356,6 +387,7 @@ fn start_viewer(
         auto_confirm_identity: flags & AUTO_CONFIRM_IDENTITY != 0,
         renders_system_cursor: flags & RENDERS_SYSTEM_CURSOR != 0,
         force_relay,
+        transport_engine,
     };
     let (actions, receive_actions) = mpsc::channel(96);
     let (trusted, trust) = watch::channel(false);
@@ -586,6 +618,25 @@ async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -
         .zip(commands.collaboration.take())
         .map(|(context, commands)| context.start(commands));
     let stored = Store::open();
+    // A session uses the same engine through every reconnect and control upgrade.
+    let transport_engine = match options.transport_engine {
+        Some(engine) => engine,
+        None => match stored
+            .as_ref()
+            .ok()
+            .and_then(|store| store.transport_engine().ok())
+        {
+            Some(engine) => engine,
+            None => return TRANSPORT_PREFERENCE_UNAVAILABLE,
+        },
+    };
+    match transport_engine {
+        TransportPreference::WebRtc if !cfg!(feature = "webrtc") => return WEBRTC_UNAVAILABLE,
+        TransportPreference::NativeUdp if !TransportPreference::NATIVE_SUPPORTED => {
+            return NATIVE_UNAVAILABLE;
+        }
+        _ => {}
+    }
     let controller = if options.device_authorization {
         match controller_key() {
             Ok(key) => Some(key),
@@ -615,43 +666,44 @@ async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -
     let mut noted = false;
     let mut control = options.control;
     let mut capabilities = options.capabilities;
-    let mut native_reconnect = NativeReconnect::default();
-    let start_chroma_444 = stored
-        .as_ref()
-        .ok()
-        .and_then(|store| {
-            let prefs = store.workspace_preferences().ok()?;
-            let remembered = prefs
-                .remember_presets
-                .then_some(pin)
-                .flatten()
-                .and_then(|identity| {
-                    store
-                        .session_preset(options.target.mode(), &identity.to_string())
-                        .ok()
-                        .flatten()
-                })
-                .and_then(|preset| preset.quality);
-            Some(remembered.map_or_else(
-                || {
-                    prefs.chroma_444.unwrap_or_else(|| match prefs.quality {
-                        Some(preset) => preset != 1,
-                        None => store
-                            .desktop_preferences()
-                            .map_or(true, |settings| settings.quality != "smooth"),
+    let start_chroma_444 = transport_engine == TransportPreference::NativeUdp
+        && cfg!(target_os = "windows")
+        && stored
+            .as_ref()
+            .ok()
+            .and_then(|store| {
+                let prefs = store.workspace_preferences().ok()?;
+                let remembered = prefs
+                    .remember_presets
+                    .then_some(pin)
+                    .flatten()
+                    .and_then(|identity| {
+                        store
+                            .session_preset(options.target.mode(), &identity.to_string())
+                            .ok()
+                            .flatten()
                     })
-                },
-                |quality| quality.wants_chroma_444(),
-            ))
-        })
-        .unwrap_or(true);
+                    .and_then(|preset| preset.quality);
+                Some(remembered.map_or_else(
+                    || {
+                        prefs.chroma_444.unwrap_or_else(|| match prefs.quality {
+                            Some(preset) => preset != 1,
+                            None => store
+                                .desktop_preferences()
+                                .map_or(true, |settings| settings.quality != "smooth"),
+                        })
+                    },
+                    |quality| quality.wants_chroma_444(),
+                ))
+            })
+            .unwrap_or(true);
     loop {
         let next_code = code.clone();
         let renewing = resume.is_some();
-        let allow_native = native_reconnect.allowed();
-        let diagnostics = NativeDiagnostics::default();
+        let diagnostics =
+            (transport_engine == TransportPreference::NativeUdp).then(NativeDiagnostics::default);
         if let Ok(mut info) = context.info.lock()
-            && let Some(previous) = info.native_attempt.replace(diagnostics.clone())
+            && let Some(previous) = std::mem::replace(&mut info.native_attempt, diagnostics.clone())
             && let Some(previous) = previous.latest()
         {
             info.previous_native_diagnostic = Some(previous);
@@ -667,9 +719,9 @@ async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -
                 controller: controller.as_ref(),
                 force_relay: options.force_relay,
                 system_cursor: options.renders_system_cursor,
-                allow_native,
+                transport_engine,
                 start_chroma_444,
-                native_diagnostics: Some(&diagnostics),
+                native_diagnostics: diagnostics.as_ref(),
             };
             let confirm = move |identity: HostIdentity| async move {
                 if let Ok(mut info) = context.info.lock() {
@@ -720,18 +772,13 @@ async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -
             _ = &mut commands.cancel => return STOPPED,
             result = connection => result,
         };
+        if let (Err(SessionError::Native(reason)), Some(diagnostics)) = (&connected, &diagnostics) {
+            diagnostics.fail_if_empty(reason.code(), reason.to_string());
+        }
         let retry_failure = match connected {
             Ok(mut session) => {
-                let established = Instant::now();
                 let identity = session.connection.identity;
                 let engine = session.connection.view.engine();
-                let webrtc_fallback = session.connection.webrtc_fallback;
-                let fallback = session.connection.native_fallback_reason;
-                if webrtc_fallback && let Some(reason) = fallback {
-                    native_reconnect.early_failure(reason);
-                    diagnostics.fail_if_empty(reason.code(), reason.to_string());
-                    diagnostics.note("webrtc_fallback", reason.code());
-                }
                 if session.capabilities.is_none() {
                     capabilities = None;
                 }
@@ -740,14 +787,13 @@ async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -
                 if let Ok(mut info) = context.info.lock() {
                     info.desktop = DesktopState::default();
                     info.transport_engine = Some(engine);
-                    info.native_fallback_reason =
-                        fallback.or_else(|| native_reconnect.fallback_reason());
+                    info.native_fallback_reason = session.connection.native_fallback_reason;
                     if let Ok(mut cursor) = context.cursor.lock() {
                         cursor.update(None);
                     }
                 }
                 while commands.actions.try_recv().is_ok() {}
-                let native = (engine == TransportEngine::NativeUdp).then_some(&diagnostics);
+                let native = diagnostics.as_ref();
                 let outcome = drive(
                     viewer,
                     context,
@@ -778,7 +824,7 @@ async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -
                     },
                 )
                 .await;
-                if let Outcome::Lost(reason, _) = &outcome
+                if let Outcome::Lost(reason) = &outcome
                     && let Some(native) = native
                 {
                     native.fail_if_empty("controller_link_lost", format!("{reason:?}"));
@@ -798,20 +844,18 @@ async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -
                         resume = None;
                         control = true;
                         retries = ReconnectBudget::default();
-                        native_reconnect = NativeReconnect::default();
                     }
-                    Outcome::Lost(reason, last_activity) => {
-                        if engine == TransportEngine::NativeUdp {
-                            // Recovery grace is time spent waiting, not proof that
-                            // the young Native session ever became stable.
-                            native_reconnect.lost(last_activity - established, webrtc_fallback);
-                        }
+                    Outcome::Lost(reason) => {
                         if let Some(feature) = &context.collaboration {
                             feature.record_recovery(reason);
                         }
                     }
                 }
-                UNREACHABLE
+                if native.is_some() {
+                    NATIVE_LINK_LOST
+                } else {
+                    UNREACHABLE
+                }
             }
             Err(
                 error @ (SessionError::Busy
@@ -837,7 +881,7 @@ async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -
 enum Outcome {
     Done(u32),
     Upgrade,
-    Lost(RecoveryStage, Instant),
+    Lost(RecoveryStage),
 }
 
 enum InteractiveUpdate {
@@ -881,43 +925,6 @@ impl VideoLiveness {
             self.evidence = sampled;
         }
         idle
-    }
-}
-
-#[derive(Default)]
-struct NativeReconnect {
-    early_failures: u8,
-    last_failure: Option<NativeFallbackReason>,
-}
-
-impl NativeReconnect {
-    fn allowed(&self) -> bool {
-        self.early_failures < 2
-    }
-
-    fn fallback_reason(&self) -> Option<NativeFallbackReason> {
-        self.last_failure.filter(|_| !self.allowed())
-    }
-
-    fn early_failure(&mut self, reason: NativeFallbackReason) {
-        if matches!(
-            reason,
-            NativeFallbackReason::RemoteUnsupported | NativeFallbackReason::NoCommonCodec
-        ) {
-            // The peer never attempted Native UDP with us.
-            *self = Self::default();
-            return;
-        }
-        self.early_failures = self.early_failures.saturating_add(1);
-        self.last_failure = Some(reason);
-    }
-
-    fn lost(&mut self, uptime: Duration, webrtc_fallback: bool) {
-        if uptime >= Duration::from_secs(10) {
-            *self = Self::default();
-        } else if webrtc_fallback {
-            self.early_failure(NativeFallbackReason::NativeLinkLost);
-        }
     }
 }
 
@@ -978,8 +985,7 @@ async fn drive(
         .and_then(|context| view.listen_sound(context.volume.clone()));
     let mut timer = tokio::time::interval(Duration::from_millis(750));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last_activity = Instant::now();
-    let mut video = VideoLiveness::new(last_activity);
+    let mut video = VideoLiveness::new(Instant::now());
     let mut sender_probes = tokio::task::JoinSet::new();
     let mut ice_interrupted = None;
     let mut stalled = false;
@@ -1022,11 +1028,10 @@ async fn drive(
             }
             message = channel.recv() => {
                 let Some(message) = message else {
-                    return Outcome::Lost(RecoveryStage::ChannelClosed, last_activity);
+                    return Outcome::Lost(RecoveryStage::ChannelClosed);
                 };
                 match ControlMessage::unpack(&message) {
                     Some(ControlMessage::State(mut next)) => {
-                        last_activity = Instant::now();
                         if let Ok(mut cursor) = context.cursor.lock() { cursor.update(next.cursor_kind); }
                         next.can_input &= session.grant == Grant::Control;
                         if let Ok(mut info) = context.info.lock() { info.desktop = next.clone(); }
@@ -1062,7 +1067,7 @@ async fn drive(
                 }
                 let link = view.connection_state();
                 if matches!(link, PeerConnectionState::Failed | PeerConnectionState::Closed) {
-                    return Outcome::Lost(RecoveryStage::PeerFailed, last_activity);
+                    return Outcome::Lost(RecoveryStage::PeerFailed);
                 }
                 let disconnected = link == PeerConnectionState::Disconnected;
                 if disconnected {
@@ -1080,7 +1085,7 @@ async fn drive(
                 }
                 if ice_interrupted.is_some_and(|since| since.elapsed() >= RECOVERY_GRACE)
                     || (expects_frame && video.evidence.elapsed() >= RECOVERY_GRACE) {
-                    return Outcome::Lost(RecoveryStage::Timeout, last_activity);
+                    return Outcome::Lost(RecoveryStage::Timeout);
                 }
                 if !stalled && (disconnected || (expects_frame && video.evidence.elapsed() >= INPUT_SILENCE)) {
                     stalled = true;
@@ -1099,7 +1104,6 @@ async fn drive(
                 }
             }
             Some(Ok((sampled, Some(frames)))) = sender_probes.join_next(), if !sender_probes.is_empty() => {
-                last_activity = last_activity.max(sampled);
                 if video.observe_sender(sampled, frames) && stalled && view.connection_state() == PeerConnectionState::Connected {
                     stalled = false;
                     if let Ok(mut info) = context.info.lock() { info.media_interrupted = false; }
@@ -1127,7 +1131,6 @@ async fn drive(
             } => match update {
                 InteractiveUpdate::Frame(Ok(Some(frame))) => {
                     let now = Instant::now();
-                    last_activity = now;
                     video = VideoLiveness::new(now);
                     if !viewer.publish(frame) { return Outcome::Done(MEDIA_FAILED); }
                     if !rendered { rendered = true; record(RecoveryStage::FirstFrame); }
@@ -1138,7 +1141,7 @@ async fn drive(
                     }
                     on_frame(now);
                 }
-                InteractiveUpdate::Frame(Ok(None)) => return Outcome::Lost(RecoveryStage::TrackEnded, last_activity),
+                InteractiveUpdate::Frame(Ok(None)) => return Outcome::Lost(RecoveryStage::TrackEnded),
                 InteractiveUpdate::Frame(Err(_)) => return Outcome::Done(MEDIA_FAILED),
                 InteractiveUpdate::Input(None) => return Outcome::Done(STOPPED),
                 InteractiveUpdate::Input(Some(queued)) => {
@@ -1169,6 +1172,22 @@ fn status(error: SessionError) -> u32 {
         SessionError::DirectoryUnavailable => DIRECTORY_UNAVAILABLE,
         SessionError::RelayUnavailable => RELAY_UNAVAILABLE,
         SessionError::ProtocolUpgrade => PROTOCOL_UPGRADE,
+        SessionError::TransportMismatch => TRANSPORT_MISMATCH,
+        SessionError::WebRtcUnavailable => WEBRTC_UNAVAILABLE,
+        SessionError::NativeUnavailable => NATIVE_UNAVAILABLE,
+        SessionError::Native(reason) => match reason {
+            NativeFallbackReason::RemoteUnsupported => NATIVE_REMOTE_UNSUPPORTED,
+            NativeFallbackReason::LocalGatherFailed => NATIVE_LOCAL_GATHER_FAILED,
+            NativeFallbackReason::LocalGatherTimeout => NATIVE_LOCAL_GATHER_TIMEOUT,
+            NativeFallbackReason::RemoteGatherFailed => NATIVE_REMOTE_GATHER_FAILED,
+            NativeFallbackReason::NoRemoteCandidates => NATIVE_NO_REMOTE_CANDIDATES,
+            NativeFallbackReason::NoCommonCodec => NATIVE_NO_COMMON_CODEC,
+            NativeFallbackReason::IceTimeout => NATIVE_ICE_TIMEOUT,
+            NativeFallbackReason::IceFailed => NATIVE_ICE_FAILED,
+            NativeFallbackReason::FirstFrameTimeout => NATIVE_FIRST_FRAME_TIMEOUT,
+            NativeFallbackReason::NativeStartupFailed => NATIVE_STARTUP_FAILED,
+            NativeFallbackReason::NativeLinkLost => NATIVE_LINK_LOST,
+        },
         SessionError::Busy => BUSY,
         SessionError::Unsupported => UNSUPPORTED,
         _ => MEDIA_FAILED,
@@ -1552,39 +1571,31 @@ mod tests {
     }
 
     #[test]
-    fn stable_native_session_resets_early_failures_and_reconnects_with_native() {
-        let mut policy = NativeReconnect::default();
-        policy.early_failure(NativeFallbackReason::IceTimeout);
-        policy.lost(Duration::from_secs(35), true);
-        policy.lost(Duration::from_secs(3), true);
-        assert!(policy.allowed());
-        assert_eq!(policy.fallback_reason(), None);
-    }
-
-    #[test]
-    fn native_reconnect_uses_fallback_after_two_consecutive_early_failures() {
-        let mut policy = NativeReconnect::default();
-        policy.lost(Duration::from_secs(3), true);
-        assert!(policy.allowed());
-        policy.early_failure(NativeFallbackReason::FirstFrameTimeout);
-        assert!(!policy.allowed());
+    fn exclusive_transport_flags_and_failure_statuses() {
         assert_eq!(
-            policy.fallback_reason(),
-            Some(NativeFallbackReason::FirstFrameTimeout)
+            connect_viewer(
+                "127.0.0.1",
+                53980,
+                "T5kq8V",
+                NATIVE_UDP_ONLY | WEBRTC_ONLY,
+                None
+            ),
+            0
         );
-    }
-
-    #[test]
-    fn native_only_and_legacy_sessions_do_not_exhaust_the_native_reconnect_budget() {
-        let mut policy = NativeReconnect::default();
-        for _ in 0..3 {
-            policy.lost(Duration::from_secs(3), false);
-            assert!(policy.allowed());
-        }
-        for _ in 0..3 {
-            policy.early_failure(NativeFallbackReason::RemoteUnsupported);
-            assert!(policy.allowed());
-        }
+        assert_eq!(status(SessionError::TransportMismatch), TRANSPORT_MISMATCH);
+        assert_eq!(status(SessionError::WebRtcUnavailable), WEBRTC_UNAVAILABLE);
+        assert_eq!(
+            status(NativeFallbackReason::LocalGatherFailed.into()),
+            NATIVE_LOCAL_GATHER_FAILED
+        );
+        assert_eq!(
+            status(NativeFallbackReason::IceTimeout.into()),
+            NATIVE_ICE_TIMEOUT
+        );
+        assert_eq!(
+            status(NativeFallbackReason::FirstFrameTimeout.into()),
+            NATIVE_FIRST_FRAME_TIMEOUT
+        );
     }
 
     #[test]

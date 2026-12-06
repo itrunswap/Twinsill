@@ -78,6 +78,9 @@ class MenuDesktopFixture extends Fake implements NativeDesktop {
 class MenuPreviewFixture extends Fake implements NativePreview {
   final sharpened = <int>[];
   final acceleration = <bool>[];
+  final attached = <int>[];
+  final detached = <int>[];
+  final stopped = <int>[];
   void Function(int)? textureFallback;
   @override
   bool setSharpness(int viewer, int percent) {
@@ -95,6 +98,7 @@ class MenuPreviewFixture extends Fake implements NativePreview {
     bool accelerated = true,
     void Function(int)? onFallback,
   }) async {
+    attached.add(viewer);
     textureFallback = onFallback;
     return viewer;
   }
@@ -106,9 +110,9 @@ class MenuPreviewFixture extends Fake implements NativePreview {
   }
 
   @override
-  Future<void> detachTexture(int viewer) async {}
+  Future<void> detachTexture(int viewer) async => detached.add(viewer);
   @override
-  Future<void> stop(int viewer) async {}
+  Future<void> stop(int viewer) async => stopped.add(viewer);
   @override
   void setVideoVisible(int viewer, bool visible) {}
   @override

@@ -14,7 +14,7 @@ use axum::{
     routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use nexdesk_core::{PAIRING_HEADER, SCOPED_PAIRING_VERSION};
+use nexdesk_core::{PAIRING_HEADER, SCOPED_PAIRING_VERSION, TransportPreference};
 use nexdesk_directory::ServerOrigin;
 use nexdesk_media::{CaptureTarget, HostMedia, HostPeer, MediaConfig};
 use nexdesk_session::pairing::{
@@ -498,6 +498,13 @@ async fn login_finish(
 }
 
 impl Host {
+    pub(crate) async fn transport_engine(&self) -> Result<TransportPreference, StatusCode> {
+        tokio::task::spawn_blocking(|| nexdesk_store::Store::open()?.transport_engine())
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    }
+
     pub(crate) fn pending(
         &self,
         headers: &HeaderMap,
@@ -680,6 +687,9 @@ async fn browser_offer(
         return Err(StatusCode::FORBIDDEN);
     }
     grant.accept(&headers)?;
+    if host.desktop.is_some() && host.transport_engine().await? != TransportPreference::WebRtc {
+        return Err(StatusCode::NOT_ACCEPTABLE);
+    }
     let (peer, sdp, slot) = create_peer(&host, &request.sdp).await?;
     spawn_peer(peer, slot, host.shutdown.clone());
     Ok(Json(BrowserAnswer { sdp }))

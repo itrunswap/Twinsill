@@ -9,21 +9,26 @@ class NdSegmented<T> extends StatelessWidget {
     required this.value,
     required this.options,
     required this.onChanged,
+    this.disabledOptions = const {},
   });
 
   final T value;
   final Map<T, String> options;
   final ValueChanged<T>? onChanged;
+  final Set<T> disabledOptions;
 
   @override
   Widget build(BuildContext context) {
     final p = context.nd;
     final hover = Color.alphaBlend(p.bgHover, p.bgSubtle);
     return Container(
-      padding: const EdgeInsets.all(3),
+      padding: const EdgeInsets.all(2),
       decoration: BoxDecoration(
         color: p.bgSubtle,
-        border: Border.all(color: p.isDark ? p.border : NexDeskPalette.clear),
+        border: Border.all(
+          color: p.border,
+          strokeAlign: BorderSide.strokeAlignInside,
+        ),
         borderRadius: BorderRadius.circular(NdRadius.md),
       ),
       child: Wrap(
@@ -34,13 +39,17 @@ class NdSegmented<T> extends StatelessWidget {
             NdTappable(
               key: ValueKey(entry.key),
               selected: entry.key == value,
-              onPressed: onChanged == null ? null : () => onChanged!(entry.key),
+              onPressed:
+                  onChanged == null || disabledOptions.contains(entry.key)
+                  ? null
+                  : () => onChanged!(entry.key),
               builder: (context, states) {
                 final selected = states.contains(WidgetState.selected);
+                final focused = states.contains(WidgetState.focused);
                 final style = NdTextStyle.inheritFont(
                   context,
                   NdTextStyle.label.copyWith(
-                    color: onChanged == null
+                    color: states.contains(WidgetState.disabled)
                         ? p.textMuted
                         : selected
                         ? p.text
@@ -50,18 +59,20 @@ class NdSegmented<T> extends StatelessWidget {
                 return AnimatedContainer(
                   duration: NdMotion.selection,
                   curve: NdMotion.slide,
-                  constraints: const BoxConstraints(minHeight: 28),
+                  constraints: const BoxConstraints(minHeight: 26),
                   padding: const EdgeInsets.symmetric(horizontal: NdSpace.sm),
                   decoration: BoxDecoration(
                     color: selected
-                        ? p.bgCard
+                        ? p.bgElevated
                         : states.contains(WidgetState.hovered)
                         ? hover
                         : p.bgSubtle,
                     borderRadius: BorderRadius.circular(NdRadius.sm),
                     border: Border.all(
-                      color: states.contains(WidgetState.focused)
+                      color: focused
                           ? p.borderFocus
+                          : selected && p.isDark
+                          ? p.border
                           : p.borderFocus.withValues(alpha: 0),
                     ),
                     boxShadow: [
@@ -72,6 +83,7 @@ class NdSegmented<T> extends StatelessWidget {
                         blurRadius: 4,
                         offset: const Offset(0, 1),
                       ),
+                      p.keyboardFocusShadow(focused),
                     ],
                   ),
                   // Size to the label so the segments can wrap in narrow panes.

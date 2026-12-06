@@ -2,26 +2,29 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../theme/nd_theme.dart';
-import 'nd_button.dart';
+import 'nd_icons.dart';
 import 'nd_input.dart';
 import 'nd_modal.dart';
+import 'nd_tappable.dart';
 
 @immutable
 class NdCommand {
   const NdCommand({
     required this.id,
     required this.label,
-    required this.icon,
     required this.run,
+    this.icon,
+    this.glyph,
     this.detail,
     this.keywords = const [],
     this.monoDetail = false,
-  });
+  }) : assert(icon == null || glyph == null);
 
   final Object id;
   final String label;
   final String? detail;
-  final IconData icon;
+  final IconData? icon;
+  final NdGlyph? glyph;
   final List<String> keywords;
   final bool monoDetail;
   final VoidCallback run;
@@ -121,6 +124,64 @@ class _NdCommandPaletteState extends State<NdCommandPalette> {
     super.dispose();
   }
 
+  Widget _row(NdCommand item, NexDeskPalette p, {required bool selected}) {
+    final color = selected ? p.accentText : p.text;
+    return MouseRegion(
+      key: ValueKey(item.id),
+      onEnter: (_) {
+        if (!_submitted && _selected != item.id) {
+          setState(() => _selected = item.id);
+        }
+      },
+      child: NdTappable(
+        selected: selected,
+        focusable: false,
+        onPressed: () => _dismiss(item),
+        builder: (context, states) => Container(
+          margin: const EdgeInsets.only(bottom: NdSpace.xs),
+          padding: const EdgeInsets.symmetric(horizontal: NdSpace.md),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(NdRadius.md),
+            color: !selected
+                ? p.accentSoft.withValues(alpha: 0)
+                : states.contains(WidgetState.hovered)
+                ? Color.alphaBlend(p.bgHover, p.accentSoft)
+                : p.accentSoft,
+          ),
+          child: Row(
+            spacing: NdSpace.sm,
+            children: [
+              if (item.glyph case final glyph?)
+                NdIcon(glyph, color: color, size: 16, filled: selected)
+              else if (item.icon case final icon?)
+                Icon(icon, color: color, size: 16),
+              Expanded(
+                child: Text(
+                  item.label,
+                  overflow: TextOverflow.ellipsis,
+                  style: NdTextStyle.button.copyWith(color: color),
+                ),
+              ),
+              if (item.detail case final detail?)
+                Flexible(
+                  child: Text(
+                    detail,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.end,
+                    style: NdTextStyle.caption
+                        .merge(
+                          item.monoDetail ? NdTextStyle.mono : NdTextStyle.tnum,
+                        )
+                        .copyWith(color: p.textSecondary),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = context.nd;
@@ -131,7 +192,7 @@ class _NdCommandPaletteState extends State<NdCommandPalette> {
         .toDouble();
     return NdModal(
       title: '命令面板',
-      width: 580,
+      width: NdModal.lg,
       scrollable: false,
       child: Focus(
         canRequestFocus: false,
@@ -172,43 +233,8 @@ class _NdCommandPaletteState extends State<NdCommandPalette> {
                       controller: _scroll,
                       itemExtent: _rowHeight,
                       itemCount: items.length,
-                      itemBuilder: (_, index) {
-                        final item = items[index];
-                        return Padding(
-                          padding: const EdgeInsets.only(bottom: NdSpace.xs),
-                          child: NdButton(
-                            key: ValueKey(item.id),
-                            icon: item.icon,
-                            variant: NdButtonVariant.ghost,
-                            size: NdButtonSize.lg,
-                            expand: true,
-                            active: index == selected,
-                            onPressed: () => _dismiss(item),
-                            trailing: item.detail == null
-                                ? null
-                                : ConstrainedBox(
-                                    constraints: const BoxConstraints(
-                                      maxWidth: 160,
-                                    ),
-                                    child: Text(
-                                      item.detail!,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: NdTextStyle.caption
-                                          .merge(
-                                            item.monoDetail
-                                                ? NdTextStyle.mono
-                                                : NdTextStyle.tnum,
-                                          )
-                                          .copyWith(color: p.textSecondary),
-                                    ),
-                                  ),
-                            child: Text(
-                              item.label,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                        );
-                      },
+                      itemBuilder: (_, index) =>
+                          _row(items[index], p, selected: index == selected),
                     ),
                   ),
                 ),

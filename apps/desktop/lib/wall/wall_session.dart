@@ -46,8 +46,9 @@ final class WallSession extends ChangeNotifier
   final NativeDesktop native;
   @override
   final SessionWindowLaunch launch;
+  late int _viewer = launch.viewer;
   @override
-  int get viewer => launch.viewer;
+  int get viewer => _viewer;
   String get label => launch.label;
   SessionTarget get target =>
       sessionTarget(launch.origin, launch.address, launch.port);
@@ -91,7 +92,8 @@ final class WallSession extends ChangeNotifier
   int get volume => _session.toolbar.volume;
   int _lastVolume = 100;
   bool _volumeInitialized = false;
-  bool _disposed = false, _textureChanging = false;
+  bool _disposed = false;
+  Completer<void>? _textureChange;
   bool handoff = false, inWindow = false;
   bool _closedDuringHandoff = false;
   String? textureIssue;
@@ -254,8 +256,8 @@ final class WallSession extends ChangeNotifier
       textureIssue == null;
 
   Future<void> _syncTexture() async {
-    if (_textureChanging) return;
-    _textureChanging = true;
+    if (_textureChange != null) return;
+    final change = _textureChange = Completer<void>();
     try {
       while (_wantsTexture != (texture != null)) {
         if (_wantsTexture) {
@@ -290,17 +292,21 @@ final class WallSession extends ChangeNotifier
         }
       }
     } finally {
-      _textureChanging = false;
+      _textureChange = null;
+      change.complete();
       if (!_disposed) notifyListeners();
     }
   }
 
   @override
   Future<bool> setRenderingAcceleration(bool enabled) async {
-    if (_disposed || !_wantsTexture || texture == null || _textureChanging) {
+    if (_disposed ||
+        !_wantsTexture ||
+        texture == null ||
+        _textureChange != null) {
       return false;
     }
-    _textureChanging = true;
+    final change = _textureChange = Completer<void>();
     try {
       final replacement = await native.preview.setRenderingAcceleration(
         viewer,
@@ -310,7 +316,8 @@ final class WallSession extends ChangeNotifier
       texture = replacement;
       return true;
     } finally {
-      _textureChanging = false;
+      _textureChange = null;
+      change.complete();
       if (!_disposed) {
         notifyListeners();
         unawaited(_syncTexture());
@@ -478,27 +485,41 @@ final class WallSession extends ChangeNotifier
         .onError<StateError>((_, _) {});
   }
 
-  Future<bool> openWindow({ThemeMode Function()? appearance}) async {
+  Future<bool> openWindow({
+    ThemeMode Function()? appearance,
+    SessionWindowChrome Function()? chrome,
+  }) async {
     if (_disposed || !ready || inWindow || handoff) return false;
     handoff = true;
     _session.quality.resetRetry();
     _closedDuringHandoff = false;
     release();
     notifyListeners();
-    // The independent window attaches the same live viewer in its own engine.
     await _session.quality.settled;
+    // A viewer has one native frame callback. Deregister the wall texture
+    // before the other engine attaches its texture to the same viewer.
+    while (_textureChange != null) {
+      await _textureChange!.future;
+    }
+    await _syncTexture();
     if (_disposed) return false;
     _setVisible(true);
     final theme = appearance?.call();
+    final mode = chrome?.call();
+    var windowPreferences = preferences;
+    if (theme != null) {
+      windowPreferences = windowPreferences.withThemeMode(theme);
+    }
+    if (mode != null) {
+      windowPreferences = windowPreferences.withSessionWindowChrome(mode);
+    }
     final detached = SessionWindowLaunch(
       viewer: viewer,
       address: launch.address,
       port: launch.port,
       origin: launch.origin,
       settings: launch.settings,
-      preferences: theme == null
-          ? preferences
-          : preferences.withThemeMode(theme),
+      preferences: windowPreferences,
       permissions: launch.permissions,
       saved: launch.saved,
       identity: launch.identity ?? info.identity,
@@ -514,16 +535,28 @@ final class WallSession extends ChangeNotifier
     _sentQuality = null;
     if (inWindow) {
       _presentation = WallPresentation.hidden;
-      unawaited(_syncTexture());
     } else {
       _setVisible(_presentation != WallPresentation.hidden);
+      unawaited(_syncTexture());
       _syncQuality();
     }
     notifyListeners();
     return inWindow;
   }
 
-  void reclaimWindow() {
+  void reclaimWindow({int? returnedViewer, bool? paused}) {
+    if (returnedViewer != null && returnedViewer != viewer) {
+      // The independent window may have started a new viewer after a disconnect.
+      _displayModes?.dispose();
+      _displayModes = null;
+      _viewer = returnedViewer;
+      _session.attach(viewer);
+      _initializedSharpness = false;
+      _volumeInitialized = false;
+      appliedQuality = null;
+      textureIssue = null;
+    }
+    if (paused != null) controlPaused = paused;
     if (handoff) {
       _closedDuringHandoff = true;
       return;

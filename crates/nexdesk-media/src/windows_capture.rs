@@ -1,6 +1,6 @@
 //! The D3D11 capture worker retains BGRA on the GPU and leases NV12 surfaces
 //! to Media Foundation. A quiet, authenticated scene can request one readback.
-use super::{Capture, FrameClock, MAX_WAIT, RawFrame, SETTLE, nexdesk_capture_wait};
+use super::{Capture, FrameClock, MAX_WAIT, RawFrame, SurfaceScene, nexdesk_capture_wait};
 use crate::desktop_capture::FrameMetadata;
 use crate::{
     CaptureKind, CaptureRegion, FrameSize,
@@ -285,28 +285,9 @@ fn read_snapshot(capture: &Capture, source: FrameSize, output: FrameSize) -> Opt
     pixels
 }
 
-struct SurfaceScene {
-    id: u32,
-    since: Instant,
-    read: bool,
-}
-
-impl SurfaceScene {
-    fn new(id: u32, since: Instant) -> Self {
-        Self {
-            id,
-            since,
-            read: false,
-        }
-    }
-
-    fn snapshot_due(&self, now: Instant, bytes_per_second: u32) -> bool {
-        !self.read && bytes_per_second != 0 && now.duration_since(self.since) >= SETTLE
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::SETTLE;
     use super::*;
 
     #[test]

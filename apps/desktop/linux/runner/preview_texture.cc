@@ -278,3 +278,11 @@ void nexdesk_register_texture_bridge(FlView* view) {
       static_cast<GConnectFlags>(0));
   g_object_set_data_full(G_OBJECT(view), "nexdesk-texture-channel", channel, g_object_unref);
 }
+
+void nexdesk_unregister_texture_bridge(FlView* view) {
+  auto* channel = static_cast<FlMethodChannel*>(
+      g_object_get_data(G_OBJECT(view), "nexdesk-texture-channel"));
+  if (channel) {
+    fl_method_channel_set_method_call_handler(channel, nullptr, nullptr, nullptr);
+  }
+}

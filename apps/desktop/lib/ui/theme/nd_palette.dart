@@ -65,10 +65,13 @@ final class NexDeskPalette extends ThemeExtension<NexDeskPalette> {
   bool get isDark => brightness == Brightness.dark;
   Color get badgeNeutral => isDark ? bgHover : const Color(0xFFF2F4F7);
   Color get iconMuted => isDark ? textMuted : const Color(0xFF9CA3AF);
-  Color get borderFocus => accent;
-  Color get focusHalo => accent.withValues(alpha: .19);
-  Color get accentFg =>
-      isDark && accent == obsidian.accent ? obsidian.bgShell : porcelain.bgCard;
+  Color get borderFocus => isDark ? accentText : accent;
+  Color get focusHalo => borderFocus.withValues(alpha: .19);
+  Color get accentFg => const Color(0xFFFFFFFF);
+  BoxShadow keyboardFocusShadow(bool focused) => BoxShadow(
+    color: focused ? focusHalo : focusHalo.withValues(alpha: 0),
+    spreadRadius: 2,
+  );
   Color get primaryHover => Color.lerp(primary, primaryFg, .10)!;
   Color get highlight => isDark ? glassText.withValues(alpha: .055) : clear;
   Color get shadow => glassBase.withValues(alpha: isDark ? .30 : .13);
@@ -105,8 +108,8 @@ final class NexDeskPalette extends ThemeExtension<NexDeskPalette> {
     textMuted: Color(0xFF71717A),
     primary: Color(0xFFFAFAFA),
     primaryFg: Color(0xFF09090B),
-    accent: Color(0xFF3B82F6),
-    accentHover: Color(0xFF2563EB),
+    accent: Color(0xFF2563EB),
+    accentHover: Color(0xFF1D4ED8),
     accentSoft: Color(0x243B82F6),
     accentText: Color(0xFF60A5FA),
     green: Color(0xFF10B981),

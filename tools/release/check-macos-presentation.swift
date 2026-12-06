@@ -73,6 +73,46 @@ enum CheckMacPresentation {
     // At this pixel phase ordinary bilinear interpolation gives 128 out of 192.
     precondition(maximumError <= 1 && edge > 128)
     print("SDR grey max error \(maximumError)/255, 1.5x text edge \(edge)/192, lifted 17 -> \(pixel(lifted, 120, 15)[1])")
+    checkNativeCrop()
+  }
+
+  static func checkNativeCrop() {
+    let renderer = MacNativeVideoRenderer()
+    guard renderer.available else {
+      precondition(ProcessInfo.processInfo.environment["NEXDESK_REQUIRE_VIDEOTOOLBOX"] == nil)
+      print("Metal unavailable. Skipping native NV12 crop check.")
+      return
+    }
+    let attributes: [String: Any] = [
+      kCVPixelBufferMetalCompatibilityKey as String: true,
+      kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
+    ]
+    var buffer: CVPixelBuffer?
+    precondition(CVPixelBufferCreate(nil, 8, 8, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                                    attributes as CFDictionary, &buffer) == kCVReturnSuccess)
+    let source = buffer!
+    let visible = (width: 7, height: 5)
+    precondition(CVPixelBufferLockBaseAddress(source, []) == kCVReturnSuccess)
+    let yPlane = CVPixelBufferGetBaseAddressOfPlane(source, 0)!.assumingMemoryBound(to: UInt8.self)
+    let yStride = CVPixelBufferGetBytesPerRowOfPlane(source, 0)
+    for y in 0..<8 {
+      for x in 0..<8 {
+        yPlane[y * yStride + x] = x < visible.width && y < visible.height ? 64 : 255
+      }
+    }
+    let uvPlane = CVPixelBufferGetBaseAddressOfPlane(source, 1)!
+    memset(uvPlane, 128, 4 * CVPixelBufferGetBytesPerRowOfPlane(source, 1))
+    CVPixelBufferUnlockBaseAddress(source, [])
+
+    let fit = VideoPresentation(sourceWidth: visible.width, sourceHeight: visible.height,
+                                targetWidth: 14, targetHeight: 10, liftShadows: false)
+    for (settings, width, height) in [(VideoPresentation.standard, 7, 5), (fit, 14, 10)] {
+      let (output, _) = renderer.present(source, color: 5, sharpness: 150, visible: visible,
+                                         as: settings)!
+      precondition(CVPixelBufferGetWidth(output) == width && CVPixelBufferGetHeight(output) == height)
+      precondition(pixel(output, width - 1, height - 1).prefix(3).allSatisfy { abs($0 - 64) <= 1 })
+    }
+    print("BT.709 Full NV12 IOSurface crop verified at 1x and 2x")
   }
 
   static func pixel(_ image: CVPixelBuffer, _ x: Int, _ y: Int) -> [Int] {
