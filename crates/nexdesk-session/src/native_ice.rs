@@ -755,8 +755,8 @@ mod tests {
         attributes::ATTR_XOR_PEER_ADDRESS,
         error_code::{CODE_FORBIDDEN, CODE_STALE_NONCE, ErrorCodeAttribute},
         message::{
-            CLASS_ERROR_RESPONSE, CLASS_REQUEST, Getter, METHOD_CREATE_PERMISSION, Message,
-            MessageType,
+            CLASS_ERROR_RESPONSE, CLASS_REQUEST, CLASS_SUCCESS_RESPONSE, Getter,
+            METHOD_CREATE_PERMISSION, Message, MessageType,
         },
     };
     use tokio::sync::Mutex;
@@ -1185,7 +1185,7 @@ mod tests {
     struct PermissionAudit {
         blocked: IpAddr,
         ignore_probe: AtomicBool,
-        healthy_requests: AtomicUsize,
+        accepted_permissions: AtomicUsize,
         blocked_requests: std::sync::Mutex<std::collections::HashSet<[u8; 12]>>,
         poisoned_batches: AtomicUsize,
         stale_nonces: AtomicUsize,
@@ -1231,7 +1231,6 @@ mod tests {
                     });
                 let denied = peers.clone().any(|ip| ip == audit.blocked);
                 if !denied {
-                    audit.healthy_requests.fetch_add(1, Relaxed);
                     return Ok((size, from));
                 }
                 // The TURN transaction can retransmit after ICE abandons its
@@ -1272,12 +1271,17 @@ mod tests {
             if let Some(audit) = &self.audit {
                 let mut message = Message::new();
                 let mut error = ErrorCodeAttribute::default();
-                if message.unmarshal_binary(buf).is_ok()
-                    && message.typ.class == CLASS_ERROR_RESPONSE
-                    && error.get_from(&message).is_ok()
-                    && error.code == CODE_STALE_NONCE
-                {
-                    audit.stale_nonces.fetch_add(1, Relaxed);
+                if message.unmarshal_binary(buf).is_ok() {
+                    if message.typ
+                        == MessageType::new(METHOD_CREATE_PERMISSION, CLASS_SUCCESS_RESPONSE)
+                    {
+                        audit.accepted_permissions.fetch_add(1, Relaxed);
+                    } else if message.typ.class == CLASS_ERROR_RESPONSE
+                        && error.get_from(&message).is_ok()
+                        && error.code == CODE_STALE_NONCE
+                    {
+                        audit.stale_nonces.fetch_add(1, Relaxed);
+                    }
                 }
             }
             self.socket.send_to(buf, addr).await
@@ -1385,7 +1389,7 @@ mod tests {
         let audit = Arc::new(PermissionAudit {
             blocked: blocked.ip(),
             ignore_probe: AtomicBool::new(true),
-            healthy_requests: AtomicUsize::new(0),
+            accepted_permissions: AtomicUsize::new(0),
             blocked_requests: Default::default(),
             poisoned_batches: AtomicUsize::new(0),
             stale_nonces: AtomicUsize::new(0),
@@ -1430,20 +1434,23 @@ mod tests {
         // Keep the peer receive-only. CreatePermission must renew it even
         // after the initial ChannelBind and the original nonce expire.
         for cycle in 1..=32u8 {
-            let previous = audit.healthy_requests.load(Relaxed);
-            tokio::time::advance(Duration::from_secs(121)).await;
+            let previous = audit.accepted_permissions.load(Relaxed);
+            // Let the paused runtime service each timer in order during the interval.
+            tokio::time::sleep(Duration::from_secs(121)).await;
             tokio::time::timeout(Duration::from_secs(2), async {
-                while audit.healthy_requests.load(Relaxed) <= previous {
+                while audit.accepted_permissions.load(Relaxed) <= previous {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
             .await
-            .expect("periodic refresh must still target the confirmed peer");
+            .unwrap_or_else(|_| panic!("TURN did not accept permission refresh {cycle}"));
             peer.send_to(&[cycle], relay_address).await.unwrap();
             let (size, from) =
                 tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut buffer))
                     .await
-                    .expect("peer permission expired")
+                    .unwrap_or_else(|_| {
+                        panic!("peer data missing after permission refresh {cycle}")
+                    })
                     .unwrap();
             assert_eq!(from, peer_address);
             assert_eq!(&buffer[..size], &[cycle]);
