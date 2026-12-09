@@ -14,7 +14,7 @@ import '../wall/wall_session.dart';
 import 'device_history.dart';
 import 'lan_discovery.dart';
 
-enum DeviceConnectionMode { control, view, files, window }
+enum DeviceConnectionMode { control, view, wall, files }
 
 class DevicesPage extends StatefulWidget {
   const DevicesPage({
@@ -27,6 +27,7 @@ class DevicesPage extends StatefulWidget {
     required this.onAction,
     this.discovered = const [],
     this.sessionFor,
+    this.fileConnected,
     this.canRequestFiles = false,
     this.connecting = false,
   });
@@ -39,6 +40,7 @@ class DevicesPage extends StatefulWidget {
   final void Function(RecentDevice, DeviceConnectionMode) onConnect;
   final void Function(RecentDevice, RecentAction) onAction;
   final WallSession? Function(RecentDevice)? sessionFor;
+  final bool Function(RecentDevice)? fileConnected;
   final bool canRequestFiles, connecting;
 
   @override
@@ -87,7 +89,7 @@ class _DevicesPageState extends State<DevicesPage> {
     final recent = <SessionTarget, _DeviceEntry>{};
     for (final device in widget.devices) {
       final target = recentTarget(device);
-      if (_isLocalDevice(device)) {
+      if (widget.host?.isLocalDevice(device) == true) {
         nearby.remove(target);
         continue;
       }
@@ -103,22 +105,6 @@ class _DevicesPageState extends State<DevicesPage> {
     ];
   }
 
-  bool _isLocalDevice(RecentDevice device) {
-    final host = widget.host;
-    if (host == null) return false;
-    final directory = device.origin != null;
-    final identity = directory ? host.directoryIdentity : host.identity;
-    if (identity != null &&
-        identity.isNotEmpty &&
-        device.identity == identity) {
-      return true;
-    }
-    return directory
-        ? device.origin == host.directoryOrigin &&
-              device.address == host.directoryDevice
-        : device.endpoint == host.endpoint;
-  }
-
   bool _matches(Iterable<String?> searchable) {
     final input = _query.text.trim().toLowerCase();
     if (input.isEmpty) return true;
@@ -129,9 +115,19 @@ class _DevicesPageState extends State<DevicesPage> {
   WallSession? _sessionFor(_DeviceEntry entry) =>
       widget.sessionFor?.call(entry.device);
 
+  bool _fileConnected(_DeviceEntry entry) =>
+      widget.fileConnected?.call(entry.device) == true;
+
+  NdBadge? _sessionBadge(WallSession? session) => switch (session?.inWindow) {
+    true => const NdBadge('远控中', tone: NdBadgeTone.green),
+    false => const NdBadge('屏幕墙', tone: NdBadgeTone.blue),
+    null => null,
+  };
+
   String _status(_DeviceEntry entry, WallSession? session) {
     if (entry.nearby != null ||
         session?.ready == true ||
+        _fileConnected(entry) ||
         widget.presence(entry.device) == '上次查询在线') {
       return '在线';
     }
@@ -341,18 +337,26 @@ class _DevicesPageState extends State<DevicesPage> {
     _DeviceEntry entry,
     _DeviceEntry? active, {
     required String group,
-  }) => _DeviceListItem(
-    key: ValueKey((group, entry.target)),
-    name: entry.name,
-    icon: _systemIcon(entry.nearby?.os),
-    subtitle: [
-      entry.system,
-      formatDeviceId(entry.code),
-    ].whereType<String>().join(' · '),
-    online: _status(entry, _sessionFor(entry)) == '在线',
-    selected: active?.target == entry.target,
-    onSelect: () => _select(entry.target),
-  );
+  }) {
+    final session = _sessionFor(entry);
+    return ListenableBuilder(
+      key: ValueKey((group, entry.target)),
+      listenable: session ?? const AlwaysStoppedAnimation(null),
+      builder: (context, _) => _DeviceListItem(
+        name: entry.name,
+        icon: _systemIcon(entry.nearby?.os),
+        subtitle: [
+          entry.system,
+          formatDeviceId(entry.code),
+        ].whereType<String>().join(' · '),
+        online: _status(entry, session) == '在线',
+        selected: active?.target == entry.target,
+        onSelect: () => _select(entry.target),
+        sessionBadge: _sessionBadge(session),
+        fileConnected: _fileConnected(entry),
+      ),
+    );
+  }
 
   Widget _localDetails(BuildContext context, String name) {
     final host = widget.host;
@@ -465,39 +469,34 @@ class _DevicesPageState extends State<DevicesPage> {
             ? null
             : SessionToolActions(context, session);
         final idle = !widget.connecting && session?.handoff != true;
-        final indoor = session?.inWindow != true;
+        final onWall = session != null && !session.inWindow;
         VoidCallback connect(DeviceConnectionMode mode) =>
             () => widget.onConnect(device, mode);
         final actions = <Widget>[
-          if (indoor) ...[
-            _connectionButton(
-              '远程控制',
-              NdGlyph.mouse,
-              idle ? connect(DeviceConnectionMode.control) : null,
-            ),
+          _connectionButton(
+            session == null ? '远程控制' : '聚焦远控',
+            NdGlyph.mouse,
+            idle ? connect(DeviceConnectionMode.control) : null,
+            primary: true,
+          ),
+          if (session?.inWindow != true)
             _connectionButton(
               '仅观看',
               NdGlyph.eye,
               idle ? connect(DeviceConnectionMode.view) : null,
             ),
-          ],
-          if (indoor && (session?.canSendFiles ?? widget.canRequestFiles))
-            _connectionButton(
-              '文件传输',
-              NdGlyph.folder,
-              idle ? connect(DeviceConnectionMode.files) : null,
-            ),
           _connectionButton(
-            indoor ? '弹出独立窗' : '打开独立窗',
-            NdGlyph.external,
-            idle ? connect(DeviceConnectionMode.window) : null,
+            onWall ? '查看屏幕墙' : '加入屏幕墙',
+            NdGlyph.wall,
+            idle ? connect(DeviceConnectionMode.wall) : null,
           ),
-          if (terminal?.hasTerminal == true)
-            _connectionButton(
-              '远程终端',
-              NdGlyph.terminal,
-              idle ? terminal!.terminal : null,
-            ),
+          _connectionButton(
+            '文件传输',
+            NdGlyph.folder,
+            !widget.connecting && widget.canRequestFiles
+                ? connect(DeviceConnectionMode.files)
+                : null,
+          ),
         ];
         return _details([
           _DeviceTitle(
@@ -513,6 +512,9 @@ class _DevicesPageState extends State<DevicesPage> {
                 tone: NdBadgeTone.blue,
               ),
               if (entry.trusted) const NdBadge('已信任', tone: NdBadgeTone.green),
+              ?_sessionBadge(session),
+              if (_fileConnected(entry))
+                const NdBadge('文件已连', tone: NdBadgeTone.blue),
               if (session != null &&
                   session.ready &&
                   session.info.route != null)
@@ -585,6 +587,14 @@ class _DevicesPageState extends State<DevicesPage> {
                       _manage(entry, RecentAction.forget, '忘记密码'),
                     _manage(entry, RecentAction.remove, '移除记录', danger: true),
                   ],
+                  if (terminal?.hasTerminal == true)
+                    NdButton(
+                      variant: NdButtonVariant.ghost,
+                      size: NdButtonSize.sm,
+                      glyph: NdGlyph.terminal,
+                      onPressed: idle ? terminal!.terminal : null,
+                      child: const Text('远程终端'),
+                    ),
                   if (session != null)
                     _manage(
                       entry,
@@ -615,11 +625,12 @@ class _DevicesPageState extends State<DevicesPage> {
   Widget _connectionButton(
     String label,
     NdGlyph icon,
-    VoidCallback? onPressed,
-  ) {
+    VoidCallback? onPressed, {
+    bool primary = false,
+  }) {
     final p = context.nd;
     return NdButton(
-      variant: NdButtonVariant.ghost,
+      variant: primary ? NdButtonVariant.accent : NdButtonVariant.ghost,
       height: 80,
       padding: const EdgeInsets.all(NdSpace.sm),
       expand: true,
@@ -630,12 +641,16 @@ class _DevicesPageState extends State<DevicesPage> {
         children: [
           DecoratedBox(
             decoration: BoxDecoration(
-              color: p.accentSoft,
+              color: primary ? p.accentFg.withValues(alpha: .16) : p.accentSoft,
               borderRadius: BorderRadius.circular(NdRadius.filled),
             ),
             child: SizedBox.square(
               dimension: 36,
-              child: NdIcon(icon, size: 20, color: p.accentText),
+              child: NdIcon(
+                icon,
+                size: 20,
+                color: primary ? p.accentFg : p.accentText,
+              ),
             ),
           ),
           Text(
@@ -723,20 +738,24 @@ class _DeviceListItem extends StatelessWidget {
     required this.selected,
     required this.onSelect,
     this.local = false,
+    this.sessionBadge,
+    this.fileConnected = false,
   });
 
   final String name;
   final NdGlyph icon;
   final String? subtitle;
   final bool online, selected, local;
+  final Widget? sessionBadge;
+  final bool fileConnected;
   final VoidCallback onSelect;
 
   @override
   Widget build(BuildContext context) {
     final p = context.nd;
     const radius = BorderRadius.all(Radius.circular(NdRadius.md));
-    return SizedBox(
-      height: 48,
+    return ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 48),
       child: NdTappable(
         selected: selected,
         onPressed: onSelect,
@@ -756,7 +775,10 @@ class _DeviceListItem extends StatelessWidget {
             ),
           ),
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: NdSpace.sm),
+            padding: const EdgeInsets.symmetric(
+              horizontal: NdSpace.sm,
+              vertical: NdSpace.xs,
+            ),
             child: Row(
               spacing: NdSpace.sm,
               children: [
@@ -768,6 +790,7 @@ class _DeviceListItem extends StatelessWidget {
                 ),
                 Expanded(
                   child: Column(
+                    mainAxisSize: MainAxisSize.min,
                     mainAxisAlignment: MainAxisAlignment.center,
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -790,6 +813,9 @@ class _DeviceListItem extends StatelessWidget {
                   ),
                 ),
                 if (local) const NdBadge('本设备', tone: NdBadgeTone.blue),
+                ?sessionBadge,
+                if (fileConnected)
+                  const NdBadge('文件已连', tone: NdBadgeTone.blue),
               ],
             ),
           ),

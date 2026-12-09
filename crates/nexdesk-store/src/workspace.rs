@@ -35,6 +35,13 @@ pub struct WorkspacePreferences {
     pub theme_mode: WorkspaceThemeMode,
     pub transport_engine: TransportPreference,
     pub session_window_chrome: SessionWindowChrome,
+    pub multi_tab_window: bool,
+    pub tab_show_device_code: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prevent_sleep: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_open_download_dir: bool,
+    pub show_host_file_transfer_notice: bool,
     pub fullscreen: bool,
     pub remember_presets: bool,
     pub quality: Option<u8>,
@@ -55,11 +62,17 @@ pub struct WorkspacePreferences {
     pub sharpness: u16,
     pub forward_shortcuts: bool,
     pub map_modifiers: bool,
+    pub mac_ctrl_key: String,
+    pub mac_meta_key: String,
+    pub mac_alt_key: String,
     pub unicode_input: bool,
     pub wheel_speed: u16,
     pub invert_wheel: bool,
     pub swap_buttons: bool,
     pub save_passwords: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lock_remote_on_disconnect: bool,
+    pub keep_screen_awake_when_controlled: bool,
     pub shortcuts: [Option<WorkspaceShortcut>; 5],
     pub proxy: WorkspaceProxy,
 }
@@ -71,6 +84,11 @@ impl Default for WorkspacePreferences {
             theme_mode: WorkspaceThemeMode::default(),
             transport_engine: TransportPreference::default(),
             session_window_chrome: SessionWindowChrome::default(),
+            multi_tab_window: true,
+            tab_show_device_code: false,
+            prevent_sleep: false,
+            auto_open_download_dir: false,
+            show_host_file_transfer_notice: true,
             fullscreen: false,
             remember_presets: true,
             quality: None,
@@ -90,11 +108,16 @@ impl Default for WorkspacePreferences {
             sharpness: 100,
             forward_shortcuts: true,
             map_modifiers: false,
+            mac_ctrl_key: "command".into(),
+            mac_meta_key: "control".into(),
+            mac_alt_key: "option".into(),
             unicode_input: true,
             wheel_speed: 100,
             invert_wheel: false,
             swap_buttons: false,
             save_passwords: true,
+            lock_remote_on_disconnect: false,
+            keep_screen_awake_when_controlled: false,
             shortcuts: [None; 5],
             proxy: WorkspaceProxy::default(),
         }
@@ -180,6 +203,9 @@ impl WorkspacePreferences {
                 .bandwidth
                 .is_none_or(|rate| matches!(rate, 0 | 1 | 3 | 5 | 10 | 20 | 30 | 40 | 50))
             && self.sharpness <= 300
+            && [&self.mac_ctrl_key, &self.mac_meta_key, &self.mac_alt_key]
+                .iter()
+                .all(|key| matches!(key.as_str(), "command" | "control" | "option"))
             && (50..=200).contains(&self.wheel_speed)
             && self
                 .shortcuts
@@ -412,6 +438,58 @@ mod tests {
     use nexdesk_session::pairing::{AccessCode, HostPairing};
 
     #[test]
+    fn general_settings_default_off_and_persist_in_workspace() -> Result<(), StoreError> {
+        let store = Store::open_at(std::path::Path::new(":memory:"))?;
+        store
+            .db
+            .execute("INSERT INTO workspace_preferences VALUES (1,'{}')", [])?;
+        let mut preferences = store.workspace_preferences()?;
+        assert!(!preferences.prevent_sleep);
+        assert!(!preferences.auto_open_download_dir);
+        preferences.prevent_sleep = true;
+        preferences.auto_open_download_dir = true;
+        preferences.session_window_chrome = SessionWindowChrome::TopBar;
+        store.save_workspace_preferences(preferences)?;
+        let saved = store.workspace_preferences()?;
+        assert!(saved.prevent_sleep && saved.auto_open_download_dir);
+        assert_eq!(saved.session_window_chrome, SessionWindowChrome::TopBar);
+        Ok(())
+    }
+
+    #[test]
+    fn host_file_transfer_notices_default_on_and_can_be_disabled() -> Result<(), StoreError> {
+        let store = Store::open_at(std::path::Path::new(":memory:"))?;
+        store
+            .db
+            .execute("INSERT INTO workspace_preferences VALUES (1,'{}')", [])?;
+        let mut preferences = store.workspace_preferences()?;
+        assert!(preferences.show_host_file_transfer_notice);
+        preferences.show_host_file_transfer_notice = false;
+        store.save_workspace_preferences(preferences)?;
+        assert!(
+            !store
+                .workspace_preferences()?
+                .show_host_file_transfer_notice
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn disconnect_lock_defaults_off_and_is_saved_in_workspace_preferences() -> Result<(), StoreError>
+    {
+        let store = Store::open_at(std::path::Path::new(":memory:"))?;
+        store
+            .db
+            .execute("INSERT INTO workspace_preferences VALUES (1,'{}')", [])?;
+        let mut preferences = store.workspace_preferences()?;
+        assert!(!preferences.lock_remote_on_disconnect);
+        preferences.lock_remote_on_disconnect = true;
+        store.save_workspace_preferences(preferences)?;
+        assert!(store.workspace_preferences()?.lock_remote_on_disconnect);
+        Ok(())
+    }
+
+    #[test]
     fn a_failed_proxy_secret_update_rolls_back_the_configuration_and_password()
     -> Result<(), StoreError> {
         let store = Store::open_at(std::path::Path::new(":memory:"))?;
@@ -503,8 +581,16 @@ mod tests {
         })?;
         let legacy = serde_json::from_str::<WorkspacePreferences>("{}")?;
         assert!(!legacy.vsync);
+        assert!(legacy.hardware_decode && legacy.scale_cursor);
         assert_eq!(legacy.theme_mode, WorkspaceThemeMode::System);
         assert_eq!(legacy.session_window_chrome, SessionWindowChrome::Floating);
+        assert!(legacy.multi_tab_window);
+        assert!(!legacy.tab_show_device_code);
+        assert!(!legacy.map_modifiers);
+        assert_eq!(legacy.mac_ctrl_key, "command");
+        assert_eq!(legacy.mac_meta_key, "control");
+        assert_eq!(legacy.mac_alt_key, "option");
+        assert!(!legacy.keep_screen_awake_when_controlled);
         let old_theme: WorkspacePreferences =
             serde_json::from_str(r#"{"theme_preset":"warm_paper","theme_mode":"dark"}"#)?;
         assert_eq!(old_theme.theme_mode, WorkspaceThemeMode::Dark);
@@ -516,7 +602,16 @@ mod tests {
         let settings = WorkspacePreferences {
             theme_mode: WorkspaceThemeMode::System,
             session_window_chrome: SessionWindowChrome::TopBar,
+            multi_tab_window: false,
+            tab_show_device_code: true,
+            map_modifiers: true,
+            mac_ctrl_key: "option".into(),
+            mac_meta_key: "command".into(),
+            mac_alt_key: "control".into(),
+            keep_screen_awake_when_controlled: true,
             vsync: true,
+            hardware_decode: false,
+            scale_cursor: false,
             fps: Some(240),
             save_passwords: false,
             wheel_speed: 140,
@@ -540,6 +635,14 @@ mod tests {
             "top_bar"
         );
         assert!(settings.vsync);
+        assert!(!settings.hardware_decode && !settings.scale_cursor);
+        assert!(!settings.multi_tab_window);
+        assert!(settings.tab_show_device_code);
+        assert!(settings.map_modifiers);
+        assert_eq!(settings.mac_ctrl_key, "option");
+        assert_eq!(settings.mac_meta_key, "command");
+        assert_eq!(settings.mac_alt_key, "control");
+        assert!(settings.keep_screen_awake_when_controlled);
         assert_eq!(settings.fps, Some(240));
         assert_eq!(settings.wheel_speed, 140);
         assert!(!settings.save_passwords);

@@ -34,8 +34,11 @@ class NdBadge extends StatelessWidget {
       _ => solid.withValues(alpha: .12),
     };
     return Container(
-      height: 20,
-      padding: const EdgeInsets.symmetric(horizontal: NdSpace.sm),
+      constraints: const BoxConstraints(minHeight: 20),
+      padding: const EdgeInsets.symmetric(
+        horizontal: NdSpace.sm,
+        vertical: NdSpace.xs / 4,
+      ),
       decoration: BoxDecoration(
         color: fill,
         borderRadius: BorderRadius.circular(NdRadius.pill),
@@ -48,6 +51,7 @@ class NdBadge extends StatelessWidget {
           Flexible(
             child: Text(
               label,
+              maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: NdTextStyle.caption
                   .merge(mono ? NdTextStyle.mono : NdTextStyle.tnum)

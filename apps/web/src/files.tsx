@@ -599,13 +599,6 @@ export function Files({ session }: { session: RemoteSession }) {
             </button>
           </div>
         ))}
-        {download && (
-          <p>
-            <a href={download.url} download={download.name}>
-              下载 {download.name}
-            </a>
-          </p>
-        )}
       </section>
       <section>
         <h3>远端共享目录</h3>
@@ -621,6 +614,13 @@ export function Files({ session }: { session: RemoteSession }) {
           </button>
           <span>{path.length === 0 ? "/" : path.join(" / ")}</span>
         </div>
+        {download && (
+          <p>
+            <a href={download.url} download={download.name}>
+              下载 {download.name}
+            </a>
+          </p>
+        )}
         {page?.entries.map((entry) => (
           <div className="entry" key={entry.name}>
             <span>{entry.name}</span>

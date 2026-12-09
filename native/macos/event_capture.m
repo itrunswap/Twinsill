@@ -244,6 +244,7 @@ void *nexdesk_capture_open(uint32_t kind, uint64_t id, uint32_t cursor) {
   return NULL;
 }
 int32_t nexdesk_capture_wait(void *handle, uint32_t timeout, NexDeskDesktopFrame *frame) {
+  if (!handle || !frame) return 0;
   @autoreleasepool {
     if (@available(macOS 12.3, *)) {
       NexDeskStreamOutput *s = (__bridge NexDeskStreamOutput *)handle;
@@ -259,7 +260,7 @@ int32_t nexdesk_capture_wait(void *handle, uint32_t timeout, NexDeskDesktopFrame
       CGRect bounds = s->displayID ? CGDisplayBounds(s->displayID) : s->bounds;
       *frame = (NexDeskDesktopFrame){CVPixelBufferGetBaseAddress(next), (uint32_t)CVPixelBufferGetWidth(next),
         (uint32_t)CVPixelBufferGetHeight(next), (uint32_t)CVPixelBufferGetBytesPerRow(next),
-        (int32_t)bounds.origin.x, (int32_t)bounds.origin.y};
+        (int32_t)bounds.origin.x, (int32_t)bounds.origin.y, NEXDESK_CAPTURE_SCK};
       return 1;
     }
   }
@@ -286,6 +287,7 @@ void *nexdesk_macos_capture_open(uint32_t kind, uint64_t id, uint32_t cursor,
 }
 
 void nexdesk_macos_capture_limit(void *handle, uint32_t max_width, uint32_t max_height) {
+  if (!handle) return;
   if (@available(macOS 12.3, *)) {
     NexDeskStreamOutput *s = (__bridge NexDeskStreamOutput *)handle;
     dispatch_sync(s.queue, ^{
@@ -296,6 +298,7 @@ void nexdesk_macos_capture_limit(void *handle, uint32_t max_width, uint32_t max_
 }
 
 int32_t nexdesk_macos_capture_wait(void *handle, uint32_t timeout, NexDeskMacDesktopFrame *frame) {
+  if (!handle || !frame) return 0;
   @autoreleasepool {
     if (@available(macOS 12.3, *)) {
       NexDeskStreamOutput *s = (__bridge NexDeskStreamOutput *)handle;
@@ -327,6 +330,7 @@ int32_t nexdesk_macos_capture_sources(uint32_t kind, NexDeskMacCaptureSource cal
 }
 
 void nexdesk_capture_close(void *handle) {
+  if (!handle) return;
   @autoreleasepool {
     if (@available(macOS 12.3, *)) {
       NexDeskStreamOutput *output = (__bridge_transfer NexDeskStreamOutput *)handle;

@@ -1,87 +1,40 @@
-import 'dart:convert';
-import 'dart:io';
-
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../lan/host_controller.dart';
 import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
-import 'desktop_version.dart';
-import 'settings_section.dart';
 
 class DesktopMaintenance extends StatefulWidget {
-  const DesktopMaintenance({super.key, required this.host});
+  const DesktopMaintenance({
+    super.key,
+    required this.host,
+    required this.loadDiagnostics,
+    required this.onHistoryCleared,
+  });
 
   final HostController host;
+  final Future<String> Function() loadDiagnostics;
+  final VoidCallback onHistoryCleared;
 
   @override
   State<DesktopMaintenance> createState() => _DesktopMaintenanceState();
 }
 
 class _DesktopMaintenanceState extends State<DesktopMaintenance> {
-  static const _native = MethodChannel('dev.nexdesk/background');
-  Map<String, Object?> _status = const {};
   bool _working = false;
   String? _error;
 
-  @override
-  void initState() {
-    super.initState();
-    _refresh();
-  }
-
-  Future<void> _refresh() async {
-    try {
-      final status = await _native.invokeMapMethod<String, Object?>('status');
-      if (mounted) setState(() => _status = status ?? const {});
-    } on MissingPluginException {
-      if (mounted) setState(() => _status = const {});
-    } on PlatformException {
-      if (mounted) setState(() => _error = '无法读取后台运行设置。');
-    }
-  }
-
-  Future<void> _change(String method, bool enabled) async {
+  Future<void> _diagnostics() async {
+    if (_working) return;
     setState(() {
       _working = true;
       _error = null;
     });
     try {
-      await _native.invokeMethod<void>(method, enabled);
-      await _refresh();
-      if (mounted &&
-          method == 'setTray' &&
-          enabled &&
-          _status['trayVisible'] == false) {
-        setState(() => _error = '托盘图标暂不可见，关闭窗口时仍会退出。');
-      }
-    } on PlatformException {
-      if (mounted) setState(() => _error = '系统未能应用此设置。');
-    } finally {
-      if (mounted) setState(() => _working = false);
-    }
-  }
-
-  Future<void> _diagnostics() async {
-    try {
-      final events = await widget.host.native.local({
-        'operation': 'session_history',
-      });
-      final version = await loadDesktopVersion();
+      final report = await widget.loadDiagnostics();
       if (!mounted) return;
-      final report = const JsonEncoder.withIndent('  ').convert({
-        'app': 'Twinsill',
-        'release': ?version,
-        'platform': Platform.operatingSystem,
-        'directory_protocol': 1,
-        'local_receiver': widget.host.endpoint == null
-            ? 'unavailable'
-            : 'ready',
-        'directory': widget.host.directoryStatus ?? 'unconfigured',
-        'session_events': events,
-      });
-      await NdModal.show<void>(
+      final copy = await NdModal.show<bool>(
         context,
         builder: (dialog) => NdModal(
           title: '本机诊断',
@@ -95,18 +48,23 @@ class _DesktopMaintenanceState extends State<DesktopMaintenance> {
             ),
             NdButton(
               variant: NdButtonVariant.accent,
-              onPressed: () async {
-                await Clipboard.setData(ClipboardData(text: report));
-                if (dialog.mounted) Navigator.pop(dialog);
-              },
+              onPressed: () => Navigator.pop(dialog, true),
               child: const Text('复制诊断'),
             ),
           ],
           child: SelectableText(report, style: NdTextStyle.mono),
         ),
       );
+      if (mounted && copy == true) {
+        await Clipboard.setData(ClipboardData(text: report));
+        if (mounted) NdToastOverlay.show(context, '已复制脱敏诊断。');
+      }
+    } on PlatformException {
+      if (mounted) setState(() => _error = '无法将诊断复制到剪贴板。');
     } on StateError {
       if (mounted) setState(() => _error = '无法读取本机诊断。');
+    } finally {
+      if (mounted) setState(() => _working = false);
     }
   }
 
@@ -131,11 +89,14 @@ class _DesktopMaintenanceState extends State<DesktopMaintenance> {
       ),
     );
     if (!mounted || clear != true) return;
-    setState(() => _working = true);
+    setState(() {
+      _working = true;
+      _error = null;
+    });
     try {
       await widget.host.native.local({'operation': 'clear_session_history'});
       if (mounted) {
-        setState(() => _error = null);
+        widget.onHistoryCleared();
         NdToastOverlay.show(context, '已清除本机会话记录。', tone: NdBadgeTone.green);
       }
     } on StateError {
@@ -147,66 +108,38 @@ class _DesktopMaintenanceState extends State<DesktopMaintenance> {
 
   @override
   Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
+    crossAxisAlignment: CrossAxisAlignment.start,
+    spacing: NdSpace.sm,
     children: [
-      SettingsSection(
-        title: '启动与后台',
-        children: [
-          NdSwitch(
-            label: '登录系统后启动邻窗 Twinsill',
-            showLabel: true,
-            value: _status['startupEnabled'] == true,
-            onChanged: _status['startupSupported'] == true && !_working
-                ? (enabled) => _change('setStartup', enabled)
-                : null,
-          ),
-          const Divider(height: 1),
-          NdSwitch(
-            label: '关闭窗口后保留在系统托盘',
-            showLabel: true,
-            value: _status['trayEnabled'] == true,
-            onChanged: _status['traySupported'] == true && !_working
-                ? (enabled) => _change('setTray', enabled)
-                : null,
-          ),
-          Text(
-            '可在托盘重新打开窗口或退出应用。',
-            style: NdTextStyle.caption.copyWith(
-              color: context.nd.textSecondary,
-            ),
-          ),
-          Text('启动与托盘设置修改后立即生效。', style: Theme.of(context).textTheme.bodySmall),
-        ],
-      ),
-      SettingsSection(
-        title: '诊断',
+      Wrap(
+        spacing: NdSpace.sm,
+        runSpacing: NdSpace.sm,
         children: [
           NdButton(
-            variant: NdButtonVariant.ghost,
-            expand: true,
             glyph: NdGlyph.metrics,
             onPressed: _working ? null : _diagnostics,
             child: const Text('查看和复制诊断'),
           ),
-          const Divider(height: 1),
           NdButton(
             variant: NdButtonVariant.danger,
-            expand: true,
             glyph: NdGlyph.delete,
             onPressed: _working ? null : _clearHistory,
             child: const Text('清除本机会话记录'),
           ),
-          if (_error case final error?)
-            Semantics(liveRegion: true, child: Text(error)),
+          if (widget.host.hasDeferredSettings)
+            NdButton(
+              variant: NdButtonVariant.ghost,
+              onPressed: _working ? null : widget.host.cancelDeferredSettings,
+              child: const Text('取消待生效的设置'),
+            ),
         ],
       ),
-      if (widget.host.hasDeferredSettings)
-        Align(
-          alignment: Alignment.centerLeft,
-          child: NdButton(
-            variant: NdButtonVariant.ghost,
-            onPressed: widget.host.cancelDeferredSettings,
-            child: const Text('取消待生效的设置'),
+      if (_error case final error?)
+        Semantics(
+          liveRegion: true,
+          child: Text(
+            error,
+            style: NdTextStyle.caption.copyWith(color: context.nd.dangerText),
           ),
         ),
     ],

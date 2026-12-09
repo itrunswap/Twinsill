@@ -14,6 +14,7 @@ class NdTappable extends StatefulWidget {
     super.key,
     required this.onPressed,
     required this.builder,
+    this.onDoubleTap,
     this.focusNode,
     this.onFocusChange,
     this.onKeyEvent,
@@ -30,6 +31,7 @@ class NdTappable extends StatefulWidget {
   });
 
   final VoidCallback? onPressed;
+  final VoidCallback? onDoubleTap;
   final Widget Function(BuildContext, Set<WidgetState>) builder;
   final FocusNode? focusNode;
   final ValueChanged<bool>? onFocusChange;
@@ -174,6 +176,7 @@ class _NdTappableState extends State<NdTappable> {
           behavior: HitTestBehavior.opaque,
           excludeFromSemantics: true,
           onTap: _enabled ? _tap : null,
+          onDoubleTap: _enabled ? widget.onDoubleTap : null,
           onTapDown: _enabled ? (_) => _press(true) : null,
           onTapUp: _enabled ? (_) => _press(false) : null,
           onTapCancel: _enabled ? () => _press(false) : null,

@@ -25,7 +25,7 @@ class Win32Window {
         : width(width), height(height) {}
   };
 
-  explicit Win32Window(bool custom_frame = false);
+  explicit Win32Window(bool custom_frame = false, bool no_activate = false);
   virtual ~Win32Window();
 
   // Creates a win32 window with |title| that is positioned and sized using
@@ -94,6 +94,7 @@ class Win32Window {
   static void UpdateTheme(HWND const window);
 
   const bool custom_frame_;
+  const bool no_activate_;
   bool quit_on_close_ = false;
 
   // window handle for top level window.

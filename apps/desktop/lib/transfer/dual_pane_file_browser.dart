@@ -1,0 +1,1748 @@
+import 'dart:async';
+import 'dart:io' show Directory;
+import 'dart:math' as math;
+
+import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/gestures.dart' show PointerScrollEvent;
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../connection/desktop_settings.dart' show FileAccessScope;
+import '../lan/native_collaboration.dart';
+import '../preview/native_preview.dart';
+import '../session/cascading_menu.dart';
+import '../ui/components/nd_components.dart';
+import '../ui/theme/nd_theme.dart';
+import 'file_paths.dart';
+import 'local_directories.dart';
+import 'transfer_center.dart';
+import 'transfer_conflicts.dart';
+import 'window_file_drop.dart';
+
+class FileAccessBadge extends StatelessWidget {
+  const FileAccessBadge(
+    this.capabilities, {
+    super.key,
+    this.scope = FileAccessScope.shareRoot,
+  });
+  final int capabilities;
+  final FileAccessScope scope;
+
+  @override
+  Widget build(BuildContext context) {
+    final writable = canWriteFiles(capabilities);
+    final access = writable
+        ? (canReadFiles(capabilities) ? '读写' : '仅上传')
+        : '仅只读';
+    return NdBadge(
+      '${scope == FileAccessScope.fullSystem ? '全盘访问' : '共享目录'} · $access',
+      tone: writable ? NdBadgeTone.blue : NdBadgeTone.neutral,
+    );
+  }
+}
+
+class DualPaneFileBrowser extends StatefulWidget {
+  const DualPaneFileBrowser({
+    super.key,
+    required this.native,
+    required this.transfers,
+    required this.target,
+    required this.capabilities,
+    this.initialDirectory = '',
+    this.visible = true,
+    this.localName,
+    this.localDeviceCode,
+    this.remoteDeviceCode,
+    this.onFileEvent,
+  });
+
+  final NativeCollaboration native;
+  final TransferCenter transfers;
+  final TransferTarget target;
+  final int capabilities;
+  final String initialDirectory;
+  final bool visible;
+  final String? localName, localDeviceCode, remoteDeviceCode;
+  final ValueChanged<String>? onFileEvent;
+
+  @override
+  State<DualPaneFileBrowser> createState() => _DualPaneFileBrowserState();
+}
+
+class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
+  static const _prefetchPages = 2;
+  static const _scrollPrefetchDistance = 240.0;
+  static const _progressDelay = Duration(milliseconds: 150);
+
+  final _local = _Browser(remote: false);
+  final _remote = _Browser(remote: true);
+  String? _root;
+  Completer<void>? _rootChange;
+  int _rootEpoch = 0;
+  bool _busy = false, _confirming = false;
+
+  int get _viewer => widget.target.viewer;
+  bool get _canUpload => canWriteFiles(widget.capabilities);
+  bool get _canDownload => canReadFiles(widget.capabilities);
+  bool get _localReady => _root != null && _rootChange == null;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.transfers.downloadRoot.addListener(_defaultChanged);
+    widget.transfers.addListener(_tasksChanged);
+    _busy = _hasTasks;
+    unawaited(_refreshLocations());
+    unawaited(_open(_remote, const []));
+    unawaited(_initializeRoot());
+  }
+
+  @override
+  void dispose() {
+    widget.transfers.downloadRoot.removeListener(_defaultChanged);
+    widget.transfers.removeListener(_tasksChanged);
+    _local.dispose();
+    _remote.dispose();
+    super.dispose();
+  }
+
+  bool get _hasTasks =>
+      widget.transfers.tasksFor(_viewer).any((task) => !task.terminal);
+
+  void _tasksChanged() {
+    final busy = _hasTasks;
+    if (_busy && !busy) {
+      if (_localReady && !_local.loading && !_local.virtualRoot) {
+        unawaited(_open(_local, _local.path));
+      }
+      if (!_remote.loading) unawaited(_open(_remote, _remote.path));
+    }
+    _busy = busy;
+  }
+
+  Future<void> _initializeRoot() async {
+    await widget.transfers.refreshDownloadRoot();
+    if (!mounted || _rootEpoch != 0) return;
+    final configured =
+        widget.transfers.downloadRoot.value ?? widget.initialDirectory;
+    final existing = widget.transfers.localRoot(_viewer);
+    if (existing != null && (configured.isEmpty || existing == configured)) {
+      _root = existing;
+      await _open(_local, const []);
+    } else {
+      await _downloadRoot(configured);
+    }
+  }
+
+  void _defaultChanged() {
+    if (widget.transfers.downloadRoot.value case final path?) {
+      if (path != _root || _rootChange != null) {
+        unawaited(_downloadRoot(path));
+      }
+    }
+  }
+
+  Future<void> _downloadRoot([String? configured]) async {
+    final current = configured ?? widget.transfers.downloadRoot.value ?? '';
+    final version = _rootEpoch;
+    final path = current.isNotEmpty
+        ? current
+        : await defaultDownloadDirectory();
+    if (mounted && version == _rootEpoch && path != null) {
+      await _setRoot(path);
+    }
+  }
+
+  Future<bool> _setRoot(
+    String path, {
+    bool remember = false,
+    List<String> openPath = const [],
+    bool toastFailure = false,
+  }) async {
+    if (!mounted || path.isEmpty) return false;
+    if (_rootChange == null && _root == path) {
+      return _open(
+        _local,
+        openPath,
+        remember: remember,
+        toastFailure: toastFailure,
+      );
+    }
+    _rootEpoch++;
+    final revision = _beginOpening(_local);
+    // A local list resolves its path against the viewer's mutable native root.
+    if (_rootChange case final pending?) {
+      await pending.future;
+      if (!mounted || revision != _local.revision) return false;
+    }
+    final previous = _location(_local);
+    final change = _rootChange = Completer<void>();
+    var changed = false;
+    var loaded = false;
+    try {
+      if (path != previous.root) {
+        await _setNativeRoot(path);
+        changed = true;
+        if (!mounted || revision != _local.revision) return false;
+      }
+      final page = await _readPage(_local, openPath);
+      if (!mounted || revision != _local.revision) return false;
+      setState(() {
+        if (remember &&
+            (previous.computer ||
+                previous.root != null &&
+                    (previous.root != path ||
+                        !listEquals(previous.path, openPath)))) {
+          _local.remember(previous);
+        }
+        _root = path;
+        _applyPage(_local, openPath, page);
+      });
+      loaded = true;
+      return true;
+    } on CollaborationIssue catch (error) {
+      if (revision == _local.revision) {
+        _reportPathError(_local, error, toastFailure);
+      }
+      return false;
+    } finally {
+      if (mounted && changed && !loaded && previous.root != null) {
+        try {
+          await _setNativeRoot(previous.root!);
+        } on CollaborationIssue {
+          if (mounted) {
+            setState(() {
+              _root = null;
+              if (revision == _local.revision) _local.reset();
+            });
+          }
+        }
+      }
+      _rootChange = null;
+      change.complete();
+      if (mounted && revision == _local.revision) {
+        setState(_local.finishOpening);
+        if (loaded) unawaited(_loadMore(_local, pages: _prefetchPages));
+      }
+    }
+  }
+
+  Future<void> _setNativeRoot(String path) async {
+    await widget.native.request(_viewer, {
+      'operation': 'local_root',
+      'path': path,
+    });
+  }
+
+  _Location _location(_Browser side) => (
+    root: side.remote ? null : _root,
+    path: side.path,
+    computer: side.computer,
+  );
+
+  Future<void> _refreshLocations() async {
+    final locations = await fileLocations();
+    if (!mounted) return;
+    setState(() {
+      _local.mounts
+        ..clear()
+        ..addEntries(
+          locations.map((location) {
+            final id = location.kind == NdFileKind.drive
+                ? location.path
+                : location.kind.name;
+            return MapEntry(
+              id,
+              _Entry(
+                id,
+                0,
+                true,
+                location.label,
+                null,
+                mountKind: location.kind,
+                localPath: location.path,
+              ),
+            );
+          }),
+        );
+    });
+  }
+
+  void _showComputer({bool remember = true}) {
+    if (_local.computer && !_local.loading) return;
+    setState(() {
+      if (remember && _root != null && !_local.computer) {
+        _local.remember(_location(_local));
+      }
+      _rootEpoch++;
+      _local.reset();
+      _local.computer = true;
+    });
+  }
+
+  Future<void> _browseLocal() async {
+    try {
+      final path = await NativePreview.selectDirectory();
+      if (mounted && path != null) {
+        await _setRoot(
+          formatLocalFilePath(path),
+          remember: true,
+          toastFailure: true,
+        );
+      }
+    } on PlatformException {
+      _notice('无法打开目录选择器。');
+    } on MissingPluginException {
+      _notice('当前客户端的目录选择器不可用。');
+    }
+  }
+
+  Future<void> _submitPath(_Browser side, String text) async {
+    final input = text.trim();
+    if (!side.remote) {
+      if (input.isEmpty) {
+        _showComputer();
+      } else if (!Directory(input).isAbsolute) {
+        _notice('请输入本机目录的绝对路径。');
+      } else {
+        await _setRoot(
+          formatLocalFilePath(input),
+          remember: true,
+          toastFailure: true,
+        );
+      }
+      return;
+    }
+    final path = parseRemoteFilePath(
+      input,
+      fullSystem: side.fullSystem,
+      mounts: side.mountLabels,
+    );
+    if (path == null) {
+      _notice(side.fullSystem ? '请输入已列出的远端磁盘或常用目录路径。' : '请输入共享目录内的相对路径。');
+    } else {
+      await _open(side, path, remember: true, toastFailure: true);
+    }
+  }
+
+  Future<_DirectoryPage> _readPage(
+    _Browser side,
+    List<String> path, {
+    String? after,
+  }) async {
+    final result = await widget.native.request(_viewer, {
+      'operation': 'list',
+      'remote': side.remote,
+      'path': path,
+      'after': after,
+    });
+    final page = result['ok'];
+    if (page is! Map) throw const CollaborationIssue('invalid');
+    final scope = FileAccessScope.fromValue(page['scope']);
+    final mounts =
+        side.remote && scope == FileAccessScope.fullSystem && path.isEmpty;
+    return (
+      scope: scope,
+      management: page['management'] == true,
+      next: page['next'] as String?,
+      entries: [
+        if (page case {'entries': final List entries})
+          for (final entry in entries.whereType<Map>())
+            _Entry.fromJson(entry, mount: mounts),
+      ],
+    );
+  }
+
+  void _applyPage(_Browser side, List<String> path, _DirectoryPage page) {
+    side.scrollToStart();
+    side
+      ..path = List.of(path)
+      ..computer = false
+      ..scope = page.scope
+      ..management = page.management
+      ..issue = null
+      ..anchor = null
+      ..openMenu = null
+      ..selected.clear()
+      ..entries.clear();
+    if (side.virtualRoot) side.mounts.clear();
+    _appendPage(side, page);
+    side.finishOpening();
+  }
+
+  void _appendPage(_Browser side, _DirectoryPage page) {
+    side.cursor = page.next;
+    if (side.virtualRoot) {
+      side.mounts.addEntries(
+        page.entries.map((entry) => MapEntry(entry.name, entry)),
+      );
+    } else {
+      side.entries.addAll(page.entries);
+    }
+  }
+
+  void _reportPathError(_Browser side, CollaborationIssue error, bool toast) {
+    if (!mounted) return;
+    if (toast) {
+      _notice(error.message);
+    } else {
+      setState(() => side.issue = error.message);
+    }
+  }
+
+  int _beginOpening(_Browser side) {
+    final revision = ++side.revision;
+    side.progressTimer?.cancel();
+    setState(() {
+      side.loading = true;
+      side.loadingMore = false;
+    });
+    if (!side.showProgress) {
+      side.progressTimer = Timer(_progressDelay, () {
+        if (mounted && side.revision == revision && side.loading) {
+          setState(() => side.showProgress = true);
+        }
+      });
+    }
+    return revision;
+  }
+
+  Future<bool> _open(
+    _Browser side,
+    List<String> path, {
+    bool remember = false,
+    bool toastFailure = false,
+  }) async {
+    if (!mounted) return false;
+    if (!side.remote) {
+      final root = _root;
+      if (root == null) return false;
+      if (_rootChange != null) {
+        return _setRoot(
+          root,
+          openPath: path,
+          remember: remember,
+          toastFailure: toastFailure,
+        );
+      }
+    }
+    final revision = _beginOpening(side);
+    try {
+      final page = await _readPage(side, path);
+      if (!mounted || revision != side.revision) return false;
+      setState(() {
+        if (remember && (side.computer || !listEquals(side.path, path))) {
+          side.remember(_location(side));
+        }
+        _applyPage(side, path, page);
+      });
+      unawaited(_loadMore(side, pages: _prefetchPages));
+      return true;
+    } on CollaborationIssue catch (error) {
+      if (mounted && revision == side.revision) {
+        _reportPathError(side, error, toastFailure);
+      }
+      return false;
+    } finally {
+      if (mounted && revision == side.revision && side.loading) {
+        setState(side.finishOpening);
+      }
+    }
+  }
+
+  Future<void> _loadMore(_Browser side, {int pages = 1}) async {
+    if (!mounted ||
+        side.cursor == null ||
+        side.loadingMore ||
+        side.loading ||
+        !side.remote && !_localReady) {
+      return;
+    }
+    final revision = side.revision;
+    final path = side.path;
+    setState(() => side.loadingMore = true);
+    try {
+      for (var remaining = pages; remaining > 0; remaining--) {
+        final after = side.cursor;
+        if (after == null) break;
+        final page = await _readPage(side, path, after: after);
+        if (!mounted || revision != side.revision) return;
+        if (page.scope != side.scope || page.next == after) {
+          throw const CollaborationIssue('invalid');
+        }
+        setState(() => _appendPage(side, page));
+      }
+    } on CollaborationIssue catch (error) {
+      if (mounted && revision == side.revision) _notice(error.message);
+    } finally {
+      if (mounted && revision == side.revision) {
+        setState(() => side.loadingMore = false);
+      }
+    }
+  }
+
+  Future<void> _goBack(_Browser side) async {
+    final previous = side.history.lastOrNull;
+    if (previous == null) return;
+    final bool restored;
+    if (previous.computer) {
+      _showComputer(remember: false);
+      restored = true;
+    } else {
+      restored = previous.root != null && previous.root != _root
+          ? await _setRoot(previous.root!, openPath: previous.path)
+          : await _open(side, previous.path);
+    }
+    if (mounted && restored && side.history.lastOrNull == previous) {
+      setState(side.history.removeLast);
+    }
+  }
+
+  Future<void> _goUp(_Browser side) async {
+    if (side.path.isNotEmpty) {
+      await _open(
+        side,
+        side.path.sublist(0, side.path.length - 1),
+        remember: true,
+      );
+      return;
+    }
+    final root = _root;
+    if (side.remote || side.computer || root == null) return;
+    final directory = Directory(root);
+    final parent = formatLocalFilePath(directory.parent.path);
+    final isVolume = side.mounts.values.any(
+      (entry) => entry.icon == NdFileKind.drive && entry.localPath == root,
+    );
+    if (parent == formatLocalFilePath(root) || isVolume) {
+      _showComputer();
+    } else {
+      await _setRoot(parent, remember: true, toastFailure: true);
+    }
+  }
+
+  Future<void> _newFolder(_Browser side) async {
+    final path = List<String>.of(side.path);
+    final revision = side.revision;
+    final root = side.remote ? null : _root;
+    final name = await NdModal.show<String>(
+      context,
+      builder: (_) => const _FolderDialog(),
+    );
+    if (name == null || !mounted) return;
+    if (_rootChange case final pending? when !side.remote) {
+      await pending.future;
+    }
+    if (!mounted ||
+        revision != side.revision ||
+        !side.remote && root != _root ||
+        !listEquals(path, side.path)) {
+      return;
+    }
+    if (side.virtualRoot || (side.remote ? !_canUpload : !_localReady)) return;
+    try {
+      final created = await (side.remote
+          ? widget.transfers.createRemoteDirectory(_viewer, [
+              ...path,
+              name,
+            ], conflict: 'skip')
+          : widget.transfers.createLocalDirectory(_viewer, [...path, name]));
+      if (created == null) _notice('目标目录已有同名项目。');
+      if (mounted && created != null) {
+        widget.onFileEvent?.call('新建${side.remote ? '远端' : '本机'}目录 $created');
+      }
+      if (mounted &&
+          revision == side.revision &&
+          !side.loading &&
+          listEquals(path, side.path)) {
+        await _open(side, path);
+      }
+    } on CollaborationIssue catch (error) {
+      _notice(error.message);
+    }
+  }
+
+  void _notice(String message) {
+    if (mounted) NdToastOverlay.show(context, message);
+  }
+
+  bool _canManage(_Browser side) =>
+      !side.loading &&
+      !side.virtualRoot &&
+      (side.remote ? _canUpload && side.management : _localReady);
+
+  Future<void> _manage(
+    _Browser side,
+    _Entry entry, {
+    required bool deleting,
+  }) async {
+    if (!_canManage(side) || _confirming) return;
+    final parent = List<String>.of(side.path);
+    final revision = side.revision;
+    final path = [...parent, entry.name];
+    final location = side.remote ? '远端' : '本机';
+    _confirming = true;
+    try {
+      if (deleting) {
+        final confirmed = await NdModal.show<bool>(
+          context,
+          builder: (context) => NdModal(
+            title: '删除$location${entry.folder ? '文件夹' : '文件'}？',
+            actions: [
+              NdButton(
+                variant: NdButtonVariant.ghost,
+                onPressed: () => Navigator.pop(context, false),
+                child: const Text('取消'),
+              ),
+              NdButton(
+                variant: NdButtonVariant.danger,
+                onPressed: () => Navigator.pop(context, true),
+                child: const Text('删除'),
+              ),
+            ],
+            child: Text(
+              entry.folder
+                  ? '将永久删除「${entry.title}」及其中的文件和子目录。'
+                  : '将永久删除「${entry.title}」。',
+            ),
+          ),
+        );
+        if (!mounted ||
+            confirmed != true ||
+            revision != side.revision ||
+            !_canManage(side)) {
+          return;
+        }
+        if (side.remote) {
+          await widget.transfers.deleteRemote(_viewer, path);
+        } else {
+          await widget.native.request(_viewer, {
+            'operation': 'delete_local',
+            'path': path,
+          });
+        }
+        if (mounted) widget.onFileEvent?.call('删除$location项目 ${entry.title}');
+      } else {
+        final name = await NdModal.show<String>(
+          context,
+          builder: (_) => _FolderDialog(originalName: entry.name),
+        );
+        if (!mounted ||
+            name == null ||
+            revision != side.revision ||
+            !_canManage(side)) {
+          return;
+        }
+        final destination = [...parent, name];
+        if (side.remote) {
+          await widget.transfers.renameRemote(_viewer, path, destination);
+        } else {
+          await widget.native.request(_viewer, {
+            'operation': 'rename_local',
+            'from': path,
+            'to': destination,
+          });
+        }
+        if (mounted) {
+          widget.onFileEvent?.call('重命名$location项目 ${entry.title} → $name');
+        }
+      }
+      if (mounted && revision == side.revision) await _open(side, parent);
+    } on CollaborationIssue catch (error) {
+      _notice(error.message);
+    } finally {
+      _confirming = false;
+    }
+  }
+
+  Future<String?> _detectConflict(
+    _Browser destination,
+    List<String> names,
+    String title,
+  ) async {
+    final existing = {
+      for (final item in destination.entries) item.name.toLowerCase(),
+    };
+    final collisions = names
+        .where((name) => existing.contains(name.toLowerCase()))
+        .toList();
+    if (collisions.isEmpty) return 'keep_both';
+    return chooseTransferConflict(
+      context,
+      title: title,
+      destination: '/${destination.path.join('/')}',
+      matches: collisions,
+    );
+  }
+
+  bool _hasTransferAccess(_Browser source, _Browser destination) =>
+      _root != null &&
+      !source.virtualRoot &&
+      !destination.virtualRoot &&
+      (source.remote ? _canDownload : _canUpload);
+
+  bool _canSend(_Browser source, _Browser destination) =>
+      _hasTransferAccess(source, destination) &&
+      _rootChange == null &&
+      !source.loading &&
+      !destination.loading;
+
+  Future<void> _send(_Selection selected, _Browser destination) async {
+    final source = selected.remote ? _remote : _local;
+    if (_confirming ||
+        !_canSend(source, destination) ||
+        selected.items.isEmpty ||
+        source.revision != selected.revision ||
+        selected.remote == destination.remote) {
+      return;
+    }
+    _confirming = true;
+    final revision = destination.revision;
+    final path = List<String>.of(destination.path);
+    try {
+      final policy = await _detectConflict(
+        destination,
+        selected.items,
+        selected.remote ? '下载到主控端' : '上传到被控端',
+      );
+      if (!mounted ||
+          policy == null ||
+          revision != destination.revision ||
+          selected.revision != source.revision ||
+          !_canSend(source, destination)) {
+        return;
+      }
+      final start = selected.remote
+          ? widget.transfers.downloadSelection
+          : widget.transfers.uploadSelection;
+      await start(
+        widget.target,
+        source: selected.path,
+        destination: path,
+        items: selected.items,
+        conflict: policy,
+      );
+    } on CollaborationIssue catch (error) {
+      _notice(error.message);
+    } finally {
+      _confirming = false;
+    }
+  }
+
+  Future<void> _dropOsFiles(List<String> paths) async {
+    if (!_canUpload || _remote.loading || _remote.virtualRoot || _confirming) {
+      return;
+    }
+    final revision = _remote.revision;
+    final destination = List<String>.of(_remote.path);
+    _confirming = true;
+    try {
+      final policy = await _detectConflict(
+        _remote,
+        paths.map(fileName).toList(),
+        '上传到被控端',
+      );
+      if (!mounted ||
+          policy == null ||
+          !_canUpload ||
+          revision != _remote.revision) {
+        return;
+      }
+      widget.transfers.uploadPaths(
+        paths,
+        [widget.target],
+        destination: destination,
+        conflict: policy,
+      );
+    } on CollaborationIssue catch (error) {
+      _notice(error.message);
+    } finally {
+      _confirming = false;
+    }
+  }
+
+  _Selection _selection(_Browser side, Iterable<String> names) => _Selection(
+    side.remote,
+    side.revision,
+    List.of(side.path),
+    List.of(names),
+  );
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, bounds) {
+      const minPaneHeight = 288.0;
+      final local = _pane(_local);
+      final remote = WindowFileDrop(
+        enabled:
+            widget.visible &&
+            _canUpload &&
+            !_remote.loading &&
+            !_remote.virtualRoot,
+        onDrop: _dropOsFiles,
+        builder: (context, hovering) => Stack(
+          fit: StackFit.expand,
+          children: [
+            _pane(_remote),
+            if (hovering) const NdDropZone.overlay(label: '松开上传到当前文件夹'),
+          ],
+        ),
+      );
+      if (bounds.maxWidth >= 720) {
+        final height = bounds.hasBoundedHeight
+            ? math.max(minPaneHeight, bounds.maxHeight)
+            : 420.0;
+        final panes = SizedBox(
+          height: height,
+          child: Row(
+            spacing: NdSpace.md,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(child: local),
+              Expanded(child: remote),
+            ],
+          ),
+        );
+        return height > bounds.maxHeight
+            ? SingleChildScrollView(child: panes)
+            : panes;
+      }
+      final height = bounds.hasBoundedHeight
+          ? math.max(minPaneHeight, bounds.maxHeight / 2)
+          : minPaneHeight;
+      return SingleChildScrollView(
+        child: Column(
+          spacing: NdSpace.md,
+          children: [
+            SizedBox(height: height, child: local),
+            SizedBox(height: height, child: remote),
+          ],
+        ),
+      );
+    },
+  );
+
+  Widget _pane(_Browser side) {
+    final receiving = side.remote ? _canUpload : _canDownload;
+    return DragTarget<_Selection>(
+      onWillAcceptWithDetails: (details) =>
+          details.data.remote != side.remote &&
+          receiving &&
+          _localReady &&
+          !side.loading &&
+          !side.virtualRoot,
+      onAcceptWithDetails: (details) => _send(details.data, side),
+      builder: (context, candidates, _) => Stack(
+        fit: StackFit.expand,
+        children: [
+          _browser(side),
+          if (candidates.isNotEmpty)
+            const NdDropZone.overlay(label: '松开传输到当前文件夹'),
+        ],
+      ),
+    );
+  }
+
+  Widget _browser(_Browser side) {
+    final palette = context.nd;
+    final target = side.remote ? _local : _remote;
+    final enabled = _canSend(side, target);
+    final selectable = !side.virtualRoot && (side.remote || _root != null);
+    final entries = side.filtered;
+    final role = side.remote ? '远端计算机' : '本地计算机';
+    final name = side.remote ? widget.target.label : widget.localName ?? '主控端';
+    final code = side.remote ? widget.remoteDeviceCode : widget.localDeviceCode;
+    final identity = code == null || code.isEmpty || code == name
+        ? name
+        : '$name ($code)';
+    return NdCard(
+      padding: EdgeInsets.zero,
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _bar(
+            child: Row(
+              spacing: NdSpace.sm,
+              children: [
+                Container(
+                  width: 28,
+                  height: 28,
+                  decoration: BoxDecoration(
+                    color: side.remote ? palette.accentSoft : palette.bgSubtle,
+                    borderRadius: BorderRadius.circular(NdRadius.md),
+                    border: side.remote
+                        ? null
+                        : Border.all(color: palette.border),
+                  ),
+                  alignment: Alignment.center,
+                  child: NdIcon(
+                    NdGlyph.desktop,
+                    color: side.remote
+                        ? palette.accentText
+                        : palette.textSecondary,
+                    size: NdSpace.lg,
+                  ),
+                ),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Tooltip(
+                        message: identity,
+                        child: Text(
+                          identity,
+                          style: NdTextStyle.heading,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      Text(
+                        role,
+                        style: NdTextStyle.caption.copyWith(
+                          color: palette.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (side.remote)
+                  FileAccessBadge(widget.capabilities, scope: side.scope),
+              ],
+            ),
+          ),
+          _bar(
+            fill: true,
+            child: Row(
+              spacing: NdSpace.xs,
+              children: [
+                _navButton(
+                  NdGlyph.back,
+                  '后退',
+                  side.history.isNotEmpty ? () => _goBack(side) : null,
+                ),
+                _navButton(
+                  NdGlyph.up,
+                  '上一级',
+                  side.path.isNotEmpty ||
+                          !side.remote && !side.computer && _root != null
+                      ? () => _goUp(side)
+                      : null,
+                ),
+                Expanded(child: _pathBar(side)),
+                _navButton(
+                  NdGlyph.refresh,
+                  '刷新',
+                  !side.remote && side.computer
+                      ? _refreshLocations
+                      : side.remote || _root != null
+                      ? () => _open(side, side.path)
+                      : null,
+                ),
+              ],
+            ),
+          ),
+          Stack(
+            children: [
+              _bar(child: _toolbar(side, target, enabled)),
+              if (side.showProgress)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  height: 2 * NexDeskPalette.line,
+                  child: IgnorePointer(
+                    child: NdProgress(
+                      key: ValueKey('file-directory-progress-${side.remote}'),
+                      label: '正在加载目录',
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          if (side.issue case final issue?)
+            Padding(
+              padding: const EdgeInsets.all(NdSpace.sm),
+              child: Text(
+                issue,
+                style: NdTextStyle.caption.copyWith(color: palette.dangerText),
+              ),
+            ),
+          Expanded(child: _fileTable(side, entries, selectable, enabled)),
+          _bar(
+            fill: true,
+            bottom: true,
+            child: Row(
+              spacing: NdSpace.xs,
+              children: [
+                Expanded(
+                  child: Tooltip(
+                    message: side.remote && !_canUpload
+                        ? '仅只读，无法上传或修改文件'
+                        : '可按 Shift 连续选择',
+                    child: Text(
+                      side.virtualRoot
+                          ? '请选择磁盘或目录'
+                          : '已选 ${side.selected.length} 个对象（可按 Shift 多选）',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: NdTextStyle.caption
+                          .merge(NdTextStyle.tnum)
+                          .copyWith(color: palette.textSecondary),
+                    ),
+                  ),
+                ),
+                NdCheckbox(
+                  key: ValueKey('file-hidden-${side.remote}'),
+                  label: '显示隐藏文件',
+                  value: side.showHidden,
+                  onChanged: (value) => setState(() {
+                    side.showHidden = value;
+                    if (!value) {
+                      side.selected.removeWhere((name) => name.startsWith('.'));
+                    }
+                  }),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _bar({required Widget child, bool fill = false, bool bottom = false}) {
+    final p = context.nd;
+    final line = BorderSide(color: p.border);
+    return Container(
+      padding: const EdgeInsets.symmetric(
+        horizontal: NdSpace.sm,
+        vertical: NdSpace.xs,
+      ),
+      decoration: BoxDecoration(
+        color: fill ? p.bgSubtle : p.bgCard,
+        border: Border(
+          top: bottom ? line : BorderSide.none,
+          bottom: bottom ? BorderSide.none : line,
+        ),
+      ),
+      child: child,
+    );
+  }
+
+  Widget _navButton(NdGlyph glyph, String label, VoidCallback? onPressed) =>
+      NdIconButton(
+        glyph: glyph,
+        size: NdButtonSize.sm,
+        tooltip: label,
+        onPressed: onPressed,
+      );
+
+  Widget _pathBar(_Browser side) {
+    final computerRoot = !side.remote || side.fullSystem;
+    final mounts = computerRoot ? side.mounts.values : const <_Entry>[];
+    final VoidCallback goRoot = side.remote
+        ? () => _open(side, const [], remember: true)
+        : _showComputer;
+    NdPathChoice choice(_Entry entry) =>
+        NdPathChoice(entry.title, entry.icon, () => _openEntry(side, entry));
+    return NdPathBar(
+      key: ValueKey('file-path-${side.remote}'),
+      path: _pathText(side),
+      rootLabel: computerRoot ? '此电脑' : '共享目录',
+      rootKind: computerRoot ? NdFileKind.desktop : NdFileKind.folder,
+      onRoot: goRoot,
+      onSubmitted: (text) => unawaited(_submitPath(side, text)),
+      volumes: mounts
+          .where((entry) => entry.icon == NdFileKind.drive)
+          .map(choice)
+          .toList(),
+      shortcuts: computerRoot
+          ? mounts
+                .where((entry) => entry.icon != NdFileKind.drive)
+                .map(choice)
+                .toList()
+          : [NdPathChoice('共享目录', NdFileKind.folder, goRoot)],
+      onBrowse: side.remote ? null : _browseLocal,
+    );
+  }
+
+  String _pathText(_Browser side) {
+    if (side.remote) {
+      return formatRemoteFilePath(
+        side.path,
+        fullSystem: side.fullSystem,
+        mounts: side.mountLabels,
+      );
+    }
+    final root = _root;
+    return root == null || side.computer
+        ? ''
+        : formatLocalFilePath(root, side.path);
+  }
+
+  void _openEntry(_Browser side, _Entry entry) {
+    if (entry.localPath case final path?) {
+      unawaited(_setRoot(path, remember: true, toastFailure: true));
+    } else {
+      final parent = entry.mountKind != null ? const <String>[] : side.path;
+      unawaited(
+        _open(
+          side,
+          [...parent, entry.name],
+          remember: true,
+          toastFailure: entry.mountKind != null,
+        ),
+      );
+    }
+  }
+
+  Widget _toolbar(_Browser side, _Browser target, bool enabled) {
+    final canCreate =
+        !side.virtualRoot && (side.remote ? _canUpload : _root != null);
+    final create = NdIconButton(
+      key: ValueKey('file-create-${side.remote}'),
+      glyph: NdGlyph.folderPlus,
+      size: NdButtonSize.sm,
+      tooltip: side.virtualRoot
+          ? '请先打开磁盘或目录'
+          : side.remote && !_canUpload
+          ? '新建文件夹（需要写入权限）'
+          : '新建文件夹',
+      onPressed: canCreate ? () => _newFolder(side) : null,
+    );
+    final hasSelection = side.selected.isNotEmpty;
+    final send = NdButton(
+      key: ValueKey('file-send-${side.remote}'),
+      size: NdButtonSize.sm,
+      variant: NdButtonVariant.accent,
+      keepAccentWhenDisabled: hasSelection && _hasTransferAccess(side, target),
+      onPressed: enabled && hasSelection
+          ? () => _send(_selection(side, side.selected), target)
+          : null,
+      child: Text(side.remote ? '← 发送' : '发送 →'),
+    );
+    final search = Expanded(child: _searchTool(side));
+    return SizedBox(
+      height: NdButtonSize.md.height,
+      child: Row(
+        spacing: NdSpace.xs,
+        children: side.remote ? [send, search, create] : [create, search, send],
+      ),
+    );
+  }
+
+  Widget _searchTool(_Browser side) {
+    final align = side.remote ? Alignment.centerRight : Alignment.centerLeft;
+    void close() {
+      side.searchFocus.unfocus();
+      setState(() {
+        side.query.clear();
+        side.searchOpen = false;
+      });
+    }
+
+    return Align(
+      alignment: align,
+      child: AnimatedSize(
+        alignment: align,
+        duration: NdMotion.feedback,
+        curve: NdMotion.slide,
+        child: side.searchOpen
+            ? ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 216),
+                child: CallbackShortcuts(
+                  bindings: {
+                    const SingleActivator(LogicalKeyboardKey.escape): close,
+                  },
+                  child: NdInput(
+                    fieldKey: ValueKey('file-search-${side.remote}'),
+                    controller: side.query,
+                    focusNode: side.searchFocus,
+                    hint: '搜索文件',
+                    onChanged: (_) => setState(() {}),
+                    suffix: NdIconButton(
+                      glyph: NdGlyph.close,
+                      size: NdButtonSize.sm,
+                      tooltip: '关闭搜索',
+                      onPressed: close,
+                    ),
+                  ),
+                ),
+              )
+            : NdIconButton(
+                key: ValueKey('file-search-toggle-${side.remote}'),
+                glyph: NdGlyph.search,
+                size: NdButtonSize.sm,
+                tooltip: '搜索',
+                onPressed: () {
+                  setState(() => side.searchOpen = true);
+                  side.searchFocus.requestFocus();
+                },
+              ),
+      ),
+    );
+  }
+
+  Widget _fileTable(
+    _Browser side,
+    List<_Entry> entries,
+    bool selectable,
+    bool enabled,
+  ) => LayoutBuilder(
+    builder: (context, bounds) {
+      final table = Column(
+        children: [
+          _bar(
+            fill: true,
+            child: _columns(
+              name: Row(
+                spacing: NdSpace.xs,
+                children: [
+                  NdCheckbox(
+                    iconOnly: true,
+                    label: side.remote ? '全选远端项目' : '全选本机项目',
+                    value:
+                        entries.isNotEmpty &&
+                        entries.every(
+                          (entry) => side.selected.contains(entry.name),
+                        ),
+                    onChanged: !selectable || entries.isEmpty
+                        ? null
+                        : (value) => setState(() {
+                            final names = entries.map((entry) => entry.name);
+                            if (value) {
+                              side.selected.addAll(names);
+                            } else {
+                              side.selected.removeAll(names);
+                            }
+                          }),
+                  ),
+                  Expanded(child: _sortHeader(side, _FileColumn.name)),
+                ],
+              ),
+              size: _sortHeader(side, _FileColumn.size),
+              type: _sortHeader(side, _FileColumn.type),
+              modified: _sortHeader(side, _FileColumn.modified),
+            ),
+          ),
+          Expanded(child: _entries(side, entries, selectable, enabled)),
+        ],
+      );
+      const minWidth = 354.0;
+      return bounds.maxWidth >= minWidth
+          ? table
+          : SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: SizedBox(
+                width: minWidth,
+                height: bounds.maxHeight,
+                child: table,
+              ),
+            );
+    },
+  );
+
+  Widget _sortHeader(_Browser side, _FileColumn column) {
+    final active = side.sort == column;
+    return NdTappable(
+      key: ValueKey('file-sort-${side.remote}-${column.name}'),
+      selected: active,
+      onPressed: () => setState(() {
+        if (active) {
+          side.descending = !side.descending;
+        } else {
+          side.sort = column;
+          side.descending = false;
+        }
+      }),
+      builder: (context, states) => SizedBox(
+        height: 26,
+        child: Row(
+          spacing: NdSpace.xs,
+          children: [
+            Flexible(
+              child: Text(
+                column.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: NdTextStyle.tableHeader.copyWith(
+                  color: active || states.contains(WidgetState.hovered)
+                      ? context.nd.accentText
+                      : context.nd.textSecondary,
+                ),
+              ),
+            ),
+            if (active)
+              NdIcon(
+                side.descending ? NdGlyph.chevronDown : NdGlyph.up,
+                size: 12,
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _columns({
+    required Widget name,
+    required Widget size,
+    required Widget type,
+    required Widget modified,
+    List<Widget> actions = const [],
+  }) => Row(
+    spacing: NdSpace.xs,
+    children: [
+      Expanded(flex: 5, child: name),
+      Expanded(flex: 2, child: size),
+      Expanded(flex: 2, child: type),
+      Expanded(
+        flex: 6,
+        child: Row(
+          children: [
+            Expanded(child: modified),
+            ...actions,
+          ],
+        ),
+      ),
+    ],
+  );
+
+  Widget _entries(
+    _Browser side,
+    List<_Entry> entries,
+    bool selectable,
+    bool enabled,
+  ) {
+    if (entries.isEmpty && side.cursor == null) {
+      return SingleChildScrollView(
+        child: NdEmptyState(
+          glyph: NdGlyph.folder,
+          title: side.query.text.isNotEmpty ? '没有匹配的项目' : '文件夹为空',
+        ),
+      );
+    }
+    return Listener(
+      onPointerSignal: (event) {
+        // At the bottom a wheel event may not move the viewport, especially
+        // when filtering has removed all the currently loaded rows.
+        if (event is PointerScrollEvent &&
+            event.scrollDelta.dy > 0 &&
+            side.scroll.hasClients &&
+            side.scroll.position.extentAfter == 0) {
+          _prefetchAtEnd(side, side.scroll.position);
+        }
+      },
+      child: NotificationListener<ScrollNotification>(
+        onNotification: (event) {
+          if (event.depth == 0 && event.metrics.axis == Axis.vertical) {
+            _prefetchAtEnd(side, event.metrics);
+          }
+          return false;
+        },
+        child: ListView.builder(
+          key: ValueKey('file-entries-${side.remote}'),
+          controller: side.scroll,
+          primary: false,
+          itemCount: entries.length + (side.loadingMore ? 1 : 0),
+          itemBuilder: (context, index) => index == entries.length
+              ? Padding(
+                  padding: const EdgeInsets.symmetric(vertical: NdSpace.xs),
+                  child: Text(
+                    '正在加载更多…',
+                    textAlign: TextAlign.center,
+                    maxLines: 1,
+                    style: NdTextStyle.caption.copyWith(
+                      color: context.nd.textMuted,
+                    ),
+                  ),
+                )
+              : _entry(side, entries, index, selectable, enabled),
+        ),
+      ),
+    );
+  }
+
+  void _prefetchAtEnd(_Browser side, ScrollMetrics metrics) {
+    if (metrics.extentAfter >= _scrollPrefetchDistance ||
+        side.cursor == null ||
+        side.loadingMore ||
+        side.loading) {
+      return;
+    }
+    final revision = side.revision;
+    scheduleMicrotask(() {
+      if (revision == side.revision) unawaited(_loadMore(side));
+    });
+  }
+
+  void _select(_Browser side, List<_Entry> entries, int index) {
+    final key = HardwareKeyboard.instance;
+    final name = entries[index].name;
+    final anchor = entries.indexWhere((entry) => entry.name == side.anchor);
+    final append = key.isControlPressed || key.isMetaPressed;
+    setState(() {
+      if (key.isShiftPressed && anchor >= 0) {
+        if (!append) side.selected.clear();
+        side.selected.addAll(
+          entries
+              .getRange(math.min(index, anchor), math.max(index, anchor) + 1)
+              .map((entry) => entry.name),
+        );
+      } else {
+        if (!append) side.selected.clear();
+        if (append && side.selected.contains(name)) {
+          side.selected.remove(name);
+        } else {
+          side.selected.add(name);
+        }
+        side.anchor = name;
+      }
+    });
+  }
+
+  Widget _entry(
+    _Browser side,
+    List<_Entry> entries,
+    int index,
+    bool selectable,
+    bool enabled,
+  ) {
+    final entry = entries[index];
+    final selected = side.selected.contains(entry.name);
+    void openFolder() => _openEntry(side, entry);
+    final row = NdTappable(
+      key: ValueKey('file-row-${side.remote}-${entry.name}'),
+      selected: selected,
+      onPressed: selectable
+          ? () => _select(side, entries, index)
+          : (entry.folder ? openFolder : null),
+      onDoubleTap: entry.folder && selectable ? openFolder : null,
+      onKeyEvent: entry.folder
+          ? (_, event) {
+              if (event is! KeyDownEvent ||
+                  event.logicalKey != LogicalKeyboardKey.enter) {
+                return KeyEventResult.ignored;
+              }
+              openFolder();
+              return KeyEventResult.handled;
+            }
+          : null,
+      builder: (context, states) {
+        final palette = context.nd;
+        final hovering = states.contains(WidgetState.hovered);
+        final showActions = selected || hovering || side.openMenu == entry.name;
+        Widget cell(String value) => Tooltip(
+          message: value,
+          child: Text(
+            value,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: NdTextStyle.caption
+                .merge(NdTextStyle.tnum)
+                .copyWith(color: palette.textSecondary),
+          ),
+        );
+        return Container(
+          height: 32,
+          padding: const EdgeInsets.symmetric(horizontal: NdSpace.sm),
+          decoration: BoxDecoration(
+            color: selected
+                ? palette.accentSoft
+                : hovering
+                ? palette.bgHover
+                : palette.bgCard,
+            border: Border.all(
+              color: states.contains(WidgetState.focused)
+                  ? palette.borderFocus
+                  : NexDeskPalette.clear,
+            ),
+          ),
+          child: _columns(
+            name: Row(
+              spacing: NdSpace.xs,
+              children: [
+                NdFileIcon(entry.icon, size: NdSpace.lg),
+                Expanded(
+                  child: Tooltip(
+                    message: entry.title,
+                    child: Text(
+                      entry.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            size: cell(entry.folder ? '—' : formatByteSize(entry.size)),
+            type: cell(entry.type),
+            modified: cell(entry.modifiedLabel),
+            actions: showActions
+                ? [
+                    if (!side.virtualRoot)
+                      _navButton(
+                        side.remote ? NdGlyph.download : NdGlyph.upload,
+                        side.remote ? '← 下载' : '上传 →',
+                        enabled
+                            ? () => _send(
+                                _selection(side, [entry.name]),
+                                side.remote ? _local : _remote,
+                              )
+                            : null,
+                      ),
+                    if (_canManage(side))
+                      NdMenu(
+                        width: 128,
+                        onOpenChanged: (open) => setState(() {
+                          side.openMenu = open ? entry.name : null;
+                        }),
+                        anchor: (menu) => _navButton(
+                          NdGlyph.more,
+                          '管理 ${entry.title}',
+                          menu.toggle,
+                        ),
+                        items: [
+                          NdMenuItem(
+                            '重命名',
+                            glyph: NdGlyph.edit,
+                            onPressed: () =>
+                                _manage(side, entry, deleting: false),
+                          ),
+                          NdMenuItem(
+                            '删除',
+                            glyph: NdGlyph.delete,
+                            danger: true,
+                            onPressed: () =>
+                                _manage(side, entry, deleting: true),
+                          ),
+                        ],
+                      ),
+                  ]
+                : const [],
+          ),
+        );
+      },
+    );
+    return !enabled
+        ? row
+        : Draggable<_Selection>(
+            data: _selection(side, selected ? side.selected : [entry.name]),
+            feedback: NdGlassChip(
+              label: selected ? '${side.selected.length} 项' : entry.name,
+            ),
+            child: row,
+          );
+  }
+}
+
+enum _FileColumn {
+  name('名称'),
+  size('大小'),
+  type('类型'),
+  modified('修改时间');
+
+  const _FileColumn(this.label);
+  final String label;
+}
+
+typedef _Location = ({String? root, List<String> path, bool computer});
+typedef _DirectoryPage = ({
+  FileAccessScope scope,
+  bool management,
+  String? next,
+  List<_Entry> entries,
+});
+
+class _Browser {
+  _Browser({required this.remote});
+  final bool remote;
+  final query = TextEditingController();
+  final searchFocus = FocusNode();
+  final scroll = ScrollController(keepScrollOffset: false);
+  final entries = <_Entry>[];
+  final selected = <String>{};
+  final mounts = <String, _Entry>{};
+  final history = <_Location>[];
+  List<String> path = const [];
+  String? cursor, issue, anchor, openMenu;
+  bool loading = false, descending = false, showHidden = false;
+  bool loadingMore = false, showProgress = false;
+  Timer? progressTimer;
+  bool computer = false, searchOpen = false;
+  _FileColumn sort = _FileColumn.name;
+  bool management = false;
+  FileAccessScope scope = FileAccessScope.shareRoot;
+  bool get fullSystem => scope == FileAccessScope.fullSystem;
+  bool get virtualRoot => remote ? fullSystem && path.isEmpty : computer;
+  Map<String, String> get mountLabels => {
+    for (final entry in mounts.values) entry.name: entry.title,
+  };
+  int revision = 0;
+
+  List<_Entry> get filtered {
+    final search = query.text.trim().toLowerCase();
+    return (virtualRoot ? mounts.values : entries)
+        .where(
+          (entry) =>
+              (showHidden || !entry.name.startsWith('.')) &&
+              entry.title.toLowerCase().contains(search),
+        )
+        .toList()
+      ..sort((a, b) {
+        if (virtualRoot) {
+          final drive = a.icon == NdFileKind.drive;
+          if (drive != (b.icon == NdFileKind.drive)) return drive ? -1 : 1;
+        }
+        if (a.folder != b.folder) return a.folder ? -1 : 1;
+        final name = a.title.toLowerCase().compareTo(b.title.toLowerCase());
+        final order = switch (sort) {
+          _FileColumn.name => name,
+          _FileColumn.size => a.size.compareTo(b.size),
+          _FileColumn.type => a.type.compareTo(b.type),
+          _FileColumn.modified => (a.modified ?? -1).compareTo(
+            b.modified ?? -1,
+          ),
+        };
+        final result = order == 0 ? name : order;
+        return descending ? -result : result;
+      });
+  }
+
+  void remember(_Location previous) {
+    if (history.length == 64) history.removeAt(0);
+    history.add(previous);
+  }
+
+  void reset() {
+    revision++;
+    entries.clear();
+    selected.clear();
+    finishOpening();
+    loadingMore = computer = false;
+    cursor = issue = anchor = openMenu = null;
+    path = const [];
+    scrollToStart();
+  }
+
+  void scrollToStart() {
+    if (scroll.hasClients) scroll.jumpTo(0);
+  }
+
+  void finishOpening() {
+    progressTimer?.cancel();
+    progressTimer = null;
+    loading = showProgress = false;
+  }
+
+  void dispose() {
+    progressTimer?.cancel();
+    scroll.dispose();
+    query.dispose();
+    searchFocus.dispose();
+  }
+}
+
+class _Entry {
+  const _Entry(
+    this.name,
+    this.size,
+    this.folder,
+    this.label,
+    this.modified, {
+    this.mountKind,
+    this.localPath,
+  });
+  factory _Entry.fromJson(Map json, {bool mount = false}) => _Entry(
+    json['name'] as String,
+    json['size'] as int,
+    json['kind'] == 'directory',
+    json['label'] as String?,
+    json['modified_secs'] as int?,
+    mountKind: mount ? fileMountKind(json['name'] as String) : null,
+  );
+  final String name;
+  final int size;
+  final bool folder;
+  final String? label, localPath;
+  final int? modified;
+  final NdFileKind? mountKind;
+  NdFileKind get icon =>
+      mountKind ?? (folder ? NdFileKind.folder : NdFileKind.forFile(name));
+  String get title => label ?? name;
+
+  String get type {
+    if (mountKind == NdFileKind.drive) return '磁盘';
+    if (folder) return '文件夹';
+    final dot = name.lastIndexOf('.');
+    return dot <= 0 || dot + 1 == name.length
+        ? '文件'
+        : '${name.substring(dot + 1).toUpperCase()} 文件';
+  }
+
+  String get modifiedLabel {
+    final time = modified;
+    if (time == null || time < 0 || time > 8640000000000) return '—';
+    final date = DateTime.fromMillisecondsSinceEpoch(time * 1000);
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${date.year}-${two(date.month)}-${two(date.day)} ${two(date.hour)}:${two(date.minute)}';
+  }
+}
+
+class _Selection {
+  const _Selection(this.remote, this.revision, this.path, this.items);
+  final bool remote;
+  final int revision;
+  final List<String> path, items;
+}
+
+class _FolderDialog extends StatefulWidget {
+  const _FolderDialog({this.originalName});
+  final String? originalName;
+
+  @override
+  State<_FolderDialog> createState() => _FolderDialogState();
+}
+
+class _FolderDialogState extends State<_FolderDialog> {
+  late final _name = TextEditingController(text: widget.originalName);
+
+  @override
+  void dispose() {
+    _name.dispose();
+    super.dispose();
+  }
+
+  bool get _valid {
+    final name = _name.text.trim();
+    return name.isNotEmpty &&
+        name != widget.originalName &&
+        name != '.' &&
+        !name.endsWith('.') &&
+        !RegExp(r'[<>:"/\\|?*]').hasMatch(name);
+  }
+
+  void _submit() {
+    if (_valid) Navigator.pop(context, _name.text.trim());
+  }
+
+  @override
+  Widget build(BuildContext context) => NdModal(
+    title: widget.originalName == null ? '新建文件夹' : '重命名',
+    width: NdModal.sm,
+    actions: [
+      NdButton(
+        variant: NdButtonVariant.accent,
+        onPressed: _valid ? _submit : null,
+        child: Text(widget.originalName == null ? '创建' : '保存名称'),
+      ),
+    ],
+    child: NdInput(
+      controller: _name,
+      label: widget.originalName == null ? '文件夹名称' : '新名称',
+      autofocus: true,
+      onChanged: (_) => setState(() {}),
+      onSubmitted: (_) => _submit(),
+    ),
+  );
+}

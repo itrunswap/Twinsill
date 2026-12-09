@@ -141,6 +141,7 @@ mod tests {
             capabilities: None,
             remote: None,
             controller_proof: None,
+            video_enabled: true,
         };
         let host: HostIdentity = BASE64
             .encode([3; 32])
@@ -158,6 +159,9 @@ mod tests {
         assert!(proof.verify(&binding, "second", &offer).is_err());
         assert!(proof.verify(&other_session, "first", &offer).is_err());
         assert!(proof.verify(&different_identity, "first", &offer).is_err());
+        offer.video_enabled = false;
+        assert!(proof.verify(&binding, "first", &offer).is_err());
+        offer.video_enabled = true;
         offer.request_input = false;
         assert!(proof.verify(&binding, "first", &offer).is_err());
         proof.version = None;

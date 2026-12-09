@@ -124,6 +124,27 @@ pub struct DesktopState {
     #[prost(uint32, optional, tag = "13")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub h264_profile_idc: Option<u32>,
+    /// Present only on hosts that understand the session security RPCs.
+    #[prost(message, optional, tag = "14")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub security: Option<SessionSecurity>,
+    /// Display name for the host OS, independent of diagnostics and media.
+    #[prost(string, optional, tag = "15")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_os: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Message, Serialize)]
+pub struct SessionSecurity {
+    /// None is an unset policy. Some(false) preserves an explicit opt-out
+    /// across presentation changes in the same authenticated session.
+    #[prost(bool, optional, tag = "1")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock_on_disconnect: Option<bool>,
+    /// Opt-in before sending a power RPC. Older hosts reject unknown requests.
+    #[prost(bool, optional, tag = "2")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub power_actions: Option<bool>,
 }
 
 #[derive(Clone, PartialEq, Message, Serialize)]
@@ -209,6 +230,7 @@ impl DesktopState {
         self.selected.len() <= 64
             && self.notice.len() <= 96
             && self.os.len() <= 24
+            && self.host_os.as_ref().is_none_or(|os| os.len() <= 24)
             && self.app_version.len() <= 48
             && self.displays.len() <= 32
             && self.width <= MAX_DESKTOP_DIMENSION
@@ -237,6 +259,19 @@ mod tests {
         assert_eq!(state.hardware_encoding, None);
         assert_eq!(state.capture_zero_copy, None);
         assert_eq!(state.h264_profile_idc, None);
+        assert_eq!(state.security, None);
+        for lock_on_disconnect in [None, Some(false), Some(true)] {
+            state.security = Some(SessionSecurity {
+                lock_on_disconnect,
+                ..SessionSecurity::default()
+            });
+            let packet = ControlMessage::State(state.clone());
+            assert_eq!(ControlMessage::unpack(&packet.clone().pack()), Some(packet));
+            assert_eq!(
+                OldState::decode(state.encode_to_vec().as_slice()).unwrap(),
+                old
+            );
+        }
         for encoding in [Some(true), Some(false)] {
             state.hardware_encoding = encoding;
             state.capture_zero_copy = encoding;
@@ -259,6 +294,56 @@ mod tests {
             assert_eq!(ControlMessage::unpack(&packet.clone().pack()), Some(packet));
         }
         assert_eq!(CursorKind::from_wire(u32::MAX), CursorKind::Arrow);
+    }
+
+    #[test]
+    fn power_opt_in_is_compatible_with_old_session_security() {
+        #[derive(Clone, PartialEq, Message)]
+        struct LegacySecurity {
+            #[prost(bool, optional, tag = "1")]
+            lock_on_disconnect: Option<bool>,
+        }
+        let old = LegacySecurity {
+            lock_on_disconnect: Some(false),
+        };
+        let mut security = SessionSecurity::decode(old.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(security.power_actions, None);
+        security.power_actions = Some(true);
+        assert_eq!(
+            LegacySecurity::decode(security.encode_to_vec().as_slice()).unwrap(),
+            old
+        );
+        assert_eq!(
+            SessionSecurity::decode(security.encode_to_vec().as_slice()).unwrap(),
+            security
+        );
+    }
+
+    #[test]
+    fn host_os_travels_in_control_state_and_is_optional_for_old_peers() {
+        #[derive(Clone, PartialEq, Message)]
+        struct LegacyState {
+            #[prost(string, tag = "8")]
+            os: String,
+        }
+        let old = LegacyState { os: "macos".into() };
+        let mut state = DesktopState::decode(old.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(state.host_os, None);
+        assert!(
+            serde_json::to_value(&state)
+                .unwrap()
+                .get("host_os")
+                .is_none()
+        );
+
+        state.host_os = Some("macOS".into());
+        let packet = ControlMessage::State(state.clone());
+        assert_eq!(ControlMessage::unpack(&packet.clone().pack()), Some(packet));
+        assert_eq!(serde_json::to_value(&state).unwrap()["host_os"], "macOS");
+        assert_eq!(
+            LegacyState::decode(state.encode_to_vec().as_slice()).unwrap(),
+            old
+        );
     }
 
     #[test]

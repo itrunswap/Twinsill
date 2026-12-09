@@ -13,19 +13,43 @@ final modePreviewReply = <String, Object?>{
   'ok': {'token': 17, 'mode': fastMode.toJson(), 'expires_ms': 15000},
 };
 
+const menuLocalSystem = {
+  'cpu': 'Apple M2',
+  'gpu': 'Apple M2',
+  'memory_bytes': 8589934592,
+  'os': 'macOS',
+  'version': '0.1.15',
+};
+const menuRemoteSystem = {
+  'cpu': 'Intel Core i7-12700',
+  'gpu': 'NVIDIA GeForce RTX 3060',
+  'memory_bytes': 17072495002,
+  'os': 'Windows',
+  'version': '0.1.14',
+};
+
 class MenuDesktopFixture extends Fake implements NativeDesktop {
-  MenuDesktopFixture({bool control = false})
-    : info = DesktopInfo(
-        canInput: control,
-        selected: 'first',
-        generation: 1,
-        sourceWidth: 1920,
-        sourceHeight: 1080,
-        displays: const [
-          DisplayChoice('first', '显示器 1'),
-          DisplayChoice('second', '显示器 2'),
-        ],
-      );
+  MenuDesktopFixture({
+    bool control = false,
+    bool sessionSecuritySupported = false,
+    bool powerActionsSupported = false,
+    MenuPreviewFixture? preview,
+    MenuCollaborationFixture? collaboration,
+  }) : preview = preview ?? MenuPreviewFixture(),
+       collaboration = collaboration ?? MenuCollaborationFixture(),
+       info = DesktopInfo(
+         canInput: control,
+         sessionSecuritySupported: sessionSecuritySupported,
+         powerActionsSupported: powerActionsSupported,
+         selected: 'first',
+         generation: 1,
+         sourceWidth: 1920,
+         sourceHeight: 1080,
+         displays: const [
+           DisplayChoice('first', '显示器 1'),
+           DisplayChoice('second', '显示器 2'),
+         ],
+       );
   final localCalls = <Map<String, Object?>>[];
   @override
   Future<Object?> local(Map<String, Object?> request) async {
@@ -36,17 +60,24 @@ class MenuDesktopFixture extends Fake implements NativeDesktop {
   @override
   Stream<int> cursorChanges(int viewer) => const Stream.empty();
 
+  @override
+  Stream<String> downloadRootChanges() => const Stream.empty();
+
+  @override
+  Stream<int> transferHistoryChanges() => const Stream.empty();
+
   DesktopInfo info;
   @override
-  final MenuPreviewFixture preview = MenuPreviewFixture();
+  final MenuPreviewFixture preview;
   @override
-  final MenuCollaborationFixture collaboration = MenuCollaborationFixture();
+  final MenuCollaborationFixture collaboration;
   final actions =
       <
         ({
           int viewer,
           DesktopAction action,
           int generation,
+          int code,
           String display,
           bool down,
         })
@@ -68,6 +99,7 @@ class MenuDesktopFixture extends Fake implements NativeDesktop {
       viewer: viewer,
       action: action,
       generation: generation,
+      code: code,
       display: display,
       down: down,
     ));
@@ -120,10 +152,46 @@ class MenuPreviewFixture extends Fake implements NativePreview {
 }
 
 class MenuCollaborationFixture extends Fake implements NativeCollaboration {
+  MenuCollaborationFixture({bool systemDetails = false}) {
+    if (!systemDetails) return;
+    mediaSample = const {
+      'system': menuLocalSystem,
+      'session': {
+        'media': {
+          'codec_implementation': 'VideoToolbox',
+          'color_conversion': 'NV12 · BT.709 Full (0–255)',
+        },
+      },
+    };
+    diagnosticMedia = {
+      ...diagnosticMedia,
+      'video_codec': 'video/H264',
+      'codec_implementation': 'Media Foundation H.264 High',
+      'capture_backend': 'DXGI Desktop Duplication',
+      'hdr': false,
+      'display_scale_percent': 125,
+      'system': menuRemoteSystem,
+    };
+  }
+
   Map<String, Object?> mediaSample = const {};
+  Map<String, Object?> diagnosticMedia = const {
+    'source_size': {'width': 1920, 'height': 1080},
+    'frame_size': {'width': 1920, 'height': 1080},
+    'bitrate_ceiling_bps': 16000000,
+  };
   @override
   Map<String, Object?> inspect(int viewer) => mediaSample;
   final calls = <String>[];
+  final lockRequests = <(int, bool, bool)>[];
+  final powerRequests = <(int, String)>[];
+  final lockOnDisconnect = <int, bool>{};
+  int deviceProbes = 0;
+  Map<String, String> devices = const {
+    'speaker': 'Fixture Speakers',
+    'camera': 'Fixture Camera',
+  };
+  Completer<void>? pendingLock;
   final rolledBack = <int>[];
   final qualityErrors = <String>[];
   int qualityCalls = 0;
@@ -172,14 +240,35 @@ class MenuCollaborationFixture extends Fake implements NativeCollaboration {
   }) async {
     calls.add(kind);
     switch (kind) {
-      case 'diagnostics':
+      case 'power_action':
+        powerRequests.add((viewer, fields['action'] as String));
         return const {
+          'ok': {'kind': 'ok'},
+        };
+      case 'diagnostics':
+        final includeDevices = fields['include_devices'] == true;
+        if (includeDevices) deviceProbes++;
+        return {
           'ok': {
             'media': {
-              'source_size': {'width': 1920, 'height': 1080},
-              'frame_size': {'width': 1920, 'height': 1080},
-              'bitrate_ceiling_bps': 16000000,
+              ...diagnosticMedia,
+              if (includeDevices) 'devices': devices,
             },
+          },
+        };
+      case 'set_lock_on_disconnect':
+        final enabled = fields['enabled'] as bool;
+        final onlyIfUnset = fields['only_if_unset'] == true;
+        lockRequests.add((viewer, enabled, onlyIfUnset));
+        final pending = pendingLock;
+        if (pending != null) await pending.future;
+        if (!onlyIfUnset || !lockOnDisconnect.containsKey(viewer)) {
+          lockOnDisconnect[viewer] = enabled;
+        }
+        return {
+          'ok': {
+            'kind': 'lock_on_disconnect',
+            'enabled': lockOnDisconnect[viewer],
           },
         };
       case 'modes':

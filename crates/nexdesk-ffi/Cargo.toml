@@ -14,16 +14,22 @@ default = ["webrtc"]
 webrtc = ["nexdesk-media/webrtc", "nexdesk-session/webrtc"]
 
 [dependencies]
+futures-util.workspace = true
 nexdesk-core.workspace = true
 nexdesk-directory.workspace = true
 nexdesk-files.workspace = true
 nexdesk-media.workspace = true
+nexdesk-platform.workspace = true
 nexdesk-session = { workspace = true, features = ["native"] }
 nexdesk-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

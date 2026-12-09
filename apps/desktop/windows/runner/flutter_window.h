@@ -9,18 +9,23 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <set>
+#include <string>
+#include <vector>
 
 #include "win32_window.h"
 #include "preview_texture.h"
 
 UINT TwinsillActivateMessage();
+class HostNoticeWindow;
 
 // A window that does nothing but host a Flutter view.
 class FlutterWindow : public Win32Window {
  public:
   // Creates a new FlutterWindow hosting a Flutter view running |project|.
   explicit FlutterWindow(const flutter::DartProject& project,
-                         FlutterWindow* home = nullptr, int64_t session_id = 0);
+                         FlutterWindow* home = nullptr, int64_t initial_tab = 0,
+                         bool file_deck = false);
   virtual ~FlutterWindow();
 
  protected:
@@ -36,8 +41,17 @@ class FlutterWindow : public Win32Window {
   void RegisterBackgroundChannel();
   void RegisterSessionChannel();
   void RegisterWindowChannel();
-  bool OpenSession(const flutter::EncodableValue* arguments);
-  bool FocusSession(int64_t id, bool request_close = false);
+  void RegisterHostNoticeChannel();
+  bool OpenSession(const flutter::EncodableValue* arguments, bool files = false);
+  bool FocusSession(int64_t id, bool request_close, bool files = false);
+  FlutterWindow* SessionFor(int64_t id, bool files = false) const;
+  bool HasSessionWindows() const;
+  void BroadcastSessionSetting(const std::string& method,
+                               const flutter::EncodableValue& value);
+  bool SendDeckCall(std::string method,
+                    std::unique_ptr<flutter::EncodableValue> arguments = nullptr);
+  bool EndTab(const flutter::EncodableValue* arguments, bool dock);
+  void NotifyTabEnded(int64_t id, int64_t returned_viewer = 0, bool paused = false);
   // The project to run.
   flutter::DartProject project_;
 
@@ -48,13 +62,25 @@ class FlutterWindow : public Win32Window {
       background_channel_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       session_channel_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> file_channel_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       window_channel_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      host_notice_channel_;
+  std::unique_ptr<HostNoticeWindow> host_notice_window_;
   FlutterWindow* const home_;
-  const int64_t session_id_;
-  int64_t returned_viewer_ = 0;
-  bool returned_paused_ = false;
-  std::map<int64_t, std::unique_ptr<FlutterWindow>> sessions_;
+  const bool file_deck_;
+  std::unique_ptr<FlutterWindow> session_deck_;
+  std::unique_ptr<FlutterWindow> file_deck_window_;
+  std::map<int64_t, std::unique_ptr<FlutterWindow>> standalone_windows_;
+  std::string theme_mode_;
+  std::set<int64_t> deck_tabs_;
+  struct DeckCall {
+    std::string method;
+    std::unique_ptr<flutter::EncodableValue> arguments;
+  };
+  std::vector<DeckCall> pending_deck_calls_;
+  bool deck_ready_ = false;
   HWND tray_window_ = nullptr;
   bool maximized_ = false;
   UINT taskbar_created_ = 0;

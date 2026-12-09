@@ -203,8 +203,10 @@ class _NdButton extends StatelessWidget {
             ? EdgeInsets.zero
             : EdgeInsets.symmetric(
                 horizontal: size == NdButtonSize.sm ? NdSpace.sm : NdSpace.md,
+                vertical: NdSpace.xs / 2,
               ));
     final width = square ? size.height : null;
+    final constraints = BoxConstraints(minHeight: height ?? size.height);
     final style = NdTextStyle.inheritFont(
       context,
       (navigation ? NdTextStyle.label : NdTextStyle.button).copyWith(
@@ -248,6 +250,7 @@ class _NdButton extends StatelessWidget {
           final content = Align(
             alignment: alignment,
             widthFactor: 1,
+            heightFactor: 1,
             child: navigation
                 ? DefaultTextStyle(style: style, child: label)
                 : AnimatedDefaultTextStyle(
@@ -260,7 +263,7 @@ class _NdButton extends StatelessWidget {
           if (navigation) {
             return Container(
               width: width,
-              height: height ?? size.height,
+              constraints: constraints,
               padding: insets,
               decoration: decoration,
               child: content,
@@ -270,7 +273,7 @@ class _NdButton extends StatelessWidget {
             duration: NdMotion.feedback,
             curve: NdMotion.ease,
             width: width,
-            height: height ?? size.height,
+            constraints: constraints,
             padding: insets,
             decoration: decoration,
             child: content,

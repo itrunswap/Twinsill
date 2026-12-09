@@ -8,19 +8,24 @@ pub(crate) fn open(
     size: FrameSize,
     color: VideoColorSpace,
     chroma_444: bool,
+    prefer_hardware: bool,
 ) -> Result<Decoder, MediaError> {
     let format = match (codec, chroma_444) {
         (Codec::H264, false) => Format::H264,
         (Codec::Hevc, false) => Format::Hevc,
         _ => return Err(MediaError::CodecUnavailable),
     };
-    Ok(Decoder::new(format, size, color))
+    Ok(Decoder::new(format, size, color, prefer_hardware))
 }
 
 pub(crate) fn decoded_format(frame: &PixelFrame) -> (bool, bool) {
-    (frame.is_videotoolbox(), false)
+    (frame.videotoolbox_hardware(), false)
 }
 
-pub(crate) fn implementation(_hardware: bool, _chroma_444: bool) -> &'static str {
-    "VideoToolbox"
+pub(crate) fn implementation(hardware: bool, _chroma_444: bool) -> &'static str {
+    if hardware {
+        "VideoToolbox"
+    } else {
+        "VideoToolbox Software"
+    }
 }

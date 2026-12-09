@@ -72,6 +72,7 @@ pub(crate) struct CapturedFrame {
     pub(crate) region: CaptureRegion,
     pub(crate) started: Instant,
     pub(crate) text_detail: bool,
+    pub(crate) backend: Option<&'static str>,
 }
 
 #[cfg(feature = "webrtc")]
@@ -234,6 +235,8 @@ where
                         &mut self.scaled_bgra,
                         &mut self.pixels,
                         &mut self.still,
+                        // The SDK wrapper does not expose the per-frame OS capturer ID.
+                        Some("WebRTC Desktop Capture"),
                     )
                 })
                 .ok_or(CaptureError::Temporary)
@@ -263,6 +266,7 @@ pub(crate) fn to_nv12(
     scratch: &mut Vec<u8>,
     converter: &mut DesktopPixels,
     still: &mut StillDetector,
+    backend: Option<&'static str>,
 ) -> Option<CapturedFrame> {
     let started = Instant::now();
     let native = settings.still.get().is_some();
@@ -305,6 +309,7 @@ pub(crate) fn to_nv12(
         region,
         started,
         text_detail,
+        backend,
     })
 }
 

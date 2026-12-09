@@ -4,7 +4,8 @@ import 'dart:ffi' as ffi;
 import 'dart:isolate';
 
 import 'package:ffi/ffi.dart';
-import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/foundation.dart'
+    show defaultTargetPlatform, listEquals, TargetPlatform;
 
 import '../preview/native_preview.dart';
 import 'connection_password.dart';
@@ -14,6 +15,7 @@ import 'native_collaboration.dart';
 import 'native_json.dart';
 
 typedef _CursorPort = bool Function(int, int, ffi.Pointer<NativePost>);
+typedef _DownloadPort = bool Function(int, ffi.Pointer<NativePost>);
 
 typedef _Connect = int Function(
   ffi.Pointer<ffi.Uint8>,
@@ -56,8 +58,13 @@ enum DesktopAction {
 }
 
 interface class NativeDesktop {
+  static bool get supportsPreventSleep =>
+      defaultTargetPlatform == TargetPlatform.windows ||
+      defaultTargetPlatform == TargetPlatform.macOS;
+
   static const _autoConfirmIdentity = 16;
   static const _securityPassword = 32;
+  static const _filesOnly = 512;
   static const _rendersSystemCursor = 64;
   static int _transportFlags(TransportEnginePreference? engine) =>
       switch (engine) {
@@ -68,9 +75,22 @@ interface class NativeDesktop {
 
   NativeDesktop._(this.preview, ffi.DynamicLibrary library)
     : _cursorPort = _loadCursorPort(library),
+      _downloadDirectoryPort = _loadDownloadPort(
+        library,
+        'nexdesk_m3_download_directory_port',
+      ),
+      _downloadRootPort = _loadDownloadPort(
+        library,
+        'nexdesk_m3_download_root_port',
+      ),
+      _transferHistoryPort = _loadDownloadPort(
+        library,
+        'nexdesk_m3_transfer_history_port',
+      ),
       _json = NativeJson.tryLoad(library),
       collaboration = NativeCollaboration.tryLoad(library),
       _directory = _loadDirectory(library),
+      _connectFiles = _loadConnectFiles(library),
       _connect = library
           .lookupFunction<
             ffi.Uint64 Function(
@@ -113,8 +133,25 @@ interface class NativeDesktop {
   final NativePreview preview;
   final NativeCollaboration? collaboration;
   final _DirectoryConnect? _directory;
+  final int Function(int)? _connectFiles;
   final _CursorPort? _cursorPort;
+  final _DownloadPort? _downloadDirectoryPort;
+  final _DownloadPort? _downloadRootPort;
+  final _DownloadPort? _transferHistoryPort;
   final _Connect _connect;
+
+  static int Function(int)? _loadConnectFiles(ffi.DynamicLibrary library) {
+    try {
+      return library
+          .lookupFunction<ffi.Uint64 Function(ffi.Uint64), int Function(int)>(
+            'nexdesk_m4_connect_files',
+          );
+    } on ArgumentError {
+      return null;
+    }
+  }
+
+  int connectCompanionFiles(int viewer) => _connectFiles?.call(viewer) ?? 0;
 
   static _CursorPort? _loadCursorPort(ffi.DynamicLibrary library) {
     if (!library.providesSymbol('nexdesk_m2_cursor_port')) return null;
@@ -124,27 +161,60 @@ interface class NativeDesktop {
     >('nexdesk_m2_cursor_port');
   }
 
+  static _DownloadPort? _loadDownloadPort(
+    ffi.DynamicLibrary library,
+    String symbol,
+  ) {
+    return library.providesSymbol(symbol)
+        ? library.lookupFunction<
+            ffi.Bool Function(ffi.Int64, ffi.Pointer<NativePost>),
+            _DownloadPort
+          >(symbol)
+        : null;
+  }
+
+  Stream<String> completedDownloadDirectories() {
+    final register = _downloadDirectoryPort;
+    return register == null ? const Stream.empty() : _portEvents(register);
+  }
+
+  Stream<String> downloadRootChanges() {
+    final register = _downloadRootPort;
+    return register == null ? const Stream.empty() : _portEvents(register);
+  }
+
+  Stream<int> transferHistoryChanges() {
+    final register = _transferHistoryPort;
+    return register == null ? const Stream.empty() : _portEvents(register);
+  }
+
   /// VM-owned native ports stay safe across widget disposal and isolate shutdown.
   Stream<int> cursorChanges(int viewer) {
     final register = _cursorPort;
     if (register == null) return const Stream.empty();
+    return _portEvents((port, post) => register(viewer, port, post));
+  }
+
+  static Stream<T> _portEvents<T>(
+    bool Function(int, ffi.Pointer<NativePost>) register,
+  ) {
     late final ReceivePort port;
-    late final StreamController<int> changes;
+    late final StreamController<T> changes;
     late final int portId;
-    changes = StreamController<int>(
+    changes = StreamController<T>(
       onListen: () {
         port = ReceivePort();
         portId = port.sendPort.nativePort;
         port.listen((value) {
-          if (value is int) changes.add(value);
+          if (value is T) changes.add(value);
         });
-        if (!register(viewer, portId, ffi.NativeApi.postCObject.cast())) {
+        if (!register(portId, ffi.NativeApi.postCObject.cast())) {
           port.close();
           changes.close();
         }
       },
       onCancel: () {
-        register(viewer, portId, ffi.nullptr);
+        register(portId, ffi.nullptr);
         port.close();
       },
     );
@@ -189,6 +259,7 @@ interface class NativeDesktop {
     ConnectionPassword password, {
     bool forceRelay = false,
     TransportEnginePreference? transportEngine,
+    bool videoEnabled = true,
   }) => origin == null
       ? connect(
           address,
@@ -202,6 +273,7 @@ interface class NativeDesktop {
           deviceAuthorization: password.deviceAuthorization,
           autoConfirmIdentity: true,
           transportEngine: transportEngine,
+          videoEnabled: videoEnabled,
         )
       : connectDirectory(
           origin,
@@ -216,6 +288,7 @@ interface class NativeDesktop {
           autoConfirmIdentity: true,
           forceRelay: forceRelay,
           transportEngine: transportEngine,
+          videoEnabled: videoEnabled,
         );
 
   int connectDirectory(
@@ -231,6 +304,7 @@ interface class NativeDesktop {
     bool security = false,
     bool forceRelay = false,
     TransportEnginePreference? transportEngine,
+    bool videoEnabled = true,
   }) {
     final connect = _directory;
     if (connect == null ||
@@ -253,6 +327,7 @@ interface class NativeDesktop {
             (autoConfirmIdentity ? _autoConfirmIdentity : 0) |
             (security ? _securityPassword : 0) |
             (_cursorPort == null ? 0 : _rendersSystemCursor) |
+            (videoEnabled ? 0 : _filesOnly) |
             _transportFlags(transportEngine),
         'capabilities': capabilities,
         if (forceRelay) 'force_relay': true,
@@ -284,6 +359,7 @@ interface class NativeDesktop {
     bool autoConfirmIdentity = false,
     bool security = false,
     TransportEnginePreference? transportEngine,
+    bool videoEnabled = true,
   }) {
     final endpoint = utf8.encode(address);
     final secret = utf8.encode(code);
@@ -308,6 +384,7 @@ interface class NativeDesktop {
               (autoConfirmIdentity ? _autoConfirmIdentity : 0) |
               (security ? _securityPassword : 0) |
               (_cursorPort == null ? 0 : _rendersSystemCursor) |
+              (videoEnabled ? 0 : _filesOnly) |
               _transportFlags(transportEngine);
           if (capabilities != null && collaboration != null) {
             return collaboration!.connect(
@@ -399,6 +476,52 @@ interface class NativeDesktop {
   }
 }
 
+extension NativeDesktopPower on NativeDesktop {
+  Future<bool> setPreventSleep(bool enabled) async {
+    try {
+      return await local({
+            'operation': 'set_prevent_sleep',
+            'enabled': enabled,
+          }) ==
+          true;
+    } on StateError {
+      return false;
+    }
+  }
+}
+
+extension NativeDesktopTransferHistory on NativeDesktop {
+  Future<int> appendTransferHistory(Map<String, Object?> entry) async =>
+      await local({'operation': 'append_transfer_history', 'entry': entry})
+          as int;
+
+  Future<List<Map<String, Object?>>> listTransferHistory({
+    int? beforeId,
+    int limit = 16,
+  }) async {
+    final result = await local({
+      'operation': 'list_transfer_history',
+      'before_id': ?beforeId,
+      'limit': limit,
+    });
+    if (result is! List) throw StateError('Transfer history is unavailable.');
+    return result.map((item) => (item as Map).cast<String, Object?>()).toList();
+  }
+
+  Future<int?> transferHistoryCount() async {
+    try {
+      final result = await local({'operation': 'transfer_history_count'});
+      return result is int ? result : null;
+    } on StateError {
+      return null; // Older native libraries still support paging the history.
+    }
+  }
+
+  Future<void> clearTransferHistory() async {
+    await local({'operation': 'clear_transfer_history'});
+  }
+}
+
 Object? _localOperation(String path, Map<String, Object?> request) {
   final library = ffi.DynamicLibrary.open(path);
   final json = NativeJson.tryLoad(library);
@@ -472,6 +595,9 @@ final class DesktopInfo {
     this.identity,
     this.generation = 0,
     this.canInput = false,
+    this.sessionSecuritySupported = false,
+    this.lockOnDisconnect,
+    this.powerActionsSupported = false,
     this.mediaInterrupted = false,
     this.selected = '',
     this.displays = const [],
@@ -494,6 +620,7 @@ final class DesktopInfo {
     this.decodeMs,
     this.renderMs,
     this.os = '',
+    this.remoteOs,
     this.appVersion = '',
     this.storageFailed = false,
     this.savedCredentials,
@@ -502,10 +629,18 @@ final class DesktopInfo {
   factory DesktopInfo.fromJson(Map<String, Object?> json) {
     final data = json['desktop'] as Map? ?? const {};
     final displays = data['displays'] as List? ?? const [];
+    final security = data['security'];
     return DesktopInfo(
       identity: json['identity'] as String?,
       generation: data['generation'] as int? ?? 0,
       canInput: data['can_input'] == true,
+      sessionSecuritySupported: security is Map,
+      lockOnDisconnect:
+          security is Map && security['lock_on_disconnect'] is bool
+          ? security['lock_on_disconnect'] as bool
+          : null,
+      powerActionsSupported:
+          security is Map && security['power_actions'] == true,
       mediaInterrupted: json['media_interrupted'] == true,
       selected: data['selected'] as String? ?? '',
       displays: displays
@@ -536,6 +671,12 @@ final class DesktopInfo {
       decodeMs: (json['decode_ms'] as num?)?.toDouble(),
       renderMs: (json['render_ms'] as num?)?.toDouble(),
       os: json['os'] as String? ?? '',
+      remoteOs: switch (data['host_os'] ?? data['os'] ?? json['os']) {
+        'macOS' || 'macos' => 'macOS',
+        'Windows' || 'windows' => 'Windows',
+        'Linux' || 'linux' => 'Linux',
+        _ => null,
+      },
       appVersion: json['app_version'] as String? ?? '',
       storageFailed: json['storage_failed'] == true,
       savedCredentials: json['saved_credentials'] as bool?,
@@ -557,7 +698,11 @@ final class DesktopInfo {
   final String? renderBackend;
   final double? decodeMs, renderMs;
   final String os, appVersion;
+  final String? remoteOs;
   final bool canInput, storageFailed, mediaInterrupted;
+  final bool sessionSecuritySupported;
+  final bool? lockOnDisconnect;
+  final bool powerActionsSupported;
   final bool? savedCredentials;
   final String selected, notice;
   final List<DisplayChoice> displays;
@@ -566,6 +711,9 @@ final class DesktopInfo {
       identity == other.identity &&
       generation == other.generation &&
       canInput == other.canInput &&
+      sessionSecuritySupported == other.sessionSecuritySupported &&
+      lockOnDisconnect == other.lockOnDisconnect &&
+      powerActionsSupported == other.powerActionsSupported &&
       mediaInterrupted == other.mediaInterrupted &&
       storageFailed == other.storageFailed &&
       savedCredentials == other.savedCredentials &&
@@ -589,6 +737,7 @@ final class DesktopInfo {
       decodeMs == other.decodeMs &&
       renderMs == other.renderMs &&
       os == other.os &&
+      remoteOs == other.remoteOs &&
       appVersion == other.appVersion &&
       listEquals(displays, other.displays);
 }

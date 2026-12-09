@@ -4,18 +4,14 @@ import 'transport_engine.dart';
 import 'video_quality.dart';
 
 enum ApprovalPolicy {
-  manual('manual', '每次确认', '每次连接由本机批准。'),
+  manual('manual', '手动同意', '每次连接由本机批准。'),
   trustedDevices(
     'trusted_devices',
-    '可信设备免确认',
+    '已信任设备免确认',
     '可信设备可在 30 天内按已批准的权限接入，其他设备仍可申请批准。',
   ),
-  password('password', '密码验证后连接', '通过连接密码验证后，按本机允许的权限接入。'),
-  trustedOnly(
-    'trusted_only',
-    '仅允许已授权设备',
-    '只接受密码和设备身份均通过验证的可信设备，连接权限限于此前批准的范围。',
-  );
+  password('password', '仅凭密码', '通过连接密码验证后，按本机允许的权限接入。'),
+  trustedOnly('trusted_only', '仅可信设备', '只接受密码和设备身份均通过验证的可信设备，连接权限限于此前批准的范围。');
 
   const ApprovalPolicy(this.value, this.label, this.description);
   final String value, label, description;
@@ -24,6 +20,17 @@ enum ApprovalPolicy {
     (policy) => policy.value == value,
     orElse: () => manual,
   );
+}
+
+enum FileAccessScope {
+  shareRoot('share_root', '共享目录'),
+  fullSystem('full_system', '允许浏览本机全部目录');
+
+  const FileAccessScope(this.value, this.label);
+  final String value, label;
+
+  static FileAccessScope fromValue(Object? value) =>
+      value == fullSystem.value ? fullSystem : shareRoot;
 }
 
 final class DesktopSettings {
@@ -39,6 +46,7 @@ final class DesktopSettings {
     this.port = 53980,
     this.source = '',
     this.shareRoot = '',
+    this.fileAccessScope = FileAccessScope.shareRoot,
     bool allowShell = false,
     this.approvalPolicy = ApprovalPolicy.manual,
     this.downloadRoot = '',
@@ -74,6 +82,7 @@ final class DesktopSettings {
       port: json['port'] as int,
       source: json['source'] as String,
       shareRoot: json['share_root'] as String,
+      fileAccessScope: FileAccessScope.fromValue(json['file_access_scope']),
       allowShell: json['allow_shell'] == true,
       approvalPolicy: ApprovalPolicy.fromValue(
         json['approval_policy'] ??
@@ -100,6 +109,7 @@ final class DesktopSettings {
       allowShell,
       softwareEncoding;
   final ApprovalPolicy approvalPolicy;
+  final FileAccessScope fileAccessScope;
   final String directory, address, source, shareRoot, downloadRoot, quality;
   final int port, fps;
   final StreamResolution streamResolution;
@@ -137,9 +147,9 @@ final class DesktopSettings {
     bool? softwareEncoding,
     String? source,
     String? shareRoot,
+    FileAccessScope? fileAccessScope,
     String? downloadRoot,
     DesktopVideoCodec? videoCodec,
-    VideoQuality? videoQuality,
   }) => DesktopSettings(
     useSelfHosted: useSelfHosted ?? this.useSelfHosted,
     directory: directory ?? this.directory,
@@ -152,13 +162,14 @@ final class DesktopSettings {
     port: port ?? this.port,
     source: source ?? this.source,
     shareRoot: shareRoot ?? this.shareRoot,
+    fileAccessScope: fileAccessScope ?? this.fileAccessScope,
     allowShell: allowShell ?? this.allowShell,
     approvalPolicy: approvalPolicy ?? this.approvalPolicy,
     downloadRoot: downloadRoot ?? this.downloadRoot,
-    quality: videoQuality?.profile.name ?? quality,
-    fps: videoQuality?.fps ?? fps,
-    streamResolution: videoQuality?.resolution ?? streamResolution,
-    maxVideoMbps: videoQuality == null ? maxVideoMbps : videoQuality.maxMbps,
+    quality: quality,
+    fps: fps,
+    streamResolution: streamResolution,
+    maxVideoMbps: maxVideoMbps,
     videoCodec: videoCodec ?? this.videoCodec,
     softwareEncoding: softwareEncoding ?? this.softwareEncoding,
     permissions: permissions ?? this.permissions,
@@ -176,6 +187,8 @@ final class DesktopSettings {
     'port': port,
     'source': source,
     'share_root': shareRoot,
+    if (fileAccessScope != FileAccessScope.shareRoot)
+      'file_access_scope': fileAccessScope.value,
     'allow_shell': allowShell,
     'approval_policy': approvalPolicy.value,
     'download_root': downloadRoot,

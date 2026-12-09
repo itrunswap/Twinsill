@@ -6,7 +6,7 @@ use nexdesk_session::collaboration::{Capabilities, Codec, EncodingPreference, Re
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use crate::{HostPreferences, Store, StoreError};
+use crate::{FileAccessScope, HostPreferences, Store, StoreError};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -77,6 +77,8 @@ pub struct DesktopPreferences {
     pub port: u16,
     pub source: String,
     pub share_root: String,
+    #[serde(skip_serializing_if = "FileAccessScope::is_share_root")]
+    pub file_access_scope: FileAccessScope,
     pub allow_shell: bool,
     #[serde(alias = "unattended", deserialize_with = "read_approval_policy")]
     pub approval_policy: ApprovalPolicy,
@@ -109,6 +111,7 @@ impl Default for DesktopPreferences {
             port: DEFAULT_LAN_PORT,
             source: String::new(),
             share_root: String::new(),
+            file_access_scope: FileAccessScope::ShareRoot,
             allow_shell: false,
             approval_policy: ApprovalPolicy::Manual,
             download_root: String::new(),
@@ -222,6 +225,7 @@ impl Store {
                         port: row.get(4)?,
                         source: row.get(5)?,
                         share_root: row.get(6)?,
+                        file_access_scope: FileAccessScope::ShareRoot,
                         allow_shell: row.get(7)?,
                         download_root: row.get(8)?,
                         quality: row.get(9)?,
@@ -237,6 +241,18 @@ impl Store {
             )
             .optional()?;
         if let Some(mut settings) = settings {
+            if self
+                .db
+                .query_row(
+                    "SELECT full_system FROM desktop_file_access WHERE id=1",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .optional()?
+                .unwrap_or(false)
+            {
+                settings.file_access_scope = FileAccessScope::FullSystem;
+            }
             settings.approval_policy = self.approval_policy()?;
             settings.permissions = self.desktop_permissions()?;
             settings.video = self.desktop_video_preferences()?;
@@ -377,6 +393,11 @@ impl Store {
             ],
         )?;
         transaction.execute(
+            "INSERT INTO desktop_file_access (id,full_system) VALUES (1,?1)
+             ON CONFLICT(id) DO UPDATE SET full_system=excluded.full_system",
+            [settings.file_access_scope == FileAccessScope::FullSystem],
+        )?;
+        transaction.execute(
             "INSERT INTO desktop_access_policy (id,unattended) VALUES (1,?1)
              ON CONFLICT(id) DO UPDATE SET unattended=excluded.unattended",
             [settings.approval_policy as u8],
@@ -458,6 +479,31 @@ impl Store {
                 software,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod file_scope_tests {
+    use super::*;
+
+    #[test]
+    fn file_access_defaults_to_a_share_and_persists_explicit_changes() -> Result<(), StoreError> {
+        let store = Store::open_at(Path::new(":memory:"))?;
+        let mut preferences = store.desktop_preferences()?;
+        assert_eq!(preferences.file_access_scope, FileAccessScope::ShareRoot);
+        preferences.file_access_scope = FileAccessScope::FullSystem;
+        preferences.share_root = std::env::temp_dir().to_string_lossy().into_owned();
+        store.save_desktop_preferences(preferences.clone())?;
+        assert_eq!(
+            store.desktop_preferences()?.file_access_scope,
+            FileAccessScope::FullSystem
+        );
+        preferences.file_access_scope = FileAccessScope::ShareRoot;
+        store.save_desktop_preferences(preferences.clone())?;
+        let restored = store.desktop_preferences()?;
+        assert_eq!(restored.file_access_scope, FileAccessScope::ShareRoot);
+        assert_eq!(restored.share_root, preferences.share_root);
+        Ok(())
     }
 }
 

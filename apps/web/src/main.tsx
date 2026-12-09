@@ -14,6 +14,7 @@ import {
 import { Files } from "./files";
 import { VideoQualityControls } from "./video-quality";
 import {
+  handleConnectionDialogKey,
   loadConnectionPermissions,
   PermissionsDialog,
   storeConnectionPermissions,
@@ -51,6 +52,8 @@ function Screen() {
   const [fingerprint, setFingerprint] = useState("");
   const secret = useRef<HTMLInputElement>(null);
   const preferencesButton = useRef<HTMLButtonElement>(null);
+  const connectionButton = useRef<HTMLButtonElement>(null);
+  const trustFocus = useRef<HTMLElement | null>(null);
   const active = useRef<RemoteSession | undefined>(undefined);
   const attempt = useRef<AbortController | undefined>(undefined);
   const trust = useRef<((confirmed: boolean) => void) | undefined>(undefined);
@@ -87,9 +90,21 @@ function Screen() {
   }, []);
 
   const decide = (confirmed: boolean) => {
-    trust.current?.(confirmed);
+    const respond = trust.current;
     trust.current = undefined;
     setFingerprint("");
+    if (respond) {
+      const previousFocus = trustFocus.current;
+      trustFocus.current = null;
+      respond(confirmed);
+      requestAnimationFrame(() => {
+        const target =
+          previousFocus?.isConnected && !previousFocus.matches(":disabled")
+            ? previousFocus
+            : connectionButton.current;
+        if (!target?.closest("[inert]")) target?.focus({ preventScroll: true });
+      });
+    }
   };
 
   const cancel = () => {
@@ -145,6 +160,11 @@ function Screen() {
         new Promise((resolve) => {
           if (signal.aborted || resume) resolve(false);
           else {
+            const focused = document.activeElement;
+            trustFocus.current =
+              focused instanceof HTMLElement && focused !== document.body
+                ? focused
+                : null;
             trust.current = resolve;
             setFingerprint(identity);
           }
@@ -270,7 +290,10 @@ function Screen() {
       {session ? (
         <Workspace session={session} state={desktop} cancel={cancel} />
       ) : (
-        <div className="connection-grid">
+        <div
+          className="connection-grid"
+          inert={editingPermissions || Boolean(fingerprint)}
+        >
           {!embedded && (
             <aside
               className="connection-info"
@@ -289,11 +312,7 @@ function Screen() {
               <p>被控电脑授权后，会在此浏览器中打开远程桌面。</p>
             </aside>
           )}
-          <form
-            className="connect"
-            inert={editingPermissions}
-            onSubmit={(event) => void connect(event)}
-          >
+          <form className="connect" onSubmit={(event) => void connect(event)}>
             <div className="connect-heading">
               <h2>连接远程电脑</h2>
               <button
@@ -335,11 +354,15 @@ function Screen() {
             </label>
             <div className="bar connect-actions">
               {connecting ? (
-                <button type="button" onClick={cancel}>
+                <button type="button" ref={connectionButton} onClick={cancel}>
                   取消连接
                 </button>
               ) : (
-                <button className="primary" type="submit">
+                <button
+                  className="primary"
+                  type="submit"
+                  ref={connectionButton}
+                >
                   连接
                 </button>
               )}
@@ -378,14 +401,27 @@ function Screen() {
             role="dialog"
             aria-modal="true"
             aria-labelledby="trust-heading"
+            aria-describedby="trust-instructions"
+            tabIndex={-1}
             className="dialog"
+            onKeyDown={(event) =>
+              handleConnectionDialogKey(event, () => decide(false))
+            }
           >
             <h2 id="trust-heading">核对设备指纹</h2>
-            <p>通过可信渠道与被控端显示的完整指纹核对。</p>
+            <p id="trust-instructions">
+              通过可信渠道与被控端显示的完整指纹核对。
+            </p>
             <code>{fingerprint}</code>
             <div className="bar">
-              <button onClick={() => decide(false)}>取消</button>
-              <button className="primary" onClick={() => decide(true)}>
+              <button type="button" autoFocus onClick={() => decide(false)}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="primary"
+                onClick={() => decide(true)}
+              >
                 指纹一致
               </button>
             </div>
@@ -411,7 +447,10 @@ function Workspace({
   const [surfaceControls, setSurfaceControls] = useState<HTMLDivElement | null>(
     null,
   );
-  const [filePanel, showFiles] = useState(false);
+  const [files, showFiles] = useState<{
+    session: RemoteSession;
+    visible: boolean;
+  }>();
   const [fullscreen, setFullscreen] = useState(false);
   const [keyboard, showKeyboard] = useState(false);
   const [status, setStatus] = useState("");
@@ -425,6 +464,9 @@ function Workspace({
   }>();
   const view = useRef<HTMLDivElement>(null);
   const menuButton = useRef<HTMLButtonElement>(null);
+  const filePanel = files?.session === session ? files : undefined;
+  const filesVisible = filePanel?.visible ?? false;
+  const keyboardVisible = mobile && keyboard && state?.can_input;
   const grant = (bit: number) => Boolean(session.capabilities & bit);
   const remembered = state
     ? session.rememberedMode(state.selected, modes)
@@ -685,12 +727,13 @@ function Workspace({
             )}
             {(grant(Capability.FileRead) || grant(Capability.FileWrite)) && (
               <button
+                aria-expanded={filesVisible}
                 onClick={() => {
-                  showFiles(!filePanel);
+                  showFiles({ session, visible: !filesVisible });
                   closeMenu();
                 }}
               >
-                {filePanel ? "收起文件" : "文件"}
+                {filesVisible ? "收起文件" : "文件"}
               </button>
             )}
           </div>
@@ -847,31 +890,37 @@ function Workspace({
           </section>
         </section>
       </div>
-      {(filePanel || (mobile && keyboard && state?.can_input)) && (
-        <div className="workspace-aux">
-          {mobile && keyboard && state?.can_input && (
+      {(filePanel || keyboardVisible) && (
+        <div
+          className="workspace-aux"
+          hidden={!filesVisible && !keyboardVisible}
+        >
+          {keyboardVisible && (
             <section className="settings touch-keyboard">
               <div className="bar">
-                {[
-                  ["Esc", 0x70029],
-                  ["Tab", 0x7002b],
-                  ["退格", 0x7002a],
-                  ["回车", 0x70028],
-                  ["←", 0x70050],
-                  ["↑", 0x70052],
-                  ["↓", 0x70051],
-                  ["→", 0x7004f],
-                ].map(([label, code]) => (
+                {(
+                  [
+                    ["Esc", 0x70029],
+                    ["Tab", 0x7002b],
+                    ["退格", 0x7002a],
+                    ["回车", 0x70028],
+                    ["←", 0x70050, "左方向键"],
+                    ["↑", 0x70052, "上方向键"],
+                    ["↓", 0x70051, "下方向键"],
+                    ["→", 0x7004f, "右方向键"],
+                  ] as const
+                ).map(([label, code, ariaLabel]) => (
                   <button
                     type="button"
                     key={label}
+                    aria-label={ariaLabel}
                     onClick={() => {
                       session.send(ActionKind.Key, {
-                        code: Number(code),
+                        code,
                         down: true,
                       });
                       session.send(ActionKind.Key, {
-                        code: Number(code),
+                        code,
                         down: false,
                       });
                     }}
@@ -884,7 +933,11 @@ function Workspace({
                 textInput}
             </section>
           )}
-          {filePanel && <Files session={session} />}
+          {filePanel && (
+            <div hidden={!filesVisible}>
+              <Files session={session} />
+            </div>
+          )}
         </div>
       )}
     </div>

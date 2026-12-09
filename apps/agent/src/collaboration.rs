@@ -11,7 +11,7 @@ use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnord
 use nexdesk_media::{CaptureTarget, ControlPipe, HostPeer};
 use nexdesk_platform::{Clipboard, DisplayMode, InputLease, NativeInput};
 use nexdesk_session::collaboration::{
-    Capabilities, Problem, Reply, Request, decode, encode, valid_text,
+    Capabilities, PowerAction, Problem, Reply, Request, decode, encode, valid_text,
 };
 use tokio::sync::watch;
 
@@ -22,6 +22,8 @@ use crate::{
 
 const MAX_JOBS: usize = 12;
 const MAX_REPLIES: usize = 16;
+const DIAGNOSTICS_TIMEOUT: Duration = Duration::from_millis(350);
+const POWER_ACK_DELAY: Duration = Duration::from_millis(100);
 
 #[derive(Clone)]
 pub(crate) struct SessionAlive {
@@ -215,7 +217,7 @@ impl Collaboration {
         peer: &Arc<HostPeer>,
         desktop: &mut RemoteDesktop,
     ) -> Result<(), Problem> {
-        if self.jobs.len() >= MAX_JOBS {
+        if self.jobs.len() >= MAX_JOBS && !matches!(request, Request::PowerAction { .. }) {
             return Err(Problem::Busy);
         }
         match request {
@@ -245,18 +247,67 @@ impl Collaboration {
                     }),
                 );
             }
-            Request::Diagnostics => {
+            Request::Diagnostics { include_devices } => {
                 let peer = peer.clone();
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                let target = (!self.display_busy).then(|| desktop.refresh_source());
                 self.job(id, Update::None, async move {
-                    let media = tokio::time::timeout(Duration::from_millis(350), peer.stats())
+                    let mut media = tokio::time::timeout(DIAGNOSTICS_TIMEOUT, peer.stats())
                         .await
                         .map_err(|_| Problem::Unavailable)?
                         .map_err(|_| Problem::Unavailable)?;
+                    // System probing runs once. Display scale is read off the
+                    // session loop because it can change during a connection.
+                    let hardware = tokio::task::spawn_blocking(move || {
+                        #[cfg(any(target_os = "windows", target_os = "macos"))]
+                        let scale = target.and_then(|display| display.scale_percent());
+                        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                        let scale = None;
+                        let devices = include_devices.then(nexdesk_platform::probe_devices);
+                        (nexdesk_platform::system_info().clone(), scale, devices)
+                    });
+                    // Slow driver probes must not prevent diagnostics from
+                    // proving liveness on a static desktop.
+                    let deadline = if include_devices {
+                        Duration::from_millis(1500)
+                    } else {
+                        DIAGNOSTICS_TIMEOUT
+                    };
+                    if let Ok(Ok((system, scale, devices))) =
+                        tokio::time::timeout(deadline, hardware).await
+                    {
+                        media.system = Some(system);
+                        media.display_scale_percent = scale;
+                        media.devices = devices;
+                    }
                     Ok(Reply::Diagnostics {
                         media: Box::new(media),
                         audio: peer.sound(),
                     })
                 });
+            }
+            Request::SetLockOnDisconnect {
+                enabled,
+                only_if_unset,
+            } => {
+                let enabled = desktop.set_lock_on_disconnect(enabled, only_if_unset)?;
+                self.reply(id, Ok(Reply::LockOnDisconnect { enabled }));
+            }
+            Request::PowerAction { action } => {
+                let pipe = self.pipe.as_ref().ok_or(Problem::Disconnected)?;
+                schedule_power_action(
+                    desktop.can_input(),
+                    self.alive.clone(),
+                    action,
+                    // Commit only after the ACK enters the reliable channel.
+                    // Under backpressure reply Busy through the normal queue.
+                    || {
+                        self.pending.is_empty()
+                            && encode(id, &Ok::<_, Problem>(Reply::Ok), Vec::new())
+                                .is_some_and(|reply| pipe.send(&reply))
+                    },
+                    execute_power_action,
+                )?;
             }
             Request::ClipboardRead => self.clipboard(id, None)?,
             Request::ClipboardWrite { text } => self.clipboard(id, Some(text))?,
@@ -535,9 +586,136 @@ async fn blocking(
         .map_err(|_| Problem::Unavailable)?
 }
 
+fn schedule_power_action(
+    can_input: bool,
+    alive: SessionAlive,
+    action: PowerAction,
+    send_ack: impl FnOnce() -> bool,
+    execute: impl FnOnce(PowerAction) -> bool + Send + 'static,
+) -> Result<(), Problem> {
+    if !can_input {
+        return Err(Problem::Denied);
+    }
+    alive.check()?;
+    if !send_ack() {
+        return Err(Problem::Busy);
+    }
+
+    tokio::spawn(async move {
+        tokio::time::sleep(POWER_ACK_DELAY).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            if alive.check().is_ok() && !execute(action) {
+                eprintln!("Remote power action {action:?} was rejected by the operating system");
+            }
+        })
+        .await;
+    });
+    Ok(())
+}
+
+fn execute_power_action(action: PowerAction) -> bool {
+    match action {
+        PowerAction::Lock => nexdesk_platform::lock_screen(),
+        PowerAction::Restart => nexdesk_platform::restart_computer(),
+        PowerAction::Shutdown => nexdesk_platform::shutdown_computer(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn power_requires_control_and_ack_capacity() {
+        let (_revoke, revoked) = watch::channel(0);
+        let (_shutdown, shutdown) = watch::channel(false);
+        let alive = SessionAlive::new(revoked, shutdown, None);
+        for action in [
+            PowerAction::Lock,
+            PowerAction::Restart,
+            PowerAction::Shutdown,
+        ] {
+            assert_eq!(
+                schedule_power_action(
+                    false,
+                    alive.clone(),
+                    action,
+                    || panic!("view-only ACK"),
+                    |_| panic!("view-only power")
+                ),
+                Err(Problem::Denied)
+            );
+            assert_eq!(
+                schedule_power_action(
+                    true,
+                    alive.clone(),
+                    action,
+                    || false,
+                    |_| panic!("power without ACK")
+                ),
+                Err(Problem::Busy)
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn power_waits_after_ack_and_skips_revoked_sessions() {
+        let (revoke, revoked) = watch::channel(0);
+        let (_shutdown, shutdown) = watch::channel(false);
+        let alive = SessionAlive::new(revoked, shutdown, None);
+        let (executed, mut result) = tokio::sync::oneshot::channel();
+        let mut ack_at = None;
+        schedule_power_action(
+            true,
+            alive.clone(),
+            PowerAction::Lock,
+            || {
+                ack_at = Some(tokio::time::Instant::now());
+                true
+            },
+            move |action| executed.send(action).is_ok(),
+        )
+        .unwrap();
+        let ack_at = ack_at.unwrap();
+        tokio::time::sleep(POWER_ACK_DELAY / 2).await;
+        assert!(matches!(
+            result.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(result.await.unwrap(), PowerAction::Lock);
+        assert!(ack_at.elapsed() >= POWER_ACK_DELAY);
+
+        let (executed, result) = tokio::sync::oneshot::channel();
+        schedule_power_action(
+            true,
+            alive,
+            PowerAction::Shutdown,
+            || true,
+            move |action| executed.send(action).is_ok(),
+        )
+        .unwrap();
+        revoke.send(1).unwrap();
+        assert!(result.await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_session_cancels_deferred_power() {
+        let (_revoke, revoked) = watch::channel(0);
+        let (_shutdown, shutdown) = watch::channel(false);
+        let alive = SessionAlive::new(revoked, shutdown, None);
+        let session = Collaboration::new(None, Capabilities::default(), alive.clone());
+        let (executed, result) = tokio::sync::oneshot::channel();
+        schedule_power_action(
+            true,
+            alive,
+            PowerAction::Restart,
+            || true,
+            move |action| executed.send(action).is_ok(),
+        )
+        .unwrap();
+        drop(session);
+        assert!(result.await.is_err());
+    }
 
     #[tokio::test]
     async fn a_slow_job_does_not_delay_another_reply() {

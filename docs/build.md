@@ -18,6 +18,8 @@
 
 Windows 的独立 Opus 依赖 `audiopus_sys` 需要 CMake 编译。可单独安装 CMake，或通过 Visual Studio Installer 安装 C++ CMake 工具组件。在构建前运行 `cmake --version` 确认当前终端能找到它。
 
+使用 CMake 4 构建时，在开发者 PowerShell 中设置 `$env:CMAKE_POLICY_VERSION_MINIMUM = '3.5'`，与发布流水线使用的 Opus 兼容配置一致。
+
 ```powershell
 rustup override set 1.96.0
 $env:LK_CUSTOM_WEBRTC = & .\tools\m1\prepare-windows.ps1
@@ -67,6 +69,8 @@ $flutterRoot = Split-Path (Split-Path (Get-Command flutter.bat).Source)
 macOS 的 Native UDP 音频使用独立 Opus 编解码。构建前确认 `cmake --version` 可用。
 
 Flutter 3.47.0 的 macOS 发布构建使用专用 SDK 副本固定关闭 Flutter 实验性多窗口，以避开 AOT 崩溃。独立会话窗由 Twinsill 的原生 macOS Runner 管理。[Flutter AOT 问题记录](https://github.com/flutter/flutter/issues/191575)
+
+Windows 和 macOS 的独立远控会话共用一个由 Runner 创建的子窗口和 Flutter Engine。切换标签会暂停后台会话的视频预览，单独收回标签时会先解绑子窗口纹理，再把同一个会话交回屏幕墙。Linux 继续使用现有单会话窗口。
 
 ```sh
 rustup override set 1.96.0
@@ -196,6 +200,6 @@ macOS 预览包使用 ad hoc 签名。遇到辅助功能或录屏授权失效时
 
 ## GitHub 发行
 
-在目标提交打版本标签，并创建同名 GitHub 草稿发行。运行 `Package Twinsill release`，传入例如 `v0.1.15`。工作流构建 Web、Pi、Windows x64、Linux x64、两种 macOS 架构、Android ARM64 预览及 iOS 未签名构建。预先打好 Windows 包时可在该工作流关闭重复构建，并把 Windows 桌面与自托管包附加到同一草稿。
+更新 Rust 工作区、Flutter、Web 和 Pi 的版本及锁文件。Flutter 构建号须递增。确认待发布提交后打版本标签，创建同名 GitHub 草稿发行，再运行 `Package Twinsill release` 并传入 `v1.0.0`。工作流按标签检出源码，构建 Web、Pi、Windows x64、Linux x64、两种 macOS 架构、Android ARM64 预览及 iOS 未签名版本。Windows 和 Linux 各有桌面与自托管两个包。桌面包附带对应平台的 CLI。
 
-发布前确认所有目标资产均已上传，按文件验证 SHA-256，并附上 `SHA256SUMS.txt`。macOS 脚本另外生成逐个资产的校验文件。
+发布前逐项核对[发行资产清单](releases/1.0.0.md#发行资产)和工作流结果，为十个包附上 `SHA256SUMS.txt`。macOS 脚本另外生成逐个资产的校验文件。Windows 用户可用 `Get-FileHash -Algorithm SHA256 -LiteralPath <下载文件>` 核对所下载的归档。发布后从公开发行页复查下载地址和校验文件。

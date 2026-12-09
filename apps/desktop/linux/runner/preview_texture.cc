@@ -95,6 +95,44 @@ class Bridge {
       fl_method_call_respond_success(call, nullptr, nullptr);
       return;
     }
+    if (g_strcmp0(method, "defaultDownloadDirectory") == 0) {
+      const auto* path = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
+      g_autofree gchar* utf8 = path ? g_filename_to_utf8(path, -1, nullptr, nullptr, nullptr) : nullptr;
+      g_autoptr(FlValue) value = utf8 ? fl_value_new_string(utf8) : nullptr;
+      fl_method_call_respond_success(call, value, nullptr);
+      return;
+    }
+    if (g_strcmp0(method, "fileLocations") == 0) {
+      g_autoptr(FlValue) locations = fl_value_new_map();
+      auto add_folder = [&](const char* key, GUserDirectory directory) {
+        const char* path = g_get_user_special_dir(directory);
+        g_autofree gchar* utf8 = path ? g_filename_to_utf8(path, -1, nullptr, nullptr, nullptr) : nullptr;
+        if (utf8) fl_value_set_string_take(locations, key, fl_value_new_string(utf8));
+      };
+      add_folder("desktop", G_USER_DIRECTORY_DESKTOP);
+      add_folder("downloads", G_USER_DIRECTORY_DOWNLOAD);
+      add_folder("documents", G_USER_DIRECTORY_DOCUMENTS);
+      add_folder("pictures", G_USER_DIRECTORY_PICTURES);
+      add_folder("videos", G_USER_DIRECTORY_VIDEOS);
+      add_folder("music", G_USER_DIRECTORY_MUSIC);
+      FlValue* volumes = fl_value_new_list();
+      fl_value_append_take(volumes, fl_value_new_string("/"));
+      g_autoptr(GVolumeMonitor) monitor = g_volume_monitor_get();
+      GList* mounts = g_volume_monitor_get_mounts(monitor);
+      for (GList* entry = mounts; entry; entry = entry->next) {
+        auto* mount = G_MOUNT(entry->data);
+        if (g_mount_is_shadowed(mount)) continue;
+        g_autoptr(GFile) root = g_mount_get_root(mount);
+        g_autofree gchar* path = g_file_get_path(root);
+        if (!path || g_strcmp0(path, "/") == 0) continue;
+        g_autofree gchar* utf8 = g_filename_to_utf8(path, -1, nullptr, nullptr, nullptr);
+        if (utf8) fl_value_append_take(volumes, fl_value_new_string(utf8));
+      }
+      g_list_free_full(mounts, g_object_unref);
+      fl_value_set_string_take(locations, "volumes", volumes);
+      fl_method_call_respond_success(call, locations, nullptr);
+      return;
+    }
     const bool folders = g_strcmp0(method, "selectDirectory") == 0;
     if (g_strcmp0(method, "fullscreen") == 0 || folders || g_strcmp0(method, "selectFiles") == 0) {
       auto* owner = gtk_widget_get_toplevel(GTK_WIDGET(view_));
@@ -248,7 +286,28 @@ class Bridge {
   guint timer_ = 0;
 };
 
-void on_files_dropped(GtkWidget*, GdkDragContext*, gint, gint,
+FlValue* file_drag_position(gint x, gint y) {
+  FlValue* point = fl_value_new_list();
+  fl_value_append_take(point, fl_value_new_int(x));
+  fl_value_append_take(point, fl_value_new_int(y));
+  return point;
+}
+
+gboolean on_file_drag(GtkWidget* widget, GdkDragContext* context, gint x, gint y,
+                     guint, FlMethodChannel* channel) {
+  if (gtk_drag_dest_find_target(widget, context, nullptr) != GDK_NONE &&
+      (gdk_drag_context_get_actions(context) & GDK_ACTION_COPY)) {
+    g_autoptr(FlValue) point = file_drag_position(x, y);
+    fl_method_channel_invoke_method(channel, "fileDrag", point, nullptr, nullptr, nullptr);
+  }
+  return FALSE;
+}
+
+void on_file_drag_leave(GtkWidget*, GdkDragContext*, guint, FlMethodChannel* channel) {
+  fl_method_channel_invoke_method(channel, "fileDrag", nullptr, nullptr, nullptr, nullptr);
+}
+
+void on_files_dropped(GtkWidget*, GdkDragContext*, gint x, gint y,
                       GtkSelectionData* selection, guint, guint, FlMethodChannel* channel) {
   g_auto(GStrv) uris = gtk_selection_data_get_uris(selection);
   if (!uris) return;
@@ -261,7 +320,10 @@ void on_files_dropped(GtkWidget*, GdkDragContext*, gint, gint,
     if (utf8) fl_value_append_take(files, fl_value_new_string(utf8));
   }
   if (fl_value_get_length(files) != 0) {
-    fl_method_channel_invoke_method(channel, "filesDropped", files, nullptr, nullptr, nullptr);
+    g_autoptr(FlValue) event = fl_value_new_map();
+    fl_value_set_string(event, "paths", files);
+    fl_value_set_string_take(event, "position", file_drag_position(x, y));
+    fl_method_channel_invoke_method(channel, "filesDropped", event, nullptr, nullptr, nullptr);
   }
 }
 }  // namespace
@@ -275,6 +337,10 @@ void nexdesk_register_texture_bridge(FlView* view) {
     static_cast<Bridge*>(data)->Handle(call);
   }, bridge, [](gpointer data) { delete static_cast<Bridge*>(data); });
   g_signal_connect_object(view, "drag-data-received", G_CALLBACK(on_files_dropped), channel,
+      static_cast<GConnectFlags>(0));
+  g_signal_connect_object(view, "drag-motion", G_CALLBACK(on_file_drag), channel,
+      static_cast<GConnectFlags>(0));
+  g_signal_connect_object(view, "drag-leave", G_CALLBACK(on_file_drag_leave), channel,
       static_cast<GConnectFlags>(0));
   g_object_set_data_full(G_OBJECT(view), "nexdesk-texture-channel", channel, g_object_unref);
 }

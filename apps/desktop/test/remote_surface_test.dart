@@ -4,8 +4,124 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:twinsill_desktop/lan/native_desktop.dart';
 import 'package:twinsill_desktop/lan/remote_surface.dart';
+import 'package:twinsill_desktop/settings/workspace_preferences.dart';
 
 void main() {
+  test('desktop state identifies the host without fetching diagnostics', () {
+    final info = DesktopInfo.fromJson({
+      'desktop': {'host_os': 'macOS', 'os': 'macos'},
+    });
+    expect(info.remoteOs, 'macOS');
+    expect(DesktopInfo.fromJson({'os': 'macos'}).remoteOs, 'macOS');
+    expect(DesktopInfo.fromJson({}).remoteOs, isNull);
+    expect(info.matches(const DesktopInfo()), isFalse);
+  });
+
+  testWidgets(
+    'Mac modifiers preserve left/right and release the usage sent down',
+    (tester) async {
+      final focus = FocusNode();
+      addTearDown(focus.dispose);
+      final keys = <(int, bool)>[];
+      Future<void> show(
+        WorkspacePreferences preferences, {
+        String? os = 'macOS',
+      }) => tester.pumpWidget(
+        MaterialApp(
+          home: RemoteSurface(
+            viewer: 1,
+            texture: 2,
+            focus: focus,
+            frameWidth: 800,
+            frameHeight: 600,
+            generation: 1,
+            canInput: true,
+            remoteOs: os,
+            modifierMapping: preferences.mapModifiers
+                ? preferences.macModifierKeys
+                : null,
+            send:
+                (
+                  viewer,
+                  action, {
+                  generation = 0,
+                  x = 0,
+                  y = 0,
+                  code = 0,
+                  down = false,
+                }) {
+                  if (action == DesktopAction.key) keys.add((code, down));
+                  return true;
+                },
+          ),
+        ),
+      );
+
+      const preferences = WorkspacePreferences({
+        WorkspacePreferences.mapModifiersKey: true,
+      });
+      await show(preferences);
+      focus.requestFocus();
+      await tester.pump();
+      for (final (logical, physical, expected) in const [
+        (
+          LogicalKeyboardKey.controlLeft,
+          PhysicalKeyboardKey.controlLeft,
+          0x000700e3,
+        ),
+        (
+          LogicalKeyboardKey.controlRight,
+          PhysicalKeyboardKey.controlRight,
+          0x000700e7,
+        ),
+        (LogicalKeyboardKey.metaLeft, PhysicalKeyboardKey.metaLeft, 0x000700e0),
+        (
+          LogicalKeyboardKey.metaRight,
+          PhysicalKeyboardKey.metaRight,
+          0x000700e4,
+        ),
+        (LogicalKeyboardKey.altLeft, PhysicalKeyboardKey.altLeft, 0x000700e2),
+        (LogicalKeyboardKey.altRight, PhysicalKeyboardKey.altRight, 0x000700e6),
+      ]) {
+        keys.clear();
+        await tester.sendKeyEvent(logical, physicalKey: physical);
+        expect(keys, [(expected, true), (expected, false)]);
+      }
+
+      keys.clear();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      final changed = preferences.withValue(
+        WorkspacePreferences.macCtrlKey,
+        'option',
+      );
+      await show(changed);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      expect(keys, [(0x000700e3, true), (0x000700e3, false)]);
+      keys.clear();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      expect(keys, [(0x000700e2, true)]);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+      expect(keys, [(0x000700e2, true), (0x000700e2, false)]);
+
+      for (final (settings, os) in const [
+        (preferences, 'Windows'),
+        (preferences, null),
+        (WorkspacePreferences(), 'macOS'),
+      ]) {
+        await show(settings, os: os);
+        keys.clear();
+        await tester.sendKeyEvent(LogicalKeyboardKey.controlRight);
+        expect(keys, [(0x000700e4, true), (0x000700e4, false)]);
+      }
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.windows,
+      TargetPlatform.linux,
+    }),
+  );
+
   testWidgets('Windows sends the rounded physical viewport size once', (
     tester,
   ) async {
@@ -126,9 +242,13 @@ void main() {
     },
   );
 
-  testWidgets('sends wheel and trackpad scroll with a normal cursor', (
+  testWidgets('sends wheel and trackpad scroll with the scaled cursor', (
     tester,
   ) async {
+    tester.view.physicalSize = const Size(1600, 1200);
+    tester.view.devicePixelRatio = 2;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
     final focus = FocusNode();
     addTearDown(focus.dispose);
     final actions = <(DesktopAction, int, int)>[];
@@ -152,8 +272,8 @@ void main() {
           viewer: 1,
           texture: 1,
           focus: focus,
-          frameWidth: 800,
-          frameHeight: 600,
+          frameWidth: 1600,
+          frameHeight: 1200,
           generation: 2,
           canInput: canInput,
         ),
@@ -165,7 +285,7 @@ void main() {
       of: find.byType(RemoteSurface),
       matching: find.byType(MouseRegion),
     );
-    expect(tester.widget<MouseRegion>(region).cursor, SystemMouseCursors.basic);
+    expect(tester.widget<MouseRegion>(region).cursor, SystemMouseCursors.none);
     final at = tester.getCenter(find.byType(Texture));
     final mouse = TestPointer(1, PointerDeviceKind.mouse);
     await tester.sendEventToBinding(mouse.hover(at));
@@ -213,6 +333,7 @@ void main() {
     await tester.sendEventToBinding(pad.panZoomEnd());
 
     await showSurface(canInput: false);
+    expect(tester.widget<MouseRegion>(region).cursor, SystemMouseCursors.basic);
     actions.clear();
     await tester.sendEventToBinding(mouse.scroll(const Offset(0, 20)));
     expect(actions, isEmpty);

@@ -40,7 +40,10 @@ void main() {
         );
         final button = tester.widget<NdButton>(connect);
         expect(button.onPressed, isNull);
-        expect(button.keepAccentWhenDisabled, isTrue);
+        final fill = tester.widget<Opacity>(
+          find.descendant(of: connect, matching: find.byType(Opacity)),
+        );
+        expect(fill.opacity, lessThan(.5));
       }
     }
     expect(tester.takeException(), isNull);

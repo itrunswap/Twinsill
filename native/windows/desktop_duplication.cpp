@@ -48,7 +48,7 @@ int DesktopDuplication::next(DWORD timeout, NexDeskDesktopFrame& result) {
       desc.Width > 8192 || desc.Height > 8192 || uint64_t(desc.Width) * desc.Height > 8192ULL * 4320 ||
       LONG(desc.Width) != bounds_.right - bounds_.left || LONG(desc.Height) != bounds_.bottom - bounds_.top) return -1;
   if (gpu_) {
-    result = {nullptr, desc.Width, desc.Height, 0, bounds_.left, bounds_.top};
+    result = {nullptr, desc.Width, desc.Height, 0, bounds_.left, bounds_.top, NEXDESK_CAPTURE_DXGI};
     retained_ = surface_.Retain(texture.get(), result);
     return retained_ ? 1 : -1;
   }
@@ -63,6 +63,6 @@ int DesktopDuplication::next(DWORD timeout, NexDeskDesktopFrame& result) {
   if (FAILED(context_->Map(staging_.get(), 0, D3D11_MAP_READ, 0, &read))) return -1;
   mapped_ = true;
   result = {static_cast<const uint8_t*>(read.pData), desc.Width, desc.Height, read.RowPitch,
-            bounds_.left, bounds_.top};
+            bounds_.left, bounds_.top, NEXDESK_CAPTURE_DXGI};
   return 1;
 }

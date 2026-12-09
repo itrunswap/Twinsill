@@ -22,8 +22,7 @@ final class WallSession extends ChangeNotifier
     implements SessionDisplayController {
   WallSession(this.native, this.launch)
     : preferredQuality =
-          launch.preset.quality ??
-          launch.preferences.videoQuality(launch.settings.videoQuality),
+          launch.preset.quality ?? launch.preferences.videoQuality(),
       scale =
           SurfaceScale.values[launch.preset.scale?.clamp(
                 0,
@@ -64,7 +63,7 @@ final class WallSession extends ChangeNotifier
   DesktopInfo get info => _session.info;
   set info(DesktopInfo value) => _session.info = value;
   late final _session = SessionController(native, byId: launch.origin != null)
-    ..attach(viewer);
+    ..attach(viewer, connectedAt: launch.connectedAt);
   @override
   VideoQuality preferredQuality;
   @override
@@ -90,6 +89,8 @@ final class WallSession extends ChangeNotifier
   set grant(int? value) => _session.toolbar = (grant: value, volume: volume);
   @override
   int get volume => _session.toolbar.volume;
+  @override
+  int get lastAudibleVolume => _session.lastAudibleVolume;
   int _lastVolume = 100;
   bool _volumeInitialized = false;
   bool _disposed = false;
@@ -111,6 +112,9 @@ final class WallSession extends ChangeNotifier
 
   @override
   bool get ready => _session.ready;
+  bool get reconnecting => _session.frames.status == 11;
+  @override
+  DateTime? get connectedAt => _session.connectedAt;
   @override
   bool quickDisplays = false;
   @override
@@ -120,15 +124,32 @@ final class WallSession extends ChangeNotifier
   }
 
   @override
-  bool showMediaStatus = false;
+  bool get scaleCursor => _scaleCursor;
+  late bool _scaleCursor = preferences.scaleCursor;
+
   @override
-  void setMediaStatusVisible(bool value) {
-    showMediaStatus = value;
-    notifyListeners();
+  bool setScaleCursor(bool value) {
+    if (_disposed) return false;
+    if (_scaleCursor != value) {
+      _scaleCursor = value;
+      notifyListeners();
+    }
+    return true;
   }
 
   @override
-  bool get displayAvailable => !_disposed && ready && !handoff && !inWindow;
+  bool? get lockOnDisconnect => _session.lockOnDisconnect;
+  @override
+  bool get settingLockOnDisconnect => _session.settingLockOnDisconnect;
+  @override
+  Future<void> setLockOnDisconnect(bool enabled) =>
+      _session.setLockOnDisconnect(enabled, () {
+        if (!_disposed) notifyListeners();
+      });
+
+  @override
+  bool get displayAvailable =>
+      launch.videoEnabled && !_disposed && ready && !handoff && !inWindow;
 
   @override
   void setLiftShadows(bool value) {
@@ -142,6 +163,7 @@ final class WallSession extends ChangeNotifier
   bool get switchingDisplay => _session.switchingDisplay;
   @override
   bool get canControl =>
+      launch.videoEnabled &&
       ready &&
       info.canInput &&
       !info.mediaInterrupted &&
@@ -177,7 +199,11 @@ final class WallSession extends ChangeNotifier
   void poll({bool inspectHidden = false}) {
     if (inWindow || handoff || _disposed) return;
     final visible = _presentation != WallPresentation.hidden;
-    final update = _session.refresh(details: visible || inspectHidden);
+    final update = _session.refresh(
+      details: visible || inspectHidden,
+      enableDefaultLock:
+          launch.videoEnabled && preferences.lockRemoteOnDisconnect,
+    );
     if (update.lostReady) {
       _session.quality.invalidate();
       _sentQuality = null;
@@ -440,7 +466,9 @@ final class WallSession extends ChangeNotifier
   Future<void> toggleMute() => setVolume(volume == 0 ? _lastVolume : 0);
 
   @override
-  void release() => _session.release();
+  void release() {
+    if (launch.videoEnabled) _session.release();
+  }
 
   @override
   void selectDisplay(String id) {
@@ -487,9 +515,11 @@ final class WallSession extends ChangeNotifier
 
   Future<bool> openWindow({
     ThemeMode Function()? appearance,
-    SessionWindowChrome Function()? chrome,
+    WorkspacePreferences? Function()? workspace,
   }) async {
-    if (_disposed || !ready || inWindow || handoff) return false;
+    if (!launch.videoEnabled || _disposed || !ready || inWindow || handoff) {
+      return false;
+    }
     handoff = true;
     _session.quality.resetRetry();
     _closedDuringHandoff = false;
@@ -505,13 +535,28 @@ final class WallSession extends ChangeNotifier
     if (_disposed) return false;
     _setVisible(true);
     final theme = appearance?.call();
-    final mode = chrome?.call();
-    var windowPreferences = preferences;
+    var windowPreferences = preferences.withValue(
+      WorkspacePreferences.scaleCursorKey,
+      scaleCursor,
+    );
+    if (workspace?.call() case final current?) {
+      final keys = current.macModifierKeys;
+      windowPreferences = windowPreferences
+          .withValue(
+            WorkspacePreferences.multiTabWindowKey,
+            current.multiTabWindow,
+          )
+          .withValue(
+            WorkspacePreferences.tabShowDeviceCodeKey,
+            current.tabShowDeviceCode,
+          )
+          .withValue(WorkspacePreferences.mapModifiersKey, current.mapModifiers)
+          .withValue(WorkspacePreferences.macCtrlKey, keys.ctrl.name)
+          .withValue(WorkspacePreferences.macMetaKey, keys.meta.name)
+          .withValue(WorkspacePreferences.macAltKey, keys.alt.name);
+    }
     if (theme != null) {
       windowPreferences = windowPreferences.withThemeMode(theme);
-    }
-    if (mode != null) {
-      windowPreferences = windowPreferences.withSessionWindowChrome(mode);
     }
     final detached = SessionWindowLaunch(
       viewer: viewer,
@@ -527,8 +572,13 @@ final class WallSession extends ChangeNotifier
       preset: _preset,
       fromWall: true,
       controlPaused: controlPaused,
+      connectedAt: connectedAt,
     );
-    final opened = await SessionWindow.open(detached, '邻窗 Twinsill · $label');
+    final opened = await SessionWindow.open(
+      detached,
+      '邻窗 Twinsill · $label',
+      multiTab: windowPreferences.multiTabWindow,
+    );
     if (_disposed) return opened;
     handoff = false;
     inWindow = opened && !_closedDuringHandoff;

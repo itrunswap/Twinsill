@@ -80,6 +80,7 @@ fn build_windows_media() {
         "video_color.h",
         "desktop_duplication.h",
         "capture_surface.h",
+        "dxgi_adapters.h",
         "nvidia_444.h",
         "nvidia_driver.h",
     ] {

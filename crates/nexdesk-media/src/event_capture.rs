@@ -34,6 +34,20 @@ struct RawFrame {
     stride: u32,
     left: i32,
     top: i32,
+    backend: u32,
+}
+
+#[cfg(any(target_os = "windows", feature = "webrtc"))]
+impl RawFrame {
+    fn capture_backend(self) -> Option<&'static str> {
+        // Kept in sync with NexDeskCaptureBackend in native/video/event_capture.h.
+        match self.backend {
+            1 => Some("DXGI Desktop Duplication"),
+            2 => Some("Windows Graphics Capture"),
+            3 => Some("ScreenCaptureKit"),
+            _ => None,
+        }
+    }
 }
 unsafe extern "C" {
     #[cfg(any(target_os = "windows", feature = "webrtc"))]
@@ -312,6 +326,7 @@ fn run_visible(
             &mut scratch,
             &mut converter,
             &mut still,
+            raw.capture_backend(),
         ) {
             deliver(Ok(frame));
         }

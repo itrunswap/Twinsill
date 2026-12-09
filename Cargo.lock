@@ -1991,7 +1991,7 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-agent"
-version = "0.1.15"
+version = "1.0.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2018,7 +2018,7 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-browser-core"
-version = "0.1.15"
+version = "1.0.0"
 dependencies = [
  "nexdesk-session",
  "serde_json",
@@ -2028,7 +2028,7 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-cli"
-version = "0.1.15"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "crossterm",
@@ -2049,14 +2049,14 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-core"
-version = "0.1.15"
+version = "1.0.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "nexdesk-directory"
-version = "0.1.15"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "hyper-util",
@@ -2072,35 +2072,41 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-ffi"
-version = "0.1.15"
+version = "1.0.0"
 dependencies = [
+ "futures-util",
  "nexdesk-core",
  "nexdesk-directory",
  "nexdesk-files",
  "nexdesk-media",
+ "nexdesk-platform",
  "nexdesk-session",
  "nexdesk-store",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "zeroize",
 ]
 
 [[package]]
 name = "nexdesk-files"
-version = "0.1.15"
+version = "1.0.0"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
+ "directories",
  "ring",
  "serde",
+ "serde_json",
  "sha2",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "nexdesk-media"
-version = "0.1.15"
+version = "1.0.0"
 dependencies = [
  "cc",
  "cxx",
@@ -2124,7 +2130,7 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-platform"
-version = "0.1.15"
+version = "1.0.0"
 dependencies = [
  "arboard",
  "block2",
@@ -2149,7 +2155,7 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-session"
-version = "0.1.15"
+version = "1.0.0"
 dependencies = [
  "argon2",
  "async-trait",
@@ -2179,7 +2185,7 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-signaling"
-version = "0.1.15"
+version = "1.0.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2197,12 +2203,13 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-store"
-version = "0.1.15"
+version = "1.0.0"
 dependencies = [
  "directories",
  "keyring",
  "nexdesk-core",
  "nexdesk-directory",
+ "nexdesk-files",
  "nexdesk-platform",
  "nexdesk-session",
  "ring",
@@ -2217,7 +2224,7 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-transport"
-version = "0.1.15"
+version = "1.0.0"
 dependencies = [
  "rand 0.8.8",
  "reed-solomon-simd",

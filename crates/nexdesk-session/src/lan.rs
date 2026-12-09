@@ -1,5 +1,6 @@
 use std::{net::SocketAddr, time::Duration};
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use nexdesk_core::{DeviceId, PAIRING_HEADER, SCOPED_PAIRING_VERSION, TransportPreference};
 use nexdesk_directory::{
     DirectoryClient, DirectoryError, IceConfiguration, PairStep, RemoteIdentity, ServerOrigin,
@@ -90,6 +91,11 @@ pub struct DesktopOffer {
     pub remote: Option<RemoteIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controller_proof: Option<ControllerProof>,
+    #[serde(
+        default = "default_video_enabled",
+        skip_serializing_if = "video_enabled"
+    )]
+    pub video_enabled: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -102,6 +108,98 @@ pub struct DesktopAnswer {
     pub capabilities: Option<Capabilities>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<RemoteIdentity>,
+    #[serde(
+        default = "default_video_enabled",
+        skip_serializing_if = "video_enabled"
+    )]
+    pub video_enabled: bool,
+}
+
+/// Display metadata carried inside the protected offer. Older hosts ignore
+/// the SDP extension, and the label and code are never used for authorization.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct FileTransferPeer {
+    pub label: String,
+    pub code: String,
+}
+
+impl FileTransferPeer {
+    const ATTRIBUTE: &str = "a=x-nexdesk-file-peer:";
+
+    pub fn new(label: &str, code: &str) -> Self {
+        let label = label
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        let code = code
+            .parse::<DeviceId>()
+            .map(|id| id.to_string())
+            .unwrap_or_default();
+        Self { label, code }
+    }
+
+    fn advertise(&self, sdp: &mut String) {
+        if self.label.is_empty() && self.code.is_empty() {
+            return;
+        }
+        if let Some(at) = sdp.find("\nm=")
+            && let Ok(data) = serde_json::to_vec(self)
+        {
+            let encoded = URL_SAFE_NO_PAD.encode(data);
+            if encoded.len() <= 512 {
+                sdp.insert_str(at + 1, &format!("{}{encoded}\r\n", Self::ATTRIBUTE));
+            }
+        }
+    }
+
+    pub fn from_sdp(sdp: &str) -> Option<Self> {
+        let mut entries = sdp
+            .lines()
+            .take_while(|line| !line.starts_with("m="))
+            .filter_map(|line| line.strip_prefix(Self::ATTRIBUTE));
+        let text = entries.next()?;
+        if text.len() > 512 || entries.next().is_some() {
+            return None;
+        }
+        let data = URL_SAFE_NO_PAD.decode(text).ok()?;
+        let peer: Self = serde_json::from_slice(&data).ok()?;
+        Some(Self::new(&peer.label, &peer.code))
+    }
+}
+
+fn default_video_enabled() -> bool {
+    true
+}
+
+#[cfg(test)]
+mod file_profile_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_offers_and_answers_enable_video_and_only_file_mode_emits_the_flag() {
+        let offer_json = r#"{"sdp":"fixture","request_input":false,"resume":null}"#;
+        let mut offer: DesktopOffer = serde_json::from_str(offer_json).unwrap();
+        assert!(offer.video_enabled);
+        assert_eq!(serde_json::to_string(&offer).unwrap(), offer_json);
+        offer.video_enabled = false;
+        let encoded = serde_json::to_value(offer).unwrap();
+        assert_eq!(encoded["video_enabled"], false);
+        assert!(
+            !serde_json::from_value::<DesktopOffer>(encoded)
+                .unwrap()
+                .video_enabled
+        );
+        let answer_json = r#"{"sdp":"fixture","grant":"view","resume":"token"}"#;
+        let answer: DesktopAnswer = serde_json::from_str(answer_json).unwrap();
+        assert!(answer.video_enabled);
+        assert_eq!(serde_json::to_string(&answer).unwrap(), answer_json);
+    }
+}
+
+fn video_enabled(value: &bool) -> bool {
+    *value
 }
 
 pub struct ConnectedDesktop {
@@ -116,6 +214,7 @@ pub struct DesktopConnection {
     pub view: DesktopView,
     pub webrtc_fallback: bool,
     pub native_fallback_reason: Option<NativeFallbackReason>,
+    pub video_enabled: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -127,8 +226,11 @@ pub struct DesktopRequest<'a> {
     pub force_relay: bool,
     pub system_cursor: bool,
     pub transport_engine: TransportPreference,
+    pub prefer_hardware_decode: bool,
     pub start_chroma_444: bool,
     pub native_diagnostics: Option<&'a NativeDiagnostics>,
+    pub file_transfer_peer: Option<&'a FileTransferPeer>,
+    pub video_enabled: bool,
 }
 
 enum PreparedTransport {
@@ -187,7 +289,17 @@ async fn prepare_transport(
     match options.transport_engine {
         TransportPreference::NativeUdp => Ok(PreparedTransport::Native(
             gather_native(
-                nexdesk_media::native_decode_capabilities(),
+                async {
+                    if options.video_enabled {
+                        nexdesk_media::native_decode_capabilities_for(
+                            options.prefer_hardware_decode,
+                        )
+                        .await
+                    } else {
+                        // Native ICE requires a codec identifier even on data-only links.
+                        (vec![nexdesk_media::Codec::H264], false)
+                    }
+                },
                 route.map_or(IceOptions::Lan, |(ice, _)| ice),
                 loopback,
                 options.start_chroma_444,
@@ -206,10 +318,20 @@ async fn prepare_transport(
                     }
                 )
             });
-            let offer = match route {
-                Some((ice, shell)) => ControllerOffer::routed(ice, shell).await,
-                None if options.capabilities.is_some() => ControllerOffer::collaboration().await,
-                None => ControllerOffer::desktop().await,
+            let (ice, extended, shell) = route.map_or(
+                (IceOptions::Lan, options.capabilities.is_some(), false),
+                |(ice, shell)| (ice, true, shell),
+            );
+            let offer = if options.video_enabled {
+                ControllerOffer::remote_desktop(
+                    ice,
+                    extended,
+                    shell,
+                    options.prefer_hardware_decode,
+                )
+                .await
+            } else {
+                ControllerOffer::file_transfer(ice).await
             }
             .map_err(|error| match error {
                 MediaError::IceTimeout if relay_only => SessionError::RelayUnavailable,
@@ -260,8 +382,8 @@ fn desktop_sdp(
             let mut sdp = Zeroizing::new(NATIVE_DESCRIPTION.to_owned());
             nexdesk_media::advertise_native_media(
                 &mut sdp,
-                options.system_cursor,
-                options.capabilities.is_some(),
+                options.video_enabled && options.system_cursor,
+                options.video_enabled && options.capabilities.is_some(),
             );
             TransportCapabilities::native(pending.candidates.clone())
                 .advertise(&mut sdp)
@@ -476,7 +598,13 @@ fn protect_desktop(
         capabilities: options.capabilities,
         remote: remote.cloned(),
         controller_proof: None,
+        video_enabled: options.video_enabled,
     };
+    if options.capabilities.is_some_and(Capabilities::any_files)
+        && let Some(peer) = options.file_transfer_peer
+    {
+        peer.advertise(&mut offer.sdp);
+    }
     if let Some((controller, binding)) = options.controller.zip(pairing.binding()) {
         offer.controller_proof = Some(
             controller
@@ -510,10 +638,12 @@ async fn finish_desktop(
             TransportRejection::EngineMismatch => SessionError::TransportMismatch,
             TransportRejection::WebRtcUnavailable => SessionError::WebRtcUnavailable,
             TransportRejection::WebRtcStartupFailed => MediaError::WebRtc.into(),
+            TransportRejection::CaptureUnavailable => MediaError::CaptureUnavailable.into(),
             TransportRejection::Native(reason) => reason.into(),
         });
     }
-    if answer.resume.len() != 43
+    if answer.video_enabled != options.video_enabled
+        || answer.resume.len() != 43
         || (!options.input && answer.grant == Grant::Control)
         || match (options.capabilities, answer.capabilities) {
             (Some(requested), Some(grant)) => !requested.includes(grant),
@@ -527,7 +657,14 @@ async fn finish_desktop(
         PreparedTransport::Native(pending) => {
             let key = native_key.ok_or(NativeFallbackReason::RemoteUnsupported)?;
             let candidates = answer_native_candidates(advertised.as_ref())?.clone();
-            finish_native(pending, key, candidates, &answer).await?
+            finish_native(
+                pending,
+                key,
+                candidates,
+                &answer,
+                options.prefer_hardware_decode,
+            )
+            .await?
         }
         #[cfg(feature = "webrtc")]
         PreparedTransport::WebRtc(offer) => {
@@ -543,6 +680,7 @@ async fn finish_desktop(
             view,
             webrtc_fallback: false,
             native_fallback_reason: None,
+            video_enabled: answer.video_enabled,
         },
         grant: answer.grant,
         resume: Zeroizing::new(answer.resume),
@@ -556,6 +694,7 @@ async fn finish_native(
     key: NativeSessionKey,
     candidates: crate::transport::NativeCandidates,
     answer: &DesktopAnswer,
+    prefer_hardware_decode: bool,
 ) -> Result<DesktopView, SessionError> {
     let link = pending
         .connect(candidates, key, crate::native_ice::Role::Controller)
@@ -568,6 +707,8 @@ async fn finish_native(
         answer.capabilities.is_some(),
         shell,
         &answer.sdp,
+        prefer_hardware_decode,
+        answer.video_enabled,
     )
     .await
     {
@@ -591,6 +732,7 @@ async fn finish_native(
     _key: NativeSessionKey,
     _candidates: crate::transport::NativeCandidates,
     _answer: &DesktopAnswer,
+    _prefer_hardware_decode: bool,
 ) -> Result<DesktopView, SessionError> {
     Err(SessionError::NativeUnavailable)
 }
@@ -745,8 +887,11 @@ mod tests {
             force_relay: false,
             system_cursor: false,
             transport_engine: TransportPreference::NativeUdp,
+            prefer_hardware_decode: true,
             start_chroma_444: true,
             native_diagnostics: None,
+            file_transfer_peer: None,
+            video_enabled: true,
         };
         for scope in [PairingScope::Legacy, PairingScope::Collaboration] {
             let (client, request) =

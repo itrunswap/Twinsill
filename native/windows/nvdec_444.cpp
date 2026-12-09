@@ -74,6 +74,7 @@ class CurrentContext {
 
 struct Planes {
   std::array<ComPtr<ID3D11Texture2D>, 3> textures;
+  std::atomic<bool> leased{false};
 };
 using PlaneLease = std::shared_ptr<Planes>;
 
@@ -157,10 +158,10 @@ class Decoder444 {
     const auto picture = std::exchange(pending_, std::nullopt);
     if (!picture) return NEXDESK_DECODE_MORE_INPUT;
     for (auto& slot : pool_) {
-      if (slot.planes && slot.planes.use_count() != 1) continue;
+      if (slot.planes && slot.planes->leased.load(std::memory_order_acquire)) continue;
       if (!slot.planes && !CreateSlot(slot)) return NEXDESK_DECODE_FAILED;
       if (!CopyPicture(slot, *picture)) return NEXDESK_DECODE_FAILED;
-      auto lease = std::make_unique<PlaneLease>(slot.planes);
+      auto lease = std::make_unique<PlaneLease>(nexdesk::LeaseSurface(slot.planes));
       output = {lease.release(), {slot.planes->textures[0].Get(), slot.planes->textures[1].Get(),
                  slot.planes->textures[2].Get()}, width_, height_,
                 uint32_t(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count()),
@@ -356,6 +357,10 @@ extern "C" int32_t nexdesk_nvdec_444_copy(const void* lease, uint8_t* out, size_
     context->CopyResource(staging.Get(), planes.textures[i].Get());
     D3D11_MAPPED_SUBRESOURCE map{};
     if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) return 0;
+    if (!map.pData || map.RowPitch < desc.Width) {
+      context->Unmap(staging.Get(), 0);
+      return 0;
+    }
     const auto* pixels = static_cast<const uint8_t*>(map.pData);
     for (UINT y = 0; y < desc.Height; ++y)
       std::memcpy(out + i * plane_size + size_t(y) * desc.Width,

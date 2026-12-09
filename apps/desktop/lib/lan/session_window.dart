@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/material.dart' show ThemeMode;
 import 'package:flutter/services.dart';
 
 import '../connection/desktop_settings.dart';
@@ -23,9 +25,12 @@ final class SessionWindowLaunch {
     this.displayName,
     this.fromWall = false,
     this.controlPaused = false,
+    this.connectedAt,
+    this.videoEnabled = true,
   });
 
   static const argument = '--nexdesk-session-window';
+  static const deckArgument = '--nexdesk-session-deck';
 
   factory SessionWindowLaunch.decode(String argument) {
     final data = jsonDecode(argument) as Map<String, Object?>;
@@ -47,6 +52,11 @@ final class SessionWindowLaunch {
       displayName: data['display_name'] as String?,
       fromWall: data['from_wall'] == true,
       controlPaused: data['control_paused'] == true,
+      videoEnabled: data['video_enabled'] != false,
+      connectedAt: switch (data['connected_at_ms']) {
+        final int ms => DateTime.fromMillisecondsSinceEpoch(ms),
+        _ => null,
+      },
     );
   }
 
@@ -60,17 +70,24 @@ final class SessionWindowLaunch {
   final String? identity;
   final String? displayName;
   final bool fromWall, controlPaused;
+  final bool videoEnabled;
   final SavedSessionPreset preset;
+  final DateTime? connectedAt;
 
   TransportEnginePreference get transportEngine =>
       preferences.configuredTransportEngine ?? settings.transportEngine;
 
-  String get label => formatDeviceId(
-    displayName ??
-        (origin == null
-            ? LanTarget(address, port.toString()).endpoint
-            : address),
-  );
+  String get deviceCode => origin == null
+      ? LanTarget(address, port.toString()).endpoint
+      : formatDeviceId(address);
+
+  String get label => switch (displayName) {
+    final name? when name.trim().isNotEmpty => formatDeviceId(name),
+    _ => deviceCode,
+  };
+
+  String tabLabel(bool showDeviceCode) => showDeviceCode ? deviceCode : label;
+  String get tabTooltip => label == deviceCode ? label : '$label · $deviceCode';
 
   String encode() => jsonEncode({
     'viewer': viewer,
@@ -90,18 +107,39 @@ final class SessionWindowLaunch {
     'display_name': displayName,
     'from_wall': fromWall,
     'control_paused': controlPaused,
+    if (!videoEnabled) 'video_enabled': false,
+    'connected_at_ms': ?connectedAt?.millisecondsSinceEpoch,
   });
 }
 
 abstract final class SessionWindow {
   static const _channel = MethodChannel('dev.nexdesk/session_window');
+  static final _themeChanges = StreamController<ThemeMode>.broadcast(
+    sync: true,
+  );
+  static const deckTitleBarHeight = 38.0;
 
-  static Future<bool> open(SessionWindowLaunch launch, String title) =>
-      _operation('open', {
-        'id': launch.viewer,
-        'title': title,
-        'launch': launch.encode(),
-      });
+  static Stream<ThemeMode> get themeChanges => _themeChanges.stream;
+
+  static Future<bool> updateThemeMode(ThemeMode mode) =>
+      _operation('themeMode', mode.name);
+
+  static void receiveThemeMode(String name) {
+    if (ThemeMode.values.asNameMap()[name] case final mode?) {
+      _themeChanges.add(mode);
+    }
+  }
+
+  static Future<bool> open(
+    SessionWindowLaunch launch,
+    String title, {
+    bool multiTab = true,
+  }) => _operation('open', {
+    'id': launch.viewer,
+    'title': title,
+    'launch': launch.encode(),
+    'multiTab': multiTab,
+  });
 
   static Future<bool> focus(int viewer) => _operation('focus', viewer);
 
@@ -115,6 +153,14 @@ abstract final class SessionWindow {
   static Future<bool> minimize() => _operation('minimize');
   static Future<bool> fitFrame(int width, int height) =>
       _operation('fitFrame', [width, height]);
+
+  static Future<bool> deckReady() => _operation('deckReady');
+  static Future<bool> updateTabLabels(bool showDeviceCode) =>
+      _operation('tabShowDeviceCode', showDeviceCode);
+  static Future<bool> tabClosed(int tab) => _operation('tabClosed', tab);
+  static Future<bool> dockTab(int tab, int viewer, bool controlPaused) =>
+      _operation('dockTab', [tab, viewer, controlPaused]);
+  static Future<bool> quickConnect(int tab) => _operation('quickConnect', tab);
 
   static Future<Map<String, Object?>?> Function(Map<Object?, Object?>)?
   _displayHandler;
@@ -146,6 +192,7 @@ abstract final class SessionWindow {
     void Function(int window, int viewer, bool controlPaused)? onDocked,
     Future<Map<String, Object?>?> Function(Map<Object?, Object?>)?
     displayPreferences,
+    Future<void> Function(int)? onQuickConnect,
   }) {
     _displayHandler = displayPreferences;
     _channel.setMethodCallHandler(
@@ -165,6 +212,44 @@ abstract final class SessionWindow {
               )) {
                 onDocked?.call(window, viewer, controlPaused);
               }
+              if ((call.method, call.arguments) case (
+                'quickConnect',
+                final int tab,
+              )) {
+                await onQuickConnect?.call(tab);
+              }
+            },
+    );
+  }
+
+  static void onDeckEvents({
+    void Function(SessionWindowLaunch)? addTab,
+    void Function(int)? selectTab,
+    Future<void> Function(int)? requestCloseTab,
+    Future<void> Function()? requestCloseWindow,
+    void Function(bool)? onFullscreenChanged,
+    void Function(bool)? onTabLabelsChanged,
+  }) {
+    _channel.setMethodCallHandler(
+      addTab == null
+          ? null
+          : (call) async {
+              switch ((call.method, call.arguments)) {
+                case ('addTab', final String launch):
+                  addTab(SessionWindowLaunch.decode(launch));
+                case ('selectTab', final int id):
+                  selectTab?.call(id);
+                case ('requestCloseTab', final int id):
+                  await requestCloseTab?.call(id);
+                case ('requestCloseWindow', _):
+                  await requestCloseWindow?.call();
+                case ('fullscreenChanged', final bool enabled):
+                  onFullscreenChanged?.call(enabled);
+                case ('tabShowDeviceCode', final bool enabled):
+                  onTabLabelsChanged?.call(enabled);
+                case ('themeMode', final String mode):
+                  receiveThemeMode(mode);
+              }
             },
     );
   }
@@ -177,10 +262,13 @@ abstract final class SessionWindow {
       callback == null
           ? null
           : (call) async {
-              if (call.method == 'requestClose') await callback();
-              if (call.method == 'fullscreenChanged' &&
-                  call.arguments is bool) {
-                onFullscreenChanged?.call(call.arguments as bool);
+              switch ((call.method, call.arguments)) {
+                case ('requestClose', _):
+                  await callback();
+                case ('fullscreenChanged', final bool enabled):
+                  onFullscreenChanged?.call(enabled);
+                case ('themeMode', final String mode):
+                  receiveThemeMode(mode);
               }
             },
     );

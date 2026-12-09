@@ -55,6 +55,36 @@ void main() {
     await tester.pumpWidget(_settings(host));
     await tester.tap(find.byKey(const ValueKey('settings-category-security')));
     await tester.pumpAndSettle();
+    expect(
+      tester
+          .widgetList<NdSectionCard>(find.byType(NdSectionCard))
+          .map((card) => card.title),
+      ['验证与接入审批', '本机被控权限', '隐私与锁屏', '被控共享范围'],
+    );
+    final approval = _card('验证与接入审批');
+    expect(
+      find.descendant(of: approval, matching: find.text('管理可信设备')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: approval, matching: find.text('设置临时密码')),
+      findsOneWidget,
+    );
+    expect(_switch('允许远程文件传输'), findsOneWidget);
+    for (final removed in [
+      '主控与被控权限',
+      '使用本机设备授权',
+      '默认请求权限',
+      '允许的权限上限',
+      '查看和复制诊断',
+      '清除本机会话记录',
+      '取消待生效的设置',
+    ]) {
+      expect(find.text(removed), findsNothing);
+    }
+    final refresh = _iconButton('刷新显示器列表');
+    expect(tester.widget<NdIconButton>(refresh).glyph, NdGlyph.refresh);
+    expect(tester.widget<NdIconButton>(refresh).onPressed, isNotNull);
     final selector = find.byWidgetPredicate(
       (widget) =>
           widget is NdSelect<ApprovalPolicy> &&
@@ -73,29 +103,98 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('network cards apply switches and keep port edits separate', (
+    tester,
+  ) async {
+    final changes = <DesktopSettings>[];
+    final host = HostController(MenuDesktopFixture(), defaultDirectory: '')
+      ..loading = false
+      ..interfaces = const ['192.168.1.20', '192.168.1.21'];
+    addTearDown(host.dispose);
+    await tester.binding.setSurfaceSize(const Size(1040, 750));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(_settings(host, changes: changes));
+
+    expect(
+      tester
+          .widgetList<NdSectionCard>(find.byType(NdSectionCard))
+          .map((card) => card.title),
+      ['传输协议与路由', '局域网直连', '自托管 ID 服务', '网络代理'],
+    );
+    expect(find.text('刷新网卡和显示器'), findsNothing);
+    expect(find.text('保存连接服务'), findsNothing);
+    final refresh = _iconButton('刷新网卡列表');
+    expect(tester.widget<NdIconButton>(refresh).glyph, NdGlyph.refresh);
+    expect(tester.widget<NdIconButton>(refresh).onPressed, isNotNull);
+
+    final port = find.byKey(const ValueKey('settings-lan-port'));
+    final applyPort = find.widgetWithText(NdButton, '应用端口');
+    await tester.ensureVisible(port);
+    await tester.enterText(port, '65536');
+    expect(changes, isEmpty);
+    await _tap(tester, applyPort);
+    expect(find.text('本机监听端口须为 1–65535。'), findsOneWidget);
+    expect(changes, isEmpty);
+
+    await tester.enterText(port, '54001');
+    await _tap(tester, _switch('仅通过 TURN 中继'));
+    expect(changes, hasLength(1));
+    expect(changes.last.forceRelay, isTrue);
+    expect(changes.last.port, 53980);
+    expect(tester.widget<TextField>(port).controller!.text, '54001');
+
+    await _tap(tester, _switch('局域网自动发现'));
+    expect(changes, hasLength(2));
+    expect(changes.last.lanDiscoveryDisabled, isTrue);
+
+    final adapter = find.descendant(
+      of: _card('局域网直连'),
+      matching: find.byType(NdSelect<String>),
+    );
+    await _tap(tester, adapter);
+    await _tap(tester, find.byKey(const ValueKey('192.168.1.21')));
+    expect(changes, hasLength(3));
+    expect(changes.last.address, '192.168.1.21');
+    expect(changes.last.port, 53980);
+
+    await _tap(tester, applyPort);
+    expect(changes, hasLength(4));
+    expect(changes.last.port, 54001);
+    expect(changes.last.address, '192.168.1.21');
+    expect(changes.last.forceRelay, isTrue);
+
+    await _tap(tester, _switch('允许局域网设备连接本机'));
+    expect(changes, hasLength(5));
+    expect(host.settings.lanAllowed, isFalse);
+    expect(port, findsNothing);
+    expect(refresh, findsNothing);
+    expect(applyPort, findsNothing);
+    expect(_switch('局域网自动发现'), findsOneWidget);
+
+    await _tap(tester, _switch('允许局域网设备连接本机'));
+    expect(changes, hasLength(6));
+    expect(host.settings.lanAllowed, isTrue);
+    expect(tester.widget<TextField>(port).controller!.text, '54001');
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
-    'edits a self-hosted draft while keeping the default service active',
+    'self-hosted choices save at confirmation and test the active origin',
     (tester) async {
+      final native = _DirectoryHealthDesktop();
+      final changes = <DesktopSettings>[];
       final host = HostController(
-        MenuDesktopFixture(),
+        native,
         defaultDirectory: 'https://default.example.test',
       )..loading = false;
       addTearDown(host.dispose);
       await tester.binding.setSurfaceSize(const Size(800, 540));
       addTearDown(() => tester.binding.setSurfaceSize(null));
-      await tester.pumpWidget(_settings(host));
-      final selfHosted = _switch('使用自托管服务');
-      final action = find.widgetWithText(NdButton, '确认');
-      await tester.ensureVisible(selfHosted);
-      await tester.tap(selfHosted);
-      await tester.pumpAndSettle();
-      expect(find.text('自托管 ID 服务'), findsOneWidget);
-      await tester.tap(find.widgetWithText(NdButton, '取消').last);
-      await tester.pumpAndSettle();
-      expect(tester.widget<NdSwitch>(selfHosted).value, isFalse);
+      await tester.pumpWidget(_settings(host, changes: changes));
 
-      await tester.tap(find.text('编辑自托管地址'));
-      await tester.pumpAndSettle();
+      final selfHosted = _switch('使用自托管服务');
+      final confirm = find.widgetWithText(NdButton, '确认');
+      final cancel = find.widgetWithText(NdButton, '取消');
       final server = find.byKey(const ValueKey('directory-server'));
       final port = find.descendant(
         of: find.byWidgetPredicate(
@@ -103,52 +202,128 @@ void main() {
         ),
         matching: find.byType(TextField),
       );
+      await _tap(tester, selfHosted);
+      expect(find.byType(NdModal), findsOneWidget);
+      await _tap(tester, cancel);
+      expect(changes, isEmpty);
+      expect(tester.widget<NdSwitch>(selfHosted).value, isFalse);
+
+      await _tap(tester, find.widgetWithText(NdButton, '编辑地址'));
       await tester.enterText(server, 'http://127.0.0.1');
       await tester.enterText(port, '65536');
-      await tester.tap(action);
-      await tester.pumpAndSettle();
+      await _tap(tester, confirm);
       expect(find.text('请输入有效的服务器地址和端口。'), findsOneWidget);
+      expect(changes, isEmpty);
       await tester.enterText(port, '8443');
-      await tester.tap(action);
-      await tester.pumpAndSettle();
+      await _tap(tester, confirm);
+      expect(changes, hasLength(1));
+      expect(changes.last.directory, 'http://127.0.0.1:8443');
+      expect(changes.last.useSelfHosted, isFalse);
       expect(find.text('https://default.example.test'), findsOneWidget);
-      await tester.tap(selfHosted);
-      await tester.pumpAndSettle();
+
+      await _tap(tester, selfHosted);
+      expect(changes, hasLength(2));
+      expect(changes.last.useSelfHosted, isTrue);
       expect(find.text('http://127.0.0.1:8443'), findsOneWidget);
-      await tester.tap(find.text('编辑自托管地址'));
-      await tester.pumpAndSettle();
+
+      await _tap(tester, find.widgetWithText(NdButton, '测试连接'));
+      expect(native.checkedOrigins, ['http://127.0.0.1:8443']);
+      expect(find.text('邻窗 Twinsill 目录可达，协议版本兼容。'), findsOneWidget);
+
+      await _tap(tester, find.widgetWithText(NdButton, '编辑地址'));
       expect(
         tester.widget<TextField>(server).controller!.text,
         'http://127.0.0.1',
       );
       expect(tester.widget<TextField>(port).controller!.text, '8443');
-      await tester.tap(find.widgetWithText(NdButton, '取消').last);
-      await tester.pumpAndSettle();
-
-      final forceRelay = _switch('仅通过 TURN 中继');
-      await tester.ensureVisible(forceRelay);
-      await tester.tap(forceRelay);
-      await tester.pumpAndSettle();
-      await tester.tap(
-        find.byKey(const ValueKey('settings-category-security')),
-      );
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('settings-category-network')));
-      await tester.pumpAndSettle();
-      expect(tester.widget<NdSwitch>(forceRelay).value, isTrue);
-      expect(host.settings.forceRelay, isFalse);
-      expect(host.settings.useSelfHosted, isFalse);
+      await tester.enterText(port, '9443');
+      await _tap(tester, confirm);
+      expect(changes, hasLength(3));
+      expect(changes.last.useSelfHosted, isTrue);
+      expect(find.text('http://127.0.0.1:9443'), findsOneWidget);
+      expect(find.text('邻窗 Twinsill 目录可达，协议版本兼容。'), findsNothing);
       expect(tester.takeException(), isNull);
-      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'enabling self-hosted with no address saves as soon as it is confirmed',
+    (tester) async {
+      final changes = <DesktopSettings>[];
+      final host = HostController(
+        MenuDesktopFixture(),
+        defaultDirectory: 'https://default.example.test',
+      )..loading = false;
+      addTearDown(host.dispose);
+      await tester.pumpWidget(_settings(host, changes: changes));
+
+      await _tap(tester, _switch('使用自托管服务'));
+      expect(changes, isEmpty);
+      await tester.enterText(
+        find.byKey(const ValueKey('directory-server')),
+        'directory.example.test',
+      );
+      await _tap(tester, find.widgetWithText(NdButton, '确认'));
+      expect(changes, hasLength(1));
+      expect(changes.single.useSelfHosted, isTrue);
+      expect(changes.single.directory, 'https://directory.example.test');
+    },
+  );
+
+  testWidgets(
+    'a connection to a different directory waits for explicit selection',
+    (tester) async {
+      final changes = <DesktopSettings>[];
+      final host = HostController(
+        MenuDesktopFixture(),
+        defaultDirectory: 'https://default.example.test',
+      )..loading = false;
+      addTearDown(host.dispose);
+      await tester.pumpWidget(
+        _settings(
+          host,
+          changes: changes,
+          suggestedDirectory: 'https://other.example.test',
+        ),
+      );
+
+      expect(_card('网络代理'), findsNothing);
+      expect(find.text('https://default.example.test'), findsOneWidget);
+      expect(find.text('https://other.example.test'), findsOneWidget);
+      expect(changes, isEmpty);
+      await _tap(tester, find.widgetWithText(NdButton, '切换并继续连接'));
+      expect(changes, hasLength(1));
+      expect(
+        changes.single.activeDirectory(host.defaultDirectory),
+        'https://other.example.test',
+      );
     },
   );
 }
+
+Finder _card(String title) => find.byWidgetPredicate(
+  (widget) => widget is NdSectionCard && widget.title == title,
+);
 
 Finder _switch(String label) => find.byWidgetPredicate(
   (widget) => widget is NdSwitch && widget.label == label,
 );
 
-Widget _settings(HostController host) {
+Finder _iconButton(String tooltip) => find.byWidgetPredicate(
+  (widget) => widget is NdIconButton && widget.tooltip == tooltip,
+);
+
+Future<void> _tap(WidgetTester tester, Finder target) async {
+  await tester.ensureVisible(target);
+  await tester.tap(target);
+  await tester.pumpAndSettle();
+}
+
+Widget _settings(
+  HostController host, {
+  List<DesktopSettings>? changes,
+  String? suggestedDirectory,
+}) {
   var category = SettingsCategory.network;
   return MaterialApp(
     home: Scaffold(
@@ -159,8 +334,12 @@ Widget _settings(HostController host) {
           host: host,
           preferences: const WorkspacePreferences(),
           saving: false,
+          suggestedDirectory: suggestedDirectory,
           onSave: (_) async {},
-          onReceiverChanged: (_) async {},
+          onReceiverChanged: (settings) async {
+            changes?.add(settings);
+            setState(() => host.settings = settings);
+          },
           onResetPresets: () {},
           onSaveProxy: (_, _) async => false,
           onTemporaryPassword: () {},
@@ -168,4 +347,17 @@ Widget _settings(HostController host) {
       ),
     ),
   );
+}
+
+class _DirectoryHealthDesktop extends MenuDesktopFixture {
+  final checkedOrigins = <String>[];
+
+  @override
+  Future<Object?> local(Map<String, Object?> request) async {
+    if (request['operation'] == 'directory_health') {
+      checkedOrigins.add(request['origin'] as String);
+      return 'ready';
+    }
+    return super.local(request);
+  }
 }

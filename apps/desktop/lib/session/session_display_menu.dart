@@ -27,10 +27,12 @@ class SessionDisplayMenu extends StatefulWidget {
     required this.onOpenChanged,
     required this.layout,
     this.independentWindow = false,
+    this.windowChromeHeight = 0,
   });
   final SessionDisplayController session;
   final SessionDisplayModes modes;
   final bool independentWindow;
+  final double windowChromeHeight;
 
   final ValueChanged<bool> onOpenChanged;
   final SessionDisplayLayout layout;
@@ -70,30 +72,33 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
         session.launch.settings.softwareEncoding,
       );
 
-  Future<void> _save(DisplayPreference setting, Object value) async {
+  Future<void> _save<T extends Object>(
+    DisplayPreference setting,
+    T value,
+    T previous,
+    bool Function(T) apply,
+  ) async {
     if (_saving || !setting.accepts(value)) return;
     ++_revision;
     final notice = NdToastOverlay.notifier(context);
     final target = session;
     final viewer = target.viewer;
-    final sharpness = setting == DisplayPreference.sharpness
-        ? value as int
-        : null;
-    final previous = sharpness == null ? null : _value(setting) as int;
     setState(() {
       _saving = true;
-      _pendingSharpness = sharpness;
+      _pendingSharpness = setting == DisplayPreference.sharpness
+          ? value as int
+          : null;
     });
-    final applied = sharpness == null || target.setSharpness(sharpness);
+    final applied = apply(value);
     Map<String, Object?>? saved;
     try {
       saved = await SessionWindow.displayPreferences(setting.key, value);
     } finally {
       if (saved == null &&
-          previous != null &&
           applied &&
+          target.displayAvailable &&
           target.viewer == viewer) {
-        target.setSharpness(previous);
+        apply(previous);
       }
       if (mounted) {
         setState(() {
@@ -104,7 +109,7 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
       }
     }
     if (saved != null && !applied) {
-      notice('偏好已保存。当前会话需要新版桌面内核才能调整锐化。');
+      notice('偏好已保存，当前会话未能应用${setting.label}。');
     }
     if (saved == null) {
       notice('显示偏好未保存，请稍后重试。');
@@ -340,7 +345,10 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
                       final notice = NdToastOverlay.notifier(context);
                       final resize = SessionWindow.fitFrame(
                         session.frames.width,
-                        session.frames.height,
+                        session.frames.height +
+                            (widget.windowChromeHeight *
+                                    MediaQuery.devicePixelRatioOf(context))
+                                .round(),
                       );
                       session.setScale(SurfaceScale.fit);
                       if (!await resize) {
@@ -427,7 +435,12 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
           _Sharpness(
             value: sharpness,
             saving: _saving,
-            onSave: (v) => _save(DisplayPreference.sharpness, v),
+            onSave: (v) => _save(
+              DisplayPreference.sharpness,
+              v,
+              _value(DisplayPreference.sharpness) as int,
+              session.setSharpness,
+            ),
           ),
           NdSubmenu(
             '带宽限制',
@@ -466,17 +479,21 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
                   ? () => session.setLiftShadows(!session.liftShadows)
                   : null,
             ),
+          NdMenuItem(
+            DisplayPreference.scaleCursor.label,
+            toggle: session.scaleCursor,
+            onPressed: available && !_saving
+                ? () => _save(
+                    DisplayPreference.scaleCursor,
+                    !session.scaleCursor,
+                    session.scaleCursor,
+                    session.setScaleCursor,
+                  )
+                : null,
+          ),
         ],
         glyph: NdGlyph.settings,
         width: 280,
-      ),
-      menuDivider,
-      NdMenuItem(
-        '媒体状态条',
-        toggle: session.showMediaStatus,
-        onPressed: available
-            ? () => session.setMediaStatusVisible(!session.showMediaStatus)
-            : null,
       ),
     ];
     void visibility(bool open) {

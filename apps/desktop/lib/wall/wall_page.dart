@@ -3,6 +3,8 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 
+import '../lan/session_window.dart';
+import '../session/session_file_overlay.dart';
 import '../ui/anchored_popover.dart';
 import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
@@ -37,15 +39,20 @@ class WallPage extends StatelessWidget {
         key: ValueKey(session.viewer),
         wall: wall,
         session: session,
-        onTransfer: onTransfer == null ? null : () => onTransfer!(session),
       );
     }
     final tiles = wall.tiles;
+    final windows = wall.windowSessions;
     return FocusTraversalGroup(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _WallHeader(wall: wall, onConnect: onConnect, onTransfer: onTransfer),
+          _WallHeader(
+            wall: wall,
+            onConnect: onConnect,
+            onTransfer: onTransfer,
+            windows: windows,
+          ),
           Expanded(
             child: Padding(
               padding: const EdgeInsets.fromLTRB(
@@ -55,34 +62,19 @@ class WallPage extends StatelessWidget {
                 NdSpace.lg,
               ),
               child: tiles.isEmpty
-                  ? Align(
-                      alignment: Alignment.topCenter,
-                      child: SizedBox(
-                        width: double.infinity,
-                        child: NdCard(
-                          padding: const EdgeInsets.all(NdSpace.xxl),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            spacing: NdSpace.md,
-                            children: [
-                              NdIcon(
-                                NdGlyph.wall,
-                                color: context.nd.accentText,
-                                size: 26,
-                              ),
-                              Text(
-                                wall.count == 0 ? '尚未打开远程桌面。' : '会话已在独立窗口中打开。',
-                              ),
-                              if (wall.count == 0)
-                                NdButton(
-                                  variant: NdButtonVariant.accent,
-                                  onPressed: onConnect,
-                                  child: const Text('连接设备'),
-                                ),
-                            ],
-                          ),
+                  ? NdEmptyState(
+                      glyph: NdGlyph.wall,
+                      title: '屏幕墙用于同时监看与群控多台设备',
+                      actions: [
+                        NdButton(
+                          glyph: NdGlyph.add,
+                          variant: NdButtonVariant.accent,
+                          onPressed: wall.isFull ? null : onConnect,
+                          child: const Text('添加设备到屏幕墙'),
                         ),
-                      ),
+                        if (windows.isNotEmpty)
+                          _WindowSessionsButton(sessions: windows),
+                      ],
                     )
                   : _WallGrid(wall: wall, tiles: tiles),
             ),
@@ -154,11 +146,13 @@ class _WallHeader extends StatelessWidget {
     required this.wall,
     required this.onConnect,
     required this.onTransfer,
+    required this.windows,
   });
 
   final WallController wall;
   final VoidCallback onConnect;
   final void Function(WallSession?)? onTransfer;
+  final List<WallSession> windows;
 
   @override
   Widget build(BuildContext context) => Padding(
@@ -169,7 +163,7 @@ class _WallHeader extends StatelessWidget {
     child: LayoutBuilder(
       builder: (context, box) {
         final compact = box.maxWidth < 920;
-        final foldActions = box.maxWidth < 368;
+        final foldActions = box.maxWidth < 420;
         final actions = _WallActions(
           wall: wall,
           selected: wall.selected,
@@ -178,30 +172,62 @@ class _WallHeader extends StatelessWidget {
           compact: compact,
           wrap: foldActions,
         );
-        return Row(
-          key: const ValueKey('wall-toolbar'),
-          spacing: NdSpace.sm,
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: NdSpace.xs,
           children: [
-            if (box.maxWidth >= 172)
-              Text('屏幕墙', style: Theme.of(context).textTheme.titleLarge),
-            NdBadge('已开 ${wall.count}', tone: NdBadgeTone.blue, mono: true),
-            Expanded(child: _WallTabs(wall: wall)),
-            if (foldActions)
-              AnchoredPopover(
-                width: 204,
-                anchor: (_, menu) => NdIconButton(
-                  glyph: NdGlyph.adjustments,
-                  tooltip: '屏幕墙操作',
-                  onPressed: () => menu.isOpen ? menu.close() : menu.open(),
+            Row(
+              key: const ValueKey('wall-toolbar'),
+              spacing: NdSpace.sm,
+              children: [
+                if (box.maxWidth >= 172) Text('屏幕墙', style: NdTextStyle.title),
+                NdBadge(
+                  '已开 ${wall.wallCount}',
+                  tone: NdBadgeTone.blue,
+                  mono: true,
                 ),
-                panel: (_, _) => actions,
-              )
-            else
-              actions,
+                Expanded(child: _WallTabs(wall: wall)),
+                if (foldActions)
+                  AnchoredPopover(
+                    width: 204,
+                    anchor: (_, menu) => NdIconButton(
+                      glyph: NdGlyph.adjustments,
+                      tooltip: '屏幕墙操作',
+                      onPressed: () => menu.isOpen ? menu.close() : menu.open(),
+                    ),
+                    panel: (_, _) => actions,
+                  )
+                else
+                  actions,
+              ],
+            ),
+            if (wall.wallCount > 0 && windows.isNotEmpty)
+              Align(
+                alignment: AlignmentDirectional.centerEnd,
+                child: _WindowSessionsButton(sessions: windows),
+              ),
           ],
         );
       },
     ),
+  );
+}
+
+class _WindowSessionsButton extends StatelessWidget {
+  const _WindowSessionsButton({required this.sessions});
+
+  final List<WallSession> sessions;
+
+  @override
+  Widget build(BuildContext context) => NdButton(
+    glyph: NdGlyph.external,
+    size: NdButtonSize.sm,
+    onPressed: () async {
+      if (!await SessionWindow.focus(sessions.last.viewer) && context.mounted) {
+        NdToastOverlay.show(context, '无法聚焦独立远控窗口。');
+      }
+    },
+    child: Text('独立窗运行中 (${sessions.length})'),
   );
 }
 
@@ -214,7 +240,7 @@ class _WallTabs extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final sessions = wall.sessions.toList(growable: false);
+    final sessions = wall.tiles;
     if (sessions.isEmpty) return const SizedBox.shrink();
     return LayoutBuilder(
       builder: (context, box) {
@@ -283,7 +309,7 @@ class _SessionTab extends StatelessWidget {
 
   void _open() {
     onChoose?.call();
-    wall.openTarget(session.target);
+    wall.focus(session);
   }
 
   @override
@@ -293,7 +319,7 @@ class _SessionTab extends StatelessWidget {
     return ListenableBuilder(
       listenable: session,
       builder: (context, _) => Container(
-        height: 30,
+        constraints: const BoxConstraints(minHeight: 30),
         padding: const EdgeInsetsDirectional.only(start: NdSpace.xs),
         decoration: BoxDecoration(
           color: selected ? Color.alphaBlend(p.accentSoft, p.bgCard) : p.bgCard,
@@ -308,7 +334,7 @@ class _SessionTab extends StatelessWidget {
               child: GestureDetector(
                 onDoubleTap: session.handoff ? null : _open,
                 child: Tooltip(
-                  message: session.label,
+                  message: session.launch.tabTooltip,
                   child: NdButton(
                     variant: NdButtonVariant.ghost,
                     size: NdButtonSize.sm,
@@ -318,14 +344,10 @@ class _SessionTab extends StatelessWidget {
                         ? null
                         : () {
                             onChoose?.call();
-                            if (session.inWindow) {
-                              wall.openTarget(session.target);
-                            } else {
-                              wall.select(session);
-                            }
+                            wall.select(session);
                           },
                     child: Text(
-                      session.label,
+                      session.launch.tabLabel(wall.showDeviceCode(session)),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),
@@ -335,8 +357,8 @@ class _SessionTab extends StatelessWidget {
             ),
             NdIconButton(
               size: NdButtonSize.sm,
-              glyph: session.inWindow ? NdGlyph.external : NdGlyph.fullscreen,
-              tooltip: session.inWindow ? '打开独立窗口' : '专注 ${session.label}',
+              glyph: NdGlyph.fullscreen,
+              tooltip: '专注 ${session.label}',
               onPressed: session.handoff ? null : _open,
             ),
             NdIconButton(
@@ -381,12 +403,12 @@ class _WallActions extends StatelessWidget {
       final transfer = onTransfer != null
           ? () => onTransfer!(current && session.canSendFiles ? session : null)
           : current && session.canSendFiles
-          ? () => showWallFiles(context, session)
+          ? () => requestSessionFiles(context, session)
           : null;
       final actions = [
         _action(
-          NdGlyph.link,
-          '连接',
+          NdGlyph.add,
+          '添加到屏幕墙',
           wall.isFull ? null : onConnect,
           accent: true,
         ),

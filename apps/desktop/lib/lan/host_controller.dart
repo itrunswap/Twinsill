@@ -8,6 +8,7 @@ import '../connection/desktop_settings.dart';
 import '../connection/password_policy.dart';
 import '../connection/directory_origin.dart';
 import '../connection/transport_engine.dart';
+import '../transfer/host_transfer_notice.dart';
 import '../ui/brand.dart';
 import 'native_desktop.dart';
 
@@ -21,6 +22,7 @@ final class HostRequest {
     this.directory,
     this.controller, {
     this.controlNotice,
+    this.videoEnabled = true,
   });
   final int id;
   final String peer;
@@ -30,6 +32,7 @@ final class HostRequest {
   final bool directory;
   final String? controller;
   final String? controlNotice;
+  final bool videoEnabled;
 }
 
 final class HostSource {
@@ -37,14 +40,31 @@ final class HostSource {
   final String id, label;
 }
 
+typedef _IncomingSession = ({
+  String peer,
+  String grant,
+  int capabilities,
+  bool directory,
+  bool unattended,
+  bool videoEnabled,
+});
+
 final class HostController extends ChangeNotifier {
-  HostController(this.native, {required this.defaultDirectory});
+  HostController(
+    this.native, {
+    required this.defaultDirectory,
+    this.onFileTransfer,
+    this.onFileSessionEnded,
+  });
 
   static const _receiverCrashLimit = 2;
   static const _receiverStableAfter = Duration(minutes: 2);
 
   final NativeDesktop native;
   final String defaultDirectory;
+  final ValueChanged<HostTransferActivity>? onFileTransfer;
+  final ValueChanged<int?>? onFileSessionEnded;
+  String? _publishedFilePeerCode;
   List<String> interfaces = const ['127.0.0.1'];
   List<HostSource> sources = const [];
   DesktopSettings settings = const DesktopSettings();
@@ -56,6 +76,7 @@ final class HostController extends ChangeNotifier {
   final _passwordModes = <bool, ConnectionPasswordMode>{};
   final _securityConfigured = <bool>{};
   int activeCapabilities = 0;
+
   bool unattendedSession = false;
   bool loading = true;
   bool applying = false;
@@ -65,9 +86,12 @@ final class HostController extends ChangeNotifier {
   int _nextRequest = 0;
   int _receiverCrashes = 0;
   String? _receiverExitStatus;
-  int? _activeRequest, _directoryGeneration;
-  bool? _activeDirectory, _approvingDirectory;
-  Timer? _approvalTimer, _networkTimer;
+  final _requests = <int, HostRequest>{};
+  final _incoming = <int, _IncomingSession>{};
+  final _approvals = <int, ({bool directory, Timer timer})>{};
+  int? _directoryGeneration;
+  bool? _activeDirectory;
+  Timer? _networkTimer;
   _HostProcess? _current;
   String? _resolvedAddress;
 
@@ -88,6 +112,19 @@ final class HostController extends ChangeNotifier {
   bool hasSecurityPassword(bool directory) =>
       _securityConfigured.contains(directory);
 
+  bool isLocalDevice(RecentDevice device) {
+    final directory = device.origin != null;
+    final fingerprint = directory ? directoryIdentity : identity;
+    if (fingerprint != null &&
+        fingerprint.isNotEmpty &&
+        device.identity == fingerprint) {
+      return true;
+    }
+    return directory
+        ? device.origin == directoryOrigin && device.address == directoryDevice
+        : device.endpoint == endpoint;
+  }
+
   static String get _executable {
     const configured = String.fromEnvironment('NEXDESK_AGENT_PATH');
     if (configured.isNotEmpty) return configured;
@@ -102,6 +139,7 @@ final class HostController extends ChangeNotifier {
   }
 
   Future<void> initialize() async {
+    _publishFilePeer();
     try {
       final saved = await native.local({'operation': 'desktop_preferences'});
       if (_disposed) return;
@@ -283,24 +321,31 @@ final class HostController extends ChangeNotifier {
   }
 
   bool affectsCurrentSession(DesktopSettings config) {
-    final mode = _activeDirectory ?? _approvingDirectory ?? request?.directory;
-    if (mode == null) return false;
+    final modes = {
+      for (final session in _incoming.values) session.directory,
+      for (final approval in _approvals.values) approval.directory,
+      for (final pending in _requests.values) pending.directory,
+      if (request case final pending?) pending.directory,
+    };
+    if (modes.isEmpty) return false;
     final approvalChanges = config.approvalPolicy != settings.approvalPolicy;
     if (_sourceFor(config) != _sourceFor(settings) ||
+        config.fileAccessScope != settings.fileAccessScope ||
         config.shareRoot != settings.shareRoot ||
         !config.permissions.incoming.permits(settings.permissions.incoming) ||
         approvalChanges &&
             (unattendedSession ||
+                _incoming.values.any((item) => item.unattended) ||
                 config.approvalPolicy == ApprovalPolicy.trustedOnly)) {
       return true;
     }
-    if (mode) {
-      return config.activeDirectory(defaultDirectory) != directoryOrigin ||
-          config.idReceiveDisabled != settings.idReceiveDisabled ||
-          config.allowShell != settings.allowShell;
-    }
-    return _addressFor(config) != _addressFor(settings) ||
-        (config.lanAllowed && config.port != settings.port);
+    return modes.contains(true) &&
+            (config.activeDirectory(defaultDirectory) != directoryOrigin ||
+                config.idReceiveDisabled != settings.idReceiveDisabled ||
+                config.allowShell != settings.allowShell) ||
+        modes.contains(false) &&
+            (_addressFor(config) != _addressFor(settings) ||
+                config.lanAllowed && config.port != settings.port);
   }
 
   Future<String?> saveSettings(
@@ -344,11 +389,6 @@ final class HostController extends ChangeNotifier {
   Future<void> _apply(DesktopSettings config, {required bool save}) async {
     final source = _sourceFor(config);
     final address = _addressFor(config);
-    if (source.isEmpty && _current == null) {
-      if (save) await _saveWithoutReceiver(config);
-      issue = '没有可用的共享画面。请检查显示器、系统录屏权限和被控程序。';
-      return;
-    }
     final _HostProcess receiver;
     try {
       if (save && _current == null) _receiverCrashes = 0;
@@ -465,10 +505,13 @@ final class HostController extends ChangeNotifier {
     int capabilities = 0,
     bool rememberController = false,
   }) {
-    if (decision != 'deny' && request?.id == id) {
-      _approvingDirectory = request?.directory;
-      _approvalTimer?.cancel();
-      _approvalTimer = Timer(const Duration(seconds: 12), _approvalFinished);
+    if (request case final pending?
+        when pending.id == id && decision != 'deny') {
+      _approvals[id]?.timer.cancel();
+      _approvals[id] = (
+        directory: pending.directory,
+        timer: Timer(const Duration(seconds: 12), () => _approvalFinished(id)),
+      );
     }
     _current?.send({
       'command': 'decide',
@@ -480,6 +523,12 @@ final class HostController extends ChangeNotifier {
   }
 
   void revoke() => _current?.send({'command': 'revoke'});
+
+  void abortFileTransfer(int sessionId) {
+    if (_incoming.containsKey(sessionId)) {
+      _current?.send({'command': 'abort_file_transfer', 'session': sessionId});
+    }
+  }
 
   void reloadDirectoryProxy() =>
       _current?.send({'command': 'reload_directory_proxy'});
@@ -581,10 +630,27 @@ final class HostController extends ChangeNotifier {
     }
   }
 
-  void _approvalFinished() {
-    _approvalTimer?.cancel();
-    _approvingDirectory = null;
+  void _approvalFinished(int id) {
+    _approvals.remove(id)?.timer.cancel();
     _applyDeferredWhenIdle();
+  }
+
+  void _clearApprovals() {
+    for (final approval in _approvals.values) {
+      approval.timer.cancel();
+    }
+    _approvals.clear();
+  }
+
+  void _updateIncoming() {
+    final active =
+        _incoming.values.where((item) => item.videoEnabled).firstOrNull ??
+        _incoming.values.lastOrNull;
+    _activeDirectory = active?.directory;
+    peer = active?.peer;
+    grant = active?.grant;
+    activeCapabilities = active?.capabilities ?? 0;
+    unattendedSession = active?.unattended ?? false;
   }
 
   void _applyDeferredWhenIdle() {
@@ -633,38 +699,49 @@ final class HostController extends ChangeNotifier {
         final requestedControl = event['request_input'] == true;
         final canControl = requestedControl && event['can_input'] == true;
         final displays = event['displays'] == true;
-        request = HostRequest(
-          event['request'] as int,
+        final id = event['request'] as int;
+        _requests[id] = HostRequest(
+          id,
           event['peer'] as String,
           canControl,
           displays,
           event['capabilities'] as int? ?? 0,
           event['mode'] == 'id',
           event['controller'] as String?,
+          videoEnabled: event['video_enabled'] != false,
           controlNotice: requestedControl && !canControl
               ? _controlNotice(displays)
               : null,
         );
+        request = _requests.values.firstOrNull;
       case 'request_closed':
-        if (request?.id == event['request']) request = null;
+        _requests.remove(event['request']);
+        request = _requests.values.firstOrNull;
         _applyDeferredWhenIdle();
       case 'active':
-        _activeRequest = event['request'] as int;
-        _activeDirectory = event['mode'] == 'id';
-        peer = event['peer'] as String;
-        grant = event['grant'] as String;
-        activeCapabilities = event['capabilities'] as int? ?? 0;
-        unattendedSession = event['unattended'] == true;
-        _approvalFinished();
+        final id = event['request'] as int;
+        _incoming[id] = (
+          peer: event['peer'] as String,
+          grant: event['grant'] as String,
+          capabilities: event['capabilities'] as int? ?? 0,
+          directory: event['mode'] == 'id',
+          unattended: event['unattended'] == true,
+          videoEnabled: event['video_enabled'] != false,
+        );
+        _updateIncoming();
+        _approvalFinished(id);
       case 'ended':
-        if (event['request'] == _activeRequest) {
-          peer = grant = null;
-          activeCapabilities = 0;
-          unattendedSession = false;
-          _activeRequest = null;
-          _activeDirectory = null;
+        if (_incoming.remove(event['request']) != null) {
+          onFileSessionEnded?.call(event['request'] as int);
+          _updateIncoming();
           _applyDeferredWhenIdle();
         }
+      case 'file_transfer_activity':
+        final activity = HostTransferActivity.tryParse(event);
+        if (activity != null && _incoming.containsKey(activity.session)) {
+          onFileTransfer?.call(activity);
+        }
+        return;
       case 'code':
         if (event['directory'] == true) {
           directoryCode = event['code'] as String?;
@@ -695,6 +772,7 @@ final class HostController extends ChangeNotifier {
   void _exited(_HostProcess process) {
     if (!identical(process, _current)) return;
     _current = null;
+    _requests.clear();
     request = null;
     code = identity = endpoint = null;
     lanIssue = shareIssue = null;
@@ -702,13 +780,12 @@ final class HostController extends ChangeNotifier {
     directoryCode = directoryIdentity = directoryDevice = directoryStatus =
         null;
     _directoryGeneration = null;
-    activeCapabilities = 0;
-    unattendedSession = false;
-    peer = grant = null;
-    _activeRequest = null;
-    _activeDirectory = null;
+    _incoming.clear();
+    onFileSessionEnded?.call(null);
+    _updateIncoming();
     issue = _receiverFailure(process);
-    _approvalFinished();
+    _clearApprovals();
+    _applyDeferredWhenIdle();
     _notify();
   }
 
@@ -730,7 +807,32 @@ final class HostController extends ChangeNotifier {
   }
 
   void _notify() {
-    if (!_disposed) notifyListeners();
+    if (!_disposed) {
+      _publishFilePeer();
+      notifyListeners();
+    }
+  }
+
+  void _publishFilePeer() {
+    if (onFileTransfer == null) return;
+    final code = directoryDevice ?? '';
+    if (code == _publishedFilePeerCode) return;
+    _publishedFilePeerCode = code;
+    unawaited(_setFilePeer(code));
+  }
+
+  Future<void> _setFilePeer(String code) async {
+    try {
+      await native.local({
+        'operation': 'set_file_transfer_peer',
+        'label': Platform.localHostname,
+        'code': code,
+      });
+    } on StateError {
+      // Older libraries use the session address for the transfer notice.
+    } on OSError {
+      // A sandbox can restrict hostname lookup.
+    }
   }
 
   static String _settingsError(String error) => switch (error) {
@@ -738,6 +840,7 @@ final class HostController extends ChangeNotifier {
     'address' || 'listen' => '无法监听所选地址，请检查网卡和端口。',
     'source' => '无法使用所选显示器，请刷新并选择可共享的来源。',
     'share_root' => '无法打开被控端共享目录，请检查路径和权限。',
+    'file_access_scope' => '无法打开本机磁盘，请检查系统文件访问权限。',
     'download_root' => '无法打开本机接收文件的目录。',
     'directory' => '请输入有效的目录 HTTPS 地址。',
     'storage' => '本机设置无法保存。',
@@ -751,7 +854,7 @@ final class HostController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _networkTimer?.cancel();
-    _approvalTimer?.cancel();
+    _clearApprovals();
     if (_current case final receiver?) unawaited(receiver.stop());
     super.dispose();
   }

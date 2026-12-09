@@ -310,6 +310,7 @@ mod tests {
                     capture,
                     extended: true,
                     audio: false,
+                    video_enabled: true,
                     encoding: None,
                     start_paused: false,
                 },

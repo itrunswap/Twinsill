@@ -60,13 +60,15 @@ class _SettingRow extends StatelessWidget {
                 if (tag case final value?) NdBadge(value),
               ],
             ),
-            const SizedBox(height: NdSpace.xs),
-            Text(
-              description,
-              style: NdTextStyle.caption
-                  .merge(NdTextStyle.tnum)
-                  .copyWith(color: palette.textSecondary),
-            ),
+            if (description.isNotEmpty) ...[
+              const SizedBox(height: NdSpace.xs),
+              Text(
+                description,
+                style: NdTextStyle.caption
+                    .merge(NdTextStyle.tnum)
+                    .copyWith(color: palette.textSecondary),
+              ),
+            ],
           ],
         );
         return size.maxWidth < 440
@@ -88,69 +90,6 @@ class _SettingRow extends StatelessWidget {
       },
     ),
   );
-}
-
-class _SettingsDisclosure extends StatefulWidget {
-  const _SettingsDisclosure({required this.label, required this.child});
-
-  final String label;
-  final Widget child;
-
-  @override
-  State<_SettingsDisclosure> createState() => _SettingsDisclosureState();
-}
-
-class _SettingsDisclosureState extends State<_SettingsDisclosure> {
-  bool _expanded = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final p = context.nd;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        NdTappable(
-          expanded: _expanded,
-          onPressed: () => setState(() => _expanded = !_expanded),
-          builder: (context, states) => Container(
-            padding: const EdgeInsets.all(NdSpace.sm),
-            decoration: BoxDecoration(
-              color: states.contains(WidgetState.hovered)
-                  ? p.bgHover
-                  : p.bgSubtle,
-              borderRadius: BorderRadius.circular(NdRadius.sm),
-              border: Border.all(
-                color: states.contains(WidgetState.focused)
-                    ? p.borderFocus
-                    : NexDeskPalette.clear,
-              ),
-            ),
-            child: Row(
-              spacing: NdSpace.sm,
-              children: [
-                Expanded(
-                  child: Text(
-                    widget.label,
-                    style: NdTextStyle.label.copyWith(color: p.text),
-                  ),
-                ),
-                NdIcon(
-                  _expanded ? NdGlyph.chevronDown : NdGlyph.chevronRight,
-                  size: 16,
-                  color: p.textSecondary,
-                ),
-              ],
-            ),
-          ),
-        ),
-        if (_expanded)
-          Padding(
-            padding: const EdgeInsets.only(top: NdSpace.md),
-            child: widget.child,
-          ),
-      ],
-    );
-  }
 }
 
 class _VerificationModes extends StatelessWidget {

@@ -53,6 +53,26 @@ class _ConnectionApprovalDialogState extends State<ConnectionApprovalDialog> {
       control: request.canControl,
       capabilities: request.capabilities & SessionPermissions.full.capabilities,
     );
+    if (!request.videoEnabled) {
+      return NdModal(
+        title: '允许文件传输？',
+        closable: false,
+        actions: [
+          NdButton(
+            variant: NdButtonVariant.ghost,
+            onPressed: () => decide('deny', 0, false),
+            child: const Text('拒绝'),
+          ),
+          NdButton(
+            variant: NdButtonVariant.accent,
+            onPressed: () =>
+                decide('view', permissions.effectiveCapabilities, false),
+            child: const Text('允许文件传输'),
+          ),
+        ],
+        child: Text('${request.peer} 请求访问本机的文件。\n${permissions.summary}'),
+      );
+    }
     final audio =
         permissions.effectiveCapabilities & CollaborationCapability.audio.bit;
     final canLimit =

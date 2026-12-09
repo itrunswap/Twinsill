@@ -13,6 +13,7 @@ import 'package:twinsill_desktop/lan/remote_surface.dart';
 import 'package:twinsill_desktop/lan/session_screen.dart';
 import 'package:twinsill_desktop/lan/session_window.dart';
 import 'package:twinsill_desktop/session/cascading_menu.dart';
+import 'package:twinsill_desktop/session/floating_control_menu.dart';
 import 'package:twinsill_desktop/session/session_control_bar.dart';
 import 'package:twinsill_desktop/session/session_display_menu.dart';
 import 'package:twinsill_desktop/settings/workspace_preferences.dart';
@@ -70,68 +71,185 @@ Future<void> _tap(WidgetTester tester, Finder target) async {
 }
 
 void main() {
-  testWidgets(
-    'independent window switches its one toolbar and remembers the choice',
-    (tester) async {
-      final native = MenuDesktopFixture();
-      const key = WorkspacePreferences.sessionWindowChromeKey;
-      final changes = <Object?>[];
-      final messenger = tester.binding.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(_channel, (call) async {
-        if (call.method != 'displayPreferences') return null;
-        final args = call.arguments as Map;
-        if (args['key'] == key) changes.add(args['value']);
-        return {if (changes.isNotEmpty) key: changes.last};
-      });
-      addTearDown(() => messenger.setMockMethodCallHandler(_channel, null));
-      await _open(tester, native);
-      expect(find.byType(SessionControlBar), findsNothing);
-      expect(_ball, findsOneWidget);
-      final surface = tester.element(find.byType(RemoteSurface));
-      await _tap(tester, _ball);
-      expect(find.text('收回屏幕墙'), findsNothing);
-      await _tap(tester, find.text('显示顶部控制栏'));
-      expect(find.byType(SessionControlBar), findsOneWidget);
-      expect(_ball, findsNothing);
-      expect(tester.element(find.byType(RemoteSurface)), same(surface));
-      await _tap(tester, find.byTooltip('隐藏顶部栏（切为悬浮球）'));
-      expect(find.byType(SessionControlBar), findsNothing);
-      expect(_ball, findsOneWidget);
-      expect(tester.element(find.byType(RemoteSurface)), same(surface));
-      expect(changes, ['top_bar', 'floating']);
-      expect(native.preview.attached, [7]);
-      expect(native.preview.stopped, isEmpty);
-      await tester.pumpWidget(const SizedBox.shrink());
-    },
-  );
+  testWidgets('the floating controls open nonmodal diagnostics and security', (
+    tester,
+  ) async {
+    final native = MenuDesktopFixture(
+      control: true,
+      sessionSecuritySupported: true,
+      collaboration: MenuCollaborationFixture(systemDetails: true),
+    );
+    await _open(tester, native);
+    await _tap(tester, _ball);
+    await _tap(tester, _branch('安全'));
+    await _tap(tester, find.widgetWithText(NdMenuItem, '网络诊断'));
+    expect(find.text('网络诊断'), findsOneWidget);
+    expect(find.byType(NdModal), findsNothing);
+    expect(find.text('结束远控'), findsNothing);
+    await _tap(tester, find.text('展开'));
+    expect(find.text('连接详情'), findsOneWidget);
+    expect(find.text('系统性能'), findsOneWidget);
+    expect(find.text('画面呈现'), findsOneWidget);
+    expect(find.text('编码模式'), findsOneWidget);
+    expect(find.text('DXGI Desktop Duplication'), findsOneWidget);
+    expect(find.text('HDR'), findsOneWidget);
+    expect(find.text('分辨率&缩放'), findsOneWidget);
+    expect(
+      find.text('Apple M2 (本地) /\nNVIDIA GeForce RTX 3060 (远端)'),
+      findsOneWidget,
+    );
+    expect(
+      tester.getCenter(find.text('收起')).dy,
+      closeTo(tester.getCenter(find.text('网络延时')).dy, .01),
+    );
+    await _tap(tester, find.text('收起'));
+    expect(find.text('系统性能'), findsNothing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+    expect(
+      native.actions
+          .where((event) => event.action == DesktopAction.key)
+          .map((event) => event.down),
+      [true, false],
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.text('网络诊断'), findsNothing);
+    await _tap(tester, _ball);
+    await _tap(tester, _branch('安全'));
+    await _tap(tester, find.text('隐私与安全详情'));
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyB);
+    expect(find.text('隐私与安全'), findsOneWidget);
+    for (final label in ['隐私屏', '关闭被控显示器', '虚拟屏']) {
+      expect(find.text(label), findsOneWidget);
+      final toggle = tester.widget<NdSwitch>(
+        find.byWidgetPredicate((w) => w is NdSwitch && w.label == label),
+      );
+      expect(toggle.value, isFalse);
+      expect(toggle.onChanged, isNull);
+    }
+    expect(find.text('被控外接设备详情'), findsOneWidget);
+    for (final label in ['扬声器', '麦克风', '摄像头']) {
+      expect(find.text(label), findsOneWidget);
+    }
+    expect(find.text('Fixture Speakers'), findsOneWidget);
+    expect(find.text('Fixture Camera'), findsOneWidget);
+    expect(find.text('未找到设备'), findsOneWidget);
+    expect(find.text('数位板'), findsNothing);
+    expect(find.text('游戏手柄'), findsNothing);
+    expect(find.text('当前会话授权'), findsOneWidget);
+    expect(find.byType(NdModal), findsNothing);
+    expect(
+      native.actions
+          .where((event) => event.action == DesktopAction.key)
+          .map((event) => event.down),
+      [true, false, true, false],
+    );
+    final lock = find.byKey(const ValueKey('session-lock-on-disconnect'));
+    final pending = native.collaboration.pendingLock = Completer<void>();
+    expect(tester.widget<NdSwitch>(lock).value, isFalse);
+    await _tap(tester, lock);
+    expect(native.collaboration.lockRequests, [(7, true, false)]);
+    expect(tester.widget<NdSwitch>(lock).value, isFalse);
+    expect(tester.widget<NdSwitch>(lock).onChanged, isNull);
+    pending.complete();
+    await tester.pumpAndSettle();
+    expect(tester.widget<NdSwitch>(lock).value, isTrue);
+    expect(native.collaboration.deviceProbes, 1);
+
+    await _tap(tester, find.byTooltip('关闭隐私与安全'));
+    await _tap(tester, _ball);
+    await _tap(tester, _branch('安全'));
+    final lockItem = find.widgetWithText(NdMenuItem, '远控结束后自动锁定被控屏幕');
+    expect(tester.widget<NdMenuItem>(lockItem).toggle, isTrue);
+    await _tap(tester, lockItem);
+    expect(native.collaboration.lockRequests.last, (7, false, false));
+    expect(tester.widget<NdMenuItem>(lockItem).toggle, isFalse);
+    await _tap(tester, find.text('隐私与安全详情'));
+    expect(tester.widget<NdSwitch>(lock).value, isFalse);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('independent window always uses the eight-entry floating menu', (
+    tester,
+  ) async {
+    final native = MenuDesktopFixture(control: true);
+    await _open(
+      tester,
+      native,
+      fromWall: true,
+      preferences: const WorkspacePreferences({
+        WorkspacePreferences.sessionWindowChromeKey: 'top_bar',
+      }),
+    );
+    expect(find.byType(SessionControlBar), findsNothing);
+    expect(_ball, findsOneWidget);
+    final surface = tester.element(find.byType(RemoteSurface));
+    await _tap(tester, _ball);
+    final root = tester.widget<NdMenu>(
+      find.descendant(
+        of: find.byType(FloatingControlMenu),
+        matching: find.byType(NdMenu),
+      ),
+    );
+    expect(
+      root.items
+          .map(
+            (item) => switch (item) {
+              NdSubmenu() => item.label,
+              NdMenuItem() => item.label,
+              _ => null,
+            },
+          )
+          .whereType<String>(),
+      ['安全', '控制', '显示', '文件传输', '远程终端', '复制被控信息', '移入屏幕墙监看', '结束远控'],
+    );
+    for (final tooltip in ['切换显示器 · 1/2', '音量与静音', '最小化窗口', '切换全屏']) {
+      expect(find.byTooltip(tooltip), findsOneWidget);
+    }
+    expect(find.text('显示顶部控制栏'), findsNothing);
+    expect(find.text('连接与媒体统计'), findsNothing);
+    await _tap(tester, _ball);
+    expect(tester.element(find.byType(RemoteSurface)), same(surface));
+    expect(native.preview.attached, [7]);
+    expect(native.preview.stopped, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets(
-    'fullscreen temporarily uses the floating ball and restores the top bar',
+    'fullscreen keeps the floating menu and diagnostics above the full surface',
     (tester) async {
       final native = MenuDesktopFixture();
-      await _open(
-        tester,
-        native,
-        preferences: const WorkspacePreferences().withSessionWindowChrome(
-          SessionWindowChrome.topBar,
-        ),
-      );
-      expect(find.byType(SessionControlBar), findsOneWidget);
-      await _tap(tester, find.byTooltip('全屏'));
+      await _open(tester, native);
+      expect(find.byType(SessionControlBar), findsNothing);
+      final windowed = tester.getRect(find.byType(RemoteSurface));
+      await _tap(tester, _ball);
+      await _tap(tester, find.byTooltip('切换全屏'));
       expect(find.byType(SessionControlBar), findsNothing);
       expect(_ball, findsOneWidget);
+      final fullscreen = tester.getRect(find.byType(RemoteSurface));
+      expect(fullscreen, windowed);
+      await _tap(tester, _ball);
+      await _tap(tester, _branch('安全'));
+      await _tap(tester, find.widgetWithText(NdMenuItem, '网络诊断'));
+      expect(
+        find.byKey(const ValueKey('session-diagnostics-card')),
+        findsOneWidget,
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
       await _tap(tester, _ball);
       await _tap(tester, find.byTooltip('退出全屏'));
-      expect(find.byType(SessionControlBar), findsOneWidget);
-      expect(_ball, findsNothing);
+      expect(find.byType(SessionControlBar), findsNothing);
+      expect(_ball, findsOneWidget);
+      expect(tester.getRect(find.byType(RemoteSurface)), windowed);
       expect(native.preview.fullscreen, [true, false]);
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
 
-  for (final mode in SessionWindowChrome.values) {
+  for (final fullscreen in [false, true]) {
     testWidgets(
-      'docking from ${mode.name} closes without stopping the viewer',
+      'docking with fullscreen=$fullscreen closes without stopping the viewer',
       (tester) async {
         final native = MenuDesktopFixture(control: true);
         final calls = <MethodCall>[];
@@ -141,7 +259,7 @@ void main() {
           if (call.method == 'dock') {
             expect(native.preview.stopped, isEmpty);
             expect(native.actions.last.action, DesktopAction.release);
-            if (mode == SessionWindowChrome.floating) {
+            if (fullscreen) {
               expect(native.preview.fullscreen, [true, false]);
             }
             return true;
@@ -153,12 +271,10 @@ void main() {
           tester,
           native,
           fromWall: true,
-          preferences: const WorkspacePreferences()
-              .withSessionWindowChrome(mode)
-              .withValue('fullscreen', mode == SessionWindowChrome.floating),
+          preferences: WorkspacePreferences({'fullscreen': fullscreen}),
         );
-        if (mode == SessionWindowChrome.floating) await _tap(tester, _ball);
-        await _tap(tester, find.text('收回屏幕墙'));
+        await _tap(tester, _ball);
+        await _tap(tester, find.text('移入屏幕墙监看'));
         expect(calls.singleWhere((call) => call.method == 'dock').arguments, [
           7,
           false,
@@ -169,6 +285,147 @@ void main() {
       },
     );
   }
+
+  testWidgets(
+    'remote power locks directly and confirms restart and shutdown separately',
+    (tester) async {
+      final native = MenuDesktopFixture(
+        control: true,
+        powerActionsSupported: true,
+      );
+      await _open(tester, native);
+      Future<void> choose(String label) async {
+        await _tap(tester, _ball);
+        await _tap(tester, _branch('控制'));
+        await _tap(tester, find.widgetWithText(NdMenuItem, label));
+      }
+
+      await choose('锁定计算机');
+      expect(native.collaboration.powerRequests, [(7, 'lock')]);
+      expect(find.byType(NdModal), findsNothing);
+      expect(find.text('已向远端发送锁屏指令'), findsOneWidget);
+
+      for (final (label, verb, action) in [
+        ('重启计算机', '重启', 'restart'),
+        ('关闭计算机', '关机', 'shutdown'),
+      ]) {
+        final count = native.collaboration.powerRequests.length;
+        await choose(label);
+        expect(find.text('$label？'), findsOneWidget);
+        expect(find.textContaining('123 456 789'), findsOneWidget);
+        expect(find.textContaining('未保存的工作可能会丢失'), findsOneWidget);
+        final confirm = find.widgetWithText(NdButton, '确认$verb');
+        expect(
+          tester.widget<NdButton>(confirm).variant,
+          NdButtonVariant.danger,
+        );
+        expect(native.collaboration.powerRequests, hasLength(count));
+        await _tap(tester, find.widgetWithText(NdButton, '取消'));
+        expect(native.collaboration.powerRequests, hasLength(count));
+        await choose(label);
+        await _tap(tester, confirm);
+        expect(native.collaboration.powerRequests, hasLength(count + 1));
+        expect(native.collaboration.powerRequests.last, (7, action));
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets('remote power is unavailable to view-only and legacy peers', (
+    tester,
+  ) async {
+    final native = MenuDesktopFixture(
+      powerActionsSupported: true,
+      sessionSecuritySupported: true,
+    );
+    await _open(tester, native);
+    await _tap(tester, _ball);
+    await _tap(tester, _branch('安全'));
+    expect(
+      tester
+          .widget<NdMenuItem>(find.widgetWithText(NdMenuItem, '远控结束后自动锁定被控屏幕'))
+          .onPressed,
+      isNull,
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    await _tap(tester, _branch('控制'));
+    expect(find.widgetWithText(NdMenuItem, '申请控制'), findsOneWidget);
+    expect(find.text('切换为只读'), findsNothing);
+    for (final label in ['锁定计算机', '重启计算机', '关闭计算机']) {
+      expect(
+        tester
+            .widget<NdMenuItem>(find.widgetWithText(NdMenuItem, label))
+            .onPressed,
+        isNull,
+      );
+    }
+    expect(native.collaboration.powerRequests, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+
+    final older = MenuDesktopFixture(control: true);
+    await _open(tester, older);
+    await _tap(tester, _ball);
+    await _tap(tester, _branch('控制'));
+    await _tap(tester, find.widgetWithText(NdMenuItem, '锁定计算机'));
+    expect(find.text('被控端版本不支持此操作。'), findsOneWidget);
+    expect(older.collaboration.powerRequests, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+    'cursor scaling updates immediately and rolls back on save failure',
+    (tester) async {
+      final native = MenuDesktopFixture(control: true);
+      final messenger = tester.binding.defaultBinaryMessenger;
+      const key = WorkspacePreferences.scaleCursorKey;
+      final writes = <bool>[];
+      var saved = WorkspacePreferences.fromJson({key: true});
+      var response = Completer<bool>();
+      messenger.setMockMethodCallHandler(_channel, (call) async {
+        final args = call.arguments as Map;
+        if (args['key'] == key) {
+          final value = args['value'] as bool;
+          writes.add(value);
+          if (!await response.future) return null;
+          saved = WorkspacePreferences.fromJson(
+            saved.withValue(key, value).toJson(),
+          );
+        }
+        return {key: saved.scaleCursor};
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(_channel, null));
+      await _open(tester, native);
+      final surface = find.byType(RemoteSurface);
+      final element = tester.element(surface);
+      bool scale() => tester.widget<RemoteSurface>(surface).scaleCursor;
+      await _tap(tester, _ball);
+      await _tap(tester, _branch('显示'));
+      await _tap(tester, _branch('高级设置'));
+      final toggle = find.widgetWithText(NdMenuItem, '根据被控分辨率缩放鼠标大小');
+      expect(scale(), isTrue);
+      await _tap(tester, toggle);
+      expect(scale(), isFalse);
+      expect(saved.scaleCursor, isTrue);
+      expect(tester.widget<NdMenuItem>(toggle).onPressed, isNull);
+      response.complete(false);
+      await tester.pumpAndSettle();
+      expect(scale(), isTrue);
+      expect(find.text('显示偏好未保存，请稍后重试。'), findsOneWidget);
+
+      response = Completer<bool>();
+      await _tap(tester, toggle);
+      expect(scale(), isFalse);
+      response.complete(true);
+      await tester.pumpAndSettle();
+      expect(saved.scaleCursor, isFalse);
+      expect(writes, [false, false]);
+      expect(tester.element(surface), same(element));
+      expect(native.preview.attached, [7]);
+      expect(native.preview.stopped, isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 
   testWidgets(
     'wall shortcut requests docking and a denied close keeps control',
@@ -196,60 +453,51 @@ void main() {
         tester.widget<RemoteSurface>(find.byType(RemoteSurface)).canInput,
         isTrue,
       );
-      expect(find.text('无法收回屏幕墙，远程会话仍在此窗口中。'), findsOneWidget);
+      expect(find.text('无法移入屏幕墙，远程会话仍在此窗口中。'), findsOneWidget);
       await tester.pumpWidget(const SizedBox.shrink());
       expect(native.preview.stopped, [7]);
     },
   );
 
-  testWidgets(
-    'top tools share combinations, masked info, and one stats entry',
-    (tester) async {
-      final native = MenuDesktopFixture(control: true);
-      String? copied;
-      final messenger = tester.binding.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
-        if (call.method == 'Clipboard.setData') {
-          copied = (call.arguments as Map)['text'] as String?;
-        }
-        return null;
-      });
-      addTearDown(
-        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
-      );
-      await _open(
-        tester,
-        native,
-        preferences: const WorkspacePreferences().withSessionWindowChrome(
-          SessionWindowChrome.topBar,
-        ),
-      );
-      await _tap(tester, find.byTooltip('更多工具'));
-      for (final label in ['Alt + Tab', 'Ctrl + Esc', 'Command / Win + Tab']) {
-        expect(
-          tester
-              .widget<NdMenuItem>(find.widgetWithText(NdMenuItem, label))
-              .onPressed,
-          isNotNull,
-        );
+  testWidgets('floating controls keep system combinations and masked info', (
+    tester,
+  ) async {
+    final native = MenuDesktopFixture(control: true);
+    String? copied;
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied = (call.arguments as Map)['text'] as String?;
       }
-      expect(find.widgetWithText(NdMenuItem, '连接与媒体统计'), findsOneWidget);
-      await _tap(tester, find.text('Alt + Tab'));
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    await _open(tester, native);
+    await _tap(tester, _ball);
+    await _tap(tester, _branch('控制'));
+    for (final label in ['Alt + Tab', 'Ctrl + Esc', 'Command / Win + Tab']) {
       expect(
-        native.actions
-            .where((e) => e.action == DesktopAction.key)
-            .map((e) => e.down),
-        [true, true, false, false],
+        tester
+            .widget<NdMenuItem>(find.widgetWithText(NdMenuItem, label))
+            .onPressed,
+        isNotNull,
       );
-      await _tap(tester, find.byTooltip('更多工具'));
-      await _tap(tester, find.text('复制被控信息'));
-      expect(copied, contains('123 *** 789'));
-      expect(copied, isNot(contains('123456789')));
-      await _tap(tester, find.byKey(const ValueKey('session-display-trigger')));
-      expect(find.widgetWithText(NdMenuItem, '连接与媒体统计'), findsNothing);
-      await tester.pumpWidget(const SizedBox.shrink());
-    },
-  );
+    }
+    await _tap(tester, find.text('Alt + Tab'));
+    expect(
+      native.actions
+          .where((e) => e.action == DesktopAction.key)
+          .map((e) => e.down),
+      [true, true, false, false],
+    );
+    await _tap(tester, _ball);
+    await _tap(tester, find.text('复制被控信息'));
+    expect(copied, contains('123 *** 789'));
+    expect(copied, isNot(contains('123456789')));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   test(
     'true color defaults follow the preset and serializes a manual override',
@@ -304,28 +552,24 @@ void main() {
   });
 
   testWidgets(
-    'toolbar volume changes and mute restore run inside the anchored panel',
+    'floating volume applies a new level and mutes the remote sound',
     (tester) async {
       final native = MenuDesktopFixture();
       native.collaboration.grant |= CollaborationCapability.audio.bit;
-      await _open(
-        tester,
-        native,
-        preferences: const WorkspacePreferences().withSessionWindowChrome(
-          SessionWindowChrome.topBar,
-        ),
-      );
+      await _open(tester, native);
       final volume = find.byTooltip('音量与静音');
+      await _tap(tester, _ball);
       await _tap(tester, volume);
-      expect(find.byType(NdModal), findsNothing);
+      expect(find.text('远端音量'), findsOneWidget);
       final slider = tester.widget<NdSlider>(find.byType(NdSlider));
       slider.onChanged!(55);
-      slider.onChangeEnd!(55);
       await tester.pumpAndSettle();
-      expect(find.text('55%'), findsOneWidget);
-      final mute = find.widgetWithText(NdMenuItem, '静音');
-      await _tap(tester, mute);
-      expect(tester.widget<NdMenuItem>(mute).toggle, isTrue);
+      await _tap(tester, find.widgetWithText(NdButton, '应用'));
+      await _tap(tester, _ball);
+      await _tap(tester, volume);
+      expect(tester.widget<NdSlider>(find.byType(NdSlider)).value, 55);
+      await _tap(tester, find.widgetWithText(NdButton, '静音'));
+      await _tap(tester, _ball);
       expect(
         find.descendant(
           of: volume,
@@ -335,13 +579,11 @@ void main() {
         ),
         findsOneWidget,
       );
-      await _tap(tester, mute);
-      expect(tester.widget<NdMenuItem>(mute).toggle, isFalse);
       expect(
         native.collaboration.requests
             .where((r) => r['operation'] == 'volume')
             .map((r) => r['level']),
-        [55, 0, 55],
+        [55, 0],
       );
       await tester.pumpWidget(const SizedBox.shrink());
     },
@@ -364,7 +606,6 @@ void main() {
       addTearDown(() => messenger.setMockMethodCallHandler(_channel, null));
       await _open(tester, native);
       await _tap(tester, _ball);
-      expect(find.widgetWithText(NdMenuItem, '连接与媒体统计'), findsOneWidget);
       await _tap(tester, _branch('显示'));
       await _tap(tester, find.text('高级设置'));
       await _tap(tester, find.text('渲染加速'));
@@ -698,52 +939,43 @@ void main() {
     },
   );
 
-  testWidgets(
-    'fast refresh waits for the host and the media status uses current receiver stats',
-    (tester) async {
-      final native = MenuDesktopFixture()
-        ..info = DesktopInfo.fromJson({
-          'desktop': {'hardware_encoding': true},
-          'video_codec': 'video/H264',
-          'route': 'direct',
-          'decode_fps': 60,
-          'rtt_ms': 12,
-          'receive_kbps': 14200,
-        });
-      await _open(tester, native);
-      await _tap(tester, _ball);
-      await _tap(tester, _branch('显示'));
-      final refresh = find.widgetWithText(NdMenuItem, '极速刷新模式');
-      bool? enabled() => tester.widget<NdMenuItem>(refresh).toggle;
-      expect(enabled(), false);
-      final rejected = native.collaboration.pendingQuality = Completer();
-      await _tap(tester, find.text('极速刷新模式'));
-      expect(native.collaboration.qualities.last.lowLatency, isTrue);
-      expect(enabled(), false);
-      rejected.complete(
-        const VideoQuality(),
-      ); // Legacy host omits the new flag.
-      await tester.pumpAndSettle();
-      expect(enabled(), false);
+  testWidgets('fast refresh waits for the host to acknowledge the setting', (
+    tester,
+  ) async {
+    final native = MenuDesktopFixture()
+      ..info = DesktopInfo.fromJson({
+        'desktop': {'hardware_encoding': true},
+        'video_codec': 'video/H264',
+        'route': 'direct',
+        'decode_fps': 60,
+        'rtt_ms': 12,
+        'receive_kbps': 14200,
+      });
+    await _open(tester, native);
+    await _tap(tester, _ball);
+    await _tap(tester, _branch('显示'));
+    final refresh = find.widgetWithText(NdMenuItem, '极速刷新模式');
+    bool? enabled() => tester.widget<NdMenuItem>(refresh).toggle;
+    expect(enabled(), false);
+    final rejected = native.collaboration.pendingQuality = Completer();
+    await _tap(tester, find.text('极速刷新模式'));
+    expect(native.collaboration.qualities.last.lowLatency, isTrue);
+    expect(enabled(), false);
+    rejected.complete(const VideoQuality()); // Legacy host omits the new flag.
+    await tester.pumpAndSettle();
+    expect(enabled(), false);
 
-      final confirmed = native.collaboration.pendingQuality = Completer();
-      await _tap(tester, find.text('极速刷新模式'));
-      expect(enabled(), false);
-      confirmed.complete(native.collaboration.qualities.last);
-      await tester.pumpAndSettle();
-      expect(enabled(), true);
-      expect(native.localCalls.last.toString(), contains('low_latency: true'));
-      await _tap(tester, find.text('媒体状态条'));
-      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
-      await tester.pumpAndSettle();
-      expect(
-        find.text('H.264 硬编 · 1920×1080 · 60 fps · 14.2 Mbps · 12 ms · 直连'),
-        findsOneWidget,
-      );
-      expect(native.collaboration.calls, isNot(contains('diagnostics')));
-      await tester.pumpWidget(const SizedBox.shrink());
-    },
-  );
+    final confirmed = native.collaboration.pendingQuality = Completer();
+    await _tap(tester, find.text('极速刷新模式'));
+    expect(enabled(), false);
+    confirmed.complete(native.collaboration.qualities.last);
+    await tester.pumpAndSettle();
+    expect(enabled(), true);
+    expect(native.localCalls.last.toString(), contains('low_latency: true'));
+    expect(find.text('媒体状态条'), findsNothing);
+    expect(native.collaboration.calls, isNot(contains('diagnostics')));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets(
     'sharpness holds the released value until save and restores the last confirmed value on failure',

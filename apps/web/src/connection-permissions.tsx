@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useState, type KeyboardEvent } from "react";
 import { Capability } from "./protocol";
 
 export type ConnectionPermissions = {
@@ -70,6 +70,30 @@ export function storeConnectionPermissions(settings: ConnectionPermissions) {
   }
 }
 
+export function handleConnectionDialogKey(
+  event: KeyboardEvent<HTMLElement>,
+  dismiss: () => void,
+) {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    dismiss();
+    return;
+  }
+  if (event.key !== "Tab") return;
+  const controls = event.currentTarget.querySelectorAll<HTMLElement>(
+    "button:enabled, input:enabled, select:enabled",
+  );
+  if (!controls.length) return;
+  const first = controls.item(0);
+  const last = controls.item(controls.length - 1);
+  const active = document.activeElement;
+  if (event.shiftKey ? active === first : active === last) {
+    event.preventDefault();
+    (event.shiftKey ? last : first).focus();
+  }
+}
+
 export function PermissionsDialog({
   value,
   onSave,
@@ -93,11 +117,9 @@ export function PermissionsDialog({
     }
     return "custom";
   });
-  const dialog = useRef<HTMLFormElement>(null);
   return (
     <div className="scrim">
       <form
-        ref={dialog}
         role="dialog"
         aria-modal="true"
         aria-labelledby="permission-heading"
@@ -106,27 +128,7 @@ export function PermissionsDialog({
           event.preventDefault();
           onSave(custom);
         }}
-        onKeyDown={(event) => {
-          if (event.key === "Escape") {
-            event.preventDefault();
-            onClose();
-          }
-          if (event.key === "Tab") {
-            const controls = dialog.current?.querySelectorAll<HTMLElement>(
-              "button:enabled, input:enabled, select:enabled",
-            );
-            if (!controls?.length) return;
-            const first = controls.item(0);
-            const last = controls.item(controls.length - 1);
-            if (event.shiftKey && document.activeElement === first) {
-              event.preventDefault();
-              last.focus();
-            } else if (!event.shiftKey && document.activeElement === last) {
-              event.preventDefault();
-              first.focus();
-            }
-          }
-        }}
+        onKeyDown={(event) => handleConnectionDialogKey(event, onClose)}
       >
         <h2 id="permission-heading">连接偏好</h2>
         <label>

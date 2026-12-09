@@ -20,6 +20,7 @@ class _MobileHomeState extends State<MobileHome> {
   static const _profile = MethodChannel('dev.nexdesk/mobile_profile');
   String? _origin, _issue;
   bool _loading = true;
+  bool _fullscreen = false;
   int _reload = 0;
 
   @override
@@ -59,7 +60,11 @@ class _MobileHomeState extends State<MobileHome> {
       context: context,
       builder: (_) => _ServiceDialog(origin: _origin, parse: _httpsOrigin),
     );
-    if (!mounted || origin == null || origin == _origin) return;
+    if (!mounted) return;
+    if (origin == null || origin == _origin) {
+      _dismissIssue();
+      return;
+    }
     try {
       await _profile.invokeMethod<void>('saveDirectory', origin);
       if (mounted) {
@@ -73,71 +78,115 @@ class _MobileHomeState extends State<MobileHome> {
     }
   }
 
+  void _dismissIssue() {
+    if (_issue != null) setState(() => _issue = null);
+  }
+
+  void _toggleFullscreen() => setState(() => _fullscreen = !_fullscreen);
+
   @override
   Widget build(BuildContext context) {
     final origin = _origin;
-    return Scaffold(
-      appBar: AppBar(
-        title: Row(
-          children: [
-            const TwinsillMark(size: 30),
-            const SizedBox(width: 9),
-            Text(
-              twinsillDisplayName,
-              style: Theme.of(context).textTheme.titleLarge,
-            ),
-          ],
-        ),
-        shape: Border(
-          bottom: BorderSide(
-            color: Theme.of(context).colorScheme.outlineVariant,
-          ),
-        ),
-        actions: [
-          if (origin != null)
-            IconButton(
-              onPressed: () => setState(() => _reload++),
-              tooltip: '重新加载连接页面',
-              icon: const Icon(Icons.refresh),
-            ),
-          IconButton(
-            onPressed: _loading ? null : _configure,
-            tooltip: '连接服务设置',
-            icon: const Icon(Icons.settings_outlined),
-          ),
-        ],
-      ),
-      body: SafeArea(
-        child: Column(
-          children: [
-            if (_issue case final issue?)
-              MaterialBanner(
-                content: Text(issue),
-                actions: [
-                  TextButton(onPressed: _configure, child: const Text('设置')),
+    return PopScope(
+      canPop: !_fullscreen,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _fullscreen) _toggleFullscreen();
+      },
+      child: Scaffold(
+        appBar: _fullscreen ? null : _appBar(context, origin != null),
+        body: SafeArea(
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              Column(
+                children: [
+                  if (_issue case final issue?)
+                    MaterialBanner(
+                      content: Text(issue),
+                      actions: [
+                        TextButton(
+                          onPressed: _configure,
+                          child: const Text('设置'),
+                        ),
+                        TextButton(
+                          onPressed: _dismissIssue,
+                          child: const Text('关闭'),
+                        ),
+                      ],
+                    ),
+                  Expanded(
+                    child: _loading
+                        ? const Center(child: CircularProgressIndicator())
+                        : origin == null
+                        ? Center(
+                            child: FilledButton.icon(
+                              onPressed: _configure,
+                              icon: const Icon(Icons.dns_outlined),
+                              label: const Text('配置连接服务'),
+                            ),
+                          )
+                        : _MobileRemoteView(
+                            key: ValueKey((origin, _reload)),
+                            origin: origin,
+                          ),
+                  ),
                 ],
               ),
-            Expanded(
-              child: _loading
-                  ? const Center(child: CircularProgressIndicator())
-                  : origin == null
-                  ? Center(
-                      child: FilledButton.icon(
-                        onPressed: _configure,
-                        icon: const Icon(Icons.dns_outlined),
-                        label: const Text('配置连接服务'),
-                      ),
-                    )
-                  : _MobileRemoteView(
-                      key: ValueKey((origin, _reload)),
-                      origin: origin,
-                    ),
-            ),
-          ],
+              if (_fullscreen)
+                PositionedDirectional(
+                  top: 8,
+                  start: 8,
+                  child: IconButton.filledTonal(
+                    onPressed: _toggleFullscreen,
+                    tooltip: '退出全屏',
+                    icon: const Icon(Icons.fullscreen_exit),
+                  ),
+                ),
+            ],
+          ),
         ),
       ),
     );
   }
+
+  AppBar _appBar(BuildContext context, bool hasWebView) => AppBar(
+    title: Row(
+      children: [
+        const TwinsillMark(size: 30),
+        const SizedBox(width: 9),
+        Flexible(
+          child: Text(
+            twinsillDisplayName,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: Theme.of(context).textTheme.titleLarge,
+          ),
+        ),
+      ],
+    ),
+    shape: Border(
+      bottom: BorderSide(color: Theme.of(context).colorScheme.outlineVariant),
+    ),
+    actions: [
+      if (hasWebView) ...[
+        IconButton(
+          onPressed: _toggleFullscreen,
+          tooltip: '全屏显示',
+          icon: const Icon(Icons.fullscreen),
+        ),
+        IconButton(
+          onPressed: () => setState(() => _reload++),
+          tooltip: '重新加载连接页面',
+          icon: const Icon(Icons.refresh),
+        ),
+      ],
+      IconButton(
+        onPressed: _loading ? null : _configure,
+        tooltip: '连接服务设置',
+        icon: const Icon(Icons.settings_outlined),
+      ),
+    ],
+  );
 }
 
 class _ServiceDialog extends StatefulWidget {
@@ -207,6 +256,7 @@ class _MobileRemoteViewState extends State<_MobileRemoteView>
     with WidgetsBindingObserver {
   static const _viewType = 'dev.nexdesk/mobile_web';
   MethodChannel? _events;
+  double? _progress = 0;
 
   @override
   void initState() {
@@ -215,7 +265,24 @@ class _MobileRemoteViewState extends State<_MobileRemoteView>
   }
 
   void _ready(int viewId) {
-    _events = MethodChannel('dev.nexdesk/mobile_web/$viewId');
+    if (!mounted) return;
+    _events?.setMethodCallHandler(null);
+    final channel = MethodChannel('$_viewType/$viewId');
+    _events = channel;
+    channel.setMethodCallHandler((call) async {
+      if (!mounted || _events != channel || call.method != 'loadProgress') {
+        return;
+      }
+      final value = call.arguments;
+      if (value != null && value is! int) return;
+      final progress = value is int ? value.clamp(0, 100) / 100 : null;
+      if (_progress != progress) setState(() => _progress = progress);
+    });
+    unawaited(
+      channel.invokeMethod<void>('observeLoad').catchError((Object _) {
+        if (mounted && _events == channel) setState(() => _progress = null);
+      }),
+    );
     didChangeAppLifecycleState(
       WidgetsBinding.instance.lifecycleState ?? AppLifecycleState.resumed,
     );
@@ -237,6 +304,8 @@ class _MobileRemoteViewState extends State<_MobileRemoteView>
   @override
   void dispose() {
     didChangeAppLifecycleState(AppLifecycleState.detached);
+    _events?.setMethodCallHandler(null);
+    _events = null;
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -247,21 +316,39 @@ class _MobileRemoteViewState extends State<_MobileRemoteView>
     final gestures = {
       Factory<OneSequenceGestureRecognizer>(EagerGestureRecognizer.new),
     };
-    if (Platform.isAndroid) {
-      return AndroidView(
-        viewType: _viewType,
-        creationParams: settings,
-        creationParamsCodec: const StandardMessageCodec(),
-        gestureRecognizers: gestures,
-        onPlatformViewCreated: _ready,
-      );
-    }
-    return UiKitView(
-      viewType: _viewType,
-      creationParams: settings,
-      creationParamsCodec: const StandardMessageCodec(),
-      gestureRecognizers: gestures,
-      onPlatformViewCreated: _ready,
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        if (Platform.isAndroid)
+          AndroidView(
+            viewType: _viewType,
+            creationParams: settings,
+            creationParamsCodec: const StandardMessageCodec(),
+            gestureRecognizers: gestures,
+            onPlatformViewCreated: _ready,
+          )
+        else
+          UiKitView(
+            viewType: _viewType,
+            creationParams: settings,
+            creationParamsCodec: const StandardMessageCodec(),
+            gestureRecognizers: gestures,
+            onPlatformViewCreated: _ready,
+          ),
+        if (_progress case final progress?)
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            child: IgnorePointer(
+              child: LinearProgressIndicator(
+                value: progress > 0 ? progress : null,
+                minHeight: 2,
+                semanticsLabel: '加载连接页面',
+              ),
+            ),
+          ),
+      ],
     );
   }
 }

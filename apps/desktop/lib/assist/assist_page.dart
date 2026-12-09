@@ -7,6 +7,7 @@ import '../connection/desktop_settings.dart';
 import '../connection/device_id.dart';
 import '../connection/password_policy.dart';
 import '../connection/target_validator.dart';
+import '../devices/devices_page.dart' show DeviceConnectionMode;
 import '../lan/connection_password.dart';
 import '../lan/host_controller.dart';
 import '../ui/components/nd_components.dart';
@@ -35,6 +36,7 @@ class AssistPage extends StatefulWidget {
     required this.connecting,
     required this.active,
     required this.onConnect,
+    this.canRequestFiles = false,
     required this.onReceiverChanged,
     required this.onSettings,
     this.rememberPasswords = true,
@@ -43,7 +45,8 @@ class AssistPage extends StatefulWidget {
   final TargetValidator? validator;
   final HostController? host;
   final bool connecting, active, rememberPasswords;
-  final Future<void> Function(AssistTarget) onConnect;
+  final Future<void> Function(AssistTarget, DeviceConnectionMode) onConnect;
+  final bool canRequestFiles;
   final Future<void> Function(DesktopSettings) onReceiverChanged;
   final VoidCallback onSettings;
 
@@ -165,7 +168,7 @@ class _AssistPageState extends State<AssistPage> {
     });
   }
 
-  Future<void> _connect() async {
+  Future<void> _connect(DeviceConnectionMode mode) async {
     if (!_canConnect) return;
     final target = _target;
     setState(() {
@@ -173,7 +176,7 @@ class _AssistPageState extends State<AssistPage> {
       _remoteSecurity = false;
       _remotePasswordVisible = false;
     });
-    await widget.onConnect(target);
+    await widget.onConnect(target, mode);
   }
 
   Future<void> _copy(String text, String label) async {
@@ -447,10 +450,26 @@ class _AssistPageState extends State<AssistPage> {
       size: NdButtonSize.lg,
       height: 40,
       glyph: NdGlyph.link,
-      keepAccentWhenDisabled: true,
       loading: widget.connecting,
-      onPressed: _canConnect ? _connect : null,
-      child: Text(widget.connecting ? '连接中…' : '连接'),
+      onPressed: _canConnect
+          ? () => _connect(DeviceConnectionMode.control)
+          : null,
+      child: Text(widget.connecting ? '连接中…' : '发起远程控制'),
+    );
+    final files = NdButton(
+      key: const ValueKey('assist-connect-files'),
+      size: NdButtonSize.lg,
+      height: 40,
+      glyph: NdGlyph.transfer,
+      onPressed: _canConnect && widget.canRequestFiles
+          ? () => _connect(DeviceConnectionMode.files)
+          : null,
+      child: const Text('仅文件传输'),
+    );
+    final connectActions = Row(
+      mainAxisSize: MainAxisSize.min,
+      spacing: NdSpace.sm,
+      children: [connect, files],
     );
     final password = NdInput(
       fieldKey: const ValueKey('assist-password'),
@@ -466,7 +485,7 @@ class _AssistPageState extends State<AssistPage> {
       autocorrect: false,
       inputFormatters: [LengthLimitingTextInputFormatter(24)],
       onChanged: (_) => setState(() {}),
-      onSubmitted: (_) => _connect(),
+      onSubmitted: (_) => _connect(DeviceConnectionMode.control),
       suffix: _credentialAction(
         _remotePasswordVisible ? NdGlyph.eyeOff : NdGlyph.eye,
         _remotePasswordVisible ? '隐藏对方密码' : '显示对方密码',
@@ -489,18 +508,22 @@ class _AssistPageState extends State<AssistPage> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         spacing: NdSpace.md,
         children: [
-          if (inline)
+          if (width >= 500)
             Row(
               crossAxisAlignment: CrossAxisAlignment.end,
               spacing: NdSpace.sm,
               children: [
                 Expanded(child: target),
-                SizedBox(width: 100, child: connect),
+                connectActions,
               ],
             )
           else ...[
             target,
-            connect,
+            Wrap(
+              spacing: NdSpace.sm,
+              runSpacing: NdSpace.xs,
+              children: [connect, files],
+            ),
           ],
           if (inline)
             Row(
@@ -510,7 +533,7 @@ class _AssistPageState extends State<AssistPage> {
                 Expanded(child: password),
                 Padding(
                   padding: const EdgeInsets.only(bottom: NdSpace.xs),
-                  child: SizedBox(width: 120, child: remember),
+                  child: IntrinsicWidth(child: remember),
                 ),
               ],
             )

@@ -8,10 +8,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nexdesk_files::{FileError, RelativePath};
+use nexdesk_files::{Conflict, FileError, RelativePath};
 use nexdesk_media::{DesktopPipes, MediaStats, Quality, SoundStatus};
 use nexdesk_session::{
-    collaboration::{Capabilities, Reply, Request},
+    collaboration::{Capabilities, Problem, Reply, Request},
+    control::SessionSecurity,
     pairing::HostIdentity,
 };
 use nexdesk_store::Store;
@@ -24,8 +25,8 @@ use tokio::{
 
 use crate::{
     cursor::{Post, post_integer},
-    desktop::{DesktopContext, viewer_context, write_json},
-    file_transfer::{Control, Files, TransferSpec},
+    desktop::{DesktopContext, Target, viewer_context, write_json},
+    file_transfer::{Control, Files, PIPELINE_DEPTH, TransferSpec},
     json_snapshot::JsonSnapshot,
     rpc::{CallError, Rpc},
 };
@@ -53,8 +54,11 @@ pub(crate) struct Context {
 pub(crate) struct Link {
     pub capabilities: Capabilities,
     pub files: Option<Rpc>,
+    pub remote_upload: Arc<Mutex<Option<RelativePath>>>,
     remote: Rpc,
     identity: HostIdentity,
+    session_security: Arc<AtomicBool>,
+    power_actions: Arc<AtomicBool>,
 }
 
 impl Link {
@@ -66,7 +70,9 @@ impl Link {
             .call::<_, Result<Reply, nexdesk_session::collaboration::Problem>>(
                 id,
                 Vec::new(),
-                &Request::Diagnostics,
+                &Request::Diagnostics {
+                    include_devices: false,
+                },
                 Duration::from_millis(900),
             )
             .await
@@ -104,6 +110,7 @@ pub(crate) enum RecoveryStage {
     TrackEnded,
     PeerFailed,
     Timeout,
+    SoftwareDecoderRetry,
     Reconnecting,
 }
 
@@ -142,11 +149,33 @@ pub(crate) enum Operation {
         path: RelativePath,
         after: Option<String>,
     },
+    Directory {
+        remote: Option<bool>,
+        path: RelativePath,
+        conflict: Conflict,
+    },
+    RenameRemote {
+        from: RelativePath,
+        to: RelativePath,
+    },
+    DeleteRemote {
+        path: RelativePath,
+    },
+    RenameLocal {
+        from: RelativePath,
+        to: RelativePath,
+    },
+    DeleteLocal {
+        path: RelativePath,
+    },
     Transfer {
         transfer: TransferSpec,
     },
     UploadPath {
         path: String,
+        #[serde(default)]
+        destination: RelativePath,
+        conflict: Option<Conflict>,
     },
     Task {
         task: u64,
@@ -154,6 +183,10 @@ pub(crate) enum Operation {
     },
     Retry {
         task: u64,
+    },
+    ClearFinished {
+        #[serde(default)]
+        complete_only: bool,
     },
     Volume {
         level: u8,
@@ -213,7 +246,7 @@ impl Context {
         }
     }
 
-    pub fn new() -> (Arc<Self>, mpsc::Receiver<Command>) {
+    pub fn new(target: Option<Target>) -> (Arc<Self>, mpsc::Receiver<Command>) {
         let (submit, commands) = mpsc::channel(24);
         (
             Arc::new(Self {
@@ -225,7 +258,7 @@ impl Context {
                 transport: watch::channel(None).0,
                 results: Mutex::new(BTreeMap::new()),
                 info: Mutex::new(Info::default()),
-                files: Files::default(),
+                files: Files::new(target),
                 volume: Arc::new(AtomicU8::new(0)),
                 ended: AtomicBool::new(false),
                 upgrade: AtomicBool::new(false),
@@ -244,6 +277,31 @@ impl Context {
 
     pub fn watch_link(&self) -> watch::Receiver<Option<Link>> {
         self.transport.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_files(&self, files: Rpc, capabilities: Capabilities) {
+        self.transport.send_replace(Some(Link {
+            capabilities,
+            files: Some(files.clone()),
+            remote_upload: Arc::default(),
+            remote: files,
+            identity: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                .parse()
+                .unwrap(),
+            session_security: Arc::new(AtomicBool::new(false)),
+            power_actions: Arc::new(AtomicBool::new(false)),
+        }));
+    }
+
+    pub fn note_session_security(&self, security: Option<SessionSecurity>) {
+        if let Some(link) = self.transport.borrow().as_ref() {
+            link.session_security.store(security.is_some(), Relaxed);
+            link.power_actions.store(
+                security.and_then(|value| value.power_actions) == Some(true),
+                Relaxed,
+            );
+        }
     }
 
     pub fn start(self: &Arc<Self>, mut commands: mpsc::Receiver<Command>) -> CommandLoop {
@@ -287,7 +345,7 @@ impl Context {
                                     context.complete(id, notify, reply);
                                 });
                             }
-                            Operation::Volume { .. } | Operation::Task { .. }
+                            Operation::Volume { .. } | Operation::Task { .. } | Operation::ClearFinished { .. }
                                 | Operation::RequestControl => {
                                 context.complete(id, notify, context.operation(operation).await);
                             }
@@ -338,7 +396,7 @@ impl Context {
                         (client, vec![task])
                     };
                     let files = pipes.files.take().map(|pipe| {
-                        let (client, worker) = Rpc::ordered(pipe);
+                        let (client, worker) = Rpc::pipelined(pipe, PIPELINE_DEPTH);
                         tasks.push(worker);
                         client
                     });
@@ -367,8 +425,11 @@ impl Context {
                     self.transport.send_replace(Some(Link {
                         capabilities,
                         files,
+                        remote_upload: Arc::default(),
                         remote,
                         identity,
+                        session_security: Arc::new(AtomicBool::new(false)),
+                        power_actions: Arc::new(AtomicBool::new(false)),
                     }));
                     if let Ok(mut info) = self.info.lock() {
                         info.capabilities = Some(capabilities);
@@ -400,13 +461,54 @@ impl Context {
                 .list(self, remote, path, after)
                 .await
                 .map(|page| json!(page)),
+            Operation::Directory {
+                remote,
+                path,
+                conflict,
+            } => self
+                .files
+                .create_directory(self, remote.unwrap_or(true), path, conflict)
+                .await
+                .map(|name| json!({"name": name})),
+            Operation::RenameRemote { from, to } => self
+                .files
+                .rename_remote(self, from, to)
+                .await
+                .map(|()| Value::Null),
+            Operation::DeleteRemote { path } => self
+                .files
+                .delete_remote(self, path)
+                .await
+                .map(|()| Value::Null),
+            Operation::RenameLocal { from, to } => self
+                .files
+                .modify_local(
+                    self.clone(),
+                    nexdesk_files::FileRequest::Rename { from, to },
+                )
+                .await
+                .map(|()| Value::Null),
+            Operation::DeleteLocal { path } => self
+                .files
+                .modify_local(self.clone(), nexdesk_files::FileRequest::Delete { path })
+                .await
+                .map(|()| Value::Null),
             Operation::Transfer { transfer } => self
                 .files
                 .start(self.clone(), transfer)
                 .map(|task| json!({"task":task})),
-            Operation::UploadPath { path } => self
+            Operation::UploadPath {
+                path,
+                destination,
+                conflict,
+            } => self
                 .files
-                .upload_path(self.clone(), path)
+                .upload_path(
+                    self.clone(),
+                    path,
+                    destination,
+                    conflict.unwrap_or(Conflict::KeepBoth),
+                )
                 .await
                 .map(|task| json!({"task":task})),
             Operation::Task { task, control } => {
@@ -416,6 +518,10 @@ impl Context {
                 .files
                 .retry(self.clone(), task)
                 .map(|task| json!({"task":task})),
+            Operation::ClearFinished { complete_only } => self
+                .files
+                .clear_finished(complete_only)
+                .map(|_| Value::Null),
             Operation::RequestControl => {
                 if self.link().is_none() || self.files.busy() {
                     return json!({"error":"busy"});
@@ -441,10 +547,28 @@ impl Context {
         if let Request::Quality { quality } = request {
             return self.send_quality(&link.remote, id, epoch, quality).await;
         }
-        let deadline = if matches!(request, Request::Diagnostics) {
-            Duration::from_millis(1200)
-        } else {
-            Duration::from_secs(8)
+        if matches!(request, Request::PowerAction { .. }) && !link.power_actions.load(Relaxed) {
+            return json!({"error":Problem::Unsupported});
+        }
+        let needs_session_security = matches!(
+            request,
+            Request::SetLockOnDisconnect { .. }
+                | Request::Diagnostics {
+                    include_devices: true
+                }
+        );
+        if needs_session_security && !link.session_security.load(Relaxed) {
+            return json!({"error":"unsupported"});
+        }
+        let deadline = match request {
+            Request::Diagnostics {
+                include_devices: false,
+            } => Duration::from_millis(1200),
+            Request::Diagnostics {
+                include_devices: true,
+            }
+            | Request::SetLockOnDisconnect { .. } => Duration::from_secs(3),
+            _ => Duration::from_secs(8),
         };
         let response = link
             .remote
@@ -536,8 +660,8 @@ pub(crate) struct CommandLoop {
 impl Drop for CommandLoop {
     fn drop(&mut self) {
         self.context.ended.store(true, Relaxed);
-        self.context.files.cancel_all();
         self.task.abort();
+        self.context.files.cancel_all();
     }
 }
 
@@ -737,6 +861,7 @@ fn info_snapshot(id: u64) -> Option<Value> {
     }
     Some(json!({
         "session": session,
+        "system": nexdesk_platform::system_info(),
         "transport_engine": transport_engine,
         "native_fallback_reason": native_fallback_reason,
         "native_diagnostic": native_diagnostic,
@@ -771,7 +896,7 @@ mod tests {
 
     #[test]
     fn recovery_events_are_bounded_and_new_transports_require_a_fresh_quality_ack() {
-        let (context, _commands) = Context::new();
+        let (context, _commands) = Context::new(None);
         for _ in 0..40 {
             context.record_recovery(RecoveryStage::MediaStalled);
         }
@@ -794,7 +919,7 @@ mod tests {
 
     #[test]
     fn resumed_rates_use_only_visible_samples() {
-        let (context, _commands) = Context::new();
+        let (context, _commands) = Context::new(None);
         let mut attachment = Attachment {
             context: context.clone(),
             tasks: Vec::new(),

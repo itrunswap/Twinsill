@@ -8,13 +8,19 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:twinsill_desktop/assist/assist_page.dart';
 import 'package:twinsill_desktop/connection/desktop_settings.dart';
+import 'package:twinsill_desktop/connection/session_permissions.dart';
 import 'package:twinsill_desktop/connection/target_validator.dart';
 import 'package:twinsill_desktop/connection/transport_engine.dart';
+import 'package:twinsill_desktop/connection/video_quality.dart';
+import 'package:twinsill_desktop/devices/devices_page.dart';
 import 'package:twinsill_desktop/lan/host_controller.dart';
+import 'package:twinsill_desktop/lan/native_collaboration.dart'
+    show CollaborationCapability;
 import 'package:twinsill_desktop/lan/session_window.dart';
 import 'package:twinsill_desktop/settings/feedback_page.dart';
 import 'package:twinsill_desktop/settings/settings_page.dart';
 import 'package:twinsill_desktop/settings/workspace_preferences.dart';
+import 'package:twinsill_desktop/ui/app_shell.dart';
 import 'package:twinsill_desktop/ui/nexdesk_theme.dart';
 import 'package:twinsill_desktop/ui/components/nd_components.dart';
 
@@ -36,11 +42,303 @@ class _LanValidator extends Fake implements TargetValidator {
 
 void main() {
   testWidgets(
+    'window, Mac keyboard and privacy settings save real preferences',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1160, 880));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      var category = SettingsCategory.appearance;
+      var preferences = const WorkspacePreferences();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: nexdeskTheme(Brightness.light),
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (context, update) => SettingsPage(
+                category: category,
+                onCategory: (value) => update(() => category = value),
+                preferences: preferences,
+                host: null,
+                saving: false,
+                onSave: (value) async => update(() {
+                  preferences = WorkspacePreferences.fromJson(value.toJson());
+                }),
+                onReceiverChanged: (_) async {},
+                onResetPresets: () {},
+                onSaveProxy: (_, _) async => false,
+                onTemporaryPassword: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+
+      Future<void> tap(Finder finder) async {
+        await tester.ensureVisible(finder);
+        await tester.tap(finder);
+        await tester.pumpAndSettle();
+      }
+
+      Finder toggle(String label) =>
+          find.byWidgetPredicate((w) => w is NdSwitch && w.label == label);
+      Finder categoryItem(String name) =>
+          find.byKey(ValueKey('settings-category-$name'));
+      expect(find.text('外观与显示'), findsWidgets);
+      expect(find.text('连接设置'), findsOneWidget);
+      final multiTab = toggle('使用多标签模式打开新连接');
+      final showCode = toggle('标签页显示设备代码');
+      expect(tester.widget<NdSwitch>(multiTab).value, isTrue);
+      expect(tester.widget<NdSwitch>(showCode).value, isFalse);
+      await tap(multiTab);
+      await tap(showCode);
+      final launchPrefs = WorkspacePreferences.fromJson(
+        preferences.forSession(),
+      );
+      expect(launchPrefs.multiTabWindow, isFalse);
+      expect(launchPrefs.tabShowDeviceCode, isTrue);
+
+      await tap(categoryItem('input'));
+      expect(find.text('远控 macOS 按键映射'), findsOneWidget);
+      expect(find.text('待接入'), findsNothing);
+      final selections = find.byType(NdSelect<String>);
+      expect(selections, findsNothing);
+      await tap(toggle('启用跨平台修饰键映射'));
+      expect(preferences.mapModifiers, isTrue);
+      expect(
+        tester
+            .widgetList<NdSelect<String>>(selections)
+            .map((select) => select.value),
+        ['command', 'control', 'option'],
+      );
+      await tap(selections.first);
+      await tap(find.byKey(const ValueKey('option')));
+      expect(preferences.macModifierKeys.ctrl.name, 'option');
+
+      await tap(categoryItem('security'));
+      expect(find.text('隐私与锁屏'), findsOneWidget);
+      final awake = toggle('本机被控时屏幕常亮');
+      final lock = toggle('远控结束后自动锁定被控屏幕');
+      expect(tester.widget<NdSwitch>(awake).value, isFalse);
+      await tap(awake);
+      await tap(lock);
+      expect(preferences.keepScreenAwakeWhenControlled, isTrue);
+      expect(preferences.lockRemoteOnDisconnect, isTrue);
+      expect(tester.takeException(), isNull);
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.windows}),
+  );
+
+  testWidgets(
+    'opening settings selects general and sleep policy follows OS acknowledgements',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1160, 780));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final native = _PowerSettingsDesktop();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: nexdeskTheme(Brightness.light),
+          builder: (_, child) => NdToastOverlay(child: child!),
+          home: AppShell(validator: null, desktop: native),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(native.powerCalls, [true]);
+
+      await tester.tap(find.byKey(const ValueKey('workspace-nav-settings')));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<NdButton>(
+              find.byKey(const ValueKey('settings-category-general')),
+            )
+            .active,
+        isTrue,
+      );
+      final power = find.byKey(const ValueKey('settings-prevent-sleep'));
+      expect(tester.widget<NdSwitch>(power).value, isTrue);
+      await tester.tap(power);
+      await tester.pumpAndSettle();
+      expect(native.powerCalls, [true, false]);
+      expect(native.saved.preventSleep, isFalse);
+      expect(tester.widget<NdSwitch>(power).value, isFalse);
+
+      native.rejectPower = true;
+      await tester.tap(power);
+      await tester.pumpAndSettle();
+      expect(native.powerCalls, [true, false, true]);
+      expect(native.saves, 1);
+      expect(tester.widget<NdSwitch>(power).value, isFalse);
+
+      native.rejectPower = false;
+      native.rejectSave = true;
+      await tester.tap(power);
+      await tester.pumpAndSettle();
+      expect(native.powerCalls, [true, false, true, true, false]);
+      expect(native.saved.preventSleep, isFalse);
+      expect(tester.widget<NdSwitch>(power).value, isFalse);
+
+      native.rejectSave = false;
+      await tester.tap(power);
+      await tester.pumpAndSettle();
+      expect(native.powerCalls.last, isTrue);
+      expect(native.saved.preventSleep, isTrue);
+      expect(
+        WorkspacePreferences.fromJson(native.saved.forSession()).preventSleep,
+        isTrue,
+      );
+      expect(tester.widget<NdSwitch>(power).value, isTrue);
+      expect(tester.takeException(), isNull);
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.windows}),
+  );
+
+  testWidgets(
+    'general settings open, change and remember the local download directory',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1100, 780));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final host = HostController(
+        MenuDesktopFixture(),
+        defaultDirectory: 'https://example.test',
+      )..loading = false;
+      addTearDown(host.dispose);
+      final messenger = tester.binding.defaultBinaryMessenger;
+      const background = MethodChannel('dev.nexdesk/background');
+      const folders = MethodChannel('dev.nexdesk/m1_texture');
+      final fallback = Platform.isWindows
+          ? r'C:\Fixture\Downloads'
+          : '/home/fixture/Downloads';
+      final custom = Platform.isWindows
+          ? r'D:\Fixture\Received'
+          : '/home/fixture/Received';
+      var startup = false;
+      var tray = true;
+      final runtimeCalls = <(String, Object?)>[];
+      messenger.setMockMethodCallHandler(background, (call) async {
+        switch (call.method) {
+          case 'setStartup':
+            startup = call.arguments == true;
+          case 'setTray':
+            tray = call.arguments == true;
+          case 'status':
+            return {
+              'startupSupported': true,
+              'startupEnabled': startup,
+              'traySupported': true,
+              'trayEnabled': tray,
+            };
+        }
+        runtimeCalls.add((call.method, call.arguments));
+        return null;
+      });
+      messenger.setMockMethodCallHandler(folders, (call) async {
+        return switch (call.method) {
+          'defaultDownloadDirectory' => fallback,
+          'selectDirectory' => custom,
+          _ => null,
+        };
+      });
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(background, null);
+        messenger.setMockMethodCallHandler(folders, null);
+      });
+
+      var category = SettingsCategory.general;
+      var preferences = const WorkspacePreferences();
+      final opened = <String>[];
+      final savedPaths = <String>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: nexdeskTheme(Brightness.light),
+          builder: (_, child) => NdToastOverlay(child: child!),
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (_, update) => SettingsPage(
+                category: category,
+                onCategory: (value) => update(() => category = value),
+                preferences: preferences,
+                host: host,
+                saving: false,
+                onSave: (value) async => update(() {
+                  preferences = WorkspacePreferences.fromJson(value.toJson());
+                }),
+                onReceiverChanged: (value) async => update(() {
+                  savedPaths.add(value.downloadRoot);
+                  host.settings = value;
+                }),
+                onResetPresets: () {},
+                onSaveProxy: (_, _) async => false,
+                onTemporaryPassword: () {},
+                openDirectory: (path) async {
+                  opened.add(path);
+                  return true;
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('系统运行'), findsOneWidget);
+      expect(find.text('文件默认存储路径'), findsOneWidget);
+      expect(find.text(fallback), findsOneWidget);
+      Finder toggle(String label) =>
+          find.byWidgetPredicate((w) => w is NdSwitch && w.label == label);
+      await tester.tap(toggle('开机自动启动'));
+      await tester.pumpAndSettle();
+      await tester.tap(toggle('系统托盘常驻'));
+      await tester.pumpAndSettle();
+      expect(runtimeCalls, [('setStartup', true), ('setTray', false)]);
+
+      final open = find.widgetWithText(NdButton, '打开');
+      await tester.ensureVisible(open);
+      await tester.tap(open);
+      await tester.pumpAndSettle();
+      expect(opened, [fallback]);
+      expect(find.text('已打开系统默认下载目录。'), findsOneWidget);
+
+      final change = find.widgetWithText(NdButton, '更改目录');
+      await tester.ensureVisible(change);
+      await tester.tap(change);
+      await tester.pumpAndSettle();
+      expect(savedPaths, [custom]);
+      expect(find.text(custom), findsOneWidget);
+      await tester.tap(open);
+      await tester.pumpAndSettle();
+      expect(opened, [fallback, custom]);
+
+      final autoOpen = find.byKey(
+        const ValueKey('settings-auto-open-download-dir'),
+      );
+      expect(tester.widget<NdCheckbox>(autoOpen).value, isFalse);
+      await tester.ensureVisible(autoOpen);
+      await tester.tap(autoOpen);
+      await tester.pumpAndSettle();
+      expect(preferences.autoOpenDownloadDir, isTrue);
+      expect(
+        WorkspacePreferences.fromJson(preferences.forSession())
+            .autoOpenDownloadDir,
+        isTrue,
+      );
+      expect(tester.widget<NdCheckbox>(autoOpen).value, isTrue);
+
+      await tester.tap(
+        find.byKey(const ValueKey('settings-category-appearance')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('独立远控窗默认工具栏'), findsNothing);
+      expect(find.text('明暗模式'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
     'typing an endpoint keeps the caret until the address is committed',
     (tester) async {
       await tester.binding.setSurfaceSize(const Size(1120, 760));
       addTearDown(() => tester.binding.setSurfaceSize(null));
       AssistTarget? connected;
+      DeviceConnectionMode? connectionMode;
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
@@ -49,7 +347,10 @@ void main() {
               host: null,
               connecting: false,
               active: true,
-              onConnect: (target) async => connected = target,
+              onConnect: (target, mode) async {
+                connected = target;
+                connectionMode = mode;
+              },
               onReceiverChanged: (_) async {},
               onSettings: () {},
             ),
@@ -95,6 +396,7 @@ void main() {
       expect(connected?.address, 'fd00::12');
       expect(connected?.port, '54322');
       expect(connected?.remember, isFalse);
+      expect(connectionMode, DeviceConnectionMode.control);
     },
   );
 
@@ -179,6 +481,188 @@ void main() {
       ]);
       expect(find.text('代理配置已保存，已清除该账号的代理密码。'), findsOneWidget);
       expect(prefs.get<Map>('proxy')?['enabled'], isFalse);
+    },
+  );
+
+  testWidgets(
+    'the four receiver permissions change only their intended settings',
+    (tester) async {
+      final files =
+          CollaborationCapability.fileRead.bit |
+          CollaborationCapability.fileWrite.bit;
+      final clipboard = CollaborationCapability.clipboard.bit;
+      final text = CollaborationCapability.text.bit;
+      final initial =
+          SessionPermissions.full.capabilities &
+          ~CollaborationCapability.fileWrite.bit;
+      const outgoing = SessionPermissions.viewing;
+      final host = HostController(MenuDesktopFixture(), defaultDirectory: '')
+        ..loading = false
+        ..settings = DesktopSettings(
+          permissions: DesktopPermissions(
+            outgoing: outgoing,
+            deviceAuthorization: true,
+            incoming: SessionPermissions(control: true, capabilities: initial),
+          ),
+        );
+      addTearDown(host.dispose);
+      final changes = <DesktopSettings>[];
+      await tester.binding.setSurfaceSize(const Size(1100, 820));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (context, update) => _settingsPage(
+                SettingsCategory.security,
+                const WorkspacePreferences(),
+                host: host,
+                onReceiverChanged: (settings) async {
+                  changes.add(settings);
+                  update(
+                    () => host.settings = DesktopSettings.fromJson(
+                      settings.toJson(),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+
+      Finder switchFor(String label) => find.byWidgetPredicate(
+        (widget) => widget is NdSwitch && widget.label == label,
+      );
+      Future<void> toggle(String label) async {
+        final finder = switchFor(label);
+        await tester.ensureVisible(finder);
+        await tester.tap(finder);
+        await tester.pumpAndSettle();
+      }
+
+      final row = find.byWidgetPredicate(
+        (widget) => widget is NdSectionCard && widget.title == '本机被控权限',
+      );
+      expect(
+        find.descendant(of: row, matching: find.byType(NdSwitch)),
+        findsNWidgets(4),
+      );
+      expect(tester.widget<NdSwitch>(switchFor('允许远程文件传输')).value, isTrue);
+      await toggle('允许远程键鼠控制');
+      expect(changes.single.permissions.incoming.control, isFalse);
+      expect(changes.last.permissions.incoming.capabilities, initial & ~text);
+      await toggle('允许远程键鼠控制');
+      expect(changes.last.permissions.incoming.control, isTrue);
+      expect(changes.last.permissions.incoming.capabilities, initial & ~text);
+
+      await toggle('允许同步剪贴板');
+      expect(
+        changes.last.permissions.incoming.capabilities,
+        initial & ~(text | clipboard),
+      );
+      await toggle('允许同步剪贴板');
+      expect(changes.last.permissions.incoming.capabilities, initial & ~text);
+
+      await toggle('允许远程文件传输');
+      expect(
+        changes.last.permissions.incoming.capabilities,
+        initial & ~(text | files),
+      );
+      await toggle('允许远程文件传输');
+      expect(
+        changes.last.permissions.incoming.capabilities,
+        (initial & ~text) | files,
+      );
+
+      await toggle('允许远程终端（PTY）');
+      expect(changes.last.allowShell, isTrue);
+      await toggle('允许远程终端（PTY）');
+      expect(changes.last.allowShell, isFalse);
+      expect(changes, hasLength(8));
+      for (final settings in changes) {
+        expect(settings.permissions.deviceAuthorization, isTrue);
+        expect(settings.permissions.outgoing.control, outgoing.control);
+        expect(
+          settings.permissions.outgoing.capabilities,
+          outgoing.capabilities,
+        );
+      }
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'all-directory access requires confirmation and preserves the latest receiver draft',
+    (tester) async {
+      final host = HostController(MenuDesktopFixture(), defaultDirectory: '')
+        ..loading = false
+        ..settings = const DesktopSettings(shareRoot: r'C:\Shared')
+        ..request = const HostRequest(1, '来访设备', true, true, 63, false, null);
+      addTearDown(host.dispose);
+      final applied = <DesktopSettings>[];
+      await tester.binding.setSurfaceSize(const Size(1100, 820));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (_, update) => _settingsPage(
+                SettingsCategory.security,
+                const WorkspacePreferences(),
+                host: host,
+                onReceiverChanged: (settings) async {
+                  applied.add(settings);
+                  host.cancelDeferredSettings();
+                  update(
+                    () => host.settings = DesktopSettings.fromJson(
+                      settings.toJson(),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+      final access = find.byKey(const ValueKey('receiver-file-access-scope'));
+      await tester.ensureVisible(access);
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<NdSegmented<FileAccessScope>>(access).value,
+        FileAccessScope.shareRoot,
+      );
+      final full = find.text('允许浏览本机全部目录');
+      await tester.tap(full);
+      await tester.pumpAndSettle();
+      expect(find.text('允许浏览本机全部目录？'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(applied, isEmpty);
+      await tester.tap(full);
+      await tester.pumpAndSettle();
+      expect(
+        await host.saveSettings(
+          host.settings.withLanListener(port: 54080, shareRoot: r'C:\Pending'),
+          afterSession: true,
+        ),
+        isNull,
+      );
+      expect(host.hasDeferredSettings, isTrue);
+      expect(host.settings.shareRoot, r'C:\Shared');
+      await tester.tap(find.text('开启全盘访问'));
+      await tester.pumpAndSettle();
+      expect(applied.single.toJson()['file_access_scope'], 'full_system');
+      expect(applied.single.port, 54080);
+      expect(applied.single.shareRoot, r'C:\Pending');
+      expect(find.textContaining('全盘访问已开启'), findsOneWidget);
+      final share = find.descendant(of: access, matching: find.text('共享目录'));
+      await tester.ensureVisible(share);
+      await tester.tap(share);
+      await tester.pumpAndSettle();
+      expect(applied.last.fileAccessScope, FileAccessScope.shareRoot);
+      expect(host.settings.shareRoot, r'C:\Pending');
+      expect(find.text('被控端文件共享目录'), findsOneWidget);
     },
   );
 
@@ -298,7 +782,7 @@ void main() {
             host: host,
             connecting: false,
             active: true,
-            onConnect: (_) async {},
+            onConnect: (_, _) async {},
             onReceiverChanged: (_) async {},
             onSettings: () {},
           ),
@@ -336,74 +820,163 @@ void main() {
     expect(find.text('t7EdJ8'), findsNothing);
   });
 
-  testWidgets('persists display preferences and omits unfinished controls', (
-    tester,
-  ) async {
-    await tester.binding.setSurfaceSize(const Size(960, 620));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    var prefs = const WorkspacePreferences();
-    var category = SettingsCategory.display;
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: nexdeskTheme(Brightness.dark),
-        home: Scaffold(
-          body: StatefulBuilder(
-            builder: (context, update) => SettingsPage(
-              category: category,
-              onCategory: (value) => update(() => category = value),
-              preferences: prefs,
-              host: null,
-              saving: false,
-              onSave: (value) async {
-                update(() => prefs = value);
-              },
-              onReceiverChanged: (_) async {},
-              onResetPresets: () {},
-              onSaveProxy: (_, _) async => false,
-              onTemporaryPassword: () {},
+  testWidgets(
+    'persists display preferences and only previews upcoming controls',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(960, 620));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      var prefs = const WorkspacePreferences();
+      var category = SettingsCategory.display;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: nexdeskTheme(Brightness.dark),
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (context, update) => SettingsPage(
+                category: category,
+                onCategory: (value) => update(() => category = value),
+                preferences: prefs,
+                host: null,
+                saving: false,
+                onSave: (value) async {
+                  update(
+                    () => prefs = WorkspacePreferences.fromJson(value.toJson()),
+                  );
+                },
+                onReceiverChanged: (_) async {},
+                onResetPresets: () {},
+                onSaveProxy: (_, _) async => false,
+                onTemporaryPassword: () {},
+              ),
             ),
           ),
         ),
-      ),
-    );
-    await tester.tap(find.text('窗口模式'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('全屏模式').last);
-    await tester.pumpAndSettle();
-    expect(prefs.enabled('fullscreen'), isTrue);
-    final trueColor = find.byWidgetPredicate(
-      (widget) => widget is NdSwitch && widget.label == '真彩 4:4:4',
-    );
-    expect(tester.widget<NdSwitch>(trueColor).value, isTrue);
-    await tester.ensureVisible(trueColor);
-    await tester.tap(trueColor);
-    await tester.pumpAndSettle();
-    expect(prefs.get<bool>('chroma_444'), isFalse);
-    expect(find.text('阶段 2'), findsNothing);
-    expect(find.text('虚拟屏幕'), findsNothing);
-    if (Platform.isWindows || Platform.isMacOS) {
-      final acceleration = find.byWidgetPredicate(
-        (widget) => widget is NdSwitch && widget.label == '渲染加速',
       );
-      await tester.ensureVisible(acceleration);
-      await tester.tap(acceleration);
+      await tester.tap(find.text('窗口模式'));
       await tester.pumpAndSettle();
-      expect(prefs.get<bool>('accelerated_rendering'), isFalse);
-    }
-    await tester.tap(find.byKey(const ValueKey('settings-category-input')));
-    await tester.pumpAndSettle();
-    final invert = find.byWidgetPredicate(
-      (widget) => widget is NdSwitch && widget.label == '反转滚轮方向',
-    );
-    await tester.ensureVisible(invert);
-    await tester.tap(invert);
-    await tester.pumpAndSettle();
-    expect(prefs.enabled('invert_wheel'), isTrue);
-    await tester.tap(find.byKey(const ValueKey('settings-category-display')));
-    await tester.pumpAndSettle();
-    expect(find.text('全屏模式'), findsWidgets);
-    expect(tester.takeException(), isNull);
-  });
+      await tester.tap(find.text('全屏模式').last);
+      await tester.pumpAndSettle();
+      expect(prefs.enabled('fullscreen'), isTrue);
+      Finder setting(String label) => find.byWidgetPredicate(
+        (widget) => widget is NdSwitch && widget.label == label,
+      );
+      expect(find.text('画质模式'), findsOneWidget);
+      expect(find.text('自动（推荐）'), findsOneWidget);
+      expect(find.text('自动缩放'), findsOneWidget);
+      final trueColor = setting('真彩模式（4:4:4）');
+      expect(tester.widget<NdSwitch>(trueColor).value, isTrue);
+      await tester.ensureVisible(trueColor);
+      await tester.tap(trueColor);
+      await tester.pumpAndSettle();
+      expect(prefs.get<bool>('chroma_444'), isFalse);
+      expect(find.text('阶段 2'), findsNothing);
+      expect(find.text('即将支持'), findsNWidgets(3));
+      for (final title in ['虚拟屏幕', '被控静音运行', '隐私屏']) {
+        final control = tester.widget<NdSwitch>(setting(title));
+        expect(control.value, isFalse);
+        expect(control.onChanged, isNull);
+      }
+      expect(prefs.scaleCursor && prefs.hardwareDecode, isTrue);
+      for (final label in ['缩放鼠标', '硬解优先']) {
+        final control = setting(label);
+        expect(tester.widget<NdSwitch>(control).value, isTrue);
+        await tester.ensureVisible(control);
+        await tester.tap(control);
+        await tester.pumpAndSettle();
+        expect(tester.widget<NdSwitch>(control).value, isFalse);
+      }
+      expect(prefs.hardwareDecode, isFalse);
+      expect(prefs.scaleCursor, isFalse);
+      expect(prefs.forSession()['hardware_decode'], isFalse);
+      expect(prefs.forSession()['scale_cursor'], isFalse);
+      if (Platform.isWindows || Platform.isMacOS) {
+        final acceleration = find.byWidgetPredicate(
+          (widget) => widget is NdSwitch && widget.label == '渲染加速',
+        );
+        await tester.ensureVisible(acceleration);
+        await tester.tap(acceleration);
+        await tester.pumpAndSettle();
+        expect(prefs.get<bool>('accelerated_rendering'), isFalse);
+      }
+      await tester.tap(find.byKey(const ValueKey('settings-category-input')));
+      await tester.pumpAndSettle();
+      final invert = find.byWidgetPredicate(
+        (widget) => widget is NdSwitch && widget.label == '反转滚轮方向',
+      );
+      await tester.ensureVisible(invert);
+      await tester.tap(invert);
+      await tester.pumpAndSettle();
+      expect(prefs.enabled('invert_wheel'), isTrue);
+      await tester.tap(find.byKey(const ValueKey('settings-category-display')));
+      await tester.pumpAndSettle();
+      expect(find.text('全屏模式'), findsWidgets);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'display preferences ignore legacy quality and group receiver encoding under advanced settings',
+    (tester) async {
+      final host = HostController(MenuDesktopFixture(), defaultDirectory: '')
+        ..loading = false
+        ..settings = const DesktopSettings(
+          quality: 'smooth',
+          fps: 60,
+          streamResolution: StreamResolution.hd,
+          maxVideoMbps: 3,
+          videoCodec: DesktopVideoCodec.av1,
+          softwareEncoding: true,
+        );
+      addTearDown(host.dispose);
+      await tester.binding.setSurfaceSize(const Size(1100, 730));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      Widget settings(WorkspacePreferences preferences) => MaterialApp(
+        theme: nexdeskTheme(Brightness.light),
+        home: Scaffold(
+          body: _settingsPage(
+            SettingsCategory.display,
+            preferences,
+            host: host,
+          ),
+        ),
+      );
+      final trueColor = find.byWidgetPredicate(
+        (widget) => widget is NdSwitch && widget.label == '真彩模式（4:4:4）',
+      );
+      await tester.pumpWidget(settings(const WorkspacePreferences()));
+      expect(find.text('30Hz'), findsOneWidget);
+      expect(find.text('60Hz'), findsNothing);
+      expect(tester.widget<NdSwitch>(trueColor).value, isTrue);
+      expect(find.text('兼容画质参数'), findsNothing);
+      expect(find.text('被控端编码'), findsNothing);
+      final advanced = find.ancestor(
+        of: find.text('高级设置'),
+        matching: find.byType(NdSectionCard),
+      );
+      final codec = tester.widget<NdSelect<DesktopVideoCodec>>(
+        find.descendant(
+          of: advanced,
+          matching: find.byType(NdSelect<DesktopVideoCodec>),
+        ),
+      );
+      expect(codec.value, DesktopVideoCodec.av1);
+      expect(codec.onChanged, isNotNull);
+      final hardware = tester.widget<NdSwitch>(
+        find.byWidgetPredicate(
+          (widget) => widget is NdSwitch && widget.label == '硬编优先',
+        ),
+      );
+      expect(hardware.value, isFalse);
+      expect(hardware.onChanged, isNotNull);
+
+      await tester.pumpWidget(
+        settings(const WorkspacePreferences({'quality': 1, 'fps': 144})),
+      );
+      expect(find.text('144Hz'), findsOneWidget);
+      expect(tester.widget<NdSwitch>(trueColor).value, isFalse);
+    },
+  );
 
   testWidgets(
     'transport engine defaults to Native UDP and changes after save',
@@ -585,6 +1158,116 @@ void main() {
     expect(content, isNot(contains('反馈内容样本')));
     expect(jsonDecode(content)['app'], 'Twinsill');
   });
+
+  testWidgets(
+    'feedback previews sanitized diagnostics and maintains local records',
+    (tester) async {
+      final native = _FeedbackHistoryDesktop();
+      final host = HostController(native, defaultDirectory: '')
+        ..loading = false
+        ..request = const HostRequest(1, '来访设备', true, true, 63, false, null);
+      addTearDown(host.dispose);
+      expect(
+        await host.saveSettings(
+          host.settings.withLanListener(lanAllowed: false),
+          afterSession: true,
+        ),
+        isNull,
+      );
+      expect(host.hasDeferredSettings, isTrue);
+      final messenger = tester.binding.defaultBinaryMessenger;
+      const background = MethodChannel('dev.nexdesk/background');
+      messenger.setMockMethodCallHandler(background, (call) async {
+        expect(call.method, 'appVersion');
+        return '0.1.15';
+      });
+      String? copied;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copied = (call.arguments as Map)['text'] as String?;
+        }
+        return null;
+      });
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(background, null);
+        messenger.setMockMethodCallHandler(SystemChannels.platform, null);
+      });
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ListenableBuilder(
+              listenable: host,
+              builder: (_, _) => FeedbackPage(host: host),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      Future<void> tap(String label) async {
+        final button = find.widgetWithText(NdButton, label);
+        await tester.ensureVisible(button);
+        await tester.tap(button);
+        await tester.pumpAndSettle();
+      }
+
+      expect(find.textContaining('connected'), findsOneWidget);
+      await tap('查看和复制诊断');
+      expect(find.text('本机诊断'), findsOneWidget);
+      await tap('复制诊断');
+      final report = jsonDecode(copied!) as Map;
+      expect(report['session_events'], [
+        {
+          'direction': 'incoming',
+          'mode': 'lan',
+          'outcome': 'connected',
+          'time': 100,
+        },
+      ]);
+      expect(copied, isNot(contains('private-test-value')));
+
+      await tap('清除本机会话记录');
+      await tap('取消');
+      expect(native.clears, 0);
+      expect(find.textContaining('connected'), findsOneWidget);
+      await tap('清除本机会话记录');
+      await tap('清除记录');
+      expect(native.clears, 1);
+      expect(find.text('暂无会话事件。'), findsOneWidget);
+
+      await tap('取消待生效的设置');
+      expect(host.hasDeferredSettings, isFalse);
+      expect(host.settings.lanAllowed, isTrue);
+      expect(find.text('取消待生效的设置'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+}
+
+class _FeedbackHistoryDesktop extends MenuDesktopFixture {
+  int clears = 0;
+
+  @override
+  Future<Object?> local(Map<String, Object?> request) async {
+    switch (request['operation']) {
+      case 'session_history':
+        return [
+          if (clears == 0)
+            const {
+              'direction': 'incoming',
+              'mode': 'lan',
+              'outcome': 'connected',
+              'time': 100,
+              'endpoint': 'private-test-value',
+            },
+        ];
+      case 'clear_session_history':
+        clears++;
+        return null;
+      default:
+        return super.local(request);
+    }
+  }
 }
 
 SettingsPage _settingsPage(
@@ -606,3 +1289,38 @@ SettingsPage _settingsPage(
   onSaveProxy: onSaveProxy ?? (_, _) async => false,
   onTemporaryPassword: () {},
 );
+
+class _PowerSettingsDesktop extends MenuDesktopFixture {
+  WorkspacePreferences saved = const WorkspacePreferences({
+    WorkspacePreferences.preventSleepKey: true,
+  });
+  final powerCalls = <bool>[];
+  bool rejectPower = false, rejectSave = false;
+  int saves = 0;
+
+  @override
+  bool get supportsDirectory => false;
+
+  @override
+  Future<Object?> local(Map<String, Object?> request) async {
+    switch (request['operation']) {
+      case 'desktop_preferences':
+        // Keep this widget test independent of the receiver subprocess.
+        throw StateError('receiver unavailable');
+      case 'recent':
+        return const [];
+      case 'workspace_preferences':
+        return saved.toJson();
+      case 'set_prevent_sleep':
+        powerCalls.add(request['enabled'] as bool);
+        return !rejectPower;
+      case 'save_workspace_preferences':
+        saves++;
+        if (rejectSave) throw StateError('save failed');
+        saved = WorkspacePreferences.fromJson(request['settings']);
+        return saved.toJson();
+      default:
+        return super.local(request);
+    }
+  }
+}

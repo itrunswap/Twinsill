@@ -1,0 +1,246 @@
+import 'dart:async';
+
+import 'package:flutter/widgets.dart';
+
+import '../devices/device_history.dart';
+import '../lan/native_collaboration.dart';
+import '../lan/native_desktop.dart';
+import '../lan/session_status.dart';
+import '../lan/session_window.dart';
+import 'file_transfer_window.dart';
+import 'transfer_center.dart';
+
+final class FileSession {
+  FileSession(this.launch, this.capabilities);
+
+  final SessionWindowLaunch launch;
+  int capabilities;
+  bool inWindow = false;
+  Future<bool>? _opening;
+
+  int get viewer => launch.viewer;
+  String get label => launch.label;
+  SessionTarget get target =>
+      sessionTarget(launch.origin, launch.address, launch.port);
+  TransferTarget get transferTarget => (viewer: viewer, label: label);
+}
+
+final class FileSessionManager extends ChangeNotifier {
+  FileSessionManager(
+    this.native,
+    this.transfers, {
+    required this.onEnded,
+    required this.localIdentity,
+  });
+
+  static const maxSessions = 16;
+  final NativeDesktop? native;
+  final TransferCenter transfers;
+  final ValueChanged<String?> onEnded;
+  final ({String? name, String? code}) Function() localIdentity;
+  final _sessions = <SessionTarget, FileSession>{};
+  final _pending = <SessionTarget, Future<FileSession?>>{};
+  final _connectingViewers = <int>{};
+  Timer? _poller;
+  bool _disposed = false;
+
+  Iterable<FileSession> get sessions => _sessions.values;
+  bool get isFull => _sessions.length + _pending.length >= maxSessions;
+  FileSession? sessionFor(SessionTarget target) => _sessions[target];
+
+  Future<FileSession?> add(SessionWindowLaunch launch) async {
+    final desktop = native;
+    if (desktop == null || launch.videoEnabled) return null;
+    final target = sessionTarget(launch.origin, launch.address, launch.port);
+    if (_sessions[target] case final existing?) {
+      if (existing.viewer != launch.viewer) {
+        await desktop.preview.stop(launch.viewer);
+      }
+      return existing;
+    }
+    final grant = desktop.collaboration?.toolbarState(launch.viewer).grant ?? 0;
+    if (_disposed ||
+        _sessions.length >= maxSessions ||
+        !(canReadFiles(grant) || canWriteFiles(grant))) {
+      await desktop.preview.stop(launch.viewer);
+      return null;
+    }
+    final session = FileSession(launch, grant);
+    _sessions[target] = session;
+    _poller ??= Timer.periodic(
+      const Duration(milliseconds: 350),
+      (_) => _poll(),
+    );
+    _publish();
+    return session;
+  }
+
+  Future<FileSession?> companion(SessionWindowLaunch source, int viewer) async {
+    final target = sessionTarget(source.origin, source.address, source.port);
+    if (_sessions[target] case final existing?) return existing;
+    if (_pending[target] case final pending?) return pending;
+    if (_disposed || isFull || !source.videoEnabled) return null;
+    final pending = _connectCompanion(source, viewer);
+    _pending[target] = pending;
+    try {
+      return await pending;
+    } finally {
+      _pending.remove(target);
+    }
+  }
+
+  Future<FileSession?> _connectCompanion(
+    SessionWindowLaunch source,
+    int sourceViewer,
+  ) async {
+    final desktop = native;
+    if (desktop == null || desktop.collaboration == null) return null;
+    final viewer = desktop.connectCompanionFiles(sourceViewer);
+    if (viewer == 0) return null;
+    _connectingViewers.add(viewer);
+    try {
+      // Native handles authentication, consent and connection deadlines.
+      while (!_disposed) {
+        final status = desktop.preview.inspect(viewer).status;
+        if (status == 2) {
+          return await add(
+            SessionWindowLaunch(
+              viewer: viewer,
+              address: source.address,
+              port: source.port,
+              origin: source.origin,
+              settings: source.settings,
+              preferences: source.preferences,
+              saved: source.saved,
+              identity: source.identity,
+              displayName: source.displayName,
+              videoEnabled: false,
+            ),
+          );
+        }
+        final issue = sessionError(status, byId: source.origin != null);
+        if (issue != null || status == 12) {
+          onEnded(issue ?? '文件连接无法验证被控设备。');
+          break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+      }
+      if (!_disposed) await desktop.preview.stop(viewer);
+      return null;
+    } finally {
+      _connectingViewers.remove(viewer);
+    }
+  }
+
+  Future<bool> show(FileSession session) async {
+    if (_sessions[session.target] != session || _disposed) return false;
+    if (session._opening case final opening?) return opening;
+    final opening = _show(session);
+    session._opening = opening;
+    try {
+      return await opening;
+    } finally {
+      session._opening = null;
+    }
+  }
+
+  Future<bool> _show(FileSession session) async {
+    if (session.inWindow) {
+      final focused = await FileTransferWindow.focus(session.viewer);
+      if (_disposed || _sessions[session.target] != session) return false;
+      if (focused) return true;
+      session.inWindow = false;
+    }
+    final local = localIdentity();
+    final opened = await FileTransferWindow.open(
+      FileTransferWindowLaunch(
+        session: session.launch,
+        localName: local.name,
+        localDeviceCode: local.code,
+      ),
+    );
+    if (_disposed || _sessions[session.target] != session) {
+      if (opened) await FileTransferWindow.requestClose(session.viewer);
+      return false;
+    }
+    session.inWindow = opened;
+    notifyListeners();
+    return opened;
+  }
+
+  void windowClosed(int viewer) {
+    if (_disposed) return;
+    final session = sessions.where((item) => item.viewer == viewer).firstOrNull;
+    if (session != null) unawaited(_remove(session));
+  }
+
+  Future<void> disconnect(
+    FileSession session, {
+    Future<bool> Function()? confirm,
+  }) async {
+    if (_disposed || _sessions[session.target] != session) return;
+    if (session.inWindow) {
+      if (await FileTransferWindow.requestClose(session.viewer)) return;
+      if (_disposed || _sessions[session.target] != session) return;
+      session.inWindow = false;
+      notifyListeners();
+    }
+    if (confirm == null || await confirm()) await _remove(session);
+  }
+
+  Future<void> _remove(FileSession session, {String? issue}) async {
+    if (_sessions[session.target] != session) return;
+    _sessions.remove(session.target);
+    if (_sessions.isEmpty) {
+      _poller?.cancel();
+      _poller = null;
+    }
+    _publish();
+    await native?.preview.stop(session.viewer);
+    if (!_disposed) onEnded(issue);
+  }
+
+  void _poll() {
+    final desktop = native!;
+    var changed = false;
+    for (final session in sessions.toList()) {
+      final status = desktop.preview.inspect(session.viewer).status;
+      final issue = sessionError(status, byId: session.launch.origin != null);
+      if (issue != null) {
+        if (session.inWindow) {
+          unawaited(FileTransferWindow.requestClose(session.viewer));
+        }
+        unawaited(_remove(session, issue: '${session.label} · $issue'));
+      } else if (status == 2) {
+        final grant = desktop.collaboration?.toolbarState(session.viewer).grant;
+        if (grant != null && grant != session.capabilities) {
+          session.capabilities = grant;
+          changed = true;
+        }
+      }
+    }
+    if (changed) _publish();
+  }
+
+  void _publish() {
+    transfers.setSessions(this, sessions.map((item) => item.transferTarget));
+    notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _poller?.cancel();
+    if (native case final desktop?) {
+      for (final viewer in [
+        ..._connectingViewers,
+        ...sessions.map((item) => item.viewer),
+      ]) {
+        unawaited(desktop.preview.stop(viewer));
+      }
+    }
+    _sessions.clear();
+    transfers.setSessions(this, []);
+    super.dispose();
+  }
+}

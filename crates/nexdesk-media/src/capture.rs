@@ -237,6 +237,7 @@ struct Counters {
 #[derive(Clone, Copy)]
 pub(crate) struct CaptureFrame {
     pub(crate) region: Option<CaptureRegion>,
+    pub(crate) backend: Option<&'static str>,
     pub(crate) text_detail: Option<bool>,
     pub(crate) size: FrameSize,
     pub(crate) preparation: Duration,
@@ -253,6 +254,8 @@ pub struct CaptureRegion {
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct CaptureStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture_backend: Option<&'static str>,
     pub submitted: u64,
     pub skipped: u64,
     pub last_frame_work_us: u64,
@@ -446,6 +449,7 @@ impl CaptureTask {
                                 accepted,
                                 CaptureFrame {
                                     region: None,
+                                    backend: None,
                                     text_detail: None,
                                     size,
                                     preparation: prepared - started,
@@ -516,6 +520,7 @@ impl CaptureTask {
             .filter(|frame| frame.region.is_some())
             .map(|_| gpu_path);
         CaptureStatus {
+            capture_backend: frame.and_then(|frame| frame.backend),
             submitted: self.counters.submitted.load(Relaxed),
             skipped: self.counters.skipped.load(Relaxed),
             last_frame_work_us: frame
@@ -645,6 +650,7 @@ fn capture_desktop(
                 accepted,
                 CaptureFrame {
                     region: Some(captured.region),
+                    backend: captured.backend,
                     text_detail: None,
                     size: captured.size,
                     preparation: prepared - captured.started,
@@ -678,6 +684,7 @@ fn capture_desktop(
                     accepted,
                     CaptureFrame {
                         region: Some(captured.region),
+                        backend: captured.backend,
                         text_detail: Some(captured.text_detail),
                         size,
                         preparation: prepared - captured.started,

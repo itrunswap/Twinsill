@@ -15,10 +15,15 @@ abstract interface class SessionDisplayController {
   WorkspacePreferences get preferences;
   NativeCollaboration? get collaboration;
   bool get ready;
+  DateTime? get connectedAt;
   bool get displayAvailable;
   bool get switchingDisplay;
   bool get canControl;
+  bool? get lockOnDisconnect;
+  bool get settingLockOnDisconnect;
+  Future<void> setLockOnDisconnect(bool enabled);
   int get volume;
+  int get lastAudibleVolume;
   Future<void> setVolume(int level, {bool remember = true});
   bool allows(CollaborationCapability capability);
   bool get changingQuality;
@@ -32,8 +37,8 @@ abstract interface class SessionDisplayController {
   bool get liftShadows;
   bool get quickDisplays;
   void setQuickDisplays(bool value);
-  bool get showMediaStatus;
-  void setMediaStatusVisible(bool value);
+  bool get scaleCursor;
+  bool setScaleCursor(bool value);
   void setScale(SurfaceScale scale, {int? percent});
   void setLiftShadows(bool value);
   void selectDisplay(String id);
@@ -80,7 +85,8 @@ extension SessionDisplayMetrics on SessionDisplayController {
 enum DisplayPreference {
   hardwareEncoder('hardware_encoder', '硬编优先', true),
   acceleratedRendering('accelerated_rendering', '渲染加速', true),
-  sharpness('sharpness', '锐化调整', 100);
+  sharpness('sharpness', '锐化调整', 100),
+  scaleCursor(WorkspacePreferences.scaleCursorKey, '根据被控分辨率缩放鼠标大小', true);
 
   const DisplayPreference(this.key, this.label, this.fallback);
   final String key, label;

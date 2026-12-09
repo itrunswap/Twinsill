@@ -4,9 +4,15 @@ use std::{
 };
 
 use sha2::{Digest, Sha256};
-use windows_sys::Win32::Graphics::Gdi::{
-    CDS_TEST, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_SUCCESSFUL, DISPLAY_DEVICE_ACTIVE,
-    DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW, EnumDisplaySettingsExW,
+use windows_sys::Win32::{
+    Foundation::POINT,
+    Graphics::Gdi::{
+        CDS_TEST, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
+        DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW,
+        EnumDisplaySettingsExW, GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFOEXW,
+        MonitorFromPoint,
+    },
+    UI::Shell::GetScaleFactorForMonitor,
 };
 
 use crate::{DisplayMode, InputError};
@@ -41,6 +47,33 @@ impl Monitor {
 
     pub fn current(&self) -> Result<DisplayMode, InputError> {
         Ok(mode_value(&self.current_native()?))
+    }
+
+    pub fn scale_percent(&self) -> Option<u16> {
+        let mode = self.current_native().ok()?;
+        // SAFETY: This screen mode comes from EnumDisplaySettingsExW and has a position.
+        let position = unsafe { mode.Anonymous1.Anonymous2.dmPosition };
+        let center = POINT {
+            x: position.x.saturating_add((mode.dmPelsWidth / 2) as i32),
+            y: position.y.saturating_add((mode.dmPelsHeight / 2) as i32),
+        };
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        let mut scale = 0;
+        // SAFETY: Both output buffers match their SDK types and the handle is
+        // checked before use. Match the name in case the desktop was rearranged.
+        unsafe {
+            let monitor = MonitorFromPoint(center, MONITOR_DEFAULTTONULL);
+            if monitor.is_null()
+                || GetMonitorInfoW(monitor, (&raw mut info).cast()) == 0
+                || info.szDevice.split(|unit| *unit == 0).next()
+                    != self.adapter.split(|unit| *unit == 0).next()
+                || GetScaleFactorForMonitor(monitor, &mut scale) != 0
+            {
+                return None;
+            }
+        }
+        u16::try_from(scale).ok().filter(|scale| *scale > 0)
     }
 
     pub fn modes(&self) -> Result<Vec<DisplayMode>, InputError> {

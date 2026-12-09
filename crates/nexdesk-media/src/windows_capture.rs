@@ -44,6 +44,7 @@ pub(crate) struct CapturedSurface {
     pub(crate) region: CaptureRegion,
     pub(crate) size: FrameSize,
     pub(crate) started: Instant,
+    pub(crate) backend: Option<&'static str>,
 }
 
 pub(crate) fn run(
@@ -232,6 +233,7 @@ fn run_visible(
                         size,
                         region,
                         started: now,
+                        backend: raw.capture_backend(),
                     })
                 });
             }

@@ -11,6 +11,7 @@ unsafe extern "C" {
     fn CGDisplayIsInMirrorSet(id: u32) -> u32;
     fn CGDisplayCopyDisplayMode(id: u32) -> *mut c_void;
     fn CGDisplayCopyAllDisplayModes(id: u32, options: *const c_void) -> *mut c_void;
+    fn CGDisplayModeGetWidth(mode: *const c_void) -> usize;
     fn CGDisplayModeGetPixelWidth(mode: *const c_void) -> usize;
     fn CGDisplayModeGetPixelHeight(mode: *const c_void) -> usize;
     fn CGDisplayModeGetRefreshRate(mode: *const c_void) -> f64;
@@ -82,6 +83,21 @@ impl Monitor {
         let mode = Owned::new(unsafe { CGDisplayCopyDisplayMode(self.id) })
             .ok_or(InputError::Unavailable)?;
         mode_value(mode.get()).ok_or(InputError::Unsupported)
+    }
+
+    pub fn scale_percent(&self) -> Option<u16> {
+        self.check().ok()?;
+        // SAFETY: The display is active and Copy returns an owned mode. Both
+        // dimensions are read before the mode is released.
+        let (logical, backing) = unsafe {
+            let mode = Owned::new(CGDisplayCopyDisplayMode(self.id))?;
+            (
+                CGDisplayModeGetWidth(mode.get()),
+                CGDisplayModeGetPixelWidth(mode.get()),
+            )
+        };
+        let scale = (backing.checked_mul(100)?.checked_add(logical / 2)?).checked_div(logical)?;
+        u16::try_from(scale).ok().filter(|scale| *scale > 0)
     }
 
     pub fn modes(&self) -> Result<Vec<DisplayMode>, InputError> {

@@ -86,6 +86,15 @@ pub const NATIVE_ACTIVATE: &[u8] = b"NexDesk native-udp-v1 ready";
 pub const NATIVE_FALLBACK_H264: &[u8] = b"NexDesk native-udp-v1 h264";
 
 pub async fn native_decode_capabilities() -> (Vec<Codec>, bool) {
+    native_decode_capabilities_for(true).await
+}
+
+pub async fn native_decode_capabilities_for(prefer_hardware: bool) -> (Vec<Codec>, bool) {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    if !prefer_hardware {
+        // H.264 is the portable software path. In particular, 4:4:4 needs NVDEC.
+        return (vec![Codec::H264], false);
+    }
     #[cfg(target_os = "windows")]
     {
         tokio::task::spawn_blocking(|| {
@@ -107,7 +116,10 @@ pub async fn native_decode_capabilities() -> (Vec<Codec>, bool) {
         )
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    (Vec::new(), false)
+    {
+        let _ = prefer_hardware;
+        (Vec::new(), false)
+    }
 }
 
 pub fn advertise_native_media(sdp: &mut String, system_cursor: bool, extended: bool) {
@@ -146,10 +158,19 @@ impl DesktopView {
         extended: bool,
         shell: bool,
         sdp: &str,
+        prefer_hardware: bool,
+        video_enabled: bool,
     ) -> Result<Self, MediaError> {
-        NativeView::start(link, extended, shell, crate::still::advertised(sdp))
-            .await
-            .map(|view| Self::Native(Box::new(view)))
+        NativeView::start(
+            link,
+            extended,
+            shell,
+            crate::still::advertised(sdp),
+            prefer_hardware,
+            video_enabled,
+        )
+        .await
+        .map(|view| Self::Native(Box::new(view)))
     }
 
     pub fn engine(&self) -> TransportEngine {

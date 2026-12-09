@@ -63,6 +63,29 @@ final class NexDeskPalette extends ThemeExtension<NexDeskPalette> {
   final Color dangerText;
 
   bool get isDark => brightness == Brightness.dark;
+  Color get fileTabStrip => isDark ? bgShell : const Color(0xFFE6ECF5);
+  (Color, Color) get fileDrive => isDark
+      ? const (Color(0xFF9BAABD), Color(0xFF617288))
+      : const (Color(0xFFB4BFCC), Color(0xFF77889D));
+  (Color, Color) get fileFolder => isDark
+      ? const (Color(0xFFA87C40), Color(0xFFDDB361))
+      : const (Color(0xFFC79A4D), Color(0xFFF2CA77));
+  (Color, Color) get filePaper => isDark
+      ? const (Color(0xFFA9B5C4), Color(0xFF77869A))
+      : const (Color(0xFFE5EAF0), Color(0xFFBFCBDA));
+  Color get fileLines =>
+      isDark ? const Color(0xFF65748A) : const Color(0xFFA3B0C1);
+  (Color, Color) get fileArchive => isDark
+      ? const (Color(0xFFC58D60), Color(0xFF795333))
+      : const (Color(0xFFE5B081), Color(0xFFA56842));
+  Color get fileCode =>
+      isDark ? const Color(0xFF5C82B4) : const Color(0xFF6586B2);
+  Color get fileImage =>
+      isDark ? const Color(0xFF558F7B) : const Color(0xFF548D77);
+  Color get filePdf =>
+      isDark ? const Color(0xFFB26F72) : const Color(0xFFC27072);
+  Color get fileApplication =>
+      isDark ? const Color(0xFF4779C9) : const Color(0xFF467DCE);
   Color get badgeNeutral => isDark ? bgHover : const Color(0xFFF2F4F7);
   Color get iconMuted => isDark ? textMuted : const Color(0xFF9CA3AF);
   Color get borderFocus => isDark ? accentText : accent;
@@ -84,6 +107,7 @@ final class NexDeskPalette extends ThemeExtension<NexDeskPalette> {
   static const videoBackdrop = Color(0xFF000000);
   static const glassBase = Color(0xFF09090B);
   static const glassBackground = Color(0xBD09090B);
+  static const glassPanelBackground = Color(0xEB1C2026);
   static const glassBorder = Color(0x24FFFFFF);
   static const glassText = Color(0xFFFAFAFA);
   static const switchThumb = Color(0xFFFFFFFF);

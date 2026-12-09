@@ -1,3 +1,5 @@
+import 'dart:ui' show ImageFilter;
+
 import 'package:flutter/material.dart';
 
 import '../theme/nd_theme.dart';
@@ -11,6 +13,7 @@ class NdPopoverSurface extends StatelessWidget {
     this.radius = NdRadius.md,
     this.alignment = Alignment.topLeft,
     this.enterOffset = Offset.zero,
+    this.frosted = false,
   });
 
   final Animation<double> progress;
@@ -19,6 +22,7 @@ class NdPopoverSurface extends StatelessWidget {
   final double radius;
   final Alignment alignment;
   final Offset enterOffset;
+  final bool frosted;
 
   @override
   Widget build(BuildContext context) {
@@ -29,8 +33,10 @@ class NdPopoverSurface extends StatelessWidget {
       child: DecoratedBox(
         key: surfaceKey,
         decoration: BoxDecoration(
-          color: p.bgElevated,
-          border: Border.all(color: p.borderStrong),
+          color: frosted ? null : p.bgElevated,
+          border: Border.all(
+            color: frosted ? NexDeskPalette.glassBorder : p.borderStrong,
+          ),
           borderRadius: BorderRadius.circular(radius),
           boxShadow: p.elevation,
         ),
@@ -38,7 +44,15 @@ class NdPopoverSurface extends StatelessWidget {
           padding: const EdgeInsets.all(NexDeskPalette.line),
           child: ClipRRect(
             borderRadius: BorderRadius.circular(radius - NexDeskPalette.line),
-            child: child,
+            child: frosted
+                ? BackdropFilter(
+                    filter: ImageFilter.blur(sigmaX: 8, sigmaY: 8),
+                    child: ColoredBox(
+                      color: NexDeskPalette.glassPanelBackground,
+                      child: child,
+                    ),
+                  )
+                : child,
           ),
         ),
       ),

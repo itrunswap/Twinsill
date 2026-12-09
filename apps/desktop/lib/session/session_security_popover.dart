@@ -1,0 +1,269 @@
+import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:flutter/material.dart';
+
+import '../lan/media_diagnostics.dart';
+import '../lan/native_collaboration.dart';
+import '../lan/session_tools.dart';
+import '../ui/components/nd_components.dart';
+import '../ui/theme/nd_theme.dart';
+import 'session_display_controller.dart';
+import 'session_volume_menu.dart';
+
+class SessionSecurityPopover extends StatefulWidget {
+  const SessionSecurityPopover({
+    super.key,
+    required this.session,
+    required this.paused,
+    required this.onToggleControl,
+    required this.onClose,
+  });
+
+  static const width = 324.0;
+  final SessionDisplayController session;
+  final bool paused;
+  final VoidCallback onToggleControl, onClose;
+
+  @override
+  State<SessionSecurityPopover> createState() => _SessionSecurityPopoverState();
+}
+
+class _SessionSecurityPopoverState extends State<SessionSecurityPopover> {
+  int _requestEpoch = 0;
+  (SessionDisplayController, int?, bool)? _source;
+  Map<String, Object?>? _devices;
+  bool _readingDevices = false;
+
+  SessionDisplayController get _session => widget.session;
+
+  @override
+  void initState() {
+    super.initState();
+    _refreshBinding();
+  }
+
+  @override
+  void didUpdateWidget(SessionSecurityPopover oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _refreshBinding();
+  }
+
+  void _refreshBinding() {
+    final viewer = _session.displayAvailable ? _session.viewer : null;
+    final supported = _session.info.sessionSecuritySupported;
+    final source = (_session, viewer, supported);
+    if (_source == source) return;
+    _source = source;
+    final epoch = ++_requestEpoch;
+    final backend = _session.collaboration;
+    _devices = null;
+    _readingDevices = supported && viewer != null && backend != null;
+    if (supported && backend != null && viewer != null) {
+      unawaited(_readDevices(backend, viewer, epoch));
+    }
+  }
+
+  Future<void> _readDevices(
+    NativeCollaboration backend,
+    int viewer,
+    int epoch,
+  ) async {
+    Map<String, Object?>? devices;
+    try {
+      final response = await backend.remote(
+        viewer,
+        'diagnostics',
+        fields: const {'include_devices': true},
+      );
+      if (response case {'ok': {'media': {'devices': final Map data}}}) {
+        devices = data.cast<String, Object?>();
+      }
+    } on CollaborationIssue {
+      // Missing telemetry leaves the device list unreported.
+    } finally {
+      if (mounted && epoch == _requestEpoch) {
+        setState(() {
+          _devices = devices;
+          _readingDevices = false;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final session = _session;
+    final p = context.nd;
+    final tools = SessionToolActions(context, session);
+    final available = session.displayAvailable && session.collaboration != null;
+    final encryption = session.ready
+        ? sessionEncryption(session.info.transportEngine)
+        : null;
+    final lockHint = tools.lockOnDisconnectHint;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: NdSpace.xs,
+      children: [
+        Row(
+          spacing: NdSpace.xs,
+          children: [
+            NdIcon(NdGlyph.shield, size: 16, color: p.greenText),
+            Expanded(
+              child: Wrap(
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: NdSpace.sm,
+                runSpacing: NdSpace.xs,
+                children: [
+                  const Text('隐私与安全', style: NdTextStyle.heading),
+                  NdBadge(
+                    encryption == null ? '等待加密状态' : '$encryption 已加密',
+                    tone: encryption == null
+                        ? NdBadgeTone.neutral
+                        : NdBadgeTone.green,
+                    dot: encryption != null,
+                  ),
+                ],
+              ),
+            ),
+            NdIconButton(
+              tooltip: '关闭隐私与安全',
+              glyph: NdGlyph.close,
+              size: NdButtonSize.sm,
+              onPressed: widget.onClose,
+            ),
+          ],
+        ),
+        Divider(height: NdSpace.md, color: p.border),
+        _section('隐私与安全控制', NdGlyph.adjustments),
+        _row(
+          '允许键鼠控制',
+          session.info.canInput
+              ? NdSwitch(
+                  value: !widget.paused,
+                  label: '允许键鼠控制',
+                  onChanged: session.displayAvailable
+                      ? (_) => widget.onToggleControl()
+                      : null,
+                )
+              : NdButton(
+                  variant: NdButtonVariant.secondary,
+                  size: NdButtonSize.sm,
+                  onPressed: available ? tools.requestControl : null,
+                  child: const Text('申请控制'),
+                ),
+        ),
+        _row(
+          '被控声音',
+          session.allows(CollaborationCapability.audio) && available
+              ? SessionVolumeMenu.inline(session: session)
+              : const NdBadge('未授权'),
+        ),
+        _placeholder('隐私屏', '被控端黑屏防偷窥，即将支持'),
+        _placeholder('关闭被控显示器', '熄灭被控端物理显示器，即将支持'),
+        _placeholder('虚拟屏', '为无显示器主机创建虚拟屏幕，即将支持'),
+        _row(
+          sessionLockOnDisconnectLabel,
+          Row(
+            spacing: NdSpace.sm,
+            children: [
+              NdSwitch(
+                key: const ValueKey('session-lock-on-disconnect'),
+                label: sessionLockOnDisconnectLabel,
+                value: session.lockOnDisconnect ?? false,
+                onChanged: tools.canSetLockOnDisconnect
+                    ? tools.setLockOnDisconnect
+                    : null,
+              ),
+              if (lockHint != null) _hint(lockHint),
+            ],
+          ),
+        ),
+        Divider(height: NdSpace.md, color: p.border),
+        _section('被控外接设备详情', NdGlyph.desktop),
+        _device('扬声器', 'speaker'),
+        _device('麦克风', 'microphone'),
+        _device('摄像头', 'camera'),
+        Divider(height: NdSpace.md, color: p.border),
+        _section('当前会话授权', NdGlyph.key),
+        _permission('文件传输', tools.hasFiles),
+        _permission('剪贴板同步', session.allows(CollaborationCapability.clipboard)),
+        Tooltip(
+          message: '远程终端通过单独会话申请并由被控端批准。',
+          child: _permission('远程终端', false),
+        ),
+        _permission('分辨率控制', session.allows(CollaborationCapability.display)),
+      ],
+    );
+  }
+
+  Widget _section(String label, NdGlyph glyph) => Row(
+    spacing: NdSpace.sm,
+    children: [
+      NdIcon(glyph, size: 16, color: context.nd.accentText),
+      Expanded(child: Text(label, style: NdTextStyle.label)),
+    ],
+  );
+
+  Widget _placeholder(String label, String hint) => _row(
+    label,
+    Row(
+      spacing: NdSpace.sm,
+      children: [
+        NdSwitch(label: label, value: false, onChanged: null),
+        _hint(hint),
+      ],
+    ),
+  );
+
+  Widget _hint(String hint) => Tooltip(
+    message: hint,
+    child: NdIcon(NdGlyph.info, size: 14, color: context.nd.textMuted),
+  );
+
+  Widget _device(String label, String key) {
+    final name = _devices?[key];
+    return _row(
+      label,
+      Text(
+        name is String && name.trim().isNotEmpty
+            ? name
+            : _readingDevices
+            ? '正在读取…'
+            : _devices == null
+            ? '未上报'
+            : '未找到设备',
+        style: NdTextStyle.caption,
+      ),
+    );
+  }
+
+  Widget _permission(String label, bool granted) => _row(
+    label,
+    NdBadge(
+      granted ? '已授权' : '未授权',
+      tone: granted ? NdBadgeTone.green : NdBadgeTone.neutral,
+    ),
+  );
+
+  Widget _row(String label, Widget content) => LayoutBuilder(
+    builder: (_, constraints) => Row(
+      spacing: NdSpace.md,
+      children: [
+        SizedBox(
+          width: math.min(86, constraints.maxWidth * .38),
+          child: Text(
+            label,
+            textAlign: TextAlign.right,
+            style: NdTextStyle.caption.copyWith(
+              color: context.nd.textSecondary,
+            ),
+          ),
+        ),
+        Expanded(
+          child: Align(alignment: Alignment.centerLeft, child: content),
+        ),
+      ],
+    ),
+  );
+}

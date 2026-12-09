@@ -15,22 +15,34 @@ mod clipboard;
 #[allow(unsafe_code)]
 mod cursor;
 mod display;
+mod remote_devices;
 pub use cursor::SystemCursor;
 #[cfg(target_os = "macos")]
 pub use cursor::{run_agent_loop, stop_agent_loop};
 pub mod network;
+mod system_info;
 
 pub use audio::{
     AUDIO_CHANNELS, AUDIO_RATE, AUDIO_SAMPLES, AudioCapture, AudioOutput, AudioStatus,
 };
 pub use clipboard::Clipboard;
 pub use display::{DisplayMode, Monitor};
+pub use remote_devices::{RemoteDevices, probe_devices};
+pub use system_info::{SystemInfo, system_info, system_name};
 
 #[cfg(target_os = "macos")]
 pub use native::capture_display_ids;
+pub use native::{
+    NativeInput, initialize, lock_screen, request_permissions, restart_computer, screen_region,
+    set_keep_display_awake, set_prevent_sleep, shutdown_computer,
+};
 #[cfg(target_os = "windows")]
-pub use native::prepare_managed_receiver;
-pub use native::{NativeInput, initialize, request_permissions, screen_region};
+pub use native::{file_volumes, prepare_managed_receiver};
+
+#[cfg(not(target_os = "windows"))]
+pub fn file_volumes() -> Vec<std::path::PathBuf> {
+    vec!["/".into()]
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Region {

@@ -26,15 +26,27 @@ final class SessionController {
   PreviewState frames = const PreviewState();
   DesktopInfo info = const DesktopInfo();
   ToolbarState toolbar = (grant: null, volume: 0);
+  DateTime? _connectedAt;
+  int _lastAudibleVolume = 60;
   Timer? _selectTimeout;
+  int _lockEpoch = 0;
+  bool _lockDefaultPending = false, _lockDefaultSet = false;
+  DateTime? _lockRetryAfter;
+  bool? _acknowledgedLock;
+  bool _settingLock = false;
 
   bool get ready => frames.status == 2;
+  DateTime? get connectedAt => _connectedAt;
+  int get lastAudibleVolume => _lastAudibleVolume;
   String? get issue => sessionError(frames.status, byId: byId);
   bool get switchingDisplay => _selectTimeout != null;
+  bool? get lockOnDisconnect => _acknowledgedLock ?? info.lockOnDisconnect;
+  bool get settingLockOnDisconnect => _settingLock;
 
-  void attach(int viewer) {
+  void attach(int viewer, {DateTime? connectedAt}) {
     clear();
     _viewer = viewer;
+    _connectedAt = connectedAt;
     frames = const PreviewState(status: 1);
   }
 
@@ -45,23 +57,31 @@ final class SessionController {
     frames = const PreviewState();
     info = const DesktopInfo();
     toolbar = (grant: null, volume: 0);
+    _connectedAt = null;
+    _lastAudibleVolume = 60;
+    _resetLockDefault();
   }
 
-  SessionUpdate refresh({bool details = true}) {
+  SessionUpdate refresh({bool details = true, bool enableDefaultLock = false}) {
     final viewer = _viewer!;
     final previousFrame = frames;
     final previousInfo = info;
     final previousToolbar = toolbar;
     frames = native.preview.inspect(viewer);
+    if (ready) _connectedAt ??= DateTime.now();
     if (details) info = native.inspect(viewer);
+    if (_acknowledgedLock == info.lockOnDisconnect) _acknowledgedLock = null;
     if (!ready) {
       toolbar = (grant: null, volume: toolbar.volume);
-    } else if (native.collaboration case final backend? when details) {
+    } else if (native.collaboration case final backend?) {
       toolbar = backend.toolbarState(viewer);
+      if (toolbar.volume > 0) _lastAudibleVolume = toolbar.volume;
     }
     final displayChanged = info.generation != previousInfo.generation;
     final reconnecting = frames.status == 11 && previousFrame.status != 11;
     final lostReady = previousFrame.status == 2 && !ready;
+    if (lostReady) _resetLockDefault();
+    if (enableDefaultLock) _applyLockDefault(viewer);
     final endedSelection = (displayChanged || !ready) && switchingDisplay;
     if (endedSelection) _clearSelection();
     return (
@@ -88,7 +108,79 @@ final class SessionController {
     );
   }
 
-  void setVolume(int level) => toolbar = (grant: toolbar.grant, volume: level);
+  void _resetLockDefault() {
+    _lockEpoch++;
+    _lockDefaultPending = _lockDefaultSet = false;
+    _lockRetryAfter = null;
+    _acknowledgedLock = null;
+    _settingLock = false;
+  }
+
+  void _applyLockDefault(int viewer) {
+    final backend = native.collaboration;
+    if (backend == null ||
+        !ready ||
+        !info.canInput ||
+        info.mediaInterrupted ||
+        !info.sessionSecuritySupported ||
+        lockOnDisconnect != null ||
+        _settingLock ||
+        _lockDefaultPending ||
+        _lockDefaultSet ||
+        (_lockRetryAfter?.isAfter(DateTime.now()) ?? false)) {
+      return;
+    }
+    _lockDefaultPending = true;
+    unawaited(_setLockDefault(backend, viewer, _lockEpoch));
+  }
+
+  Future<void> _setLockDefault(
+    NativeCollaboration backend,
+    int viewer,
+    int epoch,
+  ) async {
+    try {
+      await backend.setLockOnDisconnect(viewer, true, onlyIfUnset: true);
+      if (epoch == _lockEpoch) _lockDefaultSet = true;
+    } on CollaborationIssue catch (error) {
+      if (epoch != _lockEpoch) return;
+      if (error.transient || error.code == 'denied') {
+        _lockRetryAfter = DateTime.now().add(const Duration(seconds: 2));
+      } else {
+        _lockDefaultSet = true;
+      }
+    } finally {
+      if (epoch == _lockEpoch) _lockDefaultPending = false;
+    }
+  }
+
+  Future<void> setLockOnDisconnect(
+    bool enabled,
+    void Function() changed,
+  ) async {
+    final viewer = _viewer;
+    final backend = native.collaboration;
+    if (viewer == null || backend == null || !ready || _settingLock) return;
+    final epoch = _lockEpoch;
+    _settingLock = true;
+    changed();
+    try {
+      final applied = await backend.setLockOnDisconnect(viewer, enabled);
+      if (epoch == _lockEpoch) {
+        _acknowledgedLock = applied == info.lockOnDisconnect ? null : applied;
+      }
+    } finally {
+      if (epoch == _lockEpoch) {
+        _settingLock = false;
+        changed();
+      }
+    }
+  }
+
+  void setVolume(int level) {
+    if (level > 0) _lastAudibleVolume = level;
+    toolbar = (grant: toolbar.grant, volume: level);
+  }
 
   void release() {
     if (_viewer case final viewer?) native.send(viewer, DesktopAction.release);

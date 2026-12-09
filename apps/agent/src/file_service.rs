@@ -6,10 +6,19 @@ use std::{
     time::Duration,
 };
 
-use nexdesk_files::{BLOCK, FileError, FileReply, FileRequest, Outgoing, Root, TransferStore};
+use nexdesk_files::{
+    BLOCK, FileError, FileReply, FileRequest, Opened, Outgoing, RelativePath, Root, TransferStore,
+};
 use nexdesk_media::ControlPipe;
 use nexdesk_session::collaboration::{Capabilities, decode, encode};
-use tokio::{sync::watch, task::JoinHandle};
+use serde_json::json;
+use tokio::{
+    sync::{oneshot, watch},
+    task::JoinHandle,
+    time::Instant,
+};
+
+use crate::desktop_host::report;
 
 type FileResult = Result<(FileReply, Vec<u8>), FileError>;
 
@@ -17,6 +26,7 @@ struct FileJob {
     id: u64,
     worker: JoinHandle<FileResult>,
     canceled: Arc<AtomicBool>,
+    activity: ActivityRequest,
 }
 
 impl FileJob {
@@ -42,7 +52,135 @@ impl Drop for FileJob {
 enum Input {
     Packet(Option<Vec<u8>>),
     Opened((u64, FileResult)),
+    Opening(Option<u64>),
     Committed((u64, FileResult)),
+    Abort,
+}
+
+#[derive(Default)]
+enum ActivityRequest {
+    ReadOpen(RelativePath, bool),
+    ReadBlock,
+    WriteOpen(u64, RelativePath, u64),
+    WriteBlock(u64),
+    Commit(u64),
+    Cancel(u64),
+    #[default]
+    Other,
+}
+
+impl From<&FileRequest> for ActivityRequest {
+    fn from(request: &FileRequest) -> Self {
+        match request {
+            FileRequest::ReadOpen { path, expected } => {
+                Self::ReadOpen(path.clone(), expected.is_some())
+            }
+            FileRequest::ReadBlock { .. } => Self::ReadBlock,
+            FileRequest::WriteOpen {
+                id, path, stamp, ..
+            } => Self::WriteOpen(*id, path.clone(), stamp.size),
+            FileRequest::WriteBlock { id, .. } => Self::WriteBlock(*id),
+            FileRequest::Commit { id } => Self::Commit(*id),
+            FileRequest::Cancel { id } => Self::Cancel(*id),
+            _ => Self::Other,
+        }
+    }
+}
+
+struct Activity {
+    id: u64,
+    path: RelativePath,
+    bytes: u64,
+    size: u64,
+    resume_read: bool,
+    last_report: Instant,
+}
+
+impl Activity {
+    fn new(id: u64, path: RelativePath, bytes: u64, size: u64) -> Self {
+        Self {
+            id,
+            path,
+            bytes,
+            size,
+            resume_read: false,
+            last_report: Instant::now(),
+        }
+    }
+}
+
+type ActivityReporter<'a> = &'a (dyn Fn(&Activity, bool, &str) + Sync);
+
+struct SessionFiles<'a> {
+    reading: Option<Activity>,
+    writing: Option<Activity>,
+    canceled_read: bool,
+    canceled_write: Option<u64>,
+    report: ActivityReporter<'a>,
+}
+
+impl<'a> SessionFiles<'a> {
+    fn new(report: ActivityReporter<'a>) -> Self {
+        Self {
+            reading: None,
+            writing: None,
+            canceled_read: false,
+            canceled_write: None,
+            report,
+        }
+    }
+
+    fn was_canceled(&self, request: &ActivityRequest) -> bool {
+        match request {
+            ActivityRequest::ReadBlock => self.canceled_read,
+            ActivityRequest::WriteOpen(id, ..)
+            | ActivityRequest::WriteBlock(id)
+            | ActivityRequest::Commit(id) => self.canceled_write == Some(*id),
+            _ => false,
+        }
+    }
+
+    fn finish_activity(&mut self, incoming: bool, phase: &str, published: Option<&str>) {
+        let activity = if incoming {
+            self.writing.take()
+        } else {
+            self.reading.take()
+        };
+        if let Some(mut file) = activity {
+            if phase == "complete" {
+                file.bytes = file.size;
+            }
+            if let Some(name) = published
+                && let Some(filename) = file.path.0.last_mut()
+            {
+                *filename = name.into();
+            }
+            (self.report)(&file, incoming, phase);
+        }
+    }
+
+    fn progress(&mut self, incoming: bool, bytes: u64) {
+        let activity = if incoming {
+            self.writing.as_mut()
+        } else {
+            self.reading.as_mut()
+        };
+        if let Some(file) = activity {
+            file.bytes = file.bytes.max(bytes).min(file.size);
+            let now = Instant::now();
+            if now.duration_since(file.last_report) >= Duration::from_millis(200) {
+                file.last_report = now;
+                (self.report)(file, incoming, "progress");
+            }
+        }
+    }
+}
+
+impl Drop for SessionFiles<'_> {
+    fn drop(&mut self) {
+        self.finish_activity(false, "canceled", None);
+        self.finish_activity(true, "canceled", None);
+    }
 }
 
 pub(crate) struct FileService {
@@ -50,18 +188,52 @@ pub(crate) struct FileService {
     pub capabilities: Capabilities,
     pub revoked: watch::Receiver<u64>,
     pub shutdown: watch::Receiver<bool>,
+    pub session_id: u64,
+    pub peer_label: String,
+    pub peer_code: String,
+    pub abort_file: watch::Receiver<u64>,
 }
 
 impl FileService {
     pub async fn run(mut self, mut pipe: ControlPipe, mut stopped: watch::Receiver<bool>) {
         let mut opening: Option<FileJob> = None;
+        let mut opening_size: Option<oneshot::Receiver<u64>> = None;
         let mut committing: Option<(u64, FileJob)> = None;
-        loop {
+        let root = self.scope.as_ref().map(|(root, _)| root.as_ref());
+        let session_id = self.session_id;
+        let peer_label = &self.peer_label;
+        let peer_code = &self.peer_code;
+        let emit_activity = |file: &Activity, incoming, phase: &str| {
+            let Some(root) = root else { return };
+            report(json!({
+                "event": "file_transfer_activity",
+                "session": session_id,
+                "transfer": file.id,
+                "direction": if incoming { "incoming" } else { "outgoing" },
+                "phase": phase,
+                "peer": peer_label,
+                "peer_code": peer_code,
+                "file_name": file.path.0.last(),
+                "host_path": root.display_path(&file.path),
+                "host_directory": root.display_parent(&file.path),
+                "bytes": file.bytes,
+                "size": file.size,
+            }));
+        };
+        let mut files = SessionFiles::new(&emit_activity);
+        'requests: loop {
             let event = tokio::select! {
                 biased;
                 _ = self.revoked.changed() => break,
                 _ = self.shutdown.changed() => break,
                 _ = stopped.changed() => break,
+                changed = self.abort_file.changed() => {
+                    if changed.is_err() { break }
+                    Input::Abort
+                },
+                size = async {
+                    opening_size.as_mut().expect("opening size").await.ok()
+                }, if opening_size.is_some() => Input::Opening(size),
                 result = async {
                     opening.as_mut().expect("opening worker").reply().await
                 }, if opening.is_some() => Input::Opened(result),
@@ -70,14 +242,35 @@ impl FileService {
                 }, if committing.is_some() => Input::Committed(result),
                 packet = pipe.recv() => Input::Packet(packet),
             };
-            let (id, result) = match event {
-                Input::Opened(response) => {
-                    opening = None;
-                    response
+            let (id, activity, result) = match event {
+                Input::Abort => {
+                    self.abort_transfers(&mut files, opening.as_ref(), committing.as_ref())
+                        .await;
+                    continue;
                 }
-                Input::Committed(response) => {
-                    committing = None;
-                    response
+                Input::Opening(size) => {
+                    opening_size = None;
+                    if let (Some(size), Some(job)) = (size, &opening)
+                        && !job.canceled.load(Ordering::Acquire)
+                        && let ActivityRequest::ReadOpen(path, resumed) = &job.activity
+                    {
+                        files.open_reader(job.id, path.clone(), size, *resumed);
+                    }
+                    continue;
+                }
+                Input::Opened((id, result)) => {
+                    opening_size = None;
+                    let mut job = opening.take().expect("opening worker");
+                    let result = if job.canceled.load(Ordering::Acquire) {
+                        Err(FileError::Canceled)
+                    } else {
+                        result
+                    };
+                    (id, std::mem::take(&mut job.activity), result)
+                }
+                Input::Committed((id, result)) => {
+                    let (_, mut job) = committing.take().expect("commit worker");
+                    (id, std::mem::take(&mut job.activity), result)
                 }
                 Input::Packet(packet) => {
                     let Some((id, request, bytes)) =
@@ -86,7 +279,7 @@ impl FileService {
                         break;
                     };
                     if bytes.len() > BLOCK || !self.allows(&request) {
-                        (id, Err(FileError::Denied))
+                        (id, ActivityRequest::Other, Err(FileError::Denied))
                     } else if let Some(scope) = self.scope.clone() {
                         let read_pending = matches!(
                             request,
@@ -96,14 +289,26 @@ impl FileService {
                             FileRequest::Commit { id } => Some(id),
                             _ => None,
                         };
-                        if read_pending || commit_id.is_some() && committing.is_some() {
-                            (id, Err(FileError::Limit))
+                        let activity = ActivityRequest::from(&request);
+                        if files.was_canceled(&activity) {
+                            (id, ActivityRequest::Other, Err(FileError::Canceled))
+                        } else if read_pending || commit_id.is_some() && committing.is_some() {
+                            (id, ActivityRequest::Other, Err(FileError::Limit))
                         } else {
-                            let begin_read = matches!(request, FileRequest::ReadOpen { .. });
+                            let (size_send, size_receive) =
+                                if matches!(activity, ActivityRequest::ReadOpen(..)) {
+                                    let (sender, receiver) = oneshot::channel();
+                                    files.canceled_read = false;
+                                    (Some(sender), Some(receiver))
+                                } else {
+                                    (None, None)
+                                };
                             if let FileRequest::Cancel { id: transfer } = request
                                 && bytes.is_empty()
                             {
-                                if let Some(active) = &opening {
+                                if transfer == 0
+                                    && let Some(active) = &opening
+                                {
                                     active.cancel();
                                 }
                                 if let Some((pending, active)) = &committing
@@ -112,8 +317,10 @@ impl FileService {
                                     active.cancel();
                                 }
                             }
-                            let mut job = self.worker(id, scope, stopped.clone(), request, bytes);
-                            if begin_read {
+                            let mut job =
+                                self.worker(id, scope, stopped.clone(), request, bytes, size_send);
+                            if let Some(size) = size_receive {
+                                opening_size = Some(size);
                                 opening = Some(job);
                                 continue;
                             }
@@ -121,16 +328,17 @@ impl FileService {
                                 committing = Some((transfer, job));
                                 continue;
                             }
-                            tokio::select! {
+                            let (_, result) = tokio::select! {
                                 biased;
                                 _ = self.revoked.changed() => break,
                                 _ = self.shutdown.changed() => break,
                                 _ = stopped.changed() => break,
                                 response = job.reply() => response,
-                            }
+                            };
+                            (id, activity, result)
                         }
                     } else {
-                        (id, Err(FileError::Denied))
+                        (id, ActivityRequest::Other, Err(FileError::Denied))
                     }
                 }
             };
@@ -140,26 +348,185 @@ impl FileService {
             {
                 break;
             }
-            let (reply, block): (Result<FileReply, FileError>, Vec<u8>) = match result {
+            let (mut reply, block) = match result {
                 Ok((reply, block)) => (Ok(reply), block),
                 Err(error) => (Err(error), Vec::new()),
             };
+            let reading = matches!(
+                activity,
+                ActivityRequest::ReadOpen(..) | ActivityRequest::ReadBlock
+            );
+            let block_len = block.len() as u64;
+            // A published upload is durable even if its acknowledgement is lost.
+            if !reading {
+                files.observe(id, &activity, reply.as_ref().ok(), block_len);
+            }
             let packet = encode(id, &reply, block)
                 .or_else(|| encode(id, &Err::<FileReply, _>(FileError::Limit), Vec::new()));
-            let Some(packet) = packet else { break };
-            let sent = tokio::select! {
-                biased;
-                _ = self.revoked.changed() => false,
-                _ = self.shutdown.changed() => false,
-                _ = stopped.changed() => false,
-                sent = tokio::time::timeout(Duration::from_secs(10), pipe.send_wait(&packet)) => sent.unwrap_or(false),
-            };
-            if !sent {
-                break;
+            let Some(mut packet) = packet else { break };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let sent = tokio::select! {
+                    biased;
+                    _ = self.revoked.changed() => break 'requests,
+                    _ = self.shutdown.changed() => break 'requests,
+                    _ = stopped.changed() => break 'requests,
+                    changed = self.abort_file.changed() => {
+                        if changed.is_err() { break 'requests }
+                        None
+                    }
+                    sent = tokio::time::timeout_at(deadline, pipe.send_wait(&packet)) => Some(sent.unwrap_or(false)),
+                };
+                match sent {
+                    Some(true) => break,
+                    Some(false) => break 'requests,
+                    None => {
+                        self.abort_transfers(&mut files, opening.as_ref(), committing.as_ref())
+                            .await;
+                        if matches!(activity, ActivityRequest::ReadOpen(..))
+                            || files.was_canceled(&activity)
+                        {
+                            reply = Err(FileError::Canceled);
+                            let Some(canceled) = encode(id, &reply, Vec::new()) else {
+                                break 'requests;
+                            };
+                            packet = canceled;
+                        }
+                    }
+                }
+            }
+            if reading {
+                files.observe(id, &activity, reply.as_ref().ok(), block_len);
             }
         }
     }
 
+    async fn abort_transfers(
+        &self,
+        files: &mut SessionFiles<'_>,
+        opening: Option<&FileJob>,
+        committing: Option<&(u64, FileJob)>,
+    ) {
+        if let Some(opening) = opening {
+            opening.cancel();
+        }
+        if let Some((_, job)) = committing {
+            job.cancel();
+        }
+        let writer = if let Some((_, store)) = &self.scope {
+            let store = store.clone();
+            let pending = committing.map(|(id, _)| *id);
+            tokio::task::spawn_blocking(move || store.lock().ok()?.abort_active(pending))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        files.canceled_read = true;
+        files.finish_activity(false, "canceled", None);
+        if let Some(id) = writer {
+            files.canceled_write = Some(id);
+            if files.writing.as_ref().is_some_and(|file| file.id == id) {
+                files.finish_activity(true, "canceled", None);
+            }
+        }
+    }
+}
+
+impl SessionFiles<'_> {
+    fn open_reader(&mut self, id: u64, path: RelativePath, size: u64, resumed: bool) {
+        if self.reading.as_ref().is_some_and(|file| file.id == id) {
+            return;
+        }
+        self.finish_activity(false, "canceled", None);
+        let mut file = Activity::new(id, path, 0, size);
+        file.resume_read = resumed;
+        (self.report)(&file, false, "open");
+        self.reading = Some(file);
+    }
+
+    fn observe(
+        &mut self,
+        request_id: u64,
+        request: &ActivityRequest,
+        reply: Option<&FileReply>,
+        block_len: u64,
+    ) {
+        match (request, reply) {
+            (ActivityRequest::ReadOpen(path, resumed), Some(FileReply::Source { stamp })) => {
+                self.open_reader(request_id, path.clone(), stamp.size, *resumed);
+                if stamp.size == 0 {
+                    self.finish_activity(false, "complete", None);
+                }
+            }
+            (ActivityRequest::ReadOpen(..), None)
+                if self
+                    .reading
+                    .as_ref()
+                    .is_some_and(|file| file.id == request_id) =>
+            {
+                self.finish_activity(false, "canceled", None);
+            }
+            (ActivityRequest::ReadBlock, Some(FileReply::Block { offset })) => {
+                let Some(file) = self.reading.as_mut() else {
+                    return;
+                };
+                if *offset > file.bytes && !file.resume_read {
+                    return;
+                }
+                file.resume_read = false;
+                let bytes = offset.saturating_add(block_len);
+                if bytes >= file.size {
+                    self.finish_activity(false, "complete", None);
+                } else {
+                    self.progress(false, bytes);
+                }
+            }
+            (ActivityRequest::ReadBlock, None) => {
+                self.finish_activity(false, "canceled", None);
+            }
+            (
+                ActivityRequest::WriteOpen(id, path, size),
+                Some(FileReply::Destination {
+                    status: Opened::Writing { offset },
+                }),
+            ) => {
+                if self.writing.as_ref().is_none_or(|file| file.id != *id) {
+                    let file = Activity::new(*id, path.clone(), *offset, *size);
+                    (self.report)(&file, true, "open");
+                    self.writing = Some(file);
+                }
+            }
+            (ActivityRequest::WriteBlock(id), Some(FileReply::Written { offset }))
+                if self.writing.as_ref().is_some_and(|file| file.id == *id) =>
+            {
+                self.progress(true, *offset);
+            }
+            (ActivityRequest::Commit(id), reply)
+                if self.writing.as_ref().is_some_and(|file| file.id == *id) =>
+            {
+                match reply {
+                    Some(FileReply::Complete { name: Some(name) }) => {
+                        self.finish_activity(true, "complete", Some(name));
+                    }
+                    _ => self.finish_activity(true, "canceled", None),
+                }
+            }
+            (ActivityRequest::Cancel(id), Some(FileReply::Canceled)) => {
+                if *id == 0 {
+                    self.finish_activity(false, "canceled", None);
+                }
+                if self.writing.as_ref().is_some_and(|file| file.id == *id) {
+                    self.finish_activity(true, "canceled", None);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl FileService {
     fn worker(
         &self,
         id: u64,
@@ -167,22 +534,37 @@ impl FileService {
         stopped: watch::Receiver<bool>,
         request: FileRequest,
         bytes: Vec<u8>,
+        opened: Option<oneshot::Sender<u64>>,
     ) -> FileJob {
         let revoked = self.revoked.clone();
         let shutdown = self.shutdown.clone();
         let canceled = Arc::new(AtomicBool::new(false));
         let cancellation = canceled.clone();
+        let activity = ActivityRequest::from(&request);
         let worker = tokio::task::spawn_blocking(move || {
-            execute(&root, &transfers, request, &bytes, &cancellation, || {
-                revoked.has_changed().unwrap_or(true)
-                    || shutdown.has_changed().unwrap_or(true)
-                    || stopped.has_changed().unwrap_or(true)
-            })
+            execute_with_open(
+                &root,
+                &transfers,
+                request,
+                &bytes,
+                &cancellation,
+                || {
+                    revoked.has_changed().unwrap_or(true)
+                        || shutdown.has_changed().unwrap_or(true)
+                        || stopped.has_changed().unwrap_or(true)
+                },
+                |size| {
+                    if let Some(opened) = opened {
+                        let _ = opened.send(size);
+                    }
+                },
+            )
         });
         FileJob {
             id,
             worker,
             canceled,
+            activity,
         }
     }
 
@@ -197,6 +579,7 @@ impl FileService {
     }
 }
 
+#[cfg(test)]
 fn execute(
     root: &Root,
     transfers: &Mutex<TransferStore>,
@@ -204,6 +587,26 @@ fn execute(
     bytes: &[u8],
     cancellation: &Arc<AtomicBool>,
     interrupted: impl Fn() -> bool,
+) -> FileResult {
+    execute_with_open(
+        root,
+        transfers,
+        request,
+        bytes,
+        cancellation,
+        interrupted,
+        |_| {},
+    )
+}
+
+fn execute_with_open(
+    root: &Root,
+    transfers: &Mutex<TransferStore>,
+    request: FileRequest,
+    bytes: &[u8],
+    cancellation: &Arc<AtomicBool>,
+    interrupted: impl Fn() -> bool,
+    opened: impl FnOnce(u64),
 ) -> FileResult {
     if let FileRequest::Commit { id } = request {
         if !bytes.is_empty() {
@@ -217,7 +620,7 @@ fn execute(
         if !bytes.is_empty() {
             return Err(FileError::Invalid);
         }
-        let reader = Outgoing::open(root, &path, expected.as_ref(), canceled)?;
+        let reader = Outgoing::open_with_size(root, &path, expected.as_ref(), canceled, opened)?;
         let mut store = transfers.lock().map_err(|_| FileError::Io)?;
         if canceled() {
             return Err(FileError::Canceled);
@@ -236,6 +639,84 @@ mod tests {
 
     use super::*;
     use nexdesk_files::{Conflict, Opened, RelativePath, Stamp};
+
+    #[tokio::test]
+    async fn aborted_file_task_reports_only_still_active_transfers() {
+        let (reports, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let (ready, started) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let report = |file: &Activity, incoming, phase: &str| {
+                reports.send((file.id, incoming, phase.to_owned())).unwrap();
+            };
+            let mut files = SessionFiles::new(&report);
+            files.writing = Some(Activity::new(
+                1,
+                RelativePath(vec!["finished.txt".into()]),
+                10,
+                10,
+            ));
+            files.finish_activity(true, "complete", None);
+            files.reading = Some(Activity::new(
+                2,
+                RelativePath(vec!["outgoing.txt".into()]),
+                4,
+                10,
+            ));
+            files.writing = Some(Activity::new(
+                3,
+                RelativePath(vec!["incoming.txt".into()]),
+                6,
+                10,
+            ));
+            ready.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        started.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+
+        let mut events = Vec::new();
+        while let Ok(event) = received.try_recv() {
+            events.push(event);
+        }
+        assert_eq!(
+            events,
+            [
+                (1, true, "complete".into()),
+                (2, false, "canceled".into()),
+                (3, true, "canceled".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn file_management_requires_write_even_when_listing_and_reading_are_allowed() {
+        let (_revoke, revoked) = watch::channel(0);
+        let (_stop, shutdown) = watch::channel(false);
+        let (_abort, abort_file) = watch::channel(0);
+        let mut service = FileService {
+            scope: None,
+            capabilities: Capabilities::FILE_READ,
+            revoked,
+            shutdown,
+            session_id: 1,
+            peer_label: "viewer".into(),
+            peer_code: String::new(),
+            abort_file,
+        };
+        let path = RelativePath(vec!["name".into()]);
+        let rename = FileRequest::Rename {
+            from: path.clone(),
+            to: RelativePath(vec!["renamed".into()]),
+        };
+        let delete = FileRequest::Delete { path: path.clone() };
+        assert!(service.allows(&FileRequest::List { path, after: None }));
+        assert!(!service.allows(&rename));
+        assert!(!service.allows(&delete));
+        service.capabilities = Capabilities::FILE_WRITE;
+        assert!(service.allows(&rename));
+        assert!(service.allows(&delete));
+    }
 
     #[test]
     fn the_file_hash_is_cancelable_without_holding_the_shared_store() {
@@ -370,6 +851,42 @@ mod tests {
         assert!(matches!(result, Err(FileError::Canceled)));
         assert_eq!(std::fs::read(&existing).unwrap(), b"existing");
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn receiver_abort_cancels_commit_and_cleans_the_staged_upload() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = Root::open(directory.path()).unwrap();
+        let mut store = TransferStore::default();
+        let stamp = stage_upload(&root, &mut store, 1, b"data", Conflict::KeepBoth);
+        let transfers = Mutex::new(store);
+        let cancellation = Arc::new(AtomicBool::new(false));
+        let before_hash = Cell::new(true);
+        let result = TransferStore::commit_shared(&transfers, 1, &cancellation, || {
+            if !before_hash.replace(false) {
+                let mut store = transfers
+                    .try_lock()
+                    .expect("verification holds the store lock");
+                assert_eq!(store.abort_active(Some(1)), Some(1));
+            }
+            false
+        });
+        assert!(matches!(result, Err(FileError::Canceled)));
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+        let mut store = transfers.into_inner().unwrap();
+        let reopened = store.execute(
+            &root,
+            FileRequest::WriteOpen {
+                id: 1,
+                path: RelativePath(vec!["upload.bin".into()]),
+                stamp,
+                conflict: Conflict::KeepBoth,
+            },
+            &[],
+            || false,
+        );
+        assert!(matches!(reopened, Err(FileError::Canceled)));
+        stage_upload(&root, &mut store, 2, b"next file", Conflict::KeepBoth);
     }
 
     #[test]

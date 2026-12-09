@@ -49,6 +49,7 @@ Future<ConnectionPassword?> askConnectionPassword(
   required String target,
   required bool saved,
   required bool offersCollaboration,
+  bool videoEnabled = true,
   bool allowRemember = true,
   DesktopPermissions permissions = const DesktopPermissions(),
 }) => NdModal.show<ConnectionPassword>(
@@ -58,6 +59,7 @@ Future<ConnectionPassword?> askConnectionPassword(
     saved: saved && allowRemember,
     allowRemember: allowRemember,
     offersCollaboration: offersCollaboration,
+    videoEnabled: videoEnabled,
     permissions: permissions,
   ),
 );
@@ -67,12 +69,13 @@ class _PasswordDialog extends StatefulWidget {
     required this.target,
     required this.saved,
     required this.offersCollaboration,
+    required this.videoEnabled,
     required this.allowRemember,
     required this.permissions,
   });
 
   final String target;
-  final bool saved, offersCollaboration, allowRemember;
+  final bool saved, offersCollaboration, allowRemember, videoEnabled;
   final DesktopPermissions permissions;
 
   @override
@@ -197,10 +200,11 @@ class _PasswordDialogState extends State<_PasswordDialog> {
                 ),
               ),
           ],
-          Text(
-            widget.permissions.outgoing.control ? '将请求远程控制' : '将请求观看桌面',
-            style: Theme.of(context).textTheme.bodySmall,
-          ),
+          Text(switch (widget.videoEnabled) {
+            false => '将请求文件传输权限',
+            true when widget.permissions.outgoing.control => '将请求远程控制',
+            true => '将请求观看桌面',
+          }, style: Theme.of(context).textTheme.bodySmall),
         ],
       ),
     ),

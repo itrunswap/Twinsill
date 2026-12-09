@@ -4,10 +4,16 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+enum NexDeskCaptureBackend {
+  NEXDESK_CAPTURE_DXGI = 1,
+  NEXDESK_CAPTURE_WGC = 2,
+  NEXDESK_CAPTURE_SCK = 3,
+};
 typedef struct {
   const uint8_t *pixels;
   uint32_t width, height, stride;
   int32_t left, top;
+  uint32_t backend;
 } NexDeskDesktopFrame;
 // All calls for a handle occur on its owning capture worker. kind 0 = monitor,
 // 1 = window. Only the expressly selected native source may be opened.

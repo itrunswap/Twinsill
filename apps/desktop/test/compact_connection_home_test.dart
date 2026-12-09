@@ -17,8 +17,11 @@ void main() {
     const channel = MethodChannel('dev.nexdesk/background');
     final messenger = tester.binding.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(channel, (call) async {
-      expect(call.method, 'appVersion');
-      return '3.2.1';
+      return switch (call.method) {
+        'appVersion' => '3.2.1',
+        'status' => <String, Object?>{},
+        _ => throw MissingPluginException(),
+      };
     });
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
     await tester.pumpWidget(TwinsillApp(validator: _Targets()));
@@ -33,10 +36,10 @@ void main() {
     );
     const items = [
       (WorkspaceDestination.assist, '远程协助', '允许连接本机'),
-      (WorkspaceDestination.wall, '屏幕墙', '尚未打开远程桌面。'),
+      (WorkspaceDestination.wall, '屏幕墙', '屏幕墙用于同时监看与群控多台设备'),
       (WorkspaceDestination.devices, '设备', '正在访问本机'),
-      (WorkspaceDestination.transfer, '文件传输', '拖文件到这里'),
-      (WorkspaceDestination.settings, '设置', '全局连接设置'),
+      (WorkspaceDestination.transfer, '文件中心', '确认发送'),
+      (WorkspaceDestination.settings, '设置', '系统运行'),
       (WorkspaceDestination.feedback, '诊断与反馈', '导出本地诊断包'),
     ];
     Finder nav(WorkspaceDestination item) =>
@@ -78,8 +81,14 @@ void main() {
     expect(commands.commands.map((command) => command.label), [
       for (final (_, label, _) in items) '前往$label',
     ]);
-    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    final fileCenter = find.text('前往文件中心');
+    await tester.ensureVisible(fileCenter);
+    await tester.tap(fileCenter);
     await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('file-center-confirm-send')),
+      findsOneWidget,
+    );
 
     for (final (destination, _, content) in items) {
       await tester.tap(nav(destination));

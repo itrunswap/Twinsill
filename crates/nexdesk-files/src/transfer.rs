@@ -17,6 +17,8 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+#[cfg(windows)]
+use crate::root::require_listed_name;
 use crate::{
     BLOCK, Conflict, FileError, FileReply, FileRequest, MAX_FILE_SIZE, MAX_ITEMS, RelativePath,
     Root,
@@ -42,12 +44,29 @@ impl Outgoing {
         expected: Option<&Stamp>,
         canceled: impl Fn() -> bool,
     ) -> Result<Self, FileError> {
-        let mut file = root.source(path)?;
+        Self::open_with_size(root, path, expected, canceled, |_| {})
+    }
+
+    pub fn open_with_size(
+        root: &Root,
+        path: &RelativePath,
+        expected: Option<&Stamp>,
+        canceled: impl Fn() -> bool,
+        opened: impl FnOnce(u64),
+    ) -> Result<Self, FileError> {
+        let mut file = root.source(path, &canceled)?;
         let before = file.metadata()?;
         if before.len() > MAX_FILE_SIZE {
             return Err(FileError::Limit);
         }
         let modified = before.modified()?;
+        if expected.is_some_and(|previous| previous.size != before.len()) {
+            return Err(FileError::Changed);
+        }
+        if canceled() {
+            return Err(FileError::Canceled);
+        }
+        opened(before.len());
         let stamp = Stamp {
             size: before.len(),
             sha256: hash(&mut file, before.len(), canceled)?,
@@ -113,11 +132,16 @@ impl Incoming {
         }
         let (parent, target) = root.parent(path)?;
         match parent.symlink_metadata(target) {
-            Ok(_) if conflict == Conflict::Skip => return Ok(None),
-            Ok(existing) if conflict == Conflict::Replace && !regular(&existing) => {
-                return Err(FileError::Conflict);
+            Ok(existing) => {
+                #[cfg(windows)]
+                require_listed_name(&parent, target, &|| false)?;
+                if conflict == Conflict::Skip {
+                    return Ok(None);
+                }
+                if conflict == Conflict::Replace && !regular(&existing) {
+                    return Err(FileError::Conflict);
+                }
             }
-            Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
@@ -205,9 +229,15 @@ impl Incoming {
         drop(file);
         if self.conflict == Conflict::Replace {
             match self.parent.symlink_metadata(&self.target) {
-                Ok(meta) if !regular(&meta) => return Err(FileError::Conflict),
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-                _ => {}
+                Ok(meta) => {
+                    if !regular(&meta) {
+                        return Err(FileError::Conflict);
+                    }
+                    #[cfg(windows)]
+                    require_listed_name(&self.parent, &self.target, &canceled)?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
             self.parent.rename(&self.temp, &self.parent, &self.target)?;
             self.temp.clear();
@@ -296,6 +326,7 @@ pub struct TransferStore {
     writer: Option<(Destination, Incoming)>,
     committing: Option<(u64, Weak<AtomicBool>)>,
     committed: Option<(Destination, Option<String>)>,
+    canceled_writer: Option<u64>,
     directories: BTreeMap<u64, CreatedDirectory>,
 }
 
@@ -304,6 +335,25 @@ impl TransferStore {
         let stamp = reader.stamp().clone();
         self.reader = Some(reader);
         FileReply::Source { stamp }
+    }
+
+    /// Cancel the current file operations while retaining completed uploads.
+    pub fn abort_active(&mut self, pending_commit: Option<u64>) -> Option<u64> {
+        self.reader = None;
+        let writer = self.writer.take().map(|(target, _)| target.id);
+        let committing = self.committing.take().map(|(id, token)| {
+            if let Some(cancellation) = token.upgrade() {
+                cancellation.store(true, Ordering::Release);
+            }
+            id
+        });
+        let aborted = writer
+            .or(committing)
+            .or_else(|| pending_commit.filter(|id| self.completed(*id).is_none()));
+        if let Some(id) = aborted {
+            self.canceled_writer = Some(id);
+        }
+        aborted
     }
 
     /// Verify and flush an upload on a blocking worker without holding the
@@ -318,7 +368,7 @@ impl TransferStore {
         let ticket = Arc::downgrade(cancellation);
         let (target, mut writer) = {
             let mut store = transfers.lock().map_err(|_| FileError::Io)?;
-            if canceled() {
+            if canceled() || store.canceled_writer == Some(id) {
                 return Err(FileError::Canceled);
             }
             if let Some(reply) = store.completed(id) {
@@ -356,6 +406,13 @@ impl TransferStore {
         if !matches!(request, FileRequest::WriteBlock { .. }) && !bytes.is_empty() {
             return Err(FileError::Invalid);
         }
+        if let FileRequest::WriteOpen { id, .. }
+        | FileRequest::WriteBlock { id, .. }
+        | FileRequest::Commit { id } = &request
+            && self.canceled_writer == Some(*id)
+        {
+            return Err(FileError::Canceled);
+        }
         let reply = match request {
             FileRequest::List { path, after } => FileReply::Page {
                 page: root.page(&path, after.as_deref())?,
@@ -363,6 +420,19 @@ impl TransferStore {
             FileRequest::Directory { id, path, conflict } => FileReply::Directory {
                 name: self.directory(root, id, path, conflict)?,
             },
+            FileRequest::Rename { from, to } => {
+                let writing = self.writer.is_some()
+                    || self
+                        .committing
+                        .as_ref()
+                        .is_some_and(|(_, token)| token.strong_count() > 0);
+                root.rename(&from, &to, !writing, canceled)?;
+                FileReply::Renamed
+            }
+            FileRequest::Delete { path } => {
+                root.delete(&path, canceled)?;
+                FileReply::Deleted
+            }
             FileRequest::ReadOpen { path, expected } => {
                 let reader = Outgoing::open(root, &path, expected.as_ref(), canceled)?;
                 self.install_reader(reader)
@@ -415,7 +485,9 @@ impl TransferStore {
                 {
                     cancellation.store(true, Ordering::Release);
                 }
-                self.reader = None;
+                if id == 0 {
+                    self.reader = None;
+                }
                 FileReply::Canceled
             }
         };
@@ -515,5 +587,66 @@ impl TransferStore {
     fn record_commit(&mut self, target: Destination, name: Option<String>) -> FileReply {
         self.committed = Some((target, name.clone()));
         FileReply::Complete { name }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_staging_file_rejects_short_alias_for_read_and_replace()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = Root::open(directory.path())?;
+        let name = ".nexdesk-staging-regression.part";
+        let protected = directory.path().join(name);
+        std::fs::write(&protected, b"in-progress upload")?;
+        let stamp = Stamp {
+            size: 0,
+            sha256: Sha256::digest([]).into(),
+        };
+        let mut writer = Incoming::open(
+            &root,
+            &RelativePath(vec!["upload.txt".into()]),
+            stamp.clone(),
+            Conflict::Replace,
+        )?
+        .ok_or(FileError::Missing)?;
+
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "dir", "/X", "/A:-D"])
+            .current_dir(directory.path())
+            .output()?;
+        assert!(output.status.success());
+        let listing = String::from_utf8_lossy(&output.stdout);
+        let alias = listing.lines().find_map(|line| {
+            line.trim_end()
+                .strip_suffix(name)?
+                .split_ascii_whitespace()
+                .last()
+                .filter(|entry| entry.contains('~'))
+        });
+        let Some(alias) = alias else {
+            eprintln!("No 8.3 alias on the test volume");
+            return Ok(());
+        };
+        let path = RelativePath(vec![alias.into()]);
+        assert!(matches!(
+            Outgoing::open(&root, &path, None, || false),
+            Err(FileError::Denied)
+        ));
+        for conflict in [Conflict::Replace, Conflict::KeepBoth, Conflict::Skip] {
+            assert!(matches!(
+                Incoming::open(&root, &path, stamp.clone(), conflict),
+                Err(FileError::Denied)
+            ));
+        }
+
+        // The commit must recheck the name after staging has already begun.
+        writer.target = alias.into();
+        assert_eq!(writer.commit(|| false), Err(FileError::Denied));
+        assert_eq!(std::fs::read(&protected)?, b"in-progress upload");
+        Ok(())
     }
 }

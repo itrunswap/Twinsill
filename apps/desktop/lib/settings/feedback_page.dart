@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../connection/desktop_maintenance.dart';
 import '../connection/desktop_version.dart';
 import '../lan/host_controller.dart';
 import '../lan/media_diagnostics.dart';
@@ -86,7 +87,7 @@ class FeedbackPage extends StatefulWidget {
 class _FeedbackPageState extends State<FeedbackPage> {
   final _description = TextEditingController();
   bool _working = false;
-  late final _events = _readEvents();
+  late Future<List<Map<String, Object?>>> _events = _readEvents();
 
   @override
   void dispose() {
@@ -234,32 +235,49 @@ class _FeedbackPageState extends State<FeedbackPage> {
           ),
           NdSectionCard(
             title: '脱敏会话事件',
-            child: FutureBuilder(
-              future: _events,
-              builder: (context, snapshot) {
-                if (snapshot.hasError) return const Text('无法读取本机会话诊断。');
-                final events = snapshot.data;
-                if (events == null) return const NdProgress();
-                if (events.isEmpty) {
-                  return Text(
-                    '暂无会话事件。',
-                    style: NdTextStyle.body.copyWith(
-                      color: context.nd.textMuted,
-                    ),
-                  );
-                }
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  spacing: NdSpace.xs,
-                  children: [
-                    for (final event in events.take(12))
-                      SelectableText(
-                        _eventLine(event),
-                        style: NdTextStyle.caption.merge(NdTextStyle.mono),
-                      ),
-                  ],
-                );
-              },
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: NdSpace.md,
+              children: [
+                FutureBuilder(
+                  future: _events,
+                  builder: (context, snapshot) {
+                    if (snapshot.hasError) return const Text('无法读取本机会话诊断。');
+                    final events = snapshot.data;
+                    if (events == null) return const NdProgress();
+                    if (events.isEmpty) {
+                      return Text(
+                        '暂无会话事件。',
+                        style: NdTextStyle.body.copyWith(
+                          color: context.nd.textMuted,
+                        ),
+                      );
+                    }
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      spacing: NdSpace.xs,
+                      children: [
+                        for (final event in events.take(12))
+                          SelectableText(
+                            _eventLine(event),
+                            style: NdTextStyle.caption.merge(NdTextStyle.mono),
+                          ),
+                      ],
+                    );
+                  },
+                ),
+                if (receiver != null)
+                  DesktopMaintenance(
+                    host: receiver,
+                    loadDiagnostics: _diagnostics,
+                    onHistoryCleared: () {
+                      final events = _readEvents();
+                      setState(() {
+                        _events = events;
+                      });
+                    },
+                  ),
+              ],
             ),
           ),
           NdSectionCard(

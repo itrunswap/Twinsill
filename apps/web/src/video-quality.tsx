@@ -212,7 +212,11 @@ export function VideoQualityControls({ session }: { session: RemoteSession }) {
           )}
         </select>
       </label>
-      {notice && <output role="status">{notice}</output>}
+      {notice && (
+        <output className="video-quality-status" role="status">
+          {notice}
+        </output>
+      )}
     </>
   );
 }

@@ -4,12 +4,15 @@
 mod directory;
 mod host_authentication;
 mod preferences;
+mod transfer_history;
 mod trusted;
 mod vault;
 mod workspace;
 pub use directory::RecentDirectory;
 pub use host_authentication::{HostAuthentication, PasswordMode};
+pub use nexdesk_files::FileAccessScope;
 pub use preferences::{ApprovalPolicy, DesktopPermissions, DesktopPreferences};
+pub use transfer_history::{TransferHistoryEntry, TransferHistoryRecord};
 pub use trusted::{TrustedDevice, controller_key};
 pub use workspace::{
     SessionPreset, SessionWindowChrome, WorkspacePreferences, WorkspaceProxy, WorkspaceThemeMode,
@@ -255,6 +258,9 @@ impl Store {
              CREATE TABLE IF NOT EXISTS desktop_access_policy (
                 id INTEGER PRIMARY KEY CHECK (id=1), unattended INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS desktop_file_access (
+                id INTEGER PRIMARY KEY CHECK (id=1), full_system INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS desktop_transport (
                 id INTEGER PRIMARY KEY CHECK (id=1), force_relay INTEGER NOT NULL
              );
@@ -290,6 +296,19 @@ impl Store {
              CREATE TABLE IF NOT EXISTS session_event (
                 id INTEGER PRIMARY KEY, time INTEGER NOT NULL, direction TEXT NOT NULL,
                 mode TEXT NOT NULL, outcome TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS transfer_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp_secs INTEGER NOT NULL,
+                direction TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                device_label TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                elapsed_secs INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                local_path TEXT NOT NULL,
+                remote_path TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS encrypted_secrets (
                 service TEXT NOT NULL, account TEXT NOT NULL, nonce BLOB NOT NULL,

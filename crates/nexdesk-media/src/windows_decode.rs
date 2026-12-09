@@ -166,9 +166,13 @@ impl WindowsDecoder {
         size: FrameSize,
         color_space: VideoColorSpace,
         chroma_444: bool,
+        prefer_hardware: bool,
     ) -> Result<Self, MediaError> {
         if chroma_444 {
-            if codec != WindowsCodec::Hevc || color_space != VideoColorSpace::Bt709Full {
+            if !prefer_hardware
+                || codec != WindowsCodec::Hevc
+                || color_space != VideoColorSpace::Bt709Full
+            {
                 return Err(MediaError::CodecUnavailable);
             }
             // SAFETY: Null requests a device on the decoder's current thread.
@@ -182,7 +186,16 @@ impl WindowsDecoder {
             });
         }
         // SAFETY: A null device selects the default adapter on this worker.
-        unsafe { Self::open_with_color(codec, size, 60, true, ptr::null_mut(), color_space) }
+        unsafe {
+            Self::open_with_color(
+                codec,
+                size,
+                60,
+                prefer_hardware,
+                ptr::null_mut(),
+                color_space,
+            )
+        }
     }
 
     unsafe fn open_with_color(
@@ -461,4 +474,28 @@ impl Drop for WindowsPixels {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn software_decoder_returns_readable_h264_without_a_gpu_texture() {
+    let size = FrameSize {
+        width: 1920,
+        height: 1080,
+    };
+    let mut decoder = WindowsDecoder::open_native(
+        WindowsCodec::H264,
+        size,
+        VideoColorSpace::Bt601Studio,
+        false,
+        false,
+    )
+    .expect("Windows H.264 software decoder");
+    let keyframe = include_bytes!("../fixtures/windows-openh264-sdr-1080p.h264");
+    let DecodeOutput::Frame { frame, .. } = decoder.push(keyframe, 1, true).unwrap() else {
+        panic!("software H.264 decoder did not publish its first picture");
+    };
+    assert!(!decoder.hardware());
+    assert!(frame.windows_texture().is_none());
+    assert_eq!(frame.rgba.len(), (size.width * size.height * 4) as usize);
 }

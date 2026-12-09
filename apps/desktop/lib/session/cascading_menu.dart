@@ -15,6 +15,9 @@ class NdMenuController {
   bool get isOpen => _popup?._open ?? false;
 
   void open() => _popup?._show();
+
+  /// Opens a context menu at a point in the anchor widget's coordinates.
+  void openAt(Offset position) => _popup?._show(position: position);
   void close() => _popup?._close();
   void toggle() => isOpen ? close() : open();
 }
@@ -375,6 +378,7 @@ class _MenuPopupState extends State<_MenuPopup>
   FocusNode? _previousFocus;
   Timer? _hoverTimer;
   Rect? _anchorBounds;
+  Offset? _position;
   bool _open = false;
   bool _consumeEscape = false;
 
@@ -423,7 +427,7 @@ class _MenuPopupState extends State<_MenuPopup>
     if (parent?._child == this) parent!._child = null;
   }
 
-  void _show({bool focus = true}) {
+  void _show({bool focus = true, Offset? position}) {
     final parent = widget.parent;
     if (!mounted || parent?._open == false) return;
     if (!_open) {
@@ -431,10 +435,15 @@ class _MenuPopupState extends State<_MenuPopup>
       parent?._child?._close(restoreFocus: false);
       if (parent != null) parent._child = this;
       _previousFocus = FocusManager.instance.primaryFocus;
-      setState(() => _open = true);
+      setState(() {
+        _position = position;
+        _open = true;
+      });
       _portal.show();
       _animation.forward();
       widget.onOpenChanged?.call(true);
+    } else if (_position != position) {
+      setState(() => _position = position);
     }
     if (focus) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -525,13 +534,17 @@ class _MenuPopupState extends State<_MenuPopup>
   );
 
   Widget _panel(BuildContext context, OverlayChildLayoutInfo info) {
+    final position = _position;
     final anchor = MatrixUtils.transformRect(
       info.childPaintTransform,
-      Offset.zero & info.childSize,
+      position == null
+          ? Offset.zero & info.childSize
+          : position & const Size(1, 1),
     );
     _anchorBounds = anchor;
     final viewport = (Offset.zero & info.overlaySize).deflate(NdSpace.sm);
-    if (!viewport.overlaps(anchor)) {
+    if (!(position == null ? viewport : Offset.zero & info.overlaySize)
+        .overlaps(anchor)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && _open) _close();
       });

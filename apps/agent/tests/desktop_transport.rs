@@ -8,13 +8,14 @@ use std::{
 };
 
 use nexdesk_core::TransportPreference;
+use nexdesk_files::{BLOCK, Conflict, FileError, FileReply, FileRequest, RelativePath, Stamp};
 use nexdesk_media::{CaptureKind, ControlPipe, FrameSize, Preset, Quality, TransportEngine};
 use nexdesk_session::{
-    ConnectedDesktop, DesktopRequest, SessionError,
+    ConnectedDesktop, DesktopRequest, FileTransferPeer, SessionError,
     collaboration::{Capabilities, Problem, Reply, Request, decode, encode},
     connect_desktop,
-    control::{Action, ControlMessage},
-    pairing::AccessCode,
+    control::{Action, ActionKind, ControlMessage},
+    pairing::{AccessCode, HostIdentity},
 };
 use nexdesk_store::{Store, WorkspacePreferences};
 use serde_json::{Value, json};
@@ -25,12 +26,15 @@ struct Fixture {
     events: tokio::sync::mpsc::UnboundedReceiver<Value>,
     root: tempfile::TempDir,
     ready: Option<Value>,
+    file_transfer_peer: Option<FileTransferPeer>,
 }
 
 impl Fixture {
     fn start(codec: &str, capture: &[&str]) -> Self {
         let root = tempfile::tempdir().unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_twinsill-agent"))
+        let agent = std::env::var_os("NEXDESK_TRANSPORT_TEST_AGENT")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_twinsill-agent").into());
+        let mut child = Command::new(agent)
             .args([
                 "host",
                 "--listen",
@@ -64,6 +68,7 @@ impl Fixture {
             events,
             root,
             ready: None,
+            file_transfer_peer: None,
         }
     }
 
@@ -95,19 +100,37 @@ impl Fixture {
         &mut self,
         engine: TransportPreference,
     ) -> Result<ConnectedDesktop, SessionError> {
-        if self.ready.is_none() {
-            self.ready = Some(self.event("ready").await);
-        }
-        let ready = self.ready.as_ref().unwrap();
-        let address =
-            SocketAddr::from((Ipv4Addr::LOCALHOST, ready["port"].as_u64().unwrap() as u16));
-        let code = AccessCode::parse(ready["code"].as_str().unwrap().as_bytes()).unwrap();
-        let pin = ready["identity"].as_str().unwrap().parse().unwrap();
+        self.attempt_with_decode(engine, true).await
+    }
+
+    async fn attempt_with_decode(
+        &mut self,
+        engine: TransportPreference,
+        prefer_hardware_decode: bool,
+    ) -> Result<ConnectedDesktop, SessionError> {
+        self.attempt_session(engine, prefer_hardware_decode, true)
+            .await
+    }
+
+    async fn attempt_session(
+        &mut self,
+        engine: TransportPreference,
+        prefer_hardware_decode: bool,
+        video_enabled: bool,
+    ) -> Result<ConnectedDesktop, SessionError> {
+        let (address, code, pin) = self.credentials().await;
+        let file_transfer_peer = self.file_transfer_peer.clone();
+        let capabilities = if video_enabled {
+            Capabilities::CLIPBOARD
+        } else {
+            Capabilities::FILE_READ.with(Capabilities::FILE_WRITE)
+        };
         let consent = async {
             let offer = self.event("request").await;
             assert_eq!(offer["request_input"], false);
+            assert_eq!(offer["video_enabled"], video_enabled);
             self.send(
-                json!({"command": "decide", "request": offer["request"], "decision": "view"}),
+                json!({"command": "decide", "request": offer["request"], "decision": "view", "capabilities": capabilities}),
             );
         };
         let connection = connect_desktop(
@@ -117,13 +140,16 @@ impl Fixture {
             DesktopRequest {
                 input: false,
                 resume: None,
-                capabilities: Some(Capabilities::CLIPBOARD),
+                capabilities: Some(capabilities),
                 controller: None,
                 force_relay: false,
                 system_cursor: false,
                 transport_engine: engine,
+                prefer_hardware_decode,
                 start_chroma_444: false,
                 native_diagnostics: None,
+                file_transfer_peer: file_transfer_peer.as_ref(),
+                video_enabled,
             },
             |_| async { true },
             || {},
@@ -135,10 +161,418 @@ impl Fixture {
         }
     }
 
+    async fn credentials(&mut self) -> (SocketAddr, AccessCode, HostIdentity) {
+        if self.ready.is_none() {
+            self.ready = Some(self.event("ready").await);
+        }
+        let ready = self.ready.as_ref().unwrap();
+        (
+            SocketAddr::from((Ipv4Addr::LOCALHOST, ready["port"].as_u64().unwrap() as u16)),
+            AccessCode::parse(ready["code"].as_str().unwrap().as_bytes()).unwrap(),
+            ready["identity"].as_str().unwrap().parse().unwrap(),
+        )
+    }
+
     fn send(&mut self, command: Value) {
         writeln!(self.input, "{command}").unwrap();
         self.input.flush().unwrap();
     }
+}
+
+async fn file_only_session(engine: TransportPreference) {
+    let share = tempfile::tempdir().unwrap();
+    let from = share.path().join("sample.txt");
+    let to = share.path().join("renamed.txt");
+    std::fs::write(&from, b"files without capture").unwrap();
+    let mut fixture = Fixture::start(
+        "h264",
+        &[
+            "--screen",
+            "4294967295",
+            "--share-root",
+            share.path().to_str().unwrap(),
+        ],
+    );
+    fixture.set_transport(engine);
+    let mut session = fixture.attempt_session(engine, true, false).await.unwrap();
+    assert!(!session.connection.video_enabled);
+    let view = &mut session.connection.view;
+    assert!(view.next_frame().await.unwrap().is_none());
+    let mut pipes = view.take_pipes().unwrap();
+    assert!(pipes.pointer.is_none() && pipes.collaboration.is_some());
+    let files = pipes.files.as_mut().unwrap();
+    let ready = async { tokio::join!(pipes.control.wait_open(), files.wait_open()) };
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(6), ready)
+            .await
+            .unwrap(),
+        (true, true)
+    );
+    assert!(
+        pipes
+            .control
+            .send(&ControlMessage::Action(Action::heartbeat(false)).pack())
+    );
+    let exchanges = [
+        FileRequest::List {
+            path: RelativePath::default(),
+            after: None,
+        },
+        FileRequest::Rename {
+            from: RelativePath(vec!["sample.txt".into()]),
+            to: RelativePath(vec!["renamed.txt".into()]),
+        },
+        FileRequest::Delete {
+            path: RelativePath(vec!["renamed.txt".into()]),
+        },
+    ];
+    for (index, request) in exchanges.into_iter().enumerate() {
+        let id = (index + 1) as u64;
+        assert!(files.send(&encode(id, &request, Vec::new()).unwrap()));
+        let packet = tokio::time::timeout(Duration::from_secs(5), files.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (received, reply, body) = decode::<Result<FileReply, FileError>>(&packet).unwrap();
+        assert_eq!(received, id);
+        assert!(body.is_empty());
+        match (index, reply.unwrap()) {
+            (0, FileReply::Page { page }) => {
+                assert!(page.management);
+                assert_eq!(page.entries[0].name, "sample.txt");
+            }
+            (1, FileReply::Renamed) => {
+                assert!(!from.exists());
+                assert_eq!(std::fs::read(&to).unwrap(), b"files without capture");
+            }
+            (2, FileReply::Deleted) => assert!(!to.exists()),
+            _ => panic!("unexpected file response"),
+        }
+    }
+    assert!(view.stats().await.unwrap().video_codec.is_none());
+    let _ = pipes.control.send(
+        &ControlMessage::Action(Action::simple(nexdesk_session::control::ActionKind::Close)).pack(),
+    );
+    view.close_native().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_only_native_session_does_not_require_a_display() {
+    file_only_session(TransportPreference::NativeUdp).await;
+}
+
+async fn exchange_file(
+    files: &mut ControlPipe,
+    id: u64,
+    request: FileRequest,
+    body: Vec<u8>,
+) -> (Result<FileReply, FileError>, Vec<u8>) {
+    let packet = encode(id, &request, body).unwrap();
+    assert!(files.send_wait(&packet).await);
+    let packet = tokio::time::timeout(Duration::from_secs(5), files.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let (received, result, bytes) = decode::<Result<FileReply, FileError>>(&packet).unwrap();
+    assert_eq!(received, id);
+    (result, bytes)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_file_notices_report_progress_and_abort_without_disconnecting() {
+    host_file_notice_session(TransportPreference::NativeUdp).await;
+}
+
+#[cfg(feature = "webrtc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_file_notices_work_over_webrtc() {
+    host_file_notice_session(TransportPreference::WebRtc).await;
+}
+
+async fn host_file_notice_session(engine: TransportPreference) {
+    let share = tempfile::tempdir().unwrap();
+    let example = share.path().join("sample.txt");
+    std::fs::write(&example, b"export this").unwrap();
+    let mut fixture = Fixture::start(
+        "h264",
+        &[
+            "--screen",
+            "4294967295",
+            "--share-root",
+            share.path().to_str().unwrap(),
+        ],
+    );
+    fixture.file_transfer_peer = Some(FileTransferPeer::new("Workstation", "817715272"));
+    fixture.set_transport(engine);
+    let mut connected = fixture.attempt_session(engine, true, false).await.unwrap();
+    let session = fixture.event("active").await["request"].as_u64().unwrap();
+    let view = &mut connected.connection.view;
+    let mut pipes = view.take_pipes().unwrap();
+    let files = pipes.files.as_mut().unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(6), files.wait_open())
+            .await
+            .unwrap()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(6), pipes.control.wait_open())
+            .await
+            .unwrap()
+    );
+    assert!(
+        pipes
+            .control
+            .send(&ControlMessage::Action(Action::heartbeat(false)).pack())
+    );
+
+    let path = RelativePath(vec!["report.zip".into()]);
+    let data = vec![73; BLOCK + 11];
+    let stamp = Stamp {
+        size: data.len() as u64,
+        sha256: ring::digest::digest(&ring::digest::SHA256, &data)
+            .as_ref()
+            .try_into()
+            .unwrap(),
+    };
+    let open = |id| FileRequest::WriteOpen {
+        id,
+        path: path.clone(),
+        stamp: stamp.clone(),
+        conflict: Conflict::KeepBoth,
+    };
+    let (opened, _) = exchange_file(files, 1, open(10), Vec::new()).await;
+    assert!(matches!(opened, Ok(FileReply::Destination { .. })));
+    let notice = fixture.event("file_transfer_activity").await;
+    assert_eq!(notice["session"], session);
+    assert_eq!(notice["transfer"], 10);
+    assert_eq!(notice["direction"], "incoming");
+    assert_eq!(notice["phase"], "open");
+    assert_eq!(notice["peer"], "Workstation");
+    assert_eq!(notice["peer_code"], "817715272");
+    assert_eq!(
+        notice["host_path"],
+        share.path().join("report.zip").to_str().unwrap()
+    );
+    assert_eq!(notice["size"], data.len());
+
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    let (written, _) = exchange_file(
+        files,
+        2,
+        FileRequest::WriteBlock { id: 10, offset: 0 },
+        data[..BLOCK].to_vec(),
+    )
+    .await;
+    assert!(matches!(written, Ok(FileReply::Written { offset }) if offset == BLOCK as u64));
+    let progress = fixture.event("file_transfer_activity").await;
+    assert_eq!(progress["phase"], "progress");
+    assert_eq!(progress["bytes"], BLOCK);
+    fixture.send(json!({"command": "abort_file_transfer", "session": session}));
+    let canceled = fixture.event("file_transfer_activity").await;
+    assert_eq!(canceled["phase"], "canceled");
+    assert_eq!(canceled["transfer"], 10);
+    assert_eq!(std::fs::read_dir(share.path()).unwrap().count(), 1);
+    let (replayed, _) = exchange_file(files, 3, open(10), Vec::new()).await;
+    assert!(matches!(replayed, Err(FileError::Canceled)));
+
+    let upload = share.path().join("report.zip");
+    std::fs::write(&upload, b"existing").unwrap();
+    let (opened, _) = exchange_file(files, 4, open(11), Vec::new()).await;
+    assert!(matches!(opened, Ok(FileReply::Destination { .. })));
+    for (index, block) in data.chunks(BLOCK).enumerate() {
+        let (written, _) = exchange_file(
+            files,
+            5 + index as u64,
+            FileRequest::WriteBlock {
+                id: 11,
+                offset: (index * BLOCK) as u64,
+            },
+            block.to_vec(),
+        )
+        .await;
+        assert!(matches!(written, Ok(FileReply::Written { .. })));
+    }
+    let (complete, _) = exchange_file(files, 7, FileRequest::Commit { id: 11 }, Vec::new()).await;
+    let Ok(FileReply::Complete { name: Some(name) }) = complete else {
+        panic!("expected a published upload");
+    };
+    assert_ne!(name, "report.zip");
+    assert_eq!(std::fs::read(share.path().join(&name)).unwrap(), data);
+    assert_eq!(
+        fixture.event("file_transfer_activity").await["phase"],
+        "open"
+    );
+    let completed = loop {
+        let event = fixture.event("file_transfer_activity").await;
+        if event["phase"] != "progress" {
+            break event;
+        }
+    };
+    assert_eq!(completed["phase"], "complete");
+    assert_eq!(completed["file_name"], name);
+    assert_eq!(completed["host_directory"], share.path().to_str().unwrap());
+    assert_eq!(
+        completed["host_path"],
+        share.path().join(name).to_str().unwrap()
+    );
+
+    let (source, _) = exchange_file(
+        files,
+        8,
+        FileRequest::ReadOpen {
+            path: RelativePath(vec!["sample.txt".into()]),
+            expected: None,
+        },
+        Vec::new(),
+    )
+    .await;
+    assert!(matches!(source, Ok(FileReply::Source { .. })));
+    let reading = fixture.event("file_transfer_activity").await;
+    assert_eq!(reading["phase"], "open");
+    assert_eq!(reading["direction"], "outgoing");
+    let (reply, block) =
+        exchange_file(files, 9, FileRequest::ReadBlock { offset: 0 }, Vec::new()).await;
+    assert!(matches!(reply, Ok(FileReply::Block { .. })));
+    assert_eq!(block, b"export this");
+    let sent = fixture.event("file_transfer_activity").await;
+    assert_eq!(sent["phase"], "complete");
+    assert_eq!(sent["direction"], "outgoing");
+    view.close_native().await;
+}
+
+#[cfg(feature = "webrtc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_only_webrtc_session_does_not_require_a_display() {
+    file_only_session(TransportPreference::WebRtc).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_desktop_and_companion_files_have_independent_lifetimes() {
+    #[cfg(target_os = "macos")]
+    if !mac_hardware_available().await {
+        assert!(std::env::var_os("NEXDESK_REQUIRE_NATIVE_TEST").is_none());
+        return;
+    }
+    let share = tempfile::tempdir().unwrap();
+    std::fs::write(share.path().join("sample.txt"), b"sample").unwrap();
+    let mut fixture = Fixture::start("h264", &["--share-root", share.path().to_str().unwrap()]);
+    let engine = TransportPreference::NativeUdp;
+    fixture.set_transport(engine);
+    let (address, code, pin) = fixture.credentials().await;
+    let capabilities = Capabilities::FILE_READ;
+    let dial = |video_enabled| {
+        connect_desktop(
+            address,
+            code.clone(),
+            Some(pin),
+            DesktopRequest {
+                input: false,
+                resume: None,
+                capabilities: Some(capabilities),
+                controller: None,
+                force_relay: false,
+                system_cursor: false,
+                transport_engine: engine,
+                prefer_hardware_decode: true,
+                start_chroma_444: false,
+                native_diagnostics: None,
+                file_transfer_peer: None,
+                video_enabled,
+            },
+            |_| async { true },
+            || {},
+        )
+    };
+    let approval = async {
+        let offer = fixture.event("request").await;
+        assert_eq!(offer["video_enabled"], true);
+        fixture.send(json!({"command":"decide", "request":offer["request"], "decision":"view", "capabilities":capabilities}));
+    };
+    let (desktop, ()) = tokio::join!(dial(true), approval);
+    let mut desktop = desktop.unwrap();
+    let mut desktop_pipes = desktop.connection.view.take_pipes().unwrap();
+    let diagnostics = desktop_pipes.collaboration.as_mut().unwrap();
+    let (control, rpc) = tokio::join!(desktop_pipes.control.wait_open(), diagnostics.wait_open());
+    assert!(control && rpc);
+    assert!(
+        desktop_pipes
+            .control
+            .send(&ControlMessage::Action(Action::heartbeat(true)).pack())
+    );
+    desktop_diagnostics(diagnostics, 1).await;
+
+    // Only the desktop was approved. Both separate file sessions must connect
+    // within the shorter timeout without another IPC decision.
+    let (first, second) = tokio::time::timeout(Duration::from_secs(7), async {
+        tokio::join!(dial(false), dial(false))
+    })
+    .await
+    .unwrap();
+    let mut first = first.unwrap();
+    let mut second = second.unwrap();
+    let mut first_pipes = first.connection.view.take_pipes().unwrap();
+    let mut second_pipes = second.connection.view.take_pipes().unwrap();
+    for pipes in [&mut first_pipes, &mut second_pipes] {
+        let files = pipes.files.as_mut().unwrap();
+        let (control, files_ready) = tokio::join!(pipes.control.wait_open(), files.wait_open());
+        assert!(control && files_ready);
+        assert!(
+            pipes
+                .control
+                .send(&ControlMessage::Action(Action::heartbeat(false)).pack())
+        );
+        list_shared_sample(files, 1).await;
+    }
+
+    assert!(
+        first_pipes
+            .control
+            .send(&ControlMessage::Action(Action::simple(ActionKind::Close)).pack())
+    );
+    fixture.event("ended").await;
+    first.connection.view.close_native().await;
+    desktop_diagnostics(diagnostics, 2).await;
+    assert!(
+        desktop_pipes
+            .control
+            .send(&ControlMessage::Action(Action::simple(ActionKind::Close)).pack())
+    );
+    fixture.event("ended").await;
+    desktop.connection.view.close_native().await;
+
+    list_shared_sample(second_pipes.files.as_mut().unwrap(), 2).await;
+    second.connection.view.close_native().await;
+}
+
+async fn desktop_diagnostics(pipe: &mut ControlPipe, id: u64) {
+    let request = Request::Diagnostics {
+        include_devices: false,
+    };
+    assert!(pipe.send(&encode(id, &request, Vec::new()).unwrap()));
+    let packet = tokio::time::timeout(Duration::from_secs(5), pipe.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let (received, reply, _) = decode::<Result<Reply, Problem>>(&packet).unwrap();
+    assert_eq!(received, id);
+    assert!(matches!(reply, Ok(Reply::Diagnostics { .. })));
+}
+
+async fn list_shared_sample(pipe: &mut ControlPipe, id: u64) {
+    let request = FileRequest::List {
+        path: RelativePath::default(),
+        after: None,
+    };
+    assert!(pipe.send(&encode(id, &request, Vec::new()).unwrap()));
+    let packet = tokio::time::timeout(Duration::from_secs(5), pipe.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let (received, reply, _) = decode::<Result<FileReply, FileError>>(&packet).unwrap();
+    assert_eq!(received, id);
+    assert!(
+        matches!(reply, Ok(FileReply::Page { page }) if page.entries[0].name == "sample.txt" && page.entries[0].modified_secs.is_some())
+    );
 }
 
 impl Drop for Fixture {
@@ -152,7 +586,14 @@ async fn verify_idle_sender(pipe: &mut ControlPipe, size: FrameSize, codec: &str
     tokio::time::timeout(Duration::from_secs(3), async {
         let mut previous_frames = None;
         for id in 1.. {
-            let request = encode(id, &Request::Diagnostics, Vec::new()).unwrap();
+            let request = encode(
+                id,
+                &Request::Diagnostics {
+                    include_devices: false,
+                },
+                Vec::new(),
+            )
+            .unwrap();
             assert!(pipe.send(&request));
             let packet = pipe.recv().await.unwrap();
             let (reply_id, reply, body) = decode::<Result<Reply, Problem>>(&packet).unwrap();
@@ -165,6 +606,13 @@ async fn verify_idle_sender(pipe: &mut ControlPipe, size: FrameSize, codec: &str
             assert_eq!(media.video_codec.as_deref(), Some(codec));
             assert_eq!(media.frame_size, Some(size));
             assert!(media.video_frames > 0);
+            let system = media.system.as_ref().expect("sender system information");
+            assert_eq!(system.version, env!("CARGO_PKG_VERSION"));
+            assert!(system.memory_bytes.is_some_and(|bytes| bytes > 0));
+            assert_eq!(media.hdr, Some(false));
+            assert!(media.capture_backend.is_none());
+            assert!(media.display_scale_percent.is_none());
+            assert!(media.devices.is_none());
             if previous_frames == Some(media.video_frames) {
                 return;
             }
@@ -275,6 +723,72 @@ async fn desktop_connects_with_exactly_the_selected_engine() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn software_decode_uses_the_selected_transport_and_publishes_frames() {
+    #[cfg(target_os = "windows")]
+    let can_encode_native = true;
+    #[cfg(target_os = "macos")]
+    let can_encode_native = mac_hardware_available().await;
+    let engines = [
+        (
+            TransportPreference::NativeUdp,
+            TransportEngine::NativeUdp,
+            can_encode_native,
+        ),
+        (
+            TransportPreference::WebRtc,
+            TransportEngine::WebRtc,
+            cfg!(feature = "webrtc"),
+        ),
+    ];
+    for (preference, engine, available) in engines {
+        if !available {
+            continue;
+        }
+        let mut fixture = Fixture::start("h264", &[]);
+        fixture.set_transport(preference);
+        let mut session = fixture
+            .attempt_with_decode(preference, false)
+            .await
+            .unwrap();
+        assert!(!session.connection.webrtc_fallback);
+        let view = &mut session.connection.view;
+        assert_eq!(view.engine(), engine);
+        let pipe = view.take_pipes().unwrap().control;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(8), pipe.wait_open())
+                .await
+                .unwrap()
+        );
+        assert!(pipe.send(&ControlMessage::Action(Action::heartbeat(true)).pack()));
+        let frame = tokio::time::timeout(Duration::from_secs(8), view.next_frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(frame.width > 0 && frame.height > 0);
+
+        let stats = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let stats = view.stats().await.unwrap();
+                if stats.power_efficient.is_some() && stats.video_frames > 0 {
+                    break stats;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("decoder statistics");
+        assert_eq!(stats.power_efficient, Some(false));
+        if engine == TransportEngine::NativeUdp {
+            assert_eq!(stats.video_codec.as_deref(), Some("video/H264"));
+            assert!(!stats.chroma_444_available);
+        } else if !cfg!(target_os = "windows") {
+            assert_eq!(stats.video_codec.as_deref(), Some("video/VP8"));
+        }
+    }
+}
+
 #[cfg(feature = "webrtc")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn receiver_engine_is_exclusive_and_a_saved_change_applies_live() {
@@ -325,6 +839,7 @@ async fn mac_hardware_available() -> bool {
         capture,
         extended: true,
         audio: false,
+        video_enabled: true,
         encoding: None,
         start_paused: false,
     };
@@ -356,7 +871,18 @@ async fn macos_real_screen_uses_videotoolbox_native_udp() {
     assert_eq!(view.engine(), TransportEngine::NativeUdp);
     let mut pipes = view.take_pipes().unwrap();
     let channel = pipes.collaboration.as_mut().unwrap();
-    assert!(channel.send(&encode(1, &Request::Diagnostics, Vec::new()).unwrap()));
+    assert!(
+        channel.send(
+            &encode(
+                1,
+                &Request::Diagnostics {
+                    include_devices: false
+                },
+                Vec::new()
+            )
+            .unwrap()
+        )
+    );
     let reply = tokio::time::timeout(Duration::from_secs(5), channel.recv())
         .await
         .unwrap()
@@ -368,6 +894,8 @@ async fn macos_real_screen_uses_videotoolbox_native_udp() {
     assert_eq!(media.transport_engine, TransportEngine::NativeUdp);
     assert_eq!(media.codec_implementation.as_deref(), Some("VideoToolbox"));
     assert_eq!(media.encoded_format.as_deref(), Some("H.264 High"));
+    assert_eq!(media.capture_backend.as_deref(), Some("ScreenCaptureKit"));
+    assert_eq!(media.hdr, Some(false));
     assert_eq!(media.zero_copy, Some(true));
     assert_eq!(media.power_efficient, Some(true));
     assert!(media.frame_size.is_some());
@@ -437,8 +965,11 @@ async fn true_color_can_switch_without_reconnecting() {
             force_relay: false,
             system_cursor: false,
             transport_engine: TransportPreference::NativeUdp,
+            prefer_hardware_decode: true,
             start_chroma_444: false,
             native_diagnostics: None,
+            file_transfer_peer: None,
+            video_enabled: true,
         },
         |_| async { true },
         || {},
@@ -500,4 +1031,59 @@ async fn true_color_can_switch_without_reconnecting() {
         .await
         .unwrap_or_else(|_| panic!("did not reach true color {active}"));
     }
+
+    assert!(
+        channel.send(
+            &encode(
+                4,
+                &Request::Diagnostics {
+                    include_devices: true
+                },
+                Vec::new()
+            )
+            .unwrap()
+        )
+    );
+    let reply = tokio::time::timeout(Duration::from_secs(5), channel.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let (id, reply, body) = decode::<Result<Reply, Problem>>(&reply).unwrap();
+    assert_eq!(id, 4);
+    assert!(body.is_empty());
+    let Ok(Reply::Diagnostics { media, .. }) = reply else {
+        panic!("expected sender diagnostics, got {reply:?}");
+    };
+    assert!(matches!(
+        media.capture_backend.as_deref(),
+        Some("DXGI Desktop Duplication" | "Windows Graphics Capture")
+    ));
+    assert_eq!(media.hdr, Some(false));
+    assert_eq!(media.system.as_ref(), Some(nexdesk_platform::system_info()));
+    let scale = nexdesk_platform::Monitor::locate(screen.id, screen.display_id)
+        .and_then(|monitor| monitor.scale_percent());
+    assert_eq!(media.display_scale_percent, scale);
+    assert!(media.devices.is_some());
+
+    assert!(
+        channel.send(
+            &encode(
+                5,
+                &Request::SetLockOnDisconnect {
+                    enabled: false,
+                    only_if_unset: false,
+                },
+                Vec::new(),
+            )
+            .unwrap()
+        )
+    );
+    let reply = tokio::time::timeout(Duration::from_secs(5), channel.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let (id, reply, body) = decode::<Result<Reply, Problem>>(&reply).unwrap();
+    assert_eq!(id, 5);
+    assert!(body.is_empty());
+    assert!(matches!(reply, Err(Problem::Denied)));
 }

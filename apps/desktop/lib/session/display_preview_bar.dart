@@ -27,13 +27,10 @@ class DisplayPreviewBar extends StatelessWidget {
         children: [
           Text('保留 ${trial.mode.sizeLabel}？${modes.seconds} 秒后恢复'),
           const SizedBox(width: NdSpace.xs),
-          SizedBox(
-            width: 140,
-            child: NdCheckbox(
-              label: '记住此选择',
-              value: modes.remember,
-              onChanged: modes.busy ? null : modes.setRemember,
-            ),
+          NdCheckbox(
+            label: '记住此选择',
+            value: modes.remember,
+            onChanged: modes.busy ? null : modes.setRemember,
           ),
           NdButton(
             variant: NdButtonVariant.accent,

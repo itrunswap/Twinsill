@@ -59,8 +59,14 @@ def package(bundle, native, runtime):
             cwd=ROOT,
             check=True,
         )
-        pending = Path(shutil.make_archive(str(scratch / filename), archive_type, staged))
-        pending.rename(output)
+        # A Windows rename preserves the ACL, so create the ZIP beside its final path.
+        archive_base = destination / f".{scratch.name}" if windows else scratch / filename
+        pending = Path(f"{archive_base}{file_extension}")
+        try:
+            shutil.make_archive(str(archive_base), archive_type, staged)
+            pending.rename(output)
+        finally:
+            pending.unlink(missing_ok=True)
     return output
 
 

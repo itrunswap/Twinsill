@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../connection/transport_engine.dart';
 import '../connection/video_quality.dart';
 import '../lan/native_desktop.dart';
+import '../lan/remote_modifiers.dart';
 
 enum SessionShortcut {
   fullscreen('切换全屏 / 窗口模式', LogicalKeyboardKey.keyF),
@@ -81,8 +82,44 @@ final class WorkspacePreferences {
       get<bool>(key) ?? defaultValue;
 
   int get wheelSpeed => get<int>('wheel_speed') ?? 100;
+  bool get forwardShortcuts => enabled('forward_shortcuts', defaultValue: true);
   bool get rememberPresets => enabled('remember_presets', defaultValue: true);
   bool get savePasswords => enabled('save_passwords', defaultValue: true);
+  static const lockRemoteOnDisconnectKey = 'lock_remote_on_disconnect';
+  static const preventSleepKey = 'prevent_sleep';
+  static const autoOpenDownloadDirKey = 'auto_open_download_dir';
+  static const hostFileTransferNoticeKey = 'show_host_file_transfer_notice';
+  static const hardwareDecodeKey = 'hardware_decode';
+  static const scaleCursorKey = 'scale_cursor';
+  static const multiTabWindowKey = 'multi_tab_window';
+  static const tabShowDeviceCodeKey = 'tab_show_device_code';
+  static const mapModifiersKey = 'map_modifiers';
+  static const macCtrlKey = 'mac_ctrl_key';
+  static const macMetaKey = 'mac_meta_key';
+  static const macAltKey = 'mac_alt_key';
+  static const keepScreenAwakeKey = 'keep_screen_awake_when_controlled';
+  bool get lockRemoteOnDisconnect => enabled(lockRemoteOnDisconnectKey);
+  bool get preventSleep => enabled(preventSleepKey);
+  bool get autoOpenDownloadDir => enabled(autoOpenDownloadDirKey);
+  bool get showHostFileTransferNotice =>
+      enabled(hostFileTransferNoticeKey, defaultValue: true);
+  bool get hardwareDecode => enabled(hardwareDecodeKey, defaultValue: true);
+  bool get scaleCursor => enabled(scaleCursorKey, defaultValue: true);
+  bool get multiTabWindow => enabled(multiTabWindowKey, defaultValue: true);
+  bool get tabShowDeviceCode => enabled(tabShowDeviceCodeKey);
+  bool get mapModifiers => enabled(mapModifiersKey);
+  bool get keepScreenAwakeWhenControlled => enabled(keepScreenAwakeKey);
+  MacModifierKey _macKey(String key, MacModifierKey fallback) =>
+      MacModifierKey.values
+          .where((item) => item.name == get<String>(key))
+          .firstOrNull ??
+      fallback;
+
+  MacModifierMapping get macModifierKeys => (
+    ctrl: _macKey(macCtrlKey, MacModifierKey.command),
+    meta: _macKey(macMetaKey, MacModifierKey.control),
+    alt: _macKey(macAltKey, MacModifierKey.option),
+  );
   TransportEnginePreference? get configuredTransportEngine =>
       TransportEnginePreference.tryParse(get<String>('transport_engine'));
   TransportEnginePreference get transportEngine =>
@@ -107,15 +144,19 @@ final class WorkspacePreferences {
   WorkspacePreferences withTransportEngine(TransportEnginePreference engine) =>
       withValue('transport_engine', engine.value);
 
-  WorkspacePreferences withSessionWindowChrome(SessionWindowChrome chrome) =>
-      withValue(sessionWindowChromeKey, chrome.value);
-
-  Map<String, Object?> toJson() => {
-    ..._values,
-    'theme_mode': themeMode.name,
-    'transport_engine': transportEngine.value,
-    sessionWindowChromeKey: sessionWindowChrome.value,
-  }..remove('theme_preset');
+  Map<String, Object?> toJson() =>
+      {
+          ..._values,
+          'theme_mode': themeMode.name,
+          'transport_engine': transportEngine.value,
+          sessionWindowChromeKey: sessionWindowChrome.value,
+        }
+        ..remove('theme_preset')
+        ..removeWhere(
+          (key, value) =>
+              (key == preventSleepKey || key == autoOpenDownloadDirKey) &&
+              value != true,
+        );
   Map<String, Object?> forSession() => toJson()..remove('proxy');
 
   SessionHotkey shortcut(SessionShortcut action) {
@@ -141,24 +182,20 @@ final class WorkspacePreferences {
     ]);
   }
 
-  VideoQuality videoQuality(VideoQuality existing) {
-    final selection = get<int>('quality');
-    final fps = get<int>('fps') ?? existing.fps;
-    final quality =
-        selection != null &&
-            selection >= 0 &&
-            selection < SessionQualityPreset.values.length
-        ? SessionQualityPreset.values[selection].at(fps)
-        : existing.withCaps(fps: fps);
+  VideoQuality videoQuality() {
+    final selection = get<int>('quality') ?? 0;
+    final preset =
+        selection >= 0 && selection < SessionQualityPreset.values.length
+        ? SessionQualityPreset.values[selection]
+        : SessionQualityPreset.automatic;
     final limit = get<int>('bandwidth');
-    return (limit == null
-            ? quality
-            : quality.withMaxMbps(limit == 0 ? null : limit))
-        .withCaps(
-          fixedFps: get<bool>('fixed_fps') ?? existing.fixedFps,
-          lowLatency: get<bool>('low_latency') ?? existing.lowLatency,
-          chroma444: get<bool>('chroma_444') ?? existing.chroma444,
-        );
+    final base = preset.at(
+      get<int>('fps') ?? 30,
+      fixedFps: enabled('fixed_fps'),
+      lowLatency: enabled('low_latency'),
+      chroma444: get<bool>('chroma_444'),
+    );
+    return limit != null && limit > 0 ? base.withMaxMbps(limit) : base;
   }
 }
 

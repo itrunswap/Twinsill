@@ -10,6 +10,7 @@ pub(crate) fn open(
     size: FrameSize,
     color: VideoColorSpace,
     chroma_444: bool,
+    prefer_hardware: bool,
 ) -> Result<Decoder, MediaError> {
     let codec = match codec {
         Codec::H264 => WindowsCodec::H264,
@@ -17,7 +18,7 @@ pub(crate) fn open(
         Codec::Av1 => WindowsCodec::Av1,
         Codec::Vp8 => return Err(MediaError::CodecUnavailable),
     };
-    WindowsDecoder::open_native(codec, size, color, chroma_444)
+    WindowsDecoder::open_native(codec, size, color, chroma_444, prefer_hardware)
 }
 
 pub(crate) fn decoded_format(frame: &PixelFrame) -> (bool, bool) {

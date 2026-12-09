@@ -10,13 +10,14 @@ import '../ui/theme/nd_theme.dart';
 import 'session_display_modes.dart';
 import 'cascading_menu.dart';
 import 'session_display_controller.dart';
-import 'session_control_bar.dart';
+import 'session_popovers.dart';
 
 class FloatingControlMenu extends StatefulWidget {
   const FloatingControlMenu({
     super.key,
     required this.session,
     required this.modes,
+    required this.popovers,
     required this.surface,
     required this.displayBranch,
     required this.paused,
@@ -27,15 +28,16 @@ class FloatingControlMenu extends StatefulWidget {
     required this.onKeys,
     required this.onEnd,
     this.onDockToWall,
-    this.onSwitchToTopBar,
   });
   final SessionDisplayController session;
   final SessionDisplayModes modes;
+  final SessionPopoverController popovers;
+  static const anchorClearance = 28.0 + NdSpace.sm;
   final Widget surface, displayBranch;
   final bool paused, fullscreen;
   final ValueChanged<bool> onOpenChanged;
   final VoidCallback onToggleControl, onFullscreen, onEnd;
-  final VoidCallback? onDockToWall, onSwitchToTopBar;
+  final VoidCallback? onDockToWall;
   final ValueChanged<List<int>> onKeys;
   @override
   State<FloatingControlMenu> createState() => _FloatingControlMenuState();
@@ -115,73 +117,106 @@ class _FloatingControlMenuState extends State<FloatingControlMenu> {
         ],
       ),
       menuDivider,
-      NdSubmenu('控制', [
-        NdMenuItem(
-          widget.paused ? '恢复控制' : '切换为只读',
-          onPressed: session.displayAvailable && session.info.canInput
-              ? widget.onToggleControl
-              : null,
-        ),
-        if (!session.info.canInput)
+      NdSubmenu(
+        '安全',
+        [
           NdMenuItem(
-            '申请控制',
-            onPressed: session.displayAvailable && session.collaboration != null
-                ? tools.requestControl
+            sessionLockOnDisconnectLabel,
+            toggle: session.lockOnDisconnect ?? false,
+            hint: tools.lockOnDisconnectHint,
+            onPressed: tools.canSetLockOnDisconnect
+                ? () => tools.setLockOnDisconnect(
+                    !(session.lockOnDisconnect ?? false),
+                  )
                 : null,
           ),
-        for (final (label, keys, hint) in sessionKeyCombinations)
-          NdMenuItem(
-            label,
-            onPressed: canInput ? () => widget.onKeys(keys) : null,
-            hint: hint,
+          TapRegion(
+            groupId: widget.popovers.tapGroup,
+            child: NdMenuItem(
+              '隐私与安全详情',
+              glyph: NdGlyph.shield,
+              onPressed: session.displayAvailable
+                  ? widget.popovers.toggleSecurity
+                  : null,
+            ),
           ),
-        NdMenuItem(
-          '输入文本',
-          onPressed: canInput && tools.canType ? tools.text : null,
-        ),
-        NdSubmenu('同步剪贴板', [
-          NdMenuItem(
-            '发送本机剪贴板文本',
-            onPressed: clipboard ? () => tools.clipboard(send: true) : null,
+          TapRegion(
+            groupId: widget.popovers.tapGroup,
+            child: NdMenuItem(
+              '网络诊断',
+              glyph: NdGlyph.metrics,
+              onPressed:
+                  session.displayAvailable && session.collaboration != null
+                  ? widget.popovers.toggleDiagnostics
+                  : null,
+            ),
           ),
-          NdMenuItem(
-            '取回远端剪贴板文本',
-            onPressed: clipboard ? () => tools.clipboard(send: false) : null,
-          ),
-        ]),
-      ], glyph: NdGlyph.mouse),
-      widget.displayBranch,
-      NdMenuItem(
-        '远程终端',
-        glyph: NdGlyph.terminal,
-        onPressed: tools.hasTerminal ? tools.terminal : null,
+        ],
+        glyph: NdGlyph.shield,
+        width: 280,
       ),
+      NdSubmenu(
+        '控制',
+        [
+          if (session.info.canInput)
+            NdMenuItem(
+              widget.paused ? '恢复控制' : '切换为只读',
+              onPressed: session.displayAvailable
+                  ? widget.onToggleControl
+                  : null,
+            )
+          else
+            NdMenuItem(
+              '申请控制',
+              onPressed:
+                  session.displayAvailable && session.collaboration != null
+                  ? tools.requestControl
+                  : null,
+            ),
+          for (final (label, keys, hint) in sessionKeyCombinations)
+            NdMenuItem(
+              label,
+              onPressed: canInput ? () => widget.onKeys(keys) : null,
+              hint: hint,
+            ),
+          NdMenuItem(
+            '输入文本',
+            onPressed: canInput && tools.canType ? tools.text : null,
+          ),
+          NdSubmenu('同步剪贴板', [
+            NdMenuItem(
+              '发送本机剪贴板文本',
+              onPressed: clipboard ? () => tools.clipboard(send: true) : null,
+            ),
+            NdMenuItem(
+              '取回远端剪贴板文本',
+              onPressed: clipboard ? () => tools.clipboard(send: false) : null,
+            ),
+          ]),
+          menuDivider,
+          ...tools.powerItems(canInput: canInput),
+        ],
+        glyph: NdGlyph.mouse,
+        width: 232,
+      ),
+      widget.displayBranch,
       NdMenuItem(
         '文件传输',
         glyph: NdGlyph.folder,
         onPressed: tools.hasFiles ? tools.files : null,
       ),
       NdMenuItem(
+        '远程终端',
+        glyph: NdGlyph.terminal,
+        onPressed: tools.hasTerminal ? tools.terminal : null,
+      ),
+      NdMenuItem(
         '复制被控信息',
         glyph: NdGlyph.copy,
         onPressed: session.ready ? tools.copyRemoteInfo : null,
       ),
-      NdMenuItem(
-        '连接与媒体统计',
-        glyph: NdGlyph.metrics,
-        onPressed: session.displayAvailable && session.collaboration != null
-            ? tools.diagnostics
-            : null,
-      ),
-      menuDivider,
-      if (widget.onSwitchToTopBar case final show?)
-        NdMenuItem(
-          widget.fullscreen ? '退出全屏后显示顶部控制栏' : '显示顶部控制栏',
-          glyph: NdGlyph.desktop,
-          onPressed: show,
-        ),
       if (widget.onDockToWall case final dock?)
-        NdMenuItem('收回屏幕墙', glyph: NdGlyph.wall, onPressed: dock),
+        NdMenuItem('移入屏幕墙监看', glyph: NdGlyph.wall, onPressed: dock),
       NdMenuItem(
         '结束远控',
         glyph: NdGlyph.power,

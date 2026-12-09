@@ -1,4 +1,9 @@
-use std::{collections::BTreeMap, io, path::Path};
+use std::{
+    collections::BTreeMap,
+    io,
+    path::{Component, Path, PathBuf},
+    time::UNIX_EPOCH,
+};
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
 #[cfg(windows)]
@@ -9,9 +14,11 @@ use cap_std::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{Conflict, FileError};
+use crate::{Conflict, FileAccessScope, FileError, MAX_ITEMS};
 
-const PAGE_SIZE: usize = 24;
+const PAGE_SIZE: usize = 64;
+// Leave room within the 16 KiB control packet for the reply and wire envelope.
+const PAGE_JSON_LIMIT: usize = 12 * 1024;
 const MAX_DEPTH: usize = 32;
 const MAX_PATH_BYTES: usize = 960;
 const MAX_DIRECTORY_ENTRIES: usize = 200_000;
@@ -78,23 +85,205 @@ pub struct Entry {
     pub name: String,
     pub kind: EntryKind,
     pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Page {
     pub entries: Vec<Entry>,
     pub next: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<FileAccessScope>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub management: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_upload: Option<RelativePath>,
 }
 
-/// The only ambient open happens when the local operator selects a directory.
-pub struct Root(Dir);
+impl Page {
+    fn bounded(
+        candidates: impl Iterator<Item = Entry>,
+        scope: Option<FileAccessScope>,
+        default_upload: Option<RelativePath>,
+    ) -> Result<Self, FileError> {
+        let mut page = Self {
+            entries: Vec::with_capacity(PAGE_SIZE),
+            next: None,
+            scope,
+            management: true,
+            default_upload,
+        };
+        let mut scratch = Vec::new();
+        let mut bytes = json_len(&page, &mut scratch)?;
+        let mut candidates = candidates.peekable();
+        while let Some(entry) = candidates.next() {
+            let entry_bytes =
+                json_len(&entry, &mut scratch)? + usize::from(!page.entries.is_empty());
+            // If another entry is omitted, this name replaces the null cursor.
+            let cursor_bytes = if candidates.peek().is_some() {
+                json_len(&entry.name, &mut scratch)?.saturating_sub(b"null".len())
+            } else {
+                0
+            };
+            if page.entries.len() == PAGE_SIZE
+                || bytes + entry_bytes + cursor_bytes > PAGE_JSON_LIMIT
+            {
+                let last = page.entries.last().ok_or(FileError::Limit)?;
+                page.next = Some(last.name.clone());
+                break;
+            }
+            bytes += entry_bytes;
+            page.entries.push(entry);
+        }
+        Ok(page)
+    }
+}
+
+fn json_len(value: &impl Serialize, scratch: &mut Vec<u8>) -> Result<usize, FileError> {
+    scratch.clear();
+    serde_json::to_writer(&mut *scratch, value).map_err(|_| FileError::Io)?;
+    Ok(scratch.len())
+}
+
+struct Mount {
+    label: String,
+    path: PathBuf,
+    directory: Dir,
+}
+
+enum Scope {
+    Shared { path: PathBuf, directory: Dir },
+    System(BTreeMap<String, Mount>),
+}
+
+/// The host builds the roots. All remote path resolution uses pinned directory handles.
+pub struct Root(Scope);
 
 impl Root {
     pub fn open(path: &Path) -> Result<Self, FileError> {
         if !path.is_absolute() {
             return Err(FileError::Invalid);
         }
-        Ok(Self(Dir::open_ambient_dir(path, ambient_authority())?))
+        Ok(Self(Scope::Shared {
+            path: path.to_owned(),
+            directory: Dir::open_ambient_dir(path, ambient_authority())?,
+        }))
+    }
+
+    /// Only pass volumes discovered locally by the host, never paths from the wire.
+    pub fn full_system(volumes: Vec<PathBuf>) -> Result<Self, FileError> {
+        let user = directories::UserDirs::new();
+        let shortcuts = user.iter().flat_map(|user| {
+            [
+                ("home", "主目录", Some(user.home_dir())),
+                ("desktop", "桌面", user.desktop_dir()),
+                ("downloads", "下载", user.download_dir()),
+                ("documents", "文档", user.document_dir()),
+                ("pictures", "图片", user.picture_dir()),
+                ("videos", "视频", user.video_dir()),
+                ("music", "音乐", user.audio_dir()),
+            ]
+        });
+        Self::full_system_with_shortcuts(volumes, shortcuts)
+    }
+
+    fn full_system_with_shortcuts<'a>(
+        volumes: Vec<PathBuf>,
+        shortcuts: impl IntoIterator<Item = (&'static str, &'static str, Option<&'a Path>)>,
+    ) -> Result<Self, FileError> {
+        let mut mounts = BTreeMap::new();
+        let mut roots = Vec::new();
+        for path in volumes {
+            let label = path.to_str().ok_or(FileError::Invalid)?.to_owned();
+            #[cfg(windows)]
+            let id = format!("drive-{}", label.chars().next().ok_or(FileError::Invalid)?);
+            #[cfg(not(windows))]
+            let id = "filesystem".to_owned();
+            if let Ok(directory) = Dir::open_ambient_dir(&path, ambient_authority())
+                && let Ok(metadata) = directory.dir_metadata()
+                && !redirected(&metadata)
+                && let Ok(shortcuts) = directory.try_clone()
+            {
+                roots.push((path.clone(), shortcuts));
+                mounts.insert(
+                    id,
+                    Mount {
+                        label,
+                        path,
+                        directory,
+                    },
+                );
+            }
+        }
+        if mounts.is_empty() {
+            return Err(FileError::Denied);
+        }
+        for (id, label, path) in shortcuts {
+            if let Some(path) = path
+                && let Some(directory) = roots.iter().find_map(|(volume, root)| {
+                    let relative = path.strip_prefix(volume).ok()?;
+                    let mut directory = root.try_clone().ok()?;
+                    for part in relative.components() {
+                        let Component::Normal(name) = part else {
+                            return None;
+                        };
+                        let name = name.to_str().filter(|name| valid_name(name))?;
+                        directory = open_child(&directory, name).ok()?;
+                    }
+                    Some(directory)
+                })
+            {
+                mounts.insert(
+                    id.to_owned(),
+                    Mount {
+                        label: label.into(),
+                        path: path.to_owned(),
+                        directory,
+                    },
+                );
+            }
+        }
+        Ok(Self(Scope::System(mounts)))
+    }
+
+    /// Display only. File operations always use the pinned directory handles.
+    pub fn display_path(&self, path: &RelativePath) -> String {
+        if path.validate().is_err() {
+            return String::new();
+        }
+        self.display_parts(&path.0)
+    }
+
+    pub fn display_parent(&self, path: &RelativePath) -> String {
+        if path.validate().is_err() {
+            return String::new();
+        }
+        self.display_parts(path.0.split_last().map_or(&[], |(_, parent)| parent))
+    }
+
+    fn display_parts(&self, parts: &[String]) -> String {
+        let (root, names) = match &self.0 {
+            Scope::Shared { path, .. } => (path, parts),
+            Scope::System(mounts) => {
+                let Some((id, names)) = parts.split_first() else {
+                    return String::new();
+                };
+                let Some(mount) = mounts.get(id) else {
+                    return String::new();
+                };
+                (&mount.path, names)
+            }
+        };
+        let mut path = root.clone();
+        path.extend(names);
+        let path = path.to_string_lossy();
+        #[cfg(windows)]
+        return path.replace('/', "\\");
+        #[cfg(not(windows))]
+        path.into_owned()
     }
 
     pub fn page(&self, path: &RelativePath, after: Option<&str>) -> Result<Page, FileError> {
@@ -102,6 +291,31 @@ impl Root {
             return Err(FileError::Invalid);
         }
         path.validate()?;
+        let scope = match &self.0 {
+            Scope::Shared { .. } => None,
+            Scope::System(mounts) if path.0.is_empty() => {
+                let entries = mounts
+                    .iter()
+                    .filter(|(name, _)| after.is_none_or(|cursor| name.as_str() > cursor))
+                    .take(PAGE_SIZE + 1)
+                    .map(|(name, mount)| Entry {
+                        name: name.clone(),
+                        kind: EntryKind::Directory,
+                        size: 0,
+                        modified_secs: None,
+                        label: Some(mount.label.clone()),
+                    });
+                return Page::bounded(
+                    entries,
+                    Some(FileAccessScope::FullSystem),
+                    ["downloads", "home"]
+                        .into_iter()
+                        .find(|id| mounts.contains_key(*id))
+                        .map(|id| RelativePath(vec![id.into()])),
+                );
+            }
+            Scope::System(_) => Some(FileAccessScope::FullSystem),
+        };
         let directory = self.directory(&path.0)?;
         let mut candidates = BTreeMap::new();
         for (index, item) in directory.entries()?.enumerate() {
@@ -140,22 +354,20 @@ impl Root {
                     name,
                     kind,
                     size: meta.len(),
+                    modified_secs: meta.modified().ok().and_then(|time| {
+                        time.into_std()
+                            .duration_since(UNIX_EPOCH)
+                            .ok()
+                            .map(|elapsed| elapsed.as_secs())
+                    }),
+                    label: None,
                 },
             );
             if candidates.len() > PAGE_SIZE + 1 {
                 candidates.pop_last();
             }
         }
-        let next = if candidates.len() > PAGE_SIZE {
-            candidates.pop_last();
-            candidates.last_key_value().map(|(name, _)| name.clone())
-        } else {
-            None
-        };
-        Ok(Page {
-            entries: candidates.into_values().collect(),
-            next,
-        })
+        Page::bounded(candidates.into_values(), scope, None)
     }
 
     pub fn create_directory(
@@ -182,11 +394,20 @@ impl Root {
         Err(FileError::Conflict)
     }
 
-    pub(crate) fn source(&self, path: &RelativePath) -> Result<File, FileError> {
+    pub(crate) fn source(
+        &self,
+        path: &RelativePath,
+        canceled: &impl Fn() -> bool,
+    ) -> Result<File, FileError> {
         let (parent, name) = self.parent(path)?;
+        if canceled() {
+            return Err(FileError::Canceled);
+        }
         if !regular(&parent.symlink_metadata(name)?) {
             return Err(FileError::Denied);
         }
+        #[cfg(windows)]
+        require_listed_name(&parent, name, canceled)?;
         let mut options = OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No).nonblock(true);
         let file = parent.open_with(name, &options)?;
@@ -196,6 +417,107 @@ impl Root {
         Ok(file)
     }
 
+    pub fn rename(
+        &self,
+        from: &RelativePath,
+        to: &RelativePath,
+        directory_allowed: bool,
+        canceled: impl Fn() -> bool,
+    ) -> Result<(), FileError> {
+        to.validate()?;
+        let (parent, source) = self.parent(from)?;
+        let (destination, ancestors) = to.0.split_last().ok_or(FileError::Invalid)?;
+        if ancestors != &from.0[..from.0.len() - 1] {
+            return Err(FileError::Invalid);
+        }
+        let metadata = item_metadata(&parent, source)?;
+        #[cfg(windows)]
+        require_listed_name(&parent, source, &canceled)?;
+        if metadata.is_dir() && !directory_allowed {
+            return Err(FileError::Busy);
+        }
+        if source == destination {
+            return Ok(());
+        }
+        match parent.symlink_metadata(destination) {
+            Ok(target) if file_identity(&target) != file_identity(&metadata) => {
+                return Err(FileError::Conflict);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        if canceled() {
+            return Err(FileError::Canceled);
+        }
+        parent.rename(source, &parent, destination)?;
+        Ok(())
+    }
+
+    pub fn delete(
+        &self,
+        path: &RelativePath,
+        canceled: impl Fn() -> bool,
+    ) -> Result<(), FileError> {
+        #[cfg(windows)]
+        {
+            let (parent, name) = self.parent(path)?;
+            require_listed_name(&parent, name, &canceled)?;
+        }
+        let mut removals = Vec::new();
+        self.plan_removal(path, &mut removals, &canceled)?;
+        for (path, directory, identity) in removals {
+            let (parent, name) = self.parent(&path)?;
+            if file_identity(&item_metadata(&parent, name)?) != identity {
+                return Err(FileError::Changed);
+            }
+            if canceled() {
+                return Err(FileError::Canceled);
+            }
+            if directory {
+                parent.remove_dir(name)?;
+            } else {
+                parent.remove_file(name)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn plan_removal(
+        &self,
+        path: &RelativePath,
+        removals: &mut Vec<(RelativePath, bool, (u64, u64))>,
+        canceled: &impl Fn() -> bool,
+    ) -> Result<(), FileError> {
+        if canceled() {
+            return Err(FileError::Canceled);
+        }
+        let (parent, name) = self.parent(path)?;
+        let metadata = item_metadata(&parent, name)?;
+        let identity = file_identity(&metadata);
+        if metadata.is_dir() {
+            let directory = open_child(&parent, name)?;
+            if file_identity(&directory.dir_metadata()?) != identity {
+                return Err(FileError::Changed);
+            }
+            for entry in directory.entries()? {
+                let name = entry?
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| FileError::Denied)?;
+                if !valid_name(&name) {
+                    return Err(FileError::Denied);
+                }
+                self.plan_removal(&path.child(name)?, removals, canceled)?;
+            }
+        }
+        if removals.len() >= MAX_ITEMS {
+            return Err(FileError::Limit);
+        }
+        removals.push((path.clone(), metadata.is_dir(), identity));
+        Ok(())
+    }
+
     pub(crate) fn parent<'a>(&self, path: &'a RelativePath) -> Result<(Dir, &'a str), FileError> {
         path.validate()?;
         let (name, ancestors) = path.0.split_last().ok_or(FileError::Invalid)?;
@@ -203,12 +525,59 @@ impl Root {
     }
 
     fn directory(&self, names: &[String]) -> Result<Dir, FileError> {
-        let mut directory = self.0.try_clone()?;
+        let (mut directory, names) = match &self.0 {
+            Scope::Shared { directory, .. } => (directory.try_clone()?, names),
+            Scope::System(mounts) => {
+                let (id, rest) = names.split_first().ok_or(FileError::Denied)?;
+                let mount = mounts.get(id).ok_or(FileError::Missing)?;
+                (mount.directory.try_clone()?, rest)
+            }
+        };
         for name in names {
             directory = open_child(&directory, name)?;
         }
         Ok(directory)
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn require_listed_name(
+    parent: &Dir,
+    name: &str,
+    canceled: &impl Fn() -> bool,
+) -> Result<(), FileError> {
+    // An NTFS short alias can resolve to a protected .nexdesk-*.part file.
+    for (index, item) in parent.entries()?.enumerate() {
+        if canceled() {
+            return Err(FileError::Canceled);
+        }
+        if index >= MAX_DIRECTORY_ENTRIES {
+            return Err(FileError::Limit);
+        }
+        if item?
+            .file_name()
+            .to_str()
+            .is_some_and(|listed| listed.eq_ignore_ascii_case(name))
+        {
+            return Ok(());
+        }
+    }
+    // An existing path with no matching long name is an alias.
+    parent.symlink_metadata(name)?;
+    Err(FileError::Denied)
+}
+
+fn item_metadata(parent: &Dir, name: &str) -> Result<Metadata, FileError> {
+    let metadata = parent.symlink_metadata(name)?;
+    if redirected(&metadata) || !(metadata.is_dir() || regular(&metadata)) {
+        return Err(FileError::Denied);
+    }
+    Ok(metadata)
+}
+
+fn file_identity(metadata: &Metadata) -> (u64, u64) {
+    use cap_fs_ext::MetadataExt;
+    (metadata.dev(), metadata.ino())
 }
 
 fn open_child(parent: &Dir, name: &str) -> Result<Dir, FileError> {
@@ -255,5 +624,398 @@ pub(crate) fn collision_name(name: &str, index: u16, file: bool) -> Result<Strin
         Ok(result)
     } else {
         Err(FileError::Conflict)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FileReply, FileRequest, TransferStore};
+
+    fn path(parts: &[&str]) -> RelativePath {
+        RelativePath(parts.iter().map(|part| (*part).to_owned()).collect())
+    }
+
+    #[test]
+    fn directory_pages_fit_sixty_four_short_entries() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        for index in 0..130 {
+            std::fs::write(directory.path().join(format!("{index:03}.txt")), [])?;
+        }
+        let root = Root::open(directory.path())?;
+        let base = RelativePath::default();
+        let first = root.page(&base, None)?;
+        assert_eq!(first.entries.len(), 64);
+        assert_eq!(first.next.as_deref(), Some("063.txt"));
+        let second = root.page(&base, first.next.as_deref())?;
+        assert_eq!(second.entries.len(), 64);
+        assert_eq!(second.entries[0].name, "064.txt");
+        assert_eq!(second.next.as_deref(), Some("127.txt"));
+        let last = root.page(&base, second.next.as_deref())?;
+        assert_eq!(last.entries.len(), 2);
+        assert_eq!(last.entries[1].name, "129.txt");
+        assert_eq!(last.next, None);
+        Ok(())
+    }
+
+    #[test]
+    fn long_utf8_names_fit_the_control_packet_on_every_page()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let names: Vec<_> = (0..130)
+            .map(|index| format!("{index:04}{}.file", "界".repeat(82)))
+            .collect();
+        for name in &names {
+            assert_eq!(name.len(), 255);
+            std::fs::write(directory.path().join(name), [])?;
+        }
+        let root = Root::open(directory.path())?;
+        let base = RelativePath::default();
+        let mut after = None;
+        let mut seen = 0;
+        loop {
+            let page = root.page(&base, after.as_deref())?;
+            assert!(!page.entries.is_empty());
+            assert!(page.entries.len() < PAGE_SIZE);
+            assert!(serde_json::to_vec(&page)?.len() <= PAGE_JSON_LIMIT);
+            for entry in &page.entries {
+                assert_eq!(entry.name, names[seen]);
+                seen += 1;
+            }
+            after = page.next.clone();
+            if let Some(cursor) = &after {
+                assert_eq!(cursor, &names[seen - 1]);
+            }
+            let reply = serde_json::to_vec(&FileReply::Page { page })?;
+            assert!(reply.len() + 32 <= 16 * 1024);
+            if after.is_none() {
+                break;
+            }
+        }
+        assert_eq!(seen, names.len());
+        Ok(())
+    }
+
+    #[test]
+    fn full_system_lists_only_host_mounts_and_rejects_root_mutation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(directory.path().join("item.txt"), b"files")?;
+        let root = Root(Scope::System(BTreeMap::from([(
+            "downloads".into(),
+            Mount {
+                label: "下载".into(),
+                path: directory.path().to_owned(),
+                directory: Dir::open_ambient_dir(directory.path(), ambient_authority())?,
+            },
+        )])));
+        let page = root.page(&path(&[]), None)?;
+        assert_eq!(page.scope, Some(FileAccessScope::FullSystem));
+        assert_eq!(page.default_upload, Some(path(&["downloads"])));
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].name, "downloads");
+        assert_eq!(page.entries[0].label.as_deref(), Some("下载"));
+        assert_eq!(page.entries[0].modified_secs, None);
+        assert_eq!(
+            root.page(&path(&["downloads"]), None)?.entries[0].name,
+            "item.txt"
+        );
+        assert!(matches!(
+            root.page(&path(&["forged"]), None),
+            Err(FileError::Missing)
+        ));
+        assert!(matches!(
+            root.page(&path(&["downloads", ".."]), None),
+            Err(FileError::Invalid)
+        ));
+        assert!(matches!(
+            root.page(&path(&["C:\\"]), None),
+            Err(FileError::Invalid)
+        ));
+        assert_eq!(
+            root.delete(&path(&["downloads"]), || false),
+            Err(FileError::Denied)
+        );
+        assert_eq!(
+            root.rename(&path(&["downloads"]), &path(&["forged"]), true, || false),
+            Err(FileError::Denied)
+        );
+        assert!(directory.path().join("item.txt").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn notification_paths_use_host_roots_and_native_separators()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let folder = directory.path().join("downloads");
+        std::fs::create_dir(&folder)?;
+        let expected = folder.join("archive.zip");
+        let shared = Root::open(directory.path())?;
+        let entry = path(&["downloads", "archive.zip"]);
+        assert_eq!(shared.display_path(&entry), expected.to_string_lossy());
+        assert_eq!(shared.display_parent(&entry), folder.to_string_lossy());
+        assert!(shared.display_path(&path(&["..", "private"])).is_empty());
+
+        let system = Root::full_system_with_shortcuts(
+            vec![directory.path().to_owned()],
+            [("downloads", "下载", Some(folder.as_path()))],
+        )?;
+        assert_eq!(system.display_path(&entry), expected.to_string_lossy());
+        assert_eq!(system.display_parent(&entry), folder.to_string_lossy());
+        let volume = &system.page(&RelativePath::default(), None)?.entries;
+        let volume = volume
+            .iter()
+            .find(|entry| entry.name != "downloads")
+            .ok_or(FileError::Missing)?;
+        let by_volume = path(&[&volume.name, "downloads", "archive.zip"]);
+        assert_eq!(system.display_path(&by_volume), expected.to_string_lossy());
+        assert!(
+            system
+                .display_path(&path(&["unlisted", "private"]))
+                .is_empty()
+        );
+        assert!(system.display_path(&RelativePath::default()).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn user_media_shortcuts_require_an_existing_directory_on_an_accessible_volume()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let volume = directory.path().join("volume");
+        let pictures = volume.join("Pictures");
+        let videos = volume.join("Videos");
+        let outside = directory.path().join("Music");
+        std::fs::create_dir_all(&pictures)?;
+        std::fs::create_dir(&outside)?;
+        std::fs::write(pictures.join("photo.jpg"), b"image")?;
+
+        let root = Root::full_system_with_shortcuts(
+            vec![volume.clone()],
+            [
+                ("pictures", "图片", Some(pictures.as_path())),
+                ("videos", "视频", Some(videos.as_path())),
+                ("music", "音乐", Some(outside.as_path())),
+            ],
+        )?;
+        let page = root.page(&path(&[]), None)?;
+        assert!(
+            page.entries.iter().any(|entry| {
+                entry.name == "pictures" && entry.label.as_deref() == Some("图片")
+            })
+        );
+        assert!(
+            !page
+                .entries
+                .iter()
+                .any(|entry| { matches!(entry.name.as_str(), "videos" | "music") })
+        );
+        assert_eq!(
+            root.page(&path(&["pictures"]), None)?.entries[0].name,
+            "photo.jpg"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn full_system_keeps_accessible_volumes_when_another_is_unavailable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let available = directory.path().join("available");
+        let unavailable = directory.path().join("unavailable");
+        std::fs::create_dir(&available)?;
+        std::fs::write(available.join("example.txt"), b"available")?;
+
+        let label = available.to_string_lossy().into_owned();
+        let root = Root::full_system(vec![available, unavailable.clone()])?;
+        let page = root.page(&path(&[]), None)?;
+        let mount = page
+            .entries
+            .iter()
+            .find(|entry| entry.label.as_ref() == Some(&label))
+            .ok_or(FileError::Missing)?;
+        assert_eq!(
+            root.page(&path(&[&mount.name]), None)?.entries[0].name,
+            "example.txt"
+        );
+        assert!(matches!(
+            Root::full_system(vec![unavailable]),
+            Err(FileError::Denied)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn rename_can_change_only_filename_case() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(directory.path().join("readme.txt"), b"contents")?;
+        let root = Root::open(directory.path())?;
+
+        root.rename(&path(&["readme.txt"]), &path(&["README.txt"]), true, || {
+            false
+        })?;
+
+        let page = root.page(&path(&[]), None)?;
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].name, "README.txt");
+        assert_eq!(
+            std::fs::read(directory.path().join("README.txt"))?,
+            b"contents"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn management_does_not_replace_files_and_rejects_illegal_or_canceled_requests()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = Root::open(directory.path())?;
+        std::fs::write(directory.path().join("from.txt"), b"source")?;
+        std::fs::write(directory.path().join("existing.txt"), b"existing")?;
+        let mut store = TransferStore::default();
+        let rename = |to| FileRequest::Rename {
+            from: path(&["from.txt"]),
+            to: path(&[to]),
+        };
+        assert!(matches!(
+            store.execute(&root, rename("existing.txt"), &[], || false),
+            Err(FileError::Conflict)
+        ));
+        for target in ["..", ".", "C:", "a/b", "NUL.txt", ".nexdesk-test.part"] {
+            assert!(matches!(
+                store.execute(&root, rename(target), &[], || false),
+                Err(FileError::Invalid)
+            ));
+        }
+        assert!(matches!(
+            store.execute(&root, FileRequest::Delete { path: path(&[]) }, &[], || {
+                false
+            }),
+            Err(FileError::Invalid)
+        ));
+        assert!(matches!(
+            store.execute(&root, rename("new.txt"), &[], || true),
+            Err(FileError::Canceled)
+        ));
+        assert!(matches!(
+            store.execute(&root, rename("new.txt"), &[], || false)?.0,
+            FileReply::Renamed
+        ));
+        assert_eq!(std::fs::read(directory.path().join("new.txt"))?, b"source");
+        assert_eq!(
+            std::fs::read(directory.path().join("existing.txt"))?,
+            b"existing"
+        );
+        assert!(matches!(
+            store
+                .execute(
+                    &root,
+                    FileRequest::Delete {
+                        path: path(&["new.txt"])
+                    },
+                    &[],
+                    || false,
+                )?
+                .0,
+            FileReply::Deleted
+        ));
+        assert!(!directory.path().join("new.txt").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn recursive_delete_leaves_staged_subtrees_untouched() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = tempfile::tempdir()?;
+        let root = Root::open(directory.path())?;
+        let folder = directory.path().join("folder").join("nested");
+        std::fs::create_dir_all(&folder)?;
+        let protected = folder.join(".nexdesk-test.part");
+        std::fs::write(&protected, b"staged")?;
+        std::fs::write(folder.join("note.txt"), b"keep until confirmed")?;
+        assert_eq!(
+            root.delete(&path(&["folder"]), || false),
+            Err(FileError::Denied)
+        );
+        assert_eq!(
+            root.delete(&path(&["folder", "nested", ".nexdesk-test.part"]), || false),
+            Err(FileError::Invalid)
+        );
+        assert!(folder.join("note.txt").exists());
+        assert!(protected.exists());
+        std::fs::remove_file(protected)?;
+        root.delete(&path(&["folder"]), || false)?;
+        assert!(!folder.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_directory_pages_decode_as_shared_without_management() -> Result<(), serde_json::Error>
+    {
+        let page: Page = serde_json::from_str(r#"{"entries":[],"next":null}"#)?;
+        assert_eq!(page.scope, None);
+        assert!(!page.management);
+        assert_eq!(page.default_upload, None);
+        Ok(())
+    }
+
+    #[test]
+    fn directory_entries_report_unix_mtime_and_accept_legacy_json()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let legacy: Entry =
+            serde_json::from_str(r#"{"name":"example.txt","kind":"file","size":2}"#)?;
+        assert_eq!(legacy.modified_secs, None);
+        assert!(serde_json::to_value(legacy)?.get("modified_secs").is_none());
+
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("example.txt");
+        std::fs::write(&file, b"ok")?;
+        let expected = std::fs::metadata(&file)?
+            .modified()?
+            .duration_since(UNIX_EPOCH)?
+            .as_secs();
+        let root = Root::open(directory.path())?;
+        let entry = &root.page(&path(&[]), None)?.entries[0];
+        assert_eq!(entry.modified_secs, Some(expected));
+        let json = serde_json::to_value(entry)?;
+        assert_eq!(json["modified_secs"].as_u64(), Some(expected));
+        assert_eq!(
+            serde_json::from_value::<Entry>(json)?.modified_secs,
+            Some(expected)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn symlink_or_junction_cannot_redirect_scoped_management()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        let root = Root::open(directory.path())?;
+        let link = directory.path().join("link");
+        let target = outside.path().join("outside.txt");
+        std::fs::write(&target, b"untouched")?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), &link)?;
+        #[cfg(windows)]
+        if let Err(error) = std::os::windows::fs::symlink_dir(outside.path(), &link) {
+            if error.raw_os_error() == Some(1314) {
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+        assert!(root.page(&path(&[]), None)?.entries.is_empty());
+        assert!(root.page(&path(&["link"]), None).is_err());
+        assert!(
+            root.delete(&path(&["link", "outside.txt"]), || false)
+                .is_err()
+        );
+        assert_eq!(
+            root.rename(&path(&["link"]), &path(&["moved"]), true, || false),
+            Err(FileError::Denied)
+        );
+        assert_eq!(std::fs::read(target)?, b"untouched");
+        Ok(())
     }
 }

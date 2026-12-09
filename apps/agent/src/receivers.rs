@@ -9,7 +9,7 @@ use std::{
 use nexdesk_directory::ServerOrigin;
 use nexdesk_files::Root;
 use nexdesk_session::discovery::{Advertisement, advertise};
-use nexdesk_store::{ApprovalPolicy, DesktopPreferences, Store};
+use nexdesk_store::{ApprovalPolicy, DesktopPreferences, FileAccessScope, Store};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::{net::TcpListener, sync::watch};
@@ -36,8 +36,8 @@ pub(crate) struct ManagedReceivers {
     lan: Option<Receiver<SocketAddr>>,
     discovery: Option<watch::Sender<Option<SocketAddrV4>>>,
     directory: Option<Receiver<DirectoryReceiver>>,
-    share_root: String,
-    source: String,
+    share: Option<(FileAccessScope, String)>,
+    source: Option<String>,
 }
 
 impl Drop for ManagedReceivers {
@@ -123,27 +123,40 @@ impl ManagedReceivers {
         };
 
         let save = request.save;
-        let replace_share = settings.share_root != self.share_root;
-        let sharing = !self.share_root.is_empty();
-        let has_receiver = address.is_some() || origin.is_some();
+        let scope = settings.file_access_scope;
+        let share = (
+            scope,
+            if scope == FileAccessScope::ShareRoot {
+                settings.share_root.clone()
+            } else {
+                String::new()
+            },
+        );
+        let replace_share = self.share.as_ref() != Some(&share);
+        let narrowing_share = scope == FileAccessScope::ShareRoot
+            && self
+                .share
+                .as_ref()
+                .is_some_and(|(scope, _)| *scope == FileAccessScope::FullSystem);
         let source = request.source;
-        let new_source = (source != self.source).then(|| source.clone());
-        if source.is_empty() && has_receiver {
-            return Err("source");
-        }
+        let new_source = (self.source.as_ref() != Some(&source)).then(|| source.clone());
         let (settings, target, share, share_issue) = tokio::task::spawn_blocking(move || {
-            let target = new_source
-                .filter(|source| !source.is_empty())
-                .map(|source| capture_target(&source).ok_or("source"))
-                .transpose()?;
+            let target = new_source.as_deref().map(capture_target);
             let mut warning = None;
             let share = if replace_share {
-                let root = open_share(&settings.share_root);
+                let root = match scope {
+                    FileAccessScope::ShareRoot => open_share(&share.1),
+                    FileAccessScope::FullSystem => {
+                        Root::full_system(nexdesk_platform::file_volumes())
+                            .map(|root| Some(Arc::new(root)))
+                            .map_err(|_| "file_access_scope")
+                    }
+                };
                 match root {
                     Ok(root) => Some(root),
-                    Err(_) if !save => {
-                        warning = Some("share_root");
-                        sharing.then_some(None)
+                    Err(error) if !save || narrowing_share => {
+                        warning = Some(error);
+                        Some(None)
                     }
                     Err(error) => return Err(error),
                 }
@@ -151,8 +164,16 @@ impl ManagedReceivers {
                 None
             };
             if save {
-                open_share(&settings.download_root).map_err(|_| "download_root")?;
                 let store = Store::open().map_err(|_| "storage")?;
+                if !narrowing_share
+                    || store
+                        .desktop_preferences()
+                        .map_err(|_| "storage")?
+                        .download_root
+                        != settings.download_root
+                {
+                    open_share(&settings.download_root).map_err(|_| "download_root")?;
+                }
                 let settings = store
                     .save_desktop_preferences(settings)
                     .map_err(|_| "storage")?;
@@ -163,13 +184,20 @@ impl ManagedReceivers {
         })
         .await
         .map_err(|_| "unavailable")??;
-        self.source = source;
-        if let Some(root) = &share {
-            self.share_root = if root.is_some() {
-                settings.share_root.clone()
-            } else {
-                String::new()
-            };
+        if target.is_some() {
+            self.source = (target.flatten().is_some() || source.is_empty()).then_some(source);
+        }
+        if share.is_some() {
+            self.share = share_issue.is_none().then(|| {
+                (
+                    scope,
+                    if scope == FileAccessScope::ShareRoot {
+                        settings.share_root.clone()
+                    } else {
+                        String::new()
+                    },
+                )
+            });
         }
         desktop.configure_shared(target, share);
         desktop.configure_permissions(settings.permissions);

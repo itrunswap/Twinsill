@@ -1,11 +1,20 @@
-use std::{mem::size_of, ptr::null};
+use std::{
+    mem::size_of,
+    ptr::null,
+    sync::{Mutex, mpsc},
+};
 
 use windows_sys::Win32::{
     Graphics::Gdi::{
         DEVMODEW, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS,
         EnumDisplayDevicesW, EnumDisplaySettingsExW,
     },
-    System::Diagnostics::Debug::{GetErrorMode, SEM_NOGPFAULTERRORBOX, SetErrorMode},
+    System::{
+        Diagnostics::Debug::{GetErrorMode, SEM_NOGPFAULTERRORBOX, SetErrorMode},
+        Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState},
+        Shutdown::LockWorkStation,
+        SystemInformation::GetSystemDirectoryW,
+    },
     UI::{
         HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
         Input::KeyboardAndMouse::{
@@ -25,6 +34,29 @@ use windows_sys::Win32::{
 
 use crate::{Injector, Input, InputError, Region};
 
+pub fn file_volumes() -> Vec<std::path::PathBuf> {
+    use windows_sys::Win32::{
+        Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives},
+        System::WindowsProgramming::{DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE},
+    };
+
+    // SAFETY: GetLogicalDrives has no pointer arguments.
+    let drives = unsafe { GetLogicalDrives() };
+    (b'A'..=b'Z')
+        .filter(|letter| drives & (1 << (letter - b'A')) != 0)
+        .filter_map(|letter| {
+            let root = [u16::from(letter), b':' as u16, b'\\' as u16, 0];
+            // SAFETY: root is a nul-terminated UTF-16 drive root.
+            let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+            matches!(
+                kind,
+                DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_CDROM | DRIVE_RAMDISK
+            )
+            .then(|| format!("{}:\\", char::from(letter)).into())
+        })
+        .collect()
+}
+
 pub fn initialize() {
     // SAFETY: The process calls this before creating any windows or capturers.
     unsafe {
@@ -43,6 +75,150 @@ pub fn prepare_managed_receiver() {
 
 pub fn request_permissions() -> bool {
     true
+}
+
+pub fn lock_screen() -> bool {
+    // SAFETY: This Win32 API takes no inputs and requests a lock of the
+    // caller's interactive desktop.
+    unsafe { LockWorkStation() != 0 }
+}
+
+pub fn restart_computer() -> bool {
+    request_shutdown("/r")
+}
+
+pub fn shutdown_computer() -> bool {
+    request_shutdown("/s")
+}
+
+fn request_shutdown(action: &str) -> bool {
+    use std::{
+        ffi::OsString,
+        os::windows::{ffi::OsStringExt, process::CommandExt},
+        path::PathBuf,
+        process::{Command, Stdio},
+    };
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut path = [0; 260];
+    // SAFETY: The buffer is writable for the supplied number of UTF-16 units.
+    let length = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
+    if length == 0 || length >= path.len() {
+        return false;
+    }
+    let system = PathBuf::from(OsString::from_wide(&path[..length]));
+    Command::new(system.join("shutdown.exe"))
+        .args([action, "/t", "0"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+type SleepCommand = (u32, bool, mpsc::SyncSender<bool>);
+
+fn sleep_worker(
+    mut apply: impl FnMut(u32) -> bool + Send + 'static,
+) -> std::io::Result<mpsc::Sender<SleepCommand>> {
+    let (send, receive) = mpsc::channel::<SleepCommand>();
+    std::thread::Builder::new()
+        .name("twinsill-power".into())
+        .spawn(move || {
+            // The execution state belongs to this thread. Keep each active
+            // flag when changing the other one or when Windows rejects a call.
+            let mut flags = ES_CONTINUOUS;
+            for (flag, enabled, done) in receive {
+                let requested = if enabled { flags | flag } else { flags & !flag };
+                let applied = apply(requested);
+                if applied {
+                    flags = requested;
+                }
+                let _ = done.send(applied);
+            }
+        })?;
+    Ok(send)
+}
+
+pub fn set_prevent_sleep(enabled: bool) -> bool {
+    set_execution_flag(ES_SYSTEM_REQUIRED, enabled)
+}
+
+pub fn set_keep_display_awake(enabled: bool) -> bool {
+    set_execution_flag(ES_DISPLAY_REQUIRED, enabled)
+}
+
+fn set_execution_flag(flag: u32, enabled: bool) -> bool {
+    static WORKER: Mutex<Option<mpsc::Sender<SleepCommand>>> = Mutex::new(None);
+    let Ok(mut worker) = WORKER.lock() else {
+        return false;
+    };
+    if worker.is_none() {
+        if !enabled {
+            return true;
+        }
+        *worker = sleep_worker(|flags| {
+            // SAFETY: The flags are supported and modify only the worker thread.
+            unsafe { SetThreadExecutionState(flags) != 0 }
+        })
+        .ok();
+    }
+    let Some(send) = worker.as_ref() else {
+        return false;
+    };
+    let (done, result) = mpsc::sync_channel(1);
+    if send.send((flag, enabled, done)).is_ok()
+        && let Ok(applied) = result.recv()
+    {
+        return applied;
+    }
+    *worker = None;
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn system_and_display_assertions_are_independent_on_one_worker() {
+    let (send, calls) = mpsc::channel();
+    let worker = sleep_worker(move |flags| {
+        send.send((std::thread::current().id(), flags)).unwrap();
+        true
+    })
+    .unwrap();
+    for (flag, enabled) in [
+        (ES_SYSTEM_REQUIRED, true),
+        (ES_DISPLAY_REQUIRED, true),
+        (ES_SYSTEM_REQUIRED, false),
+        (ES_DISPLAY_REQUIRED, false),
+        (ES_DISPLAY_REQUIRED, true),
+        (ES_SYSTEM_REQUIRED, true),
+        (ES_DISPLAY_REQUIRED, false),
+        (ES_SYSTEM_REQUIRED, false),
+    ] {
+        let worker = worker.clone();
+        std::thread::spawn(move || {
+            let (ack, result) = mpsc::sync_channel(1);
+            worker.send((flag, enabled, ack)).unwrap();
+            assert!(result.recv().unwrap());
+        })
+        .join()
+        .unwrap();
+    }
+    let (thread, flags) = calls.recv().unwrap();
+    let both = ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED;
+    assert_eq!(flags, ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+    for flags in [
+        both,
+        ES_DISPLAY_REQUIRED,
+        0,
+        ES_DISPLAY_REQUIRED,
+        both,
+        ES_SYSTEM_REQUIRED,
+        0,
+    ] {
+        assert_eq!(calls.recv().unwrap(), (thread, ES_CONTINUOUS | flags));
+    }
 }
 
 pub fn screen_region(id: u64, _platform_id: i64, _captured: Region) -> Option<Region> {

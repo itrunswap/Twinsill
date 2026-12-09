@@ -140,6 +140,7 @@ pub struct DesktopMediaSettings {
     pub capture: CaptureTarget,
     pub extended: bool,
     pub audio: bool,
+    pub video_enabled: bool,
     pub encoding: Option<EncodingPreference>,
     pub start_paused: bool,
 }
@@ -226,7 +227,7 @@ impl Drop for Feed {
 pub struct HostPeer {
     pub cursor: Option<Arc<tokio::sync::watch::Receiver<nexdesk_core::CursorKind>>>,
     link: HostLink,
-    feed: Arc<Feed>,
+    feed: Option<Arc<Feed>>,
     applied_quality: Mutex<Option<AppliedQuality>>,
     preferred_codec: Codec,
     negotiated_codec: Codec,
@@ -246,11 +247,14 @@ impl Drop for HostPeer {
 
 enum HostLink {
     #[cfg(feature = "webrtc")]
-    WebRtc { peer: Peer, sender: Arc<RtpSender> },
+    WebRtc {
+        peer: Peer,
+        sender: Option<Arc<RtpSender>>,
+    },
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     Native {
         link: crate::NativeLink,
-        output: Arc<crate::native_send::NativeEncoderOutput>,
+        output: Option<Arc<crate::native_send::NativeEncoderOutput>>,
     },
     #[cfg(not(any(feature = "webrtc", target_os = "windows", target_os = "macos")))]
     #[allow(dead_code)]
@@ -340,6 +344,7 @@ impl DesktopPipes {
         endpoint: &Arc<nexdesk_transport::Endpoint>,
         extended: bool,
         shell: bool,
+        pointer: bool,
     ) -> Result<Self, MediaError> {
         use nexdesk_transport::StreamId;
         let open = |id| {
@@ -350,7 +355,7 @@ impl DesktopPipes {
         };
         Ok(Self {
             control: open(StreamId::ControlInput)?,
-            pointer: Some(ControlPipe::native_pointer(endpoint.clone())),
+            pointer: pointer.then(|| ControlPipe::native_pointer(endpoint.clone())),
             collaboration: extended
                 .then(|| open(StreamId::Collaboration))
                 .transpose()?,
@@ -407,6 +412,9 @@ impl HostMedia {
         use nexdesk_core::TransportPreference;
         if engine != TransportPreference::NativeUdp {
             return false;
+        }
+        if !settings.video_enabled {
+            return TransportPreference::NATIVE_SUPPORTED;
         }
         #[cfg(target_os = "macos")]
         if match settings.capture {
@@ -500,7 +508,18 @@ impl HostMedia {
     ) -> Result<(HostPeer, DesktopPipes), MediaError> {
         use crate::native_send::NativeEncoderOutput;
 
-        let pipes = DesktopPipes::native(&link.endpoint, options.extended, shell)?;
+        let pipes = DesktopPipes::native(
+            &link.endpoint,
+            options.extended,
+            shell,
+            options.video_enabled,
+        )?;
+        if !options.video_enabled {
+            return Ok((
+                HostPeer::file_transfer(HostLink::Native { link, output: None }),
+                pipes,
+            ));
+        }
         let cursor = if matches!(
             options.capture,
             CaptureTarget::Source {
@@ -570,8 +589,11 @@ impl HostMedia {
         Ok((
             HostPeer {
                 cursor,
-                link: HostLink::Native { link, output },
-                feed,
+                link: HostLink::Native {
+                    link,
+                    output: Some(output),
+                },
+                feed: Some(feed),
                 applied_quality: Mutex::new(None),
                 preferred_codec: options
                     .encoding
@@ -666,6 +688,23 @@ impl HostMedia {
         ice: IceOptions,
         shell: bool,
     ) -> Result<(HostPeer, String, Option<DesktopPipes>), MediaError> {
+        if settings.is_some_and(|settings| !settings.video_enabled) {
+            let routed = ice.routed();
+            let offer = checked_description(offer, SdpType::Offer, true, routed, false)?;
+            let peer = Peer::new(&self.factory, ice)?;
+            let pipes = DesktopPipes::new(&peer.connection, true, false, false)?;
+            peer.connection.set_remote_description(offer).await?;
+            let answer = peer
+                .connection
+                .create_answer(AnswerOptions::default())
+                .await?;
+            let sdp = gather(&peer, answer, routed).await?;
+            return Ok((
+                HostPeer::file_transfer(HostLink::WebRtc { peer, sender: None }),
+                sdp,
+                Some(pipes),
+            ));
+        }
         // Limit the offered video payload types without changing authenticated ICE or DTLS.
         let desktop = settings.is_some();
         let extended = settings.as_ref().is_some_and(|settings| settings.extended);
@@ -738,7 +777,7 @@ impl HostMedia {
             }
         }
         let routed = ice.routed();
-        let offer = checked_description(&offer, SdpType::Offer, desktop, routed)?;
+        let offer = checked_description(&offer, SdpType::Offer, desktop, routed, true)?;
         let peer = Peer::new(&self.factory, ice)?;
         if desktop {
             set_start_rate(&peer.connection, routed, None)?;
@@ -877,8 +916,11 @@ impl HostMedia {
         Ok((
             HostPeer {
                 cursor,
-                link: HostLink::WebRtc { peer, sender },
-                feed,
+                link: HostLink::WebRtc {
+                    peer,
+                    sender: Some(sender),
+                },
+                feed: Some(feed),
                 applied_quality: Mutex::new(None),
                 preferred_codec: preferred,
                 negotiated_codec: chosen,
@@ -1066,6 +1108,21 @@ impl HostMedia {
 }
 
 impl HostPeer {
+    #[cfg(any(feature = "webrtc", target_os = "windows", target_os = "macos"))]
+    fn file_transfer(link: HostLink) -> Self {
+        Self {
+            cursor: None,
+            link,
+            feed: None,
+            applied_quality: Mutex::new(None),
+            preferred_codec: Codec::H264,
+            negotiated_codec: Codec::H264,
+            _still_worker: None,
+            #[cfg(feature = "webrtc")]
+            _startup_route: tokio::task::JoinSet::new(),
+        }
+    }
+
     pub fn native_link(&self) -> Option<&crate::NativeLink> {
         match &self.link {
             #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -1079,73 +1136,83 @@ impl HostPeer {
 
     pub fn accept_native_codec_fallback(&self, packet: &[u8]) -> bool {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        if packet == crate::NATIVE_FALLBACK_H264 {
-            match &self.link {
-                HostLink::Native { output, .. } => {
-                    if output.request_h264() {
-                        let settings = &self.feed.settings;
-                        if let Some(still) = settings.still.get() {
-                            still.clear();
-                        }
-                        // Submit the retained picture even on an idle desktop.
-                        settings.revision.fetch_add(1, Relaxed);
-                    }
-                    return true;
+        if packet == crate::NATIVE_FALLBACK_H264
+            && let (
+                HostLink::Native {
+                    output: Some(output),
+                    ..
+                },
+                Some(feed),
+            ) = (&self.link, &self.feed)
+        {
+            if output.request_h264() {
+                if let Some(still) = feed.settings.still.get() {
+                    still.clear();
                 }
-                #[cfg(feature = "webrtc")]
-                HostLink::WebRtc { .. } => {}
+                // Submit the retained picture even on an idle desktop.
+                feed.settings.revision.fetch_add(1, Relaxed);
             }
+            return true;
         }
         let _ = packet;
         false
     }
     #[cfg(feature = "webrtc")]
     #[cfg(test)]
+    fn video_feed(&self) -> &Feed {
+        self.feed.as_deref().expect("video feed")
+    }
+
+    #[cfg(feature = "webrtc")]
+    #[cfg(test)]
     fn rtc_sender(&self) -> &RtpSender {
         match &self.link {
             #[cfg(feature = "webrtc")]
-            HostLink::WebRtc { sender, .. } => sender,
+            HostLink::WebRtc { sender, .. } => sender.as_deref().expect("video sender"),
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             HostLink::Native { .. } => panic!("expected a WebRTC test peer"),
         }
     }
 
     fn apply_quality(&self, _quality: Quality, _bitrate: Option<u64>) -> Result<(), MediaError> {
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
-        let cap = _bitrate.unwrap_or(64_000_000).min(80_000_000) as u32;
-        let applied = match &self.link {
+        match &self.link {
             #[cfg(feature = "webrtc")]
-            HostLink::WebRtc { sender, .. } => _quality.apply(sender, _bitrate),
+            HostLink::WebRtc { sender, .. } => _quality.apply(
+                sender.as_deref().ok_or(MediaError::CaptureUnavailable)?,
+                _bitrate,
+            ),
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             HostLink::Native { link, .. } => {
+                let feed = self.feed.as_ref().ok_or(MediaError::CaptureUnavailable)?;
+                let cap = _bitrate.unwrap_or(64_000_000).min(80_000_000) as u32;
                 link.endpoint.set_bitrate_limit(cap);
+                feed.settings.encoder_bps.store(cap, Relaxed);
                 Ok(())
             }
             #[cfg(not(any(feature = "webrtc", target_os = "windows", target_os = "macos")))]
             HostLink::Unavailable => Err(MediaError::NativeTransport),
-        };
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
-        if applied.is_ok() {
-            self.feed.settings.encoder_bps.store(cap, Relaxed);
         }
-        applied
     }
 
     pub fn sound(&self) -> AudioStatus {
         self.feed
-            .system_sound
             .as_ref()
+            .and_then(|feed| feed.system_sound.as_ref())
             .and_then(|device| device.lock().ok())
             .map(|device| device.status())
             .unwrap_or_default()
     }
 
     pub fn fps(&self) -> u16 {
-        self.feed.settings.fps.load(Relaxed)
+        self.feed
+            .as_ref()
+            .map_or(0, |feed| feed.settings.fps.load(Relaxed))
     }
 
     pub fn note_interaction(&self) {
-        self.feed.settings.note_interaction(Instant::now());
+        if let Some(feed) = &self.feed {
+            feed.settings.note_interaction(Instant::now());
+        }
     }
 
     pub fn set_quality(&self, quality: Quality) -> Result<(), MediaError> {
@@ -1157,6 +1224,7 @@ impl HostPeer {
         quality: Quality,
         refresh_rate: Option<u16>,
     ) -> Result<Quality, MediaError> {
+        let feed = self.feed.as_ref().ok_or(MediaError::CaptureUnavailable)?;
         if !quality.valid() {
             return Err(MediaError::InvalidFrame);
         }
@@ -1168,10 +1236,10 @@ impl HostPeer {
         let bitrate = quality.bitrate_limit_for(self.status().source_size());
         self.apply_quality(quality, bitrate)?;
         #[cfg(feature = "webrtc")]
-        if let Some(video) = &self.feed.video {
+        if let Some(video) = &feed.video {
             video.set_content_hint(screen_content_hint(quality.preset));
         }
-        self.feed.settings.set(quality);
+        feed.settings.set(quality);
         *applied = Some(AppliedQuality::updated(applied.as_ref(), quality, bitrate));
         Ok(quality)
     }
@@ -1190,9 +1258,17 @@ impl HostPeer {
         {
             match &self.link {
                 #[cfg(feature = "webrtc")]
-                HostLink::WebRtc { sender, .. } => state.refresh.poll(sender),
+                HostLink::WebRtc {
+                    sender: Some(sender),
+                    ..
+                } => state.refresh.poll(sender),
+                #[cfg(feature = "webrtc")]
+                HostLink::WebRtc { sender: None, .. } => {}
                 #[cfg(any(target_os = "windows", target_os = "macos"))]
-                HostLink::Native { output, .. } if state.refresh != PictureRefresh::Idle => {
+                HostLink::Native {
+                    output: Some(output),
+                    ..
+                } if state.refresh != PictureRefresh::Idle => {
                     output.request_keyframe();
                     state.refresh = PictureRefresh::Idle;
                 }
@@ -1211,7 +1287,7 @@ impl HostPeer {
     }
 
     pub fn set_video_visible(&self, visible: bool) {
-        let Ok(mut capture) = self.feed.capture.lock() else {
+        let Some(mut capture) = self.feed.as_ref().and_then(|feed| feed.capture.lock().ok()) else {
             return;
         };
         let pause = !visible;
@@ -1220,7 +1296,10 @@ impl HostPeer {
         }
         match &self.link {
             #[cfg(feature = "webrtc")]
-            HostLink::WebRtc { sender, .. } => {
+            HostLink::WebRtc {
+                sender: Some(sender),
+                ..
+            } => {
                 let mut parameters = sender.parameters();
                 let [encoding] = parameters.encodings.as_mut_slice() else {
                     return;
@@ -1230,9 +1309,11 @@ impl HostPeer {
                     return;
                 }
             }
+            #[cfg(feature = "webrtc")]
+            HostLink::WebRtc { sender: None, .. } => return,
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             HostLink::Native { output, .. } => {
-                if visible {
+                if visible && let Some(output) = output {
                     output.request_keyframe();
                 }
             }
@@ -1243,12 +1324,15 @@ impl HostPeer {
     }
 
     pub fn stop_capture(&self) {
-        if let Ok(task) = self.feed.capture.lock() {
+        if let Some(task) = self.feed.as_ref().and_then(|feed| feed.capture.lock().ok()) {
             task.stop();
         }
     }
     pub fn status(&self) -> CaptureStatus {
-        self.feed.capture.lock().map_or(
+        let Some(feed) = &self.feed else {
+            return CaptureStatus::default();
+        };
+        feed.capture.lock().map_or(
             CaptureStatus {
                 unavailable: true,
                 ..CaptureStatus::default()
@@ -1258,14 +1342,13 @@ impl HostPeer {
     }
 
     pub fn switch_source(&self, target: CaptureTarget) -> Result<(), MediaError> {
-        let _source_change = self
-            .feed
+        let feed = self.feed.as_ref().ok_or(MediaError::CaptureUnavailable)?;
+        let _source_change = feed
             .source_change
             .lock()
             .map_err(|_| MediaError::CaptureUnavailable)?;
         let (previous, worker) = {
-            let mut current = self
-                .feed
+            let mut current = feed
                 .capture
                 .lock()
                 .map_err(|_| MediaError::CaptureUnavailable)?;
@@ -1275,20 +1358,13 @@ impl HostPeer {
         if let Some(worker) = worker {
             let _ = worker.join();
         }
-        let mut current = self
-            .feed
+        let mut current = feed
             .capture
             .lock()
             .map_err(|_| MediaError::CaptureUnavailable)?;
         let visible = !current.paused();
-        let spawn = |target| {
-            CaptureTask::spawn(
-                target,
-                self.feed.sink.clone(),
-                self.feed.settings.clone(),
-                visible,
-            )
-        };
+        let spawn =
+            |target| CaptureTask::spawn(target, feed.sink.clone(), feed.settings.clone(), visible);
         match spawn(target) {
             Ok(next) => *current = next,
             Err(error) => {
@@ -1299,10 +1375,12 @@ impl HostPeer {
             }
         }
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        match &self.link {
-            HostLink::Native { output, .. } => output.request_keyframe(),
-            #[cfg(feature = "webrtc")]
-            HostLink::WebRtc { .. } => {}
+        if let HostLink::Native {
+            output: Some(output),
+            ..
+        } = &self.link
+        {
+            output.request_keyframe();
         }
         Ok(())
     }
@@ -1338,8 +1416,14 @@ impl HostPeer {
             #[cfg(not(any(feature = "webrtc", target_os = "windows", target_os = "macos")))]
             HostLink::Unavailable => Err(MediaError::NativeTransport),
         }?;
+        let Some(feed) = &self.feed else {
+            stats.video_codec = None;
+            return Ok(stats);
+        };
         let capture = self.status();
         stats.source_size = capture.source_size();
+        stats.capture_backend = capture.capture_backend.map(str::to_owned);
+        stats.hdr = capture.frame_size.map(|_| false);
         stats.bitrate_ceiling_bps = self
             .applied_quality
             .lock()
@@ -1350,7 +1434,10 @@ impl HostPeer {
         stats.negotiated_codec = Some(self.negotiated_codec);
         #[cfg(target_os = "windows")]
         match &self.link {
-            HostLink::Native { output, .. } => {
+            HostLink::Native {
+                output: Some(output),
+                ..
+            } => {
                 if let Some((size, codec, frames, chroma_444)) = output.published_frame() {
                     stats.frame_size = Some(size);
                     stats.video_codec = Some(codec.mime().into());
@@ -1380,11 +1467,12 @@ impl HostPeer {
                     });
                 }
             }
+            HostLink::Native { output: None, .. } => {}
             #[cfg(feature = "webrtc")]
             HostLink::WebRtc { .. } => {
                 if capture.hardware_encoded > 0
                     && !capture.mf_software_fallback
-                    && let FrameSink::Hardware(hardware) = &self.feed.sink
+                    && let FrameSink::Hardware(hardware) = &feed.sink
                 {
                     let format = hardware.format_name();
                     stats.codec_implementation = Some(format!("Media Foundation {format}"));
@@ -1395,7 +1483,10 @@ impl HostPeer {
         }
         #[cfg(target_os = "macos")]
         match &self.link {
-            HostLink::Native { link, output } => {
+            HostLink::Native {
+                link,
+                output: Some(output),
+            } => {
                 if let Some((size, codec, frames, _)) = output.published_frame() {
                     stats.frame_size = Some(size);
                     stats.video_codec = Some(codec.mime().into());
@@ -1420,6 +1511,7 @@ impl HostPeer {
                     );
                 }
             }
+            HostLink::Native { output: None, .. } => {}
             #[cfg(feature = "webrtc")]
             HostLink::WebRtc { .. } => {}
         }
@@ -1428,7 +1520,7 @@ impl HostPeer {
         if capture.mf_software_fallback {
             stats.mf_software_fallback = Some(true);
         }
-        if let Some(source) = self.feed.settings.still.get() {
+        if let Some(source) = feed.settings.still.get() {
             let (scene, sent) = source.stats();
             stats.still_rgb = Some(true);
             stats.still_scene = scene;
@@ -1523,26 +1615,51 @@ pub struct ControllerOffer {
     high_payload: Option<u8>,
     pipes: Option<DesktopPipes>,
     routed: bool,
+    video_enabled: bool,
     still_pipe: Option<ControlPipe>,
     accept_still: Arc<AtomicBool>,
 }
 
 #[cfg(feature = "webrtc")]
+fn software_receive_codec(mime: &str) -> bool {
+    // The pinned WebRTC factory always decodes VP8/VP9 in software. On Windows
+    // it also uses its built-in software H.264 decoder, when advertised. The
+    // platform factories can use VideoToolbox or NVDEC for H.26x elsewhere.
+    ["video/VP8", "video/VP9"]
+        .iter()
+        .any(|codec| mime.eq_ignore_ascii_case(codec))
+        || (cfg!(target_os = "windows") && mime.eq_ignore_ascii_case("video/H264"))
+}
+
+#[cfg(feature = "webrtc")]
 impl ControllerOffer {
     pub async fn new() -> Result<Self, MediaError> {
-        Self::with_profile(false, false, IceOptions::Lan, false).await
+        Self::with_profile(false, false, IceOptions::Lan, false, true, true).await
     }
 
     pub async fn desktop() -> Result<Self, MediaError> {
-        Self::with_profile(true, false, IceOptions::Lan, false).await
+        Self::remote_desktop(IceOptions::Lan, false, false, true).await
     }
 
     pub async fn collaboration() -> Result<Self, MediaError> {
-        Self::with_profile(true, true, IceOptions::Lan, false).await
+        Self::remote_desktop(IceOptions::Lan, true, false, true).await
     }
 
     pub async fn routed(ice: IceOptions, shell: bool) -> Result<Self, MediaError> {
-        Self::with_profile(true, true, ice, shell).await
+        Self::remote_desktop(ice, true, shell, true).await
+    }
+
+    pub async fn remote_desktop(
+        ice: IceOptions,
+        extended: bool,
+        shell: bool,
+        prefer_hardware: bool,
+    ) -> Result<Self, MediaError> {
+        Self::with_profile(true, extended, ice, shell, prefer_hardware, true).await
+    }
+
+    pub async fn file_transfer(ice: IceOptions) -> Result<Self, MediaError> {
+        Self::with_profile(true, true, ice, false, false, false).await
     }
 
     async fn with_profile(
@@ -1550,6 +1667,8 @@ impl ControllerOffer {
         extended: bool,
         ice: IceOptions,
         shell: bool,
+        prefer_hardware: bool,
+        video_enabled: bool,
     ) -> Result<Self, MediaError> {
         let routed = ice.routed();
         let factory = if desktop {
@@ -1558,16 +1677,45 @@ impl ControllerOffer {
             PeerConnectionFactory::default()
         };
         let peer = Peer::new(&factory, ice)?;
-        let still_pipe = extended
+        let still_pipe = (extended && video_enabled)
             .then(|| ControlPipe::still(&peer.connection))
             .transpose()?;
         let accept_still = Arc::new(AtomicBool::new(false));
         let attach_still = accept_still.clone();
         let pipes = desktop
-            .then(|| DesktopPipes::new(&peer.connection, extended, shell, true))
+            .then(|| DesktopPipes::new(&peer.connection, extended, shell, video_enabled))
             .transpose()?;
         let (track_sender, video) = mpsc::channel(1);
         let (audio_sender, audio) = mpsc::channel(1);
+        let tracks = [MediaType::Video, MediaType::Audio];
+        for &media in tracks.iter().filter(|_| video_enabled) {
+            let transceiver = peer.connection.add_transceiver_for_media(
+                media,
+                RtpTransceiverInit {
+                    direction: RtpTransceiverDirection::RecvOnly,
+                    stream_ids: Vec::new(),
+                    send_encodings: Vec::new(),
+                },
+            )?;
+            if media == MediaType::Video && !prefer_hardware {
+                let mut codecs = factory.get_rtp_receiver_capabilities(media).codecs;
+                if !codecs
+                    .iter()
+                    .any(|codec| software_receive_codec(&codec.mime_type))
+                {
+                    return Err(MediaError::CodecUnavailable);
+                }
+                // Exclude hardware-capable codecs before SDP creation so no
+                // hardware video decoder can be instantiated by this receiver.
+                codecs.retain(|codec| {
+                    software_receive_codec(&codec.mime_type)
+                        || ["video/rtx", "video/red", "video/ulpfec", "video/flexfec-03"]
+                            .iter()
+                            .any(|repair| codec.mime_type.eq_ignore_ascii_case(repair))
+                });
+                transceiver.set_codec_preferences(codecs)?;
+            }
+        }
         peer.connection
             .on_track(Some(Box::new(move |event| match event.track {
                 MediaStreamTrack::Video(track) => {
@@ -1593,16 +1741,6 @@ impl ControllerOffer {
                 }
                 _ => {}
             })));
-        for media in [MediaType::Video, MediaType::Audio] {
-            peer.connection.add_transceiver_for_media(
-                media,
-                RtpTransceiverInit {
-                    direction: RtpTransceiverDirection::RecvOnly,
-                    stream_ids: Vec::new(),
-                    send_encodings: Vec::new(),
-                },
-            )?;
-        }
         let description = peer
             .connection
             .create_offer(OfferOptions {
@@ -1612,7 +1750,10 @@ impl ControllerOffer {
             })
             .await?;
         let mut sdp = gather(&peer, description, routed).await?;
-        let high_payload = if extended && let Some((pt, offer)) = crate::h264::offer_high(&sdp) {
+        let high_payload = if extended
+            && video_enabled
+            && let Some((pt, offer)) = crate::h264::offer_high(&sdp)
+        {
             sdp = offer;
             Some(pt)
         } else {
@@ -1628,11 +1769,12 @@ impl ControllerOffer {
         Ok(Self {
             peer,
             video,
-            audio: extended.then_some(audio),
+            audio: (extended && video_enabled).then_some(audio),
             sdp,
             high_payload,
             pipes,
             routed,
+            video_enabled,
             still_pipe,
             accept_still,
         })
@@ -1640,7 +1782,7 @@ impl ControllerOffer {
 
     /// Only controllers capable of rendering the host cursor opt in.
     pub fn with_system_cursor(mut self, enabled: bool) -> Self {
-        if enabled && self.pipes.is_some() {
+        if enabled && self.video_enabled && self.pipes.is_some() {
             channel::advertise(&mut self.sdp, CURSOR_ATTRIBUTE);
         }
         self
@@ -1660,6 +1802,7 @@ impl ControllerOffer {
             SdpType::Answer,
             self.pipes.is_some(),
             self.routed,
+            self.video_enabled,
         )?;
         if !channel::advertised(sdp, POINTER_ATTRIBUTE)
             && let Some(pipes) = &mut self.pipes
@@ -1674,16 +1817,23 @@ impl ControllerOffer {
         self.accept_still
             .store(still.is_some(), std::sync::atomic::Ordering::Release);
         self.peer.connection.set_remote_description(answer).await?;
-        let (track, _desktop_sdr) = timeout(Duration::from_secs(8), self.video.recv())
-            .await
-            .map_err(|_| MediaError::VideoTimeout)?
-            .ok_or(MediaError::VideoTimeout)?;
-        let video = NativeVideoStream::with_options(
-            track,
-            NativeVideoStreamOptions {
-                queue_size_frames: Some(1),
-            },
-        );
+        let (video, _desktop_sdr) = if self.video_enabled {
+            let (track, desktop_sdr) = timeout(Duration::from_secs(8), self.video.recv())
+                .await
+                .map_err(|_| MediaError::VideoTimeout)?
+                .ok_or(MediaError::VideoTimeout)?;
+            (
+                Some(NativeVideoStream::with_options(
+                    track,
+                    NativeVideoStreamOptions {
+                        queue_size_frames: Some(1),
+                    },
+                )),
+                desktop_sdr,
+            )
+        } else {
+            (None, false)
+        };
         Ok(View {
             pixels: PixelPool::default(),
             still,
@@ -1712,7 +1862,7 @@ pub struct View {
     desktop_sdr: bool,
     color_conversion: Option<&'static str>,
     peer: Peer,
-    video: NativeVideoStream,
+    video: Option<NativeVideoStream>,
     audio: Option<mpsc::Receiver<RtcAudioTrack>>,
     pipes: Option<DesktopPipes>,
 }
@@ -1733,11 +1883,14 @@ impl View {
         self.pipes.take()
     }
     pub async fn next_frame(&mut self) -> Result<Option<PixelFrame>, MediaError> {
+        let Some(video) = &mut self.video else {
+            return Ok(None);
+        };
         loop {
             let frame = if let Some(still) = &mut self.still {
                 tokio::select! {
                     biased;
-                    frame = self.video.next() => frame,
+                    frame = video.next() => frame,
                     changed = still.latest.changed() => {
                         if changed.is_err() {
                             self.still = None;
@@ -1757,7 +1910,7 @@ impl View {
                     }
                 }
             } else {
-                self.video.next().await
+                video.next().await
             };
             let Some(frame) = frame else {
                 return Ok(None);
@@ -1919,6 +2072,7 @@ fn checked_description(
     kind: SdpType,
     desktop: bool,
     routed: bool,
+    video_enabled: bool,
 ) -> Result<SessionDescription, MediaError> {
     if sdp.is_empty() || sdp.len() > DESCRIPTION_LIMIT {
         return Err(MediaError::InvalidDescription);
@@ -1969,8 +2123,8 @@ fn checked_description(
     if !fingerprint_seen
         || candidates == 0
         || candidates > MAX_CANDIDATES
-        || video != 1
-        || audio > 1
+        || video != usize::from(video_enabled)
+        || audio > usize::from(video_enabled)
         || data != usize::from(desktop)
     {
         return Err(MediaError::InvalidDescription);
@@ -2146,6 +2300,16 @@ fn valid_candidate(line: &str, routed: bool, relay_only: bool) -> bool {
 #[serde(default)]
 pub struct MediaStats {
     pub transport_engine: TransportEngine,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_scale_percent: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<nexdesk_platform::SystemInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices: Option<nexdesk_platform::RemoteDevices>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub chroma_444: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -2178,6 +2342,9 @@ pub struct MediaStats {
     pub video_codec: Option<String>,
     pub audio_codec: Option<String>,
     pub video_frames: u32,
+    /// Complete pictures received by WebRTC before decoding.
+    #[serde(skip)]
+    pub received_video_frames: u64,
     pub video_bytes: u64,
     pub dropped_frames: u32,
     pub lost_packets: i64,
@@ -2293,6 +2460,7 @@ impl MediaStats {
                     if stats.stream.kind == "video" {
                         result.video_codec = codec(&stats.stream.codec_id);
                         result.video_frames = stats.inbound.frames_decoded;
+                        result.received_video_frames = stats.inbound.frames_received;
                         result.qp_sum = (stats.inbound.qp_sum > 0).then_some(stats.inbound.qp_sum);
                         result.retransmitted_packets =
                             Some(stats.inbound.retransmitted_packets_received);
@@ -2301,6 +2469,10 @@ impl MediaStats {
                             measured_size(stats.inbound.frame_width, stats.inbound.frame_height);
                         result.dropped_frames = stats.inbound.frames_dropped;
                         result.lost_packets = stats.received.packets_lost;
+                        result.loss_rate_permille = packet_loss_permille(
+                            stats.received.packets_received,
+                            stats.received.packets_lost,
+                        );
                         if stats.inbound.jitter_buffer_emitted_count > 0 {
                             result.average_jitter_ms = Some(
                                 stats.inbound.jitter_buffer_delay * 1000.0
@@ -2444,9 +2616,27 @@ fn address_scope(address: &str) -> &'static str {
 }
 
 #[cfg(feature = "webrtc")]
+fn packet_loss_permille(received: u64, lost: i64) -> Option<u16> {
+    // RTP loss can be negative when late or duplicate packets are counted.
+    let lost = u128::from(lost.max(0) as u64);
+    let expected = u128::from(received) + lost;
+    (lost * 1000 + expected / 2)
+        .checked_div(expected)
+        .map(|permille| permille as u16)
+}
+
+#[cfg(feature = "webrtc")]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webrtc_loss_uses_real_packet_counts() {
+        assert_eq!(packet_loss_permille(0, 0), None);
+        assert_eq!(packet_loss_permille(100, -3), Some(0));
+        assert_eq!(packet_loss_permille(997, 3), Some(3));
+        assert_eq!(packet_loss_permille(0, 3), Some(1000));
+    }
 
     #[cfg(target_os = "windows")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2473,6 +2663,7 @@ mod tests {
                     capture: CaptureTarget::Pattern,
                     extended: true,
                     audio: false,
+                    video_enabled: true,
                     // Honor --mf-h264 even when a still-capable peer uses host defaults.
                     encoding: None,
                     start_paused: false,
@@ -2488,9 +2679,9 @@ mod tests {
             crate::h264::payload(&answer, crate::h264::HIGH),
             Some(offered_high)
         );
-        assert!(matches!(host.feed.sink, FrameSink::Hardware(_)));
+        assert!(matches!(host.video_feed().sink, FrameSink::Hardware(_)));
         let mut view = offer.apply_answer(&answer).await?;
-        host.feed.capture.lock().unwrap().stop();
+        host.video_feed().capture.lock().unwrap().stop();
         let check_rate =
             |fps: u16, refresh: Option<u16>, expected: u16| -> Result<(), MediaError> {
                 let quality = host.set_quality_for_display(
@@ -2537,7 +2728,7 @@ mod tests {
                             let row = stripe * w as usize;
                             y[row..row + w as usize].fill(192);
                             stripe = (stripe + 7) % h as usize;
-                            host.feed.sink.submit(VideoFrame::new(VideoRotation::VideoRotation0, buffer));
+                            host.video_feed().sink.submit(VideoFrame::new(VideoRotation::VideoRotation0, buffer));
                         }
                         frame = view.next_frame() => {
                             let frame = frame?.ok_or(MediaError::VideoTimeout)?;
@@ -2549,7 +2740,7 @@ mod tests {
                                     continue;
                                 }
                                 let status = host.status();
-                                let FrameSink::Hardware(hardware) = &host.feed.sink else {
+                                let FrameSink::Hardware(hardware) = &host.video_feed().sink else {
                                     unreachable!("the negotiated desktop uses the MF adapter");
                                 };
                                 println!("decoded {w}x{h} at target {fps} FPS, MF frames {}, profile {:?}, software fallback {}", status.hardware_encoded, hardware.profile_name(), status.mf_software_fallback);
@@ -2567,7 +2758,7 @@ mod tests {
         // Exercise the live fallback, then decode fresh 720p software output
         // on the same negotiated peer without relying on a particular driver.
         for _ in 0..100 {
-            if host.feed.sink.submit(VideoFrame::new(
+            if host.video_feed().sink.submit(VideoFrame::new(
                 VideoRotation::VideoRotation0,
                 NV12Buffer::new(642, 361),
             )) {
@@ -2593,7 +2784,7 @@ mod tests {
                         let mut buffer = NV12Buffer::new(1280, 720);
                         let (y, uv) = buffer.data_mut();
                         y.fill(160); uv.fill(128);
-                        host.feed.sink.submit(VideoFrame::new(VideoRotation::VideoRotation0, buffer));
+                        host.video_feed().sink.submit(VideoFrame::new(VideoRotation::VideoRotation0, buffer));
                     }
                     frame = view.next_frame() => {
                         let frame = frame?.ok_or(MediaError::VideoTimeout)?;
@@ -2647,6 +2838,7 @@ mod tests {
                     capture: CaptureTarget::Pattern,
                     extended: false,
                     audio: false,
+                    video_enabled: true,
                     encoding: None,
                     start_paused: false,
                 },
@@ -2716,6 +2908,7 @@ mod tests {
                         capture: CaptureTarget::Pattern,
                         extended: false,
                         audio: false,
+                        video_enabled: true,
                         encoding: None,
                         start_paused: false,
                     },
@@ -2796,6 +2989,7 @@ mod tests {
                     capture: CaptureTarget::Pattern,
                     extended: true,
                     audio: false,
+                    video_enabled: true,
                     encoding,
                     start_paused: false,
                 },
@@ -2803,7 +2997,7 @@ mod tests {
             .await?;
         assert!(still::advertised(&answer));
         let mut view = offer.apply_answer(&answer).await?;
-        host.feed.capture.lock().unwrap().stop();
+        host.video_feed().capture.lock().unwrap().stop();
         host.set_quality(Quality::new(Preset::Auto, 60))?;
         let mut bgra = vec![0; (size.width * size.height * 4) as usize];
         for (i, p) in bgra.chunks_exact_mut(4).enumerate() {
@@ -2815,7 +3009,7 @@ mod tests {
                 _ => [30, 30, 30, 255],
             });
         }
-        let publisher = host.feed.settings.still.get().unwrap();
+        let publisher = host.video_feed().settings.still.get().unwrap();
         let mut detector = StillDetector::default();
         let mut converter = DesktopPixels::default();
         let mut tick = tokio::time::interval(Duration::from_millis(17));
@@ -2831,13 +3025,13 @@ mod tests {
             loop {
                 tokio::select! {
                     _ = tick.tick() => {
-                        let marker = detector.observe(publisher, &bgra, (size.width*4) as usize, size, || host.feed.settings.still_bytes_per_second(), Instant::now());
+                        let marker = detector.observe(publisher, &bgra, (size.width*4) as usize, size, || host.video_feed().settings.still_bytes_per_second(), Instant::now());
                         if !detector.needs_video(publisher, marker, Instant::now()) { continue; }
                         let mut frame = converter.frame(&bgra, size.width * 4, size, false).unwrap();
                         frame.frame_metadata = marker.map(|id| libwebrtc::video_frame::FrameMetadata {
                             frame_id: Some(id), user_timestamp: None, user_data: None,
                         });
-                        host.feed.sink.submit(frame);
+                        host.video_feed().sink.submit(frame);
                     }
                     result = view.next_frame() => {
                         let frame = result?.ok_or(MediaError::VideoTimeout)?;
@@ -2897,8 +3091,8 @@ mod tests {
         let offer = ControllerOffer::new().await?;
         let (host, answer) = media.answer(offer.sdp()).await?;
         let mut view = offer.apply_answer(&answer).await?;
-        host.feed.capture.lock().unwrap().stop();
-        let source = match &host.feed.sink {
+        host.video_feed().capture.lock().unwrap().stop();
+        let source = match &host.video_feed().sink {
             FrameSink::Raw(source) => source,
             #[cfg(target_os = "windows")]
             FrameSink::Hardware(_) => panic!("expected raw desktop input"),
@@ -2940,7 +3134,13 @@ mod tests {
         let sdp = restrict_video_offer(offer.sdp(), Codec::H264)?;
         let peer = Peer::new(&factory, IceOptions::Lan)?;
         peer.connection
-            .set_remote_description(checked_description(&sdp, SdpType::Offer, false, false)?)
+            .set_remote_description(checked_description(
+                &sdp,
+                SdpType::Offer,
+                false,
+                false,
+                true,
+            )?)
             .await?;
         let resolution = VideoResolution {
             width: 1920,

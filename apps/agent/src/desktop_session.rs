@@ -19,11 +19,11 @@ use nexdesk_platform::{
     AudioCapture, Input, InputError, InputLease, Monitor, NativeInput, Region, screen_region,
 };
 use nexdesk_session::{
-    DesktopAnswer, DesktopOffer,
-    collaboration::Capabilities,
+    DesktopAnswer, DesktopOffer, FileTransferPeer,
+    collaboration::{Capabilities, Problem},
     control::{
         Action, ActionKind, ControlMessage, DesktopState, Display, EndReason, Grant, INPUT_SILENCE,
-        LEGACY_DESKTOP_DIMENSION, MAX_DESKTOP_DIMENSION, RECOVERY_GRACE,
+        LEGACY_DESKTOP_DIMENSION, MAX_DESKTOP_DIMENSION, RECOVERY_GRACE, SessionSecurity,
     },
     ice_options,
     native_ice::PendingNative,
@@ -33,12 +33,12 @@ use nexdesk_session::{
         TransportRejection,
     },
 };
-use tokio::sync::{OwnedSemaphorePermit, watch};
+use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 use crate::{
     collaboration::{Collaboration, SessionAlive},
-    desktop_host::{DesktopHost, Incoming},
+    desktop_host::{DesktopHost, Incoming, SessionSlot},
     file_service::FileService,
     server::{Host, LoginRoute},
 };
@@ -100,7 +100,6 @@ pub(crate) async fn finish_session(
     mut closed: watch::Receiver<bool>,
 ) -> Result<ProtectedAnswer, StatusCode> {
     let desktop = host.desktop.clone().ok_or(StatusCode::NOT_FOUND)?;
-    let slot = desktop.reserve()?;
     let mut revoked = desktop.revocation(directory.is_some());
     let epoch = *revoked.borrow();
     let target = desktop.capture();
@@ -155,6 +154,24 @@ pub(crate) async fn finish_session(
     if offer.capabilities.is_some() != extended || offer.remote.as_ref() != remote {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let video_enabled = offer.video_enabled;
+    let file_capabilities = Capabilities::FILE_READ.with(Capabilities::FILE_WRITE);
+    if !video_enabled
+        && (offer.request_input
+            || !offer
+                .capabilities
+                .is_some_and(|caps| caps.any_files() && file_capabilities.includes(caps)))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let slot = desktop.reserve(video_enabled)?;
+    let target = match (video_enabled, target) {
+        (true, Some(target)) => target,
+        (true, None) => {
+            return reject_transport(key, remote, TransportRejection::CaptureUnavailable);
+        }
+        (false, _) => CaptureTarget::Pattern,
+    };
     let extension = TransportCapabilities::from_sdp(&offer.sdp);
     if !TransportCapabilities::allows(extension.as_ref(), engine) {
         return reject_transport(key, remote, TransportRejection::EngineMismatch);
@@ -166,6 +183,7 @@ pub(crate) async fn finish_session(
         capture: target,
         extended,
         audio: false,
+        video_enabled,
         encoding: desktop.encoding(),
         start_paused: false,
     };
@@ -187,19 +205,27 @@ pub(crate) async fn finish_session(
     } else {
         None
     };
-    let wants_input = offer.request_input && desktop.allows_control() && is_screen(target);
-    let (input, supports_modes, audio_supported) = tokio::task::spawn_blocking(move || {
-        let input = wants_input.then(|| NativeInput::open().ok()).flatten();
-        (
-            input,
-            monitor_for_capture(target).is_some(),
-            AudioCapture::supported(),
-        )
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let (input, supports_modes, audio_supported) = if video_enabled {
+        let wants_input = offer.request_input && desktop.allows_control() && is_screen(target);
+        tokio::task::spawn_blocking(move || {
+            let input = wants_input.then(|| NativeInput::open().ok()).flatten();
+            (
+                input,
+                monitor_for_capture(target).is_some(),
+                AudioCapture::supported(),
+            )
+        })
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    } else {
+        (None, false, false)
+    };
     let share = desktop.share();
-    let mut available = Capabilities::CLIPBOARD;
+    let mut available = if video_enabled {
+        Capabilities::CLIPBOARD
+    } else {
+        Capabilities::default()
+    };
     if audio_supported {
         available = available.with(Capabilities::AUDIO);
     }
@@ -214,13 +240,16 @@ pub(crate) async fn finish_session(
     if input.is_some() && cfg!(any(windows, target_os = "macos")) {
         available = available.with(Capabilities::TEXT);
     }
-    if remote.is_some() && host.allow_shell.load(Ordering::Acquire) {
+    if video_enabled && remote.is_some() && host.allow_shell.load(Ordering::Acquire) {
         available = available.with(Capabilities::SHELL);
     }
     let requested = offer
         .capabilities
         .unwrap_or_default()
         .intersection(available);
+    if !video_enabled && !requested.any_files() {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let (id, access) = tokio::select! {
         biased;
         _ = revoked.changed() => return Err(StatusCode::FORBIDDEN),
@@ -228,9 +257,12 @@ pub(crate) async fn finish_session(
         _ = closed.wait_for(|value| *value) => return Err(StatusCode::FORBIDDEN),
         result = desktop.authorize(Incoming {
             ip, request_input: offer.request_input, can_input: input.is_some(),
-            capabilities: requested, remote: remote.cloned(), controller,
+            capabilities: requested, remote: remote.cloned(), controller, video_enabled,
         }, offer.resume.as_deref()) => result?,
     };
+    if !video_enabled && !access.capabilities.any_files() {
+        return Err(StatusCode::FORBIDDEN);
+    }
     media_settings.audio = access.capabilities.includes(Capabilities::AUDIO);
     let shell = access.capabilities.includes(Capabilities::SHELL);
     let ice = directory
@@ -282,28 +314,39 @@ pub(crate) async fn finish_session(
     };
     let grant = access.input;
     let capabilities = access.capabilities;
-    let service = FileService {
-        scope: share.zip(access.files.clone()),
-        capabilities,
-        revoked: revoked.clone(),
-        shutdown: shutdown.clone(),
-    };
+    let inherited_lock = access.lock_on_disconnect;
+    let file_scope = share.zip(access.files.clone());
+    let mut transfer_peer =
+        FileTransferPeer::from_sdp(&offer.sdp).unwrap_or_else(|| FileTransferPeer::new("", ""));
+    if transfer_peer.label.is_empty() {
+        transfer_peer.label = ip.to_string();
+    }
     let resume = desktop.begin(id, ip, access, epoch)?;
-    let answer = Zeroizing::new(
-        serde_json::to_string(&DesktopAnswer {
-            sdp,
-            grant,
-            resume: resume.to_string(),
-            capabilities: extended.then_some(capabilities),
-            remote: remote.cloned(),
-        })
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-    );
-    let answer = key
-        .seal(&answer)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let input = (grant == Grant::Control).then_some(input).flatten();
+    let answer = serde_json::to_string(&DesktopAnswer {
+        sdp,
+        grant,
+        resume: resume.to_string(),
+        capabilities: extended.then_some(capabilities),
+        remote: remote.cloned(),
+        video_enabled,
+    })
+    .ok()
+    .and_then(|answer| key.seal(&Zeroizing::new(answer)).ok());
     let directory = remote.is_some();
+    let Some(answer) = answer else {
+        desktop
+            .end(
+                id,
+                false,
+                directory,
+                None,
+                slot,
+                nexdesk_platform::lock_screen,
+            )
+            .await;
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    let input = (grant == Grant::Control).then_some(input).flatten();
     tokio::spawn(async move {
         let mut disconnected = (!directory).then(|| closed.clone());
         let selected = tokio::select! {
@@ -314,7 +357,16 @@ pub(crate) async fn finish_session(
             selected = start_transport(transport, &host, media_settings, &offer.sdp, shell) => selected,
         };
         let Some((peer, pipes)) = selected else {
-            desktop.end(id, false, directory);
+            desktop
+                .end(
+                    id,
+                    false,
+                    directory,
+                    None,
+                    slot,
+                    nexdesk_platform::lock_screen,
+                )
+                .await;
             return;
         };
         let (files_stop, file_ended) = watch::channel(false);
@@ -323,7 +375,20 @@ pub(crate) async fn finish_session(
             .map(|pipe| tokio::spawn(crate::shell::serve(pipe, file_ended.clone())));
         let file_task = pipes
             .files
-            .map(|pipe| tokio::spawn(service.run(pipe, file_ended)));
+            .zip(desktop.file_abort(id))
+            .map(|(pipe, abort_file)| {
+                let service = FileService {
+                    scope: file_scope,
+                    capabilities,
+                    revoked: revoked.clone(),
+                    shutdown: shutdown.clone(),
+                    session_id: id,
+                    peer_label: transfer_peer.label,
+                    peer_code: transfer_peer.code,
+                    abort_file,
+                };
+                tokio::spawn(service.run(pipe, file_ended))
+            });
         run(DesktopSession {
             owner: desktop,
             id,
@@ -336,7 +401,9 @@ pub(crate) async fn finish_session(
             file_task,
             shell_task,
             input,
+            inherited_lock,
             target,
+            video_enabled,
             can_switch_displays: !host.fixed_display && grant == Grant::Control,
             dimension_limit,
             directory,
@@ -368,6 +435,7 @@ fn reject_transport(
             resume: String::new(),
             capabilities: None,
             remote: remote.cloned(),
+            video_enabled: true,
         })
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
     );
@@ -385,11 +453,16 @@ async fn prepare_native(
     remote: NativeCandidates,
     key: NativeSessionKey,
 ) -> Result<(HostTransport, String), NativeFallbackReason> {
-    let (local, codecs, chroma_444) = tokio::join!(
-        PendingNative::gather(ice, loopback),
-        media.native_encode_codecs(&settings, &remote.codecs),
-        media.native_encode_444(&settings, remote.chroma_444 && remote.bt709_full),
-    );
+    let (local, (codecs, chroma_444)) = tokio::join!(PendingNative::gather(ice, loopback), async {
+        if settings.video_enabled {
+            tokio::join!(
+                media.native_encode_codecs(&settings, &remote.codecs),
+                media.native_encode_444(&settings, remote.chroma_444 && remote.bt709_full),
+            )
+        } else {
+            (vec![nexdesk_media::Codec::H264], false)
+        }
+    },);
     let mut local = local.map_err(|_| NativeFallbackReason::RemoteGatherFailed)?;
     if codecs.is_empty() {
         local.diagnostics().fail(
@@ -402,7 +475,11 @@ async fn prepare_native(
     local.set_codecs(codecs);
     local.candidates.chroma_444 = chroma_444;
     let mut sdp = NATIVE_DESCRIPTION.to_owned();
-    nexdesk_media::advertise_native_media(&mut sdp, false, settings.extended);
+    nexdesk_media::advertise_native_media(
+        &mut sdp,
+        false,
+        settings.video_enabled && settings.extended,
+    );
     TransportCapabilities::native(local.candidates.clone())
         .advertise(&mut sdp)
         .ok_or(NativeFallbackReason::NativeStartupFailed)?;
@@ -452,7 +529,7 @@ async fn start_transport(
                 diagnostics.fail_if_empty("native_startup_failed", "host media could not start");
                 return None;
             };
-            // Bind input only once the controller has decoded a native frame.
+            // Video peers confirm their first frame. File peers confirm the control stream.
             loop {
                 let Some(commit) = pipes.control.recv().await else {
                     diagnostics.fail_if_empty(
@@ -502,19 +579,49 @@ struct DesktopSession {
     file_task: Option<tokio::task::JoinHandle<()>>,
     shell_task: Option<tokio::task::JoinHandle<()>>,
     input: Option<NativeInput>,
+    inherited_lock: Option<bool>,
     target: CaptureTarget,
+    video_enabled: bool,
     can_switch_displays: bool,
     dimension_limit: u32,
     directory: bool,
     revoked: watch::Receiver<u64>,
     shutdown: watch::Receiver<bool>,
     closed: Option<watch::Receiver<bool>>,
-    _slot: OwnedSemaphorePermit,
+    _slot: SessionSlot,
 }
 
 enum SessionMessage {
     Collaboration(crate::collaboration::Event),
     Control(bool, Option<Vec<u8>>),
+}
+
+struct KeepDisplayAwake;
+
+impl KeepDisplayAwake {
+    async fn for_session() -> Option<Self> {
+        if !cfg!(any(target_os = "windows", target_os = "macos")) {
+            return None;
+        }
+        let enabled = tokio::task::spawn_blocking(|| {
+            nexdesk_store::Store::open()
+                .and_then(|store| store.workspace_preferences())
+                .is_ok_and(|preferences| preferences.keep_screen_awake_when_controlled)
+        })
+        .await
+        .unwrap_or(false);
+        if enabled && nexdesk_platform::set_keep_display_awake(true) {
+            Some(Self)
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for KeepDisplayAwake {
+    fn drop(&mut self) {
+        nexdesk_platform::set_keep_display_awake(false);
+    }
 }
 
 async fn run(session: DesktopSession) {
@@ -530,7 +637,9 @@ async fn run(session: DesktopSession) {
         file_task,
         shell_task,
         input,
+        inherited_lock,
         target,
+        video_enabled,
         can_switch_displays,
         dimension_limit,
         directory,
@@ -539,7 +648,16 @@ async fn run(session: DesktopSession) {
         mut closed,
         _slot,
     } = session;
+    let display_awake = if video_enabled {
+        KeepDisplayAwake::for_session().await
+    } else {
+        None
+    };
     let peer = Arc::new(peer);
+    let security = collaboration.is_some().then_some(SessionSecurity {
+        lock_on_disconnect: inherited_lock,
+        power_actions: video_enabled.then_some(true),
+    });
     let mut collaboration = Collaboration::new(
         collaboration,
         capabilities,
@@ -547,10 +665,12 @@ async fn run(session: DesktopSession) {
     );
     let mut cursor = peer.cursor.as_deref().cloned();
     let mut desktop = RemoteDesktop::new(target, input, can_switch_displays, dimension_limit);
+    desktop.state.security = security;
     desktop.state.cursor_kind = cursor.as_ref().map(|c| *c.borrow() as u32);
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut contact = ControlContact::new(Instant::now());
+    let mut connected = false;
     let mut pointer_order = nexdesk_session::pointer::PointerReceiver::default();
     let mut last_sent = None;
     let native = peer.native_link();
@@ -577,13 +697,19 @@ async fn run(session: DesktopSession) {
                 if matches!(link, PeerConnectionState::Failed | PeerConnectionState::Closed) {
                     break (EndReason::Closed, true, "host media connection failed");
                 }
+                if !connected && link == PeerConnectionState::Connected && channel.is_open() {
+                    owner.control_ready(id, true);
+                    connected = true;
+                }
                 if contact.expired(now) { break (EndReason::Closed, contact.last.is_some(), "controller heartbeat expired"); }
                 if contact.interrupted(now, link) { desktop.suspend_input(); }
                 collaboration.tick(&peer, &mut desktop);
-                match desktop.update(&peer, collaboration.display_busy()) {
-                    Ok(Some(choice)) => collaboration.select(choice, "display_changed", &peer, &mut desktop),
-                    Ok(None) => {}
-                    Err(()) => break (EndReason::CaptureUnavailable, false, "desktop capture unavailable"),
+                if video_enabled {
+                    match desktop.update(&peer, collaboration.display_busy()) {
+                        Ok(Some(choice)) => collaboration.select(choice, "display_changed", &peer, &mut desktop),
+                        Ok(None) => {}
+                        Err(()) => break (EndReason::CaptureUnavailable, false, "desktop capture unavailable"),
+                    }
                 }
                 if last_sent.as_ref() != Some(&desktop.state)
                     && channel.send(&ControlMessage::State(desktop.state.clone()).pack())
@@ -619,6 +745,10 @@ async fn run(session: DesktopSession) {
                 }
                 let (motion, packet) = match message {
                     SessionMessage::Collaboration(event) => {
+                        if !connected && matches!(event, crate::collaboration::Event::Request(..)) {
+                            owner.control_ready(id, true);
+                            connected = true;
+                        }
                         collaboration.handle(event, &peer, &mut desktop);
                         continue;
                     }
@@ -631,6 +761,10 @@ async fn run(session: DesktopSession) {
                     if motion { continue; }
                     break (EndReason::Protocol, false, "invalid control message");
                 };
+                if !connected && !motion {
+                    owner.control_ready(id, true);
+                    connected = true;
+                }
                 let action = if motion {
                     let Some(action) = pointer_order.motion(action) else { continue };
                     action
@@ -665,6 +799,7 @@ async fn run(session: DesktopSession) {
             }
         }
     };
+    owner.control_ready(id, false);
     if let Some(native) = native {
         native.diagnostics.note(
             "host_end",
@@ -674,8 +809,14 @@ async fn run(session: DesktopSession) {
     desktop.release();
     collaboration.cancel();
     let _ = files_stop.send(true);
-    if let Some(file_task) = file_task {
-        file_task.abort();
+    if let Some(mut file_task) = file_task {
+        // Let FileService retire visible transfers before the session ends.
+        if tokio::time::timeout(Duration::from_millis(200), &mut file_task)
+            .await
+            .is_err()
+        {
+            file_task.abort();
+        }
     }
     if !resumable && channel.send(&ControlMessage::End(reason as i32).pack()) {
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -688,7 +829,24 @@ async fn run(session: DesktopSession) {
     }
     collaboration.restore().await;
     peer.stop_capture();
-    owner.end(id, resumable, directory);
+    // Release before returning the desktop slot to a reconnecting session.
+    drop(display_awake);
+    // A failed attempt to reconnect leaves the original expiry in charge.
+    let lock = if video_enabled && connected {
+        desktop.take_disconnect_lock().or(inherited_lock)
+    } else {
+        None
+    };
+    owner
+        .end(
+            id,
+            resumable,
+            directory,
+            lock,
+            _slot,
+            nexdesk_platform::lock_screen,
+        )
+        .await;
 }
 
 struct ControlContact {
@@ -772,6 +930,7 @@ impl RemoteDesktop {
             state: DesktopState {
                 generation: 1,
                 os: std::env::consts::OS.into(),
+                host_os: Some(nexdesk_platform::system_name().into()),
                 app_version: option_env!("NEXDESK_VERSION")
                     .unwrap_or(env!("CARGO_PKG_VERSION"))
                     .into(),
@@ -929,6 +1088,32 @@ impl RemoteDesktop {
         self.state.width > 0
     }
 
+    pub(crate) fn can_input(&self) -> bool {
+        self.state.can_input
+    }
+
+    pub(crate) fn set_lock_on_disconnect(
+        &mut self,
+        enabled: bool,
+        only_if_unset: bool,
+    ) -> Result<bool, Problem> {
+        if !self.can_input() {
+            return Err(Problem::Denied);
+        }
+        let security = self.state.security.as_mut().ok_or(Problem::Unavailable)?;
+        if !only_if_unset || security.lock_on_disconnect.is_none() {
+            security.lock_on_disconnect = Some(enabled);
+        }
+        Ok(security.lock_on_disconnect == Some(true))
+    }
+
+    fn take_disconnect_lock(&mut self) -> Option<bool> {
+        self.state
+            .security
+            .as_mut()
+            .and_then(|security| security.lock_on_disconnect.take())
+    }
+
     fn apply_region(&mut self, capture: CaptureRegion) {
         let bounds = Region {
             left: capture.left,
@@ -1032,16 +1217,33 @@ pub(crate) struct RefreshSource {
 }
 
 impl RefreshSource {
-    pub(crate) fn refresh_rate(self) -> Option<u16> {
+    fn monitor(self) -> Option<Monitor> {
         // Initial quality negotiation can precede the first display inventory.
-        let monitor = match self.display {
+        match self.display {
             Some(display) => display.locate(),
             None => monitor_for_capture(self.capture),
-        }?;
-        let millihertz = monitor.current().ok()?.refresh_millihz;
+        }
+    }
+
+    pub(crate) fn refresh_rate(self) -> Option<u16> {
+        let millihertz = self.monitor()?.current().ok()?.refresh_millihz;
         u16::try_from((millihertz + 500) / 1000)
             .ok()
             .filter(|fps| *fps >= 10)
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    pub(crate) fn scale_percent(self) -> Option<u16> {
+        if !matches!(
+            self.capture,
+            CaptureTarget::Source {
+                kind: CaptureKind::Screen,
+                ..
+            }
+        ) {
+            return None;
+        }
+        self.monitor()?.scale_percent()
     }
 }
 
@@ -1143,6 +1345,118 @@ fn display_choices() -> Result<Vec<Choice>, nexdesk_media::MediaError> {
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+    use tokio::sync::oneshot;
+
+    fn lock_request() -> Incoming {
+        Incoming {
+            ip: IpAddr::from([127, 0, 0, 1]),
+            request_input: true,
+            can_input: true,
+            capabilities: Capabilities::default(),
+            remote: None,
+            controller: None,
+            video_enabled: true,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnect_lock_waits_for_resume_expiry_after_an_unsuccessful_attempt()
+    -> Result<(), StatusCode> {
+        let host = DesktopHost::new(CaptureTarget::Pattern, false, None);
+        host.configure_approval(nexdesk_store::ApprovalPolicy::Password);
+        let slot = host.reserve(true)?;
+        let (id, access) = host.authorize(lock_request(), None).await?;
+        assert_eq!(access.input, Grant::Control);
+        let token = host.begin(id, lock_request().ip, access, 0)?;
+        let (lock, mut locked) = oneshot::channel();
+        host.end(id, true, false, Some(true), slot, || lock.send(()).is_ok())
+            .await;
+
+        tokio::time::advance(Duration::from_secs(19)).await;
+        assert_eq!(locked.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+
+        let slot = host.reserve(true)?;
+        let (next, access) = host.authorize(lock_request(), Some(&token)).await?;
+        assert_eq!(access.lock_on_disconnect, Some(true));
+        host.begin(next, lock_request().ip, access, 0)?;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(locked.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        host.end(next, false, false, None, slot, || {
+            panic!("failed reconnect")
+        })
+        .await;
+
+        assert_eq!(locked.await, Ok(()));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn successful_resume_inherits_lock_and_cancels_the_old_expiry() -> Result<(), StatusCode>
+    {
+        let host = DesktopHost::new(CaptureTarget::Pattern, false, None);
+        host.configure_approval(nexdesk_store::ApprovalPolicy::Password);
+        for enabled in [true, false] {
+            let slot = host.reserve(true)?;
+            let (id, access) = host.authorize(lock_request(), None).await?;
+            let token = host.begin(id, lock_request().ip, access, 0)?;
+            let (old_lock, previous) = oneshot::channel();
+            host.end(id, true, false, Some(enabled), slot, || {
+                old_lock.send(()).is_ok()
+            })
+            .await;
+
+            let slot = host.reserve(true)?;
+            let (next, access) = host.authorize(lock_request(), Some(&token)).await?;
+            let inherited = access.lock_on_disconnect;
+            assert_eq!(inherited, Some(enabled));
+            let next_token = host.begin(next, lock_request().ip, access, 0)?;
+            host.control_ready(next, true);
+
+            let (lock, mut locked) = oneshot::channel();
+            host.end(next, false, false, inherited, slot, || {
+                lock.send(()).is_ok()
+            })
+            .await;
+            assert_eq!(
+                locked.try_recv(),
+                if enabled {
+                    Ok(())
+                } else {
+                    Err(oneshot::error::TryRecvError::Closed)
+                }
+            );
+            assert!(previous.await.is_err());
+            assert_eq!(
+                host.authorize(lock_request(), Some(&next_token))
+                    .await
+                    .err(),
+                Some(StatusCode::GONE)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn disconnect_lock_requires_input_and_preserves_an_explicit_opt_out() {
+        let mut desktop = RemoteDesktop::new(CaptureTarget::Pattern, None, false, 4096);
+        desktop.state.security = Some(SessionSecurity::default());
+        assert!(matches!(
+            desktop.set_lock_on_disconnect(true, false),
+            Err(Problem::Denied)
+        ));
+        assert_eq!(desktop.take_disconnect_lock(), None);
+
+        desktop.state.can_input = true;
+        assert!(desktop.set_lock_on_disconnect(true, true).unwrap());
+        assert!(!desktop.set_lock_on_disconnect(false, false).unwrap());
+        assert!(!desktop.set_lock_on_disconnect(true, true).unwrap());
+        assert_eq!(desktop.take_disconnect_lock(), Some(false));
+
+        assert!(desktop.set_lock_on_disconnect(true, false).unwrap());
+        desktop.suspend_input();
+        assert_eq!(desktop.take_disconnect_lock(), Some(true));
+        assert_eq!(desktop.take_disconnect_lock(), None);
+    }
 
     #[cfg(target_os = "windows")]
     #[tokio::test]

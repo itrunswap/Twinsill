@@ -1,15 +1,21 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
 
 import 'connection/target_validator.dart';
 import 'lan/native_desktop.dart';
+import 'lan/session_deck_screen.dart';
 import 'lan/session_screen.dart';
 import 'lan/session_window.dart';
 import 'mobile/mobile_home.dart';
 import 'mobile/mobile_theme.dart';
 import 'preview/native_preview.dart';
 import 'settings/workspace_preferences.dart';
+import 'transfer/file_transfer_deck_screen.dart';
+import 'transfer/file_transfer_window.dart';
+import 'transfer/host_transfer_notice_window.dart';
+import 'transfer/local_directories.dart';
 import 'ui/app_shell.dart';
 import 'ui/brand.dart';
 import 'ui/components/nd_components.dart';
@@ -23,7 +29,40 @@ Future<void> main(List<String> arguments) async {
     return;
   }
   final bundledFontFamily = await NdFonts.bundledFamily();
+  if (arguments.length == 1 &&
+      arguments.first == HostTransferNoticeWindow.argument) {
+    runApp(HostTransferNoticeWindow(bundledFontFamily: bundledFontFamily));
+    return;
+  }
   final desktop = NativeDesktop.tryLoad(NativePreview.tryLoad());
+  if (arguments.length == 2 &&
+      arguments.first == FileTransferWindowLaunch.deckArgument) {
+    final launch = FileTransferWindowLaunch.decode(arguments.last);
+    runApp(
+      _DesktopMaterial(
+        initialPreferences: launch.session.preferences,
+        followWindowTheme: true,
+        bundledFontFamily: bundledFontFamily,
+        downloadDirectories: desktop?.completedDownloadDirectories(),
+        home: (_) => FileTransferDeckScreen(native: desktop, initial: launch),
+      ),
+    );
+    return;
+  }
+  if (arguments.length == 2 &&
+      arguments.first == SessionWindowLaunch.deckArgument) {
+    final launch = SessionWindowLaunch.decode(arguments.last);
+    runApp(
+      _DesktopMaterial(
+        initialPreferences: launch.preferences,
+        followWindowTheme: true,
+        bundledFontFamily: bundledFontFamily,
+        downloadDirectories: desktop?.completedDownloadDirectories(),
+        home: (_) => SessionDeckScreen(native: desktop, initial: launch),
+      ),
+    );
+    return;
+  }
   if (arguments.length == 2 &&
       arguments.first == SessionWindowLaunch.argument) {
     final launch = SessionWindowLaunch.decode(arguments.last);
@@ -35,7 +74,9 @@ Future<void> main(List<String> arguments) async {
     runApp(
       _DesktopMaterial(
         initialPreferences: launch.preferences,
+        followWindowTheme: true,
         bundledFontFamily: bundledFontFamily,
+        downloadDirectories: desktop?.completedDownloadDirectories(),
         home: (_) => desktop == null
             ? Scaffold(
                 body: Center(
@@ -54,6 +95,9 @@ Future<void> main(List<String> arguments) async {
             : LanSessionScreen(native: desktop, launch: launch),
       ),
     );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(SessionWindow.deckReady());
+    });
     return;
   }
   runApp(
@@ -90,6 +134,7 @@ class TwinsillApp extends StatelessWidget {
         )
       : _DesktopMaterial(
           bundledFontFamily: bundledFontFamily,
+          downloadDirectories: desktop?.completedDownloadDirectories(),
           home: (appearance) => AppShell(
             validator: validator,
             desktop: desktop,
@@ -102,12 +147,16 @@ class _DesktopMaterial extends StatefulWidget {
   const _DesktopMaterial({
     required this.home,
     this.initialPreferences = const WorkspacePreferences(),
+    this.followWindowTheme = false,
     this.bundledFontFamily,
+    this.downloadDirectories,
   });
 
   final Widget Function(NdThemeController appearance) home;
   final WorkspacePreferences initialPreferences;
+  final bool followWindowTheme;
   final String? bundledFontFamily;
+  final Stream<String>? downloadDirectories;
 
   @override
   State<_DesktopMaterial> createState() => _DesktopMaterialState();
@@ -123,9 +172,27 @@ class _DesktopMaterialState extends State<_DesktopMaterial> {
     Brightness.dark,
     bundledFontFamily: widget.bundledFontFamily,
   );
+  StreamSubscription<String>? _downloads;
+  StreamSubscription<ThemeMode>? _windowTheme;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.followWindowTheme) {
+      _windowTheme = SessionWindow.themeChanges.listen(
+        (mode) =>
+            _appearance.apply(widget.initialPreferences.withThemeMode(mode)),
+      );
+    }
+    _downloads = widget.downloadDirectories?.listen(
+      (path) => unawaited(openLocalDirectory(path)),
+    );
+  }
 
   @override
   void dispose() {
+    unawaited(_windowTheme?.cancel());
+    unawaited(_downloads?.cancel());
     _appearance.dispose();
     super.dispose();
   }

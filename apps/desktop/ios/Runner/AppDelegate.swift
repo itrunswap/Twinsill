@@ -81,9 +81,15 @@ private final class NexDeskWebView: NSObject, FlutterPlatformView, WKNavigationD
   private let container: UIView
   private let web: WKWebView
   private let errorLabel = UILabel()
+  private let retryButton = UIButton(type: .system)
+  private let errorPanel = UIStackView()
   private let origin: URL?
   private let events: FlutterMethodChannel
   private var foreground = true
+  private var observingLoad = false
+  private var progress: Int?
+  private var progressObservation: NSKeyValueObservation?
+  private var loadingNavigation: WKNavigation?
 
   init(frame: CGRect, id: Int64, origin: URL?, messenger: FlutterBinaryMessenger) {
     self.origin = origin
@@ -98,6 +104,17 @@ private final class NexDeskWebView: NSObject, FlutterPlatformView, WKNavigationD
     )
     super.init()
 
+    let canvas = UIColor { traits in
+      if traits.userInterfaceStyle == .dark {
+        return UIColor(red: 18 / 255, green: 22 / 255, blue: 32 / 255, alpha: 1)
+      }
+      return UIColor(red: 243 / 255, green: 245 / 255, blue: 250 / 255, alpha: 1)
+    }
+    container.backgroundColor = canvas
+    web.isOpaque = false
+    web.backgroundColor = canvas
+    web.scrollView.backgroundColor = canvas
+    web.underPageBackgroundColor = canvas
     web.navigationDelegate = self
     web.translatesAutoresizingMaskIntoConstraints = false
     container.addSubview(web)
@@ -107,40 +124,79 @@ private final class NexDeskWebView: NSObject, FlutterPlatformView, WKNavigationD
       web.topAnchor.constraint(equalTo: container.topAnchor),
       web.bottomAnchor.constraint(equalTo: container.bottomAnchor),
     ])
-    errorLabel.translatesAutoresizingMaskIntoConstraints = false
+    errorPanel.translatesAutoresizingMaskIntoConstraints = false
+    errorPanel.axis = .vertical
+    errorPanel.alignment = .center
+    errorPanel.spacing = 12
+    errorPanel.isHidden = true
     errorLabel.textAlignment = .center
     errorLabel.textColor = .label
     errorLabel.numberOfLines = 0
-    errorLabel.isHidden = true
-    container.addSubview(errorLabel)
+    errorLabel.font = .preferredFont(forTextStyle: .body)
+    errorLabel.adjustsFontForContentSizeCategory = true
+    errorPanel.addArrangedSubview(errorLabel)
+    if origin != nil {
+      retryButton.setTitle("重试", for: .normal)
+      retryButton.addTarget(self, action: #selector(loadEntry), for: .touchUpInside)
+      errorPanel.addArrangedSubview(retryButton)
+      NSLayoutConstraint.activate([
+        retryButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 44),
+        retryButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+      ])
+    }
+    container.addSubview(errorPanel)
     NSLayoutConstraint.activate([
-      errorLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 24),
-      errorLabel.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -24),
-      errorLabel.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+      errorPanel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 24),
+      errorPanel.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -24),
+      errorPanel.centerYAnchor.constraint(equalTo: container.centerYAnchor),
     ])
 
+    progressObservation = web.observe(\.estimatedProgress, options: [.new]) { [weak self] view, _ in
+      guard let self, self.progress != nil else { return }
+      self.setProgress(min(99, Int(view.estimatedProgress * 100)))
+    }
     events.setMethodCallHandler { [weak self] call, reply in
-      guard call.method == "foreground" else {
+      guard let self else { reply(nil); return }
+      switch call.method {
+      case "foreground":
+        self.foreground = call.arguments as? Bool ?? false
+        self.notifyActivity()
+        reply(nil)
+      case "observeLoad":
+        self.observingLoad = true
+        self.events.invokeMethod("loadProgress", arguments: self.progress)
+        reply(nil)
+      default:
         reply(FlutterMethodNotImplemented)
-        return
       }
-      self?.foreground = call.arguments as? Bool ?? false
-      self?.notifyActivity()
-      reply(nil)
     }
-
-    if let origin = origin,
-      var entry = URLComponents(url: origin, resolvingAgainstBaseURL: false)
-    {
-      entry.path = "/"
-      entry.queryItems = [URLQueryItem(name: "client", value: "mobile")]
-      if let url = entry.url { web.load(URLRequest(url: url)) }
-    } else {
-      showError("目录地址无效。")
-    }
+    loadEntry()
   }
 
   func view() -> UIView { container }
+
+  @objc private func loadEntry() {
+    guard let origin, var entry = URLComponents(url: origin, resolvingAgainstBaseURL: false)
+    else {
+      showError("目录地址无效。")
+      return
+    }
+    entry.path = "/"
+    entry.queryItems = [URLQueryItem(name: "client", value: "mobile")]
+    guard let url = entry.url else {
+      showError("目录地址无效。")
+      return
+    }
+    loadingNavigation = nil
+    web.stopLoading()
+    errorPanel.isHidden = true
+    web.isHidden = false
+    setProgress(0)
+    loadingNavigation = web.load(URLRequest(url: url))
+    if loadingNavigation == nil {
+      showError("无法访问目录服务。请检查网络和 HTTPS 证书。")
+    }
+  }
 
   private func notifyActivity() {
     let event = foreground ? "nexdesk:resume" : "nexdesk:suspend"
@@ -148,9 +204,18 @@ private final class NexDeskWebView: NSObject, FlutterPlatformView, WKNavigationD
   }
 
   private func showError(_ text: String) {
+    loadingNavigation = nil
+    setProgress(nil)
     web.isHidden = true
     errorLabel.text = text
-    errorLabel.isHidden = false
+    errorPanel.isHidden = false
+    UIAccessibility.post(notification: .layoutChanged, argument: errorLabel)
+  }
+
+  private func setProgress(_ value: Int?) {
+    guard progress != value else { return }
+    progress = value
+    if observingLoad { events.invokeMethod("loadProgress", arguments: value) }
   }
 
   @available(iOS 13.0, *)
@@ -168,7 +233,31 @@ private final class NexDeskWebView: NSObject, FlutterPlatformView, WKNavigationD
     decisionHandler(.allow)
   }
 
+  func webView(
+    _ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+    decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+  ) {
+    if navigationResponse.isForMainFrame,
+      let response = navigationResponse.response as? HTTPURLResponse,
+      response.statusCode >= 400
+    {
+      showError("目录服务返回错误（HTTP \(response.statusCode)）。")
+      decisionHandler(.cancel)
+      return
+    }
+    decisionHandler(.allow)
+  }
+
+  func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+    guard errorPanel.isHidden else { return }
+    loadingNavigation = navigation
+    setProgress(0)
+  }
+
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+    guard let navigation, navigation === loadingNavigation else { return }
+    loadingNavigation = nil
+    setProgress(nil)
     notifyActivity()
   }
 
@@ -176,15 +265,30 @@ private final class NexDeskWebView: NSObject, FlutterPlatformView, WKNavigationD
     _ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
     withError error: Error
   ) {
-    if (error as NSError).code == NSURLErrorCancelled { return }
+    navigationFailed(navigation, error)
+  }
+
+  func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+    navigationFailed(navigation, error)
+  }
+
+  private func navigationFailed(_ navigation: WKNavigation?, _ error: Error) {
+    guard let navigation, navigation === loadingNavigation else { return }
+    let reason = error as NSError
+    if reason.domain == NSURLErrorDomain && reason.code == NSURLErrorCancelled {
+      loadingNavigation = nil
+      setProgress(nil)
+      return
+    }
     showError("无法访问目录服务。请检查网络和 HTTPS 证书。")
   }
 
   func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-    showError("页面已暂停，请重新加载连接服务。")
+    showError("页面已停止运行，请重试。")
   }
 
   deinit {
+    progressObservation?.invalidate()
     events.setMethodCallHandler(nil)
     web.navigationDelegate = nil
     web.stopLoading()

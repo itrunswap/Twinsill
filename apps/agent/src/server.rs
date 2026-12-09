@@ -22,6 +22,7 @@ use nexdesk_session::pairing::{
     LoginChallenge, LoginConfirmation, LoginProof, LoginRequest, PairingScope, PendingLogin,
     ProtectedAnswer,
 };
+use nexdesk_store::StoreError;
 use ring::{
     digest,
     rand::{SecureRandom, SystemRandom},
@@ -59,6 +60,7 @@ pub(crate) struct Host {
     pub(crate) media: HostMedia,
     pairing: Mutex<ReceiverPairing>,
     directory_pairing: Option<Mutex<ReceiverPairing>>,
+    config_lock: Mutex<()>,
     pub(crate) allow_shell: AtomicBool,
     admission: Mutex<Admission>,
     slots: Arc<Semaphore>,
@@ -70,7 +72,7 @@ pub(crate) struct Host {
 }
 
 struct ReceiverPairing {
-    temporary: HostPairing,
+    temporary: Arc<HostPairing>,
     authentication: nexdesk_store::HostAuthentication,
 }
 
@@ -126,6 +128,12 @@ impl LoginRoute {
 }
 
 impl Admission {
+    fn clear_challenges(&mut self, directory: bool) {
+        self.pending.retain(|_, challenge| {
+            matches!(challenge.route, LoginRoute::Directory(_)) != directory
+        });
+    }
+
     fn start(&mut self, ip: IpAddr, now: Instant) -> Result<(), StatusCode> {
         self.starts
             .retain(|(_, at)| now.saturating_duration_since(*at) < WINDOW);
@@ -275,17 +283,18 @@ pub async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
             && matches!(options.media.capture, CaptureTarget::Source { .. }),
         media,
         pairing: Mutex::new(ReceiverPairing {
-            temporary: pairing,
+            temporary: Arc::new(pairing),
             authentication,
         }),
         directory_pairing: directory_pairing.zip(directory_authentication).map(
             |((_, temporary), authentication)| {
                 Mutex::new(ReceiverPairing {
-                    temporary,
+                    temporary: Arc::new(temporary),
                     authentication,
                 })
             },
         ),
+        config_lock: Mutex::new(()),
         allow_shell: AtomicBool::new(allow_shell),
         admission: Mutex::new(Admission::default()),
         slots: Arc::new(Semaphore::new(MAX_PEERS)),
@@ -414,9 +423,7 @@ fn login_start(
 impl Host {
     pub(crate) fn clear_challenges(&self, directory: bool) {
         if let Ok(mut admission) = self.admission.lock() {
-            admission.pending.retain(|_, challenge| {
-                matches!(challenge.route, LoginRoute::Directory(_)) != directory
-            });
+            admission.clear_challenges(directory);
         }
     }
 
@@ -452,7 +459,7 @@ impl Host {
             return Err(StatusCode::UNAUTHORIZED);
         }
         let credential = match request.credential {
-            CredentialKind::Temporary => &pairing.temporary,
+            CredentialKind::Temporary => pairing.temporary.as_ref(),
             CredentialKind::Security if scoped => pairing
                 .authentication
                 .security
@@ -607,31 +614,26 @@ impl Host {
         persist: bool,
         directory: bool,
         chosen: Option<AccessCode>,
-    ) -> Result<AccessCode, nexdesk_store::StoreError> {
-        use nexdesk_store::StoreError;
+    ) -> Result<AccessCode, StoreError> {
         let code = match chosen {
             Some(code) => code,
             None => AccessCode::generate()?,
         };
-        let mut admission = self.admission.lock().map_err(|_| StoreError::Invalid)?;
-        let pairing = if directory {
-            self.directory_pairing.as_ref().ok_or(StoreError::Invalid)?
-        } else {
-            &self.pairing
-        };
-        let mut current = pairing.lock().map_err(|_| StoreError::Invalid)?;
-        let pairing = HostPairing::from_setup(&code, &current.temporary.export_setup())?;
-        if persist {
-            if directory {
-                nexdesk_store::save_directory_host(&code, &pairing)?;
-            } else {
-                nexdesk_store::save_local_host(&code, &pairing)?;
-            }
-        }
-        admission.pending.retain(|_, challenge| {
-            matches!(challenge.route, LoginRoute::Directory(_)) != directory
-        });
-        current.temporary = pairing;
+        self.update_pairing(
+            directory,
+            |temporary| {
+                let pairing = HostPairing::from_setup(&code, &temporary.export_setup())?;
+                if persist {
+                    if directory {
+                        nexdesk_store::save_directory_host(&code, &pairing)?;
+                    } else {
+                        nexdesk_store::save_local_host(&code, &pairing)?;
+                    }
+                }
+                Ok(Arc::new(pairing))
+            },
+            |current, temporary| current.temporary = temporary,
+        )?;
         Ok(code)
     }
 
@@ -640,25 +642,49 @@ impl Host {
         directory: bool,
         mode: nexdesk_store::PasswordMode,
         password: Option<ConnectionSecret>,
-    ) -> Result<(nexdesk_store::PasswordMode, bool), nexdesk_store::StoreError> {
-        use nexdesk_store::StoreError;
-        let mut admission = self.admission.lock().map_err(|_| StoreError::Invalid)?;
+    ) -> Result<(nexdesk_store::PasswordMode, bool), StoreError> {
+        self.update_pairing(
+            directory,
+            |temporary| {
+                nexdesk_store::Store::open()?.save_host_authentication(
+                    directory,
+                    temporary,
+                    mode,
+                    password.as_ref(),
+                )
+            },
+            |current, authentication| {
+                let configured = authentication.security.is_some();
+                current.authentication = authentication;
+                (mode, configured)
+            },
+        )
+    }
+
+    fn update_pairing<T, R>(
+        &self,
+        directory: bool,
+        prepare: impl FnOnce(&HostPairing) -> Result<T, StoreError>,
+        apply: impl FnOnce(&mut ReceiverPairing, T) -> R,
+    ) -> Result<R, StoreError> {
+        let _config = self.config_lock.lock().map_err(|_| StoreError::Invalid)?;
         let pairing = if directory {
             self.directory_pairing.as_ref().ok_or(StoreError::Invalid)?
         } else {
             &self.pairing
         };
+        let temporary = {
+            let current = pairing.lock().map_err(|_| StoreError::Invalid)?;
+            Arc::clone(&current.temporary)
+        };
+        let prepared = prepare(&temporary)?;
+
+        // Match the login lock order and retire challenges from the previous credentials.
+        let mut admission = self.admission.lock().map_err(|_| StoreError::Invalid)?;
         let mut current = pairing.lock().map_err(|_| StoreError::Invalid)?;
-        current.authentication = nexdesk_store::Store::open()?.save_host_authentication(
-            directory,
-            &current.temporary,
-            mode,
-            password.as_ref(),
-        )?;
-        admission.pending.retain(|_, challenge| {
-            matches!(challenge.route, LoginRoute::Directory(_)) != directory
-        });
-        Ok((mode, current.authentication.security.is_some()))
+        let result = apply(&mut current, prepared);
+        admission.clear_challenges(directory);
+        Ok(result)
     }
 }
 
@@ -809,7 +835,110 @@ async fn browser_icon(State(host): State<Arc<Host>>) -> Response {
 mod tests {
     use super::*;
     use nexdesk_session::pairing::ClientPairing;
-    use std::net::Ipv4Addr;
+    use std::{net::Ipv4Addr, sync::mpsc, thread};
+
+    #[test]
+    fn preparing_credentials_keeps_login_available_until_commit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const OLD_CODE: &[u8] = b"Z5Ta9p";
+        const NEW_CODE: &[u8] = b"B9c2sA";
+        let temporary = Arc::new(HostPairing::enroll(&AccessCode::parse(OLD_CODE)?)?);
+        let identity = temporary.identity();
+        let host = Host {
+            fixed_display: false,
+            media: HostMedia::new(MediaConfig {
+                capture: CaptureTarget::Pattern,
+                codec: nexdesk_media::Codec::Vp8,
+                fps: 30,
+                audio_probe: false,
+                #[cfg(target_os = "windows")]
+                prefer_mf_h264: false,
+            })?,
+            pairing: Mutex::new(ReceiverPairing {
+                temporary: Arc::clone(&temporary),
+                authentication: Default::default(),
+            }),
+            directory_pairing: Some(Mutex::new(ReceiverPairing {
+                temporary,
+                authentication: Default::default(),
+            })),
+            config_lock: Mutex::new(()),
+            allow_shell: AtomicBool::new(false),
+            admission: Mutex::new(Admission::default()),
+            slots: Arc::new(Semaphore::new(MAX_PEERS)),
+            shutdown: watch::channel(false).1,
+            proxy_revision: watch::channel(()).0,
+            advertisement: None,
+            browser: None,
+            desktop: None,
+        };
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let timeout = Duration::from_secs(10);
+        thread::scope(|scope| {
+            let (preparing, ready) = mpsc::channel();
+            let (commit, resume) = mpsc::channel();
+            let owner = &host;
+            let writer = scope.spawn(move || {
+                owner.update_pairing(
+                    false,
+                    |temporary| {
+                        preparing.send(()).map_err(|_| StoreError::Invalid)?;
+                        resume
+                            .recv_timeout(timeout)
+                            .map_err(|_| StoreError::Invalid)?;
+                        let code = AccessCode::parse(NEW_CODE)?;
+                        Ok(Arc::new(HostPairing::from_setup(
+                            &code,
+                            &temporary.export_setup(),
+                        )?))
+                    },
+                    |current, temporary| current.temporary = temporary,
+                )
+            });
+
+            ready.recv_timeout(timeout)?;
+            assert!(host.config_lock.try_lock().is_err());
+            assert!(host.admission.try_lock().is_ok());
+            assert!(host.pairing.try_lock().is_ok());
+            let (client, request) = ClientPairing::start(AccessCode::parse(OLD_CODE)?)?;
+            let challenge = host
+                .start_challenge(ip, LoginRoute::Preview, request, false)
+                .expect("login can start while preparing credentials");
+            let stale_id = challenge.id.clone();
+            client.confirm(challenge, Some(identity), "offer")?;
+            let (_, request) =
+                ClientPairing::start_in(AccessCode::parse(OLD_CODE)?, PairingScope::Directory)?;
+            let directory_login = host
+                .start_challenge(ip, LoginRoute::Directory("route".into()), request, true)
+                .expect("directory login is still available");
+
+            commit.send(())?;
+            writer.join().expect("credential update thread")?;
+            assert!(matches!(
+                host.take_challenge(ip, &LoginRoute::Preview, &stale_id),
+                Err(StatusCode::UNAUTHORIZED)
+            ));
+            assert!(
+                host.take_challenge(
+                    ip,
+                    &LoginRoute::Directory("route".into()),
+                    &directory_login.id
+                )
+                .is_ok()
+            );
+
+            let (client, request) = ClientPairing::start(AccessCode::parse(NEW_CODE)?)?;
+            let challenge = host
+                .start_challenge(ip, LoginRoute::Preview, request, false)
+                .expect("login can use the new credential");
+            let pending = host
+                .take_challenge(ip, &LoginRoute::Preview, &challenge.id)
+                .expect("new challenge belongs to the current credentials");
+            let (proof, _, _) = client.confirm(challenge, Some(identity), "offer")?;
+            assert_eq!(pending.accept(proof)?.0, "offer");
+            Ok(())
+        })
+    }
 
     #[test]
     fn source_budget_refills_after_its_window() {

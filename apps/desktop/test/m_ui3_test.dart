@@ -2,16 +2,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:twinsill_desktop/assist/connection_mode_menu.dart';
 import 'package:twinsill_desktop/ui/components/nd_components.dart';
-import 'package:twinsill_desktop/connection/desktop_settings.dart';
 import 'package:twinsill_desktop/lan/native_collaboration.dart';
-import 'package:twinsill_desktop/lan/file_panel.dart';
+import 'package:twinsill_desktop/transfer/dual_pane_file_browser.dart';
 import 'package:twinsill_desktop/lan/native_desktop.dart';
-import 'package:twinsill_desktop/lan/session_window.dart';
-import 'package:twinsill_desktop/transfer/bulk_transfer_queue.dart';
+import 'package:twinsill_desktop/transfer/file_session_manager.dart';
+import 'package:twinsill_desktop/transfer/transfer_center.dart';
 import 'package:twinsill_desktop/transfer/transfer_page.dart';
 import 'package:twinsill_desktop/ui/nexdesk_theme.dart';
 import 'package:twinsill_desktop/wall/synchronized_input.dart';
-import 'package:twinsill_desktop/wall/wall_controller.dart';
 
 import '../test_support/session_menu_fixture.dart';
 
@@ -98,27 +96,37 @@ void main() {
   });
 
   testWidgets(
-    'transfer device buttons wrap with live permissions and tasks show progress, completion and failure',
+    'the file center shows background progress and failures without embedding a browser',
     (tester) async {
       final native = MenuDesktopFixture();
-      native.collaboration.grant = CollaborationCapability.fileRead.bit;
-      final wall = WallController(native, onEnded: (_) {})..show(true);
+      native.collaboration.grant =
+          CollaborationCapability.fileRead.bit |
+          CollaborationCapability.fileWrite.bit;
       var phase = 'transferring';
-      final queue = BulkTransferQueue.withTransport(
-        (_, _) async => const {
-          'ok': {'task': 1},
+      var taskId = 0;
+      final center = TransferCenter.withTransport(
+        (_, _) async => {
+          'ok': {'task': ++taskId},
         },
-        (_) => {
+        (viewer) => {
           'tasks': [
-            {
-              'id': 1,
-              'phase': phase,
-              'size': 100,
-              'bytes': 25,
-              'error': 'disconnected',
-            },
+            if (taskId != 0 && viewer == 3)
+              {
+                'id': taskId,
+                'phase': phase,
+                'size': 100,
+                'bytes': 25,
+                'error': 'disconnected',
+                'local_directory': r'C:\fixture',
+              },
           ],
         },
+      );
+      final files = FileSessionManager(
+        native,
+        center,
+        onEnded: (_) {},
+        localIdentity: () => (name: null, code: null),
       );
       await tester.binding.setSurfaceSize(const Size(960, 820));
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -127,97 +135,63 @@ void main() {
           MaterialApp(
             theme: nexdeskTheme(Brightness.dark),
             home: Scaffold(
-              body: TransferPage(wall: wall, queue: queue),
+              body: TransferPage(
+                files: files,
+                transfers: center,
+                devices: const [],
+                connectDevice: (_, {required openWindow}) async => null,
+                connectAddress: (_) async => null,
+              ),
             ),
           ),
         );
-        expect(find.text('请先连接设备并获得上传权限。'), findsOneWidget);
-        for (var id = 1; id <= 3; id++) {
-          wall.add(
-            SessionWindowLaunch(
-              viewer: id,
-              address: '192.168.0.$id',
-              port: 53980,
-              origin: null,
-              settings: const DesktopSettings(),
-              saved: false,
-              displayName: '工作站 $id',
-            ),
-          );
-          final session = wall.sessions.last;
-          wall.tileVisibility(session, session, true);
-          session.poll();
-        }
-        await tester.pump();
-        expect(find.text('请先连接设备并获得上传权限。'), findsOneWidget);
-        native.collaboration.grant |= CollaborationCapability.fileWrite.bit;
-        wall.sessions.first.poll();
-        await tester.pump();
-        expect(find.text('或点击选择文件'), findsOneWidget);
-        Finder browse(int id) =>
-            find.widgetWithText(NdButton, '浏览 工作站 $id 的文件');
-        final first = tester.getRect(browse(1));
-        final second = tester.getRect(browse(2));
-        expect(second.top, first.top);
-        expect(second.left - first.right, 8);
-        await tester.binding.setSurfaceSize(const Size(300, 820));
-        await tester.pump();
-        expect(
-          tester.getTopLeft(browse(3)).dy,
-          greaterThan(tester.getTopLeft(browse(1)).dy),
-        );
-        await tester.binding.setSurfaceSize(const Size(960, 820));
-        await tester.pump();
-        await tester.tap(browse(1));
-        await tester.pump();
-        final browser = find.byType(FilePanel);
-        expect(tester.widget<FilePanel>(browser).viewer, 1);
-        expect(tester.widget<FilePanel>(browser).embedded, isTrue);
-        expect(find.text('主控端'), findsOneWidget);
-        expect(find.text('被控端'), findsOneWidget);
+        expect(find.byType(DualPaneFileBrowser), findsNothing);
+        expect(find.text('暂无设备'), findsOneWidget);
+        expect(find.text('传输任务'), findsNothing);
 
-        native.collaboration.grant = 0;
-        wall.sessions.first.poll();
+        const target = (viewer: 3, label: '工作站 3');
+        center.setSessions(center, [target]);
+        center.uploadPaths(['example.txt'], [target]);
         await tester.pump();
-        expect(browse(1), findsNothing);
-        expect(browse(2), findsOneWidget);
-        expect(browser, findsNothing);
-        expect(find.text('请先连接设备并获得上传权限。'), findsOneWidget);
-
-        const target = (viewer: 2, label: '工作站 2');
-        queue.enqueue(['example.txt'], [target]);
+        await tester.pump(TransferCenter.pollInterval);
+        expect(find.text('example.txt'), findsNothing);
+        await tester.ensureVisible(find.text('传输任务'));
+        await tester.tap(find.text('传输任务'));
         await tester.pump();
-        await tester.pump(const Duration(milliseconds: 301));
+        expect(find.text('example.txt'), findsOneWidget);
         final bar = tester.widget<LinearProgressIndicator>(
           find.byType(LinearProgressIndicator),
         );
         expect(bar.value, .25);
         expect(bar.minHeight, 6);
-        expect(bar.borderRadius, BorderRadius.circular(NdRadius.sm));
         phase = 'complete';
-        await tester.pump(const Duration(milliseconds: 301));
-        final badge = find.widgetWithText(NdBadge, '已完成 · SHA-256 已校验');
-        expect(tester.widget<NdBadge>(badge).tone, NdBadgeTone.green);
+        await tester.pump(TransferCenter.pollInterval);
+        expect(find.text('已完成 · SHA-256 已校验'), findsOneWidget);
+        expect(find.text('打开目录'), findsOneWidget);
         phase = 'failed';
-        queue.enqueue(['other.txt'], [target]);
+        center.uploadPaths(['other.txt'], [target]);
         await tester.pump();
-        await tester.pump(const Duration(milliseconds: 301));
+        await tester.pump(TransferCenter.pollInterval);
+        await tester.ensureVisible(find.text('异常'));
+        await tester.tap(find.text('异常'));
+        await tester.pumpAndSettle();
+        expect(find.text('example.txt'), findsNothing);
+        expect(find.text('other.txt'), findsOneWidget);
         final failure = find.text(
           const CollaborationIssue('disconnected').message,
         );
-        final theme = Theme.of(tester.element(failure));
         expect(
           tester.widget<Text>(failure).style?.color,
           tester.element(failure).nd.dangerText,
         );
-        final shape = theme.snackBarTheme.shape! as RoundedRectangleBorder;
-        expect(shape.side.color, theme.colorScheme.outlineVariant);
-        expect(shape.borderRadius, BorderRadius.circular(NdRadius.md));
+
+        await tester.binding.setSurfaceSize(const Size(420, 730));
+        await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
       } finally {
         await tester.pumpWidget(const SizedBox.shrink());
-        wall.dispose();
-        queue.dispose();
+        files.dispose();
+        center.dispose();
       }
     },
   );
@@ -229,8 +203,12 @@ void main() {
       final starts = <int>[];
       final canceled = <int>[];
       final phases = <int, String>{};
-      final queue = BulkTransferQueue.withTransport(
+      final nativeIds = <int, int>{};
+      final center = TransferCenter.withTransport(
         (viewer, request) async {
+          if (request['operation'] == 'clear_finished') {
+            return const {'ok': null};
+          }
           if (request['operation'] == 'task') {
             canceled.add(viewer);
             phases[viewer] = 'canceled';
@@ -238,49 +216,53 @@ void main() {
           }
           expectSync(request, {'operation': 'upload_path', 'path': file});
           starts.add(viewer);
+          nativeIds[viewer] = starts.length;
           return {
-            'ok': {'task': 1},
+            'ok': {'task': nativeIds[viewer]},
           };
         },
         (viewer) => {
           'tasks': [
-            {
-              'id': 1,
-              'phase': phases[viewer] ?? 'transferring',
-              'bytes': 12,
-              'size': 42,
-            },
+            if (nativeIds[viewer] case final id?)
+              {
+                'id': id,
+                'phase': phases[viewer] ?? 'transferring',
+                'bytes': 12,
+                'size': 42,
+              },
           ],
         },
       );
-      addTearDown(queue.dispose);
+      addTearDown(center.dispose);
       final targets = [
         for (var id = 1; id <= 5; id++) (viewer: id, label: 'Device $id'),
       ];
-      queue.enqueue([file, file], targets);
-      expect(queue.jobs.length, 5);
-      expect(queue.jobs.first.name, 'test.txt');
+      center.setSessions(center, targets);
+      center.uploadPaths([file, file], targets);
+      expect(center.tasks.length, 5);
+      expect(center.tasks.first.name, 'test.txt');
       expect(starts, [1, 2, 3]);
       await tester.pump();
       phases[2] = 'complete';
-      await tester.pump(const Duration(milliseconds: 301));
+      await tester.pump(TransferCenter.pollInterval);
       expect(starts, [1, 2, 3, 4]);
 
-      queue.cancel(queue.jobs.first);
+      await center.cancelTask(center.tasks.first);
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 301));
+      await tester.pump(TransferCenter.pollInterval);
       expect(canceled, [1]);
-      expect(queue.jobs.first.phase, 'canceled');
+      expect(center.tasks.first.phase, 'canceled');
       expect(starts, [1, 2, 3, 4, 5]);
-      queue.retry(queue.jobs.first);
-      expect(queue.jobs.first.phase, 'queued');
+      await center.retryTask(center.tasks.first);
+      expect(center.tasks.first.phase, 'queued');
       phases[3] = phases[4] = phases[5] = 'complete';
-      await tester.pump(const Duration(milliseconds: 301));
+      await tester.pump(TransferCenter.pollInterval);
       expect(starts, [1, 2, 3, 4, 5, 1]);
       phases[1] = 'complete';
-      await tester.pump(const Duration(milliseconds: 301));
-      queue.clearFinished();
-      expect(queue.jobs, isEmpty);
+      await tester.pump(TransferCenter.pollInterval);
+      center.clearFinished();
+      expect(center.tasks, isEmpty);
+      center.setSessions(center, const []);
     },
   );
 

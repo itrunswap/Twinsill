@@ -1,32 +1,36 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../assist/connection_mode_menu.dart';
-import '../connection/desktop_maintenance.dart';
+import '../connection/desktop_maintenance.dart' show TrustedDevicesDialog;
 import '../connection/desktop_settings.dart';
 import '../connection/directory_origin.dart';
-import '../connection/permission_profile_picker.dart';
+import '../connection/settings_section.dart';
 import '../connection/session_permissions.dart';
 import '../connection/transport_engine.dart';
 import '../connection/video_quality.dart';
-import '../connection/video_quality_fields.dart';
 import '../lan/host_controller.dart';
 import '../lan/native_collaboration.dart';
-import '../lan/remote_surface.dart';
+import '../lan/native_desktop.dart';
+import '../lan/remote_modifiers.dart';
 import '../preview/native_preview.dart';
+import '../transfer/local_directories.dart';
 import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
 import 'workspace_preferences.dart';
 
 part 'settings_controls.dart';
 part 'settings_editors.dart';
+part 'settings_general.dart';
 part 'settings_receiver.dart';
 
 enum SettingsCategory {
-  appearance('外观', NdGlyph.palette),
-  display('显示与画质', NdGlyph.desktop),
+  general('基本设置', NdGlyph.settings),
+  appearance('外观与显示', NdGlyph.palette),
+  display('连接设置', NdGlyph.desktop),
   input('键鼠与快捷键', NdGlyph.keyboard),
   security('安全与授权', NdGlyph.key),
   network('网络与代理', NdGlyph.lan);
@@ -53,6 +57,7 @@ class SettingsPage extends StatelessWidget {
     this.onCancelDirectory,
     this.onAppearanceChanged,
     this.appearanceSaving,
+    this.openDirectory = openLocalDirectory,
   });
 
   final SettingsCategory category;
@@ -68,6 +73,7 @@ class SettingsPage extends StatelessWidget {
   final bool? appearanceSaving;
   final String? suggestedDirectory;
   final Future<bool> Function(Map<String, Object?>, String?) onSaveProxy;
+  final DirectoryOpener openDirectory;
 
   @override
   Widget build(BuildContext context) => Padding(
@@ -85,6 +91,11 @@ class SettingsPage extends StatelessWidget {
                 style: NdTextStyle.title.copyWith(color: context.nd.text),
               ),
             ),
+            if (host?.hasDeferredSettings == true)
+              const Tooltip(
+                message: '更改将在当前来访会话结束后应用。',
+                child: NdBadge('待生效', tone: NdBadgeTone.amber),
+              ),
             NdButton(
               glyph: NdGlyph.refresh,
               onPressed: saving ? null : () => _restore(context),
@@ -92,14 +103,14 @@ class SettingsPage extends StatelessWidget {
             ),
           ],
         ),
-        if (suggestedDirectory case final directory?)
+        if (suggestedDirectory != null)
           NdCard(
             padding: const EdgeInsets.all(NdSpace.sm),
             child: Row(
               spacing: NdSpace.sm,
               children: [
-                Expanded(
-                  child: Text('保存后继续连接到 $directory', style: NdTextStyle.body),
+                const Expanded(
+                  child: Text('确认切换 ID 服务后继续连接。', style: NdTextStyle.body),
                 ),
                 NdButton(
                   variant: NdButtonVariant.ghost,
@@ -202,13 +213,6 @@ class SettingsPage extends StatelessWidget {
   List<Widget> _groups(BuildContext context, SettingsCategory section) {
     final host = this.host;
     final config = host?.settingsDraft;
-    final proxy =
-        preferences.get<Map>('proxy')?.cast<String, Object?>() ??
-        const <String, Object?>{};
-    final fileMask =
-        CollaborationCapability.fileRead.bit |
-        CollaborationCapability.fileWrite.bit;
-    final trustedOnly = config?.approvalPolicy == ApprovalPolicy.trustedOnly;
     final canApply =
         !saving &&
         host != null &&
@@ -216,6 +220,41 @@ class SettingsPage extends StatelessWidget {
         !host.applying &&
         config != null;
     return switch (section) {
+      SettingsCategory.general => [
+        _BackgroundSettings(
+          preventSleep: _row(
+            '防止电脑休眠',
+            NativeDesktop.supportsPreventSleep
+                ? '强烈建议开启，避免因系统休眠导致无法远程连接'
+                : '当前系统不支持应用级防休眠。',
+            NdSwitch(
+              key: const ValueKey('settings-prevent-sleep'),
+              value:
+                  NativeDesktop.supportsPreventSleep &&
+                  preferences.preventSleep,
+              label: '防止电脑休眠',
+              onChanged: saving || !NativeDesktop.supportsPreventSleep
+                  ? null
+                  : (value) =>
+                        _set(WorkspacePreferences.preventSleepKey, value),
+            ),
+          ),
+        ),
+        _DownloadFolderSettings(
+          directory: config?.downloadRoot ?? '',
+          openDirectory: openDirectory,
+          onChangeDirectory: canApply
+              ? (path) => onReceiverChanged(
+                  host.settingsDraft.withLanListener(downloadRoot: path),
+                )
+              : null,
+          autoOpen: preferences.autoOpenDownloadDir,
+          onAutoOpen: saving
+              ? null
+              : (value) =>
+                    _set(WorkspacePreferences.autoOpenDownloadDirKey, value),
+        ),
+      ],
       SettingsCategory.appearance => [_themeSettings(context)],
       SettingsCategory.display => [
         _group('全局连接设置', '为新会话配置默认窗口与单设备预设', [
@@ -250,23 +289,23 @@ class SettingsPage extends StatelessWidget {
         ]),
         _group('常规设置', '传输画质、分辨率和声音', [
           _select<int>(
-            '新连接默认画质',
-            '设备已有预设时优先使用预设。当前连接可在会话工具栏调整画质。',
+            '画质模式',
+            '平衡画质与流畅度，更高画质会占用更多带宽。',
             'quality',
             preferences.get<int>('quality') ?? 0,
-            const {0: '自动', 1: '流畅', 2: '高清', 3: '超清', 4: '原画'},
+            const {0: '自动（推荐）', 1: '流畅', 2: '高清', 3: '超清', 4: '原画'},
           ),
           _toggle(
             '画面窗口适配',
-            '选择自动适应窗口，或按本机物理像素 1:1 显示。',
+            '自动缩放会适应窗口，原始比例按本机物理像素 1:1 显示。',
             'actual_pixels',
-            selector: [SurfaceScale.fit.label, SurfaceScale.original.label],
+            selector: const ['自动缩放', '原始比例'],
           ),
           _select<int>(
             '画面刷新率',
-            '选择新会话的帧率上限。实际帧率取决于被控端显示器、编码与网络。',
+            '更高的刷新率会使画面更流畅，但会增加性能开销。',
             'fps',
-            preferences.get<int>('fps') ?? (config?.fps == 60 ? 60 : 30),
+            preferences.get<int>('fps') ?? 30,
             const {
               30: '30Hz',
               60: '60Hz',
@@ -277,83 +316,57 @@ class SettingsPage extends StatelessWidget {
           ),
           _toggle(
             '屏幕分辨率',
-            '自适应使用已授权的物理显示模式，应用前可预览并回滚。',
+            '跟随被控使用原始分辨率，自适应本机匹配当前显示器。',
             'match_local_resolution',
-            selector: const ['跟随被控分辨率', '自适应本机分辨率'],
+            selector: const ['跟随被控', '自适应本机'],
           ),
-          _toggle('极速刷新模式', '新会话优先实时视频，暂停静止画面的无损补传。', 'low_latency'),
+          _toggle('极速刷新模式', '优先传输实时画面以降低延迟，开启后暂停静帧无损。', 'low_latency'),
+          _upcoming('被控静音运行', '被控端保持静音，控制端仍可播放被控声音。需要虚拟音频驱动。'),
           _toggle(
             '本机播放被控声音',
-            '会话获得音频授权时，决定本机是否默认播放。',
+            '获得音频授权后，被控端的声音将传输至本机播放。',
             'play_sound',
             fallback: true,
           ),
           _toggle(
-            '真彩 4:4:4',
-            '两端支持时保留彩色小字和细线的完整色度。流畅画质默认关闭。',
+            '真彩模式（4:4:4）',
+            '两端支持时提供 4:4:4 全色度色彩，让文字与细线更清晰。',
             'chroma_444',
-            fallback:
-                preferences.get<int>('quality') != 1 &&
-                (preferences.get<int>('quality') != null ||
-                    config?.quality != 'smooth'),
+            fallback: preferences.get<int>('quality') != 1,
           ),
+          _upcoming('虚拟屏幕', '为被控端创建虚拟显示器，无需物理屏幕即可实现多屏操作。'),
         ]),
         _group('安全与交互', '远控期间的本地操作偏好', [
+          _upcoming('隐私屏', '连接时保护您的隐私，防止被控端本地窥屏。'),
           _toggle(
             '同步剪贴板',
-            '为新会话默认请求文本剪贴板权限，由被控端授权。',
+            '获得授权后，本机与远程设备可同步文本剪贴板。',
             'clipboard',
             fallback:
                 (config?.permissions.outgoing.capabilities ?? 0) &
                     CollaborationCapability.clipboard.bit !=
                 0,
           ),
+          _toggle(
+            '缩放鼠标',
+            '根据被控画面和本机 DPI 调整光标大小，让高分屏下的指针更易辨认。',
+            WorkspacePreferences.scaleCursorKey,
+            fallback: true,
+          ),
         ]),
-        _group('高级设置', '视频路径与带宽上限', [
-          _toggle('固定帧率', '新会话在被控画面静止时继续按目标帧率提交画面。', 'fixed_fps'),
+        _group('高级设置', '编码、解码、渲染与带宽', [
+          _toggle('固定帧率', '开启后静止画面也按所选帧率发送，关闭后自动调整。', 'fixed_fps'),
           if (Platform.isWindows || Platform.isMacOS)
             _toggle(
               '渲染加速',
-              '新会话使用本机 GPU 进行色彩转换、锐化和缩放。',
+              '使用本机 GPU 进行色彩转换、锐化和缩放。',
               'accelerated_rendering',
               fallback: true,
             ),
-          _select<int>(
-            '带宽限制',
-            '限制单路远控视频的目标码率。自动时根据画质、分辨率和网络选择。',
-            'bandwidth',
-            preferences.get<int>('bandwidth') ?? 0,
-            const {
-              0: '按画质自动',
-              1: '1 Mbps',
-              3: '3 Mbps',
-              5: '5 Mbps',
-              10: '10 Mbps',
-              20: '20 Mbps',
-              30: '30 Mbps',
-              40: '40 Mbps',
-              50: '50 Mbps',
-            },
-          ),
-          _row(
-            '静帧无损',
-            '新版桌面两端会在静止时补回原始 RGB 像素。流畅模式或低于 4 Mbps 的手动上限会暂停补图。',
-            const Text('自动'),
-          ),
-          _slider(
-            '锐化调整',
-            '100% 保留原始边缘。调低可柔化，调高可增强。会话菜单可立即调整当前画面。',
-            'sharpness',
-            0,
-            300,
-            100,
-          ),
-        ]),
-        if (config != null) ...[
-          _group('被控端编码', '设置新来访会话的编码偏好', [
+          if (config != null) ...[
             _row(
               '编码格式',
-              '由两端协商可用格式。',
+              '本机作为被控端时优先使用的格式，由两端协商。',
               NdSelect<DesktopVideoCodec>(
                 width: 216,
                 value: config.videoCodec,
@@ -373,7 +386,7 @@ class SettingsPage extends StatelessWidget {
             ),
             _row(
               '硬编优先',
-              '本机作为被控端时优先使用硬件编码器。',
+              '本机作为被控端时优先使用显卡硬件编码。',
               NdSwitch(
                 value: !config.softwareEncoding,
                 label: '硬编优先',
@@ -384,20 +397,44 @@ class SettingsPage extends StatelessWidget {
                       ),
               ),
             ),
-          ]),
-          if (canApply)
-            _group('兼容画质参数', '工作台未指定的画质参数从这里读取', [
-              _SettingsDisclosure(
-                label: '传输分辨率、帧率和码率上限',
-                child: VideoQualityFields(
-                  value: config.videoQuality,
-                  onChanged: (value) => onReceiverChanged(
-                    config.withLanListener(videoQuality: value),
-                  ),
-                ),
-              ),
-            ]),
-        ],
+          ],
+          _toggle(
+            '硬解优先',
+            '新连接优先使用本机显卡硬件解码，关闭则强制软解。',
+            WorkspacePreferences.hardwareDecodeKey,
+            fallback: true,
+          ),
+          _select<int>(
+            '带宽限制',
+            '限制单路远控的最大视频带宽，适用于网络不稳定时。',
+            'bandwidth',
+            preferences.get<int>('bandwidth') ?? 0,
+            const {
+              0: '按画质自动',
+              1: '1 Mbps',
+              3: '3 Mbps',
+              5: '5 Mbps',
+              10: '10 Mbps',
+              20: '20 Mbps',
+              30: '30 Mbps',
+              40: '40 Mbps',
+              50: '50 Mbps',
+            },
+          ),
+          _row(
+            '静帧无损（智能无损）',
+            '静止画面自动补回原始无损 RGB 像素，流畅模式或带宽上限低于 4 Mbps 时暂停。',
+            const Text('自动'),
+          ),
+          _slider(
+            '锐化调整',
+            '增强图像边缘，让缩放后的画面更清晰。100% 保留原始边缘，可调至 0%–300%。',
+            'sharpness',
+            0,
+            300,
+            100,
+          ),
+        ]),
       ],
       SettingsCategory.input => [
         _group('键盘设置', '远控窗口聚焦时生效', [
@@ -408,18 +445,15 @@ class SettingsPage extends StatelessWidget {
             fallback: true,
           ),
           _toggle(
-            '跨平台修饰键映射',
-            '保留 Command 与 Ctrl 的映射偏好，设备系统识别接入后生效。',
-            'map_modifiers',
-            tag: '待接入',
-          ),
-          _toggle(
             '本地输入法直传（Unicode）',
             '在已授权的会话中允许使用本机输入法发送文本。',
             'unicode_input',
             fallback: true,
           ),
         ]),
+        if (defaultTargetPlatform == TargetPlatform.windows ||
+            defaultTargetPlatform == TargetPlatform.linux)
+          _macModifierSettings(),
         _group('鼠标设置', '调整发送给远端的鼠标事件', [
           _slider('滚轮滚动速度', '设置远端滚动倍率。', 'wheel_speed', 50, 200, 100),
           _toggle('反转滚轮方向', '在自然滚动与传统滚动之间切换。', 'invert_wheel'),
@@ -442,247 +476,85 @@ class SettingsPage extends StatelessWidget {
             ),
         ]),
       ],
-      SettingsCategory.security => [
-        _group('控制本设备时的验证方式', '与远程协助中的连接模式联动', [
-          _VerificationModes(host),
-          _row(
-            '临时密码',
-            '分别管理设备 ID 和局域网的六位访问码。',
-            NdButton(
-              onPressed: canApply ? onTemporaryPassword : null,
-              child: const Text('设置临时密码'),
-            ),
-          ),
-        ]),
-        _group('凭据与访问策略', '连接密码保存在系统凭据库', [
-          _toggle(
-            '保存历史连接密码',
-            '允许使用已保存的密码，并默认将本次成功的密码保存到系统凭据库。',
-            'save_passwords',
-            fallback: true,
-          ),
-          _row(
-            '被控接入审批策略',
-            (config?.approvalPolicy ?? ApprovalPolicy.manual).description,
-            NdSelect<ApprovalPolicy>(
-              width: 216,
-              value: config?.approvalPolicy ?? ApprovalPolicy.manual,
-              options: {
-                for (final item in ApprovalPolicy.values) item: item.label,
-              },
-              onChanged: !canApply
-                  ? null
-                  : (value) {
-                      if (value != null && value != config.approvalPolicy) {
-                        onReceiverChanged(
-                          config.withLanListener(approvalPolicy: value),
-                        );
-                      }
-                    },
-            ),
-          ),
-          _row(
-            '允许远程文件传输',
-            '在设置中的共享目录范围内授权浏览、上传和下载。',
-            NdSwitch(
-              value:
-                  (config?.permissions.incoming.capabilities ?? 0) & fileMask !=
-                  0,
-              label: '允许远程文件传输',
-              onChanged: !canApply
-                  ? null
-                  : (value) {
-                      final permissions = config.permissions;
-                      final bits = permissions.incoming.capabilities;
-                      onReceiverChanged(
-                        config.withLanListener(
-                          permissions: DesktopPermissions(
-                            outgoing: permissions.outgoing,
-                            deviceAuthorization:
-                                permissions.deviceAuthorization,
-                            incoming: SessionPermissions(
-                              control: permissions.incoming.control,
-                              capabilities: value
-                                  ? bits | fileMask
-                                  : bits & ~fileMask,
-                            ),
-                          ),
-                        ),
-                      );
-                    },
-            ),
-          ),
-          _row(
-            '允许远程终端（PTY）',
-            trustedOnly ? '仅允许已授权设备时，关闭远程终端请求。' : '仅适用于设备 ID 会话。每次终端接入均单独授权。',
-            NdSwitch(
-              value: config?.allowShell == true,
-              label: '允许远程终端（PTY）',
-              onChanged: !canApply || trustedOnly
-                  ? null
-                  : (value) => onReceiverChanged(
-                      config.withLanListener(allowShell: value),
-                    ),
-            ),
-          ),
-        ]),
-        if (host != null && config != null)
-          ..._receiverGroups(context, host, config, canApply),
-      ],
-      SettingsCategory.network => [
-        _group('传输', '设置同时用于连接其他设备和接收新会话。', [
-          _row(
-            '传输引擎',
-            '${TransportEnginePreference.supportsNative ? '默认使用自研 Native UDP · FEC。' : '当前平台使用 WebRTC。'}'
-                '启用一项后另一项将完全停用，连接失败时不会自动切换。'
-                '仅启用 Native UDP 时，浏览器与移动端网页无法连接本机。',
-            NdSegmented<TransportEnginePreference>(
-              key: const ValueKey('settings-transport-engine'),
-              value: preferences.transportEngine,
-              options: {
-                for (final engine in TransportEnginePreference.values)
-                  engine: engine.label,
-              },
-              disabledOptions: {
-                if (!TransportEnginePreference.supportsNative)
-                  TransportEnginePreference.nativeUdp,
-              },
-              onChanged: saving
-                  ? null
-                  : (engine) async {
-                      if (engine != preferences.transportEngine) {
-                        await onSave(preferences.withTransportEngine(engine));
-                      }
-                    },
-            ),
-          ),
-        ]),
-        if (suggestedDirectory == null)
-          _group('网络代理设置', '代理密码保存在系统凭据库。', [
-            _ProxySettings(
-              key: ValueKey((
-                proxy['enabled'],
-                proxy['socks5'],
-                proxy['host'],
-                proxy['port'],
-                proxy['username'],
-              )),
-              initial: proxy,
-              saving: saving,
-              onSave: onSaveProxy,
-              onTest: switch (host?.directoryOrigin) {
-                final String origin => () => host!.checkDirectory(origin),
-                _ => null,
-              },
-            ),
-          ]),
-        _group('连接服务', '配置设备目录、局域网监听接口与端口', [
-          _row(
-            '局域网自动发现',
-            '在设备页查找同一 IPv4 子网内的设备。开启局域网接收时，本机也可被发现。',
-            NdSwitch(
-              value: config?.lanDiscoveryDisabled != true,
-              label: '局域网自动发现',
-              onChanged: !canApply
-                  ? null
-                  : (value) => onReceiverChanged(
-                      config.withLanListener(lanDiscoveryDisabled: !value),
-                    ),
-            ),
-          ),
-          if (host != null && config != null)
-            _ConnectionSettings(
-              key: ValueKey((
-                config.useSelfHosted,
-                config.directory,
-                config.forceRelay,
-                config.lanAllowed,
-                config.address,
-                config.port,
-                suggestedDirectory,
-              )),
-              host: host,
-              enabled: canApply,
-              suggestedDirectory: suggestedDirectory,
-              onSave: onReceiverChanged,
-            ),
-        ]),
-      ],
+      SettingsCategory.security => _securityGroups(
+        context,
+        host,
+        config ?? const DesktopSettings(),
+        canApply,
+      ),
+      SettingsCategory.network => _networkGroups(host, config, canApply),
     };
   }
 
-  List<Widget> _receiverGroups(
+  List<Widget> _securityGroups(
     BuildContext context,
-    HostController host,
+    HostController? host,
     DesktopSettings config,
     bool enabled,
   ) {
     final permissions = config.permissions;
+    final incoming = permissions.incoming;
+    final clipboard = CollaborationCapability.clipboard.bit;
+    final files =
+        CollaborationCapability.fileRead.bit |
+        CollaborationCapability.fileWrite.bit;
+    final trustedOnly = config.approvalPolicy == ApprovalPolicy.trustedOnly;
+
+    Future<void> setIncoming(bool control, int capabilities) =>
+        onReceiverChanged(
+          config.withLanListener(
+            permissions: DesktopPermissions(
+              outgoing: permissions.outgoing,
+              deviceAuthorization: permissions.deviceAuthorization,
+              incoming: SessionPermissions(
+                control: control,
+                capabilities: capabilities,
+              ),
+            ),
+          ),
+        );
+
+    Future<void> setCapability(int bits, bool allow) => setIncoming(
+      incoming.control,
+      allow ? incoming.capabilities | bits : incoming.capabilities & ~bits,
+    );
+
     return [
-      _group('主控与被控权限', '每次来访的权限受被控端批准范围限制', [
+      _group('验证与接入审批', '验证方式与远程协助页联动。', [
+        _VerificationModes(host),
         _row(
-          '使用本机设备授权',
-          '连接时提供本机身份供对端验证。',
-          NdSwitch(
-            label: '使用本机设备授权',
-            value: permissions.deviceAuthorization,
+          '临时密码',
+          '分别管理设备 ID 和局域网的六位访问码。',
+          NdButton(
+            onPressed: enabled ? onTemporaryPassword : null,
+            child: const Text('设置临时密码'),
+          ),
+        ),
+        _row(
+          '被控接入审批策略',
+          config.approvalPolicy.description,
+          NdSelect<ApprovalPolicy>(
+            width: 216,
+            value: config.approvalPolicy,
+            options: {
+              for (final item in ApprovalPolicy.values) item: item.label,
+            },
             onChanged: enabled
-                ? (value) => onReceiverChanged(
-                    config.withLanListener(
-                      permissions: DesktopPermissions(
-                        outgoing: permissions.outgoing,
-                        incoming: permissions.incoming,
-                        deviceAuthorization: value,
-                      ),
-                    ),
-                  )
+                ? (value) {
+                    if (value != null && value != config.approvalPolicy) {
+                      onReceiverChanged(
+                        config.withLanListener(approvalPolicy: value),
+                      );
+                    }
+                  }
                 : null,
           ),
         ),
-        if (enabled) ...[
-          PermissionProfilePicker(
-            key: ValueKey((
-              'outgoing',
-              permissions.outgoing.control,
-              permissions.outgoing.capabilities,
-            )),
-            label: '默认请求权限',
-            value: permissions.outgoing,
-            onChanged: (value) => onReceiverChanged(
-              config.withLanListener(
-                permissions: DesktopPermissions(
-                  outgoing: value,
-                  incoming: permissions.incoming,
-                  deviceAuthorization: permissions.deviceAuthorization,
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(height: NdSpace.md),
-          PermissionProfilePicker(
-            key: ValueKey((
-              'incoming',
-              permissions.incoming.control,
-              permissions.incoming.capabilities,
-            )),
-            label: '允许的权限上限',
-            value: permissions.incoming,
-            onChanged: (value) => onReceiverChanged(
-              config.withLanListener(
-                permissions: DesktopPermissions(
-                  outgoing: permissions.outgoing,
-                  incoming: value,
-                  deviceAuthorization: permissions.deviceAuthorization,
-                ),
-              ),
-            ),
-          ),
-        ],
         _row(
           '可信设备',
           '查看与撤销已有的设备授权。',
           NdButton(
-            onPressed: enabled
+            onPressed: enabled && host != null
                 ? () => NdModal.show<void>(
                     context,
                     builder: (_) => TrustedDevicesDialog(host: host),
@@ -691,63 +563,343 @@ class SettingsPage extends StatelessWidget {
             child: const Text('管理可信设备'),
           ),
         ),
+        _toggle(
+          '保存历史连接密码',
+          '保存连接成功输入过的密码，下次连接无需再次输入。',
+          'save_passwords',
+          fallback: true,
+        ),
       ]),
-      _group('屏幕与文件共享', '选择共享来源及文件接收范围', [
+      _group('本机被控权限', '接入审批可在下列权限范围内授权。', [
+        _receiverToggle(
+          '允许远程键鼠控制',
+          '关闭后，来访者仅可观看屏幕，无法操作本机键鼠。',
+          value: incoming.control,
+          onChanged: enabled
+              ? (allow) => setIncoming(
+                  allow,
+                  allow
+                      ? incoming.capabilities
+                      : incoming.capabilities &
+                            ~CollaborationCapability.text.bit,
+                )
+              : null,
+        ),
+        _receiverToggle(
+          '允许同步剪贴板',
+          '允许已连接的远控会话与本机双向同步剪贴板文本。',
+          value: incoming.capabilities & clipboard != 0,
+          onChanged: enabled
+              ? (allow) => setCapability(clipboard, allow)
+              : null,
+        ),
+        _receiverToggle(
+          '允许远程文件传输',
+          '允许来访者在下方指定的共享目录范围内浏览、上传和下载文件。',
+          value: incoming.capabilities & files != 0,
+          onChanged: enabled ? (allow) => setCapability(files, allow) : null,
+        ),
+        _receiverToggle(
+          '允许远程终端（PTY）',
+          trustedOnly ? '仅可信设备模式下，远程终端不可用。' : '仅适用于设备 ID 会话，每次终端接入均需单独授权。',
+          value: config.allowShell,
+          onChanged: enabled && !trustedOnly
+              ? (allow) =>
+                    onReceiverChanged(config.withLanListener(allowShell: allow))
+              : null,
+        ),
+      ]),
+      _group('隐私与锁屏', '控制远控期间及结束时的屏幕状态。', [
+        _toggle(
+          '远控结束后自动锁定被控屏幕',
+          '新会话获得控制权限后默认开启，断开远控时自动锁定被控端屏幕。',
+          WorkspacePreferences.lockRemoteOnDisconnectKey,
+        ),
+        if (NativeDesktop.supportsPreventSleep)
+          _toggle(
+            '本机被控时屏幕常亮',
+            '被控制期间保持本机屏幕常亮，避免因息屏导致黑屏或连接中断。',
+            WorkspacePreferences.keepScreenAwakeKey,
+          ),
+      ]),
+      _group('被控共享范围', '选择来访会话可以访问的显示器与文件。', [
         _row(
-          '初始共享来源',
-          '用于新来访会话。',
-          NdSelect<String>(
-            width: 216,
+          '初始共享显示器',
+          '新来访会话首先看到的画面。',
+          _receiverSelection(
             value: config.source,
             options: {
               '': '自动选择显示器',
-              for (final source in host.sources) source.id: source.label,
+              for (final source in host?.sources ?? const <HostSource>[])
+                source.id: source.label,
               if (config.source.isNotEmpty &&
-                  !host.sources.any((source) => source.id == config.source))
+                  host?.sources.any((source) => source.id == config.source) !=
+                      true)
                 config.source: '之前的显示器暂不可用',
             },
-            onChanged: !enabled
+            onChanged: enabled
+                ? (value) =>
+                      onReceiverChanged(config.withLanListener(source: value))
+                : null,
+            refreshLabel: '刷新显示器列表',
+            onRefresh: enabled ? host?.refreshDevices : null,
+          ),
+        ),
+        _row(
+          '文件访问范围',
+          '更改范围后，现有来访会话会断开，需要重新连接。',
+          NdSegmented<FileAccessScope>(
+            key: const ValueKey('receiver-file-access-scope'),
+            value: config.fileAccessScope,
+            options: {
+              for (final scope in FileAccessScope.values) scope: scope.label,
+            },
+            onChanged: enabled
+                ? (scope) => _setFileAccessScope(context, host, config, scope)
+                : null,
+          ),
+        ),
+        if (config.fileAccessScope == FileAccessScope.fullSystem)
+          const Text('全盘访问已开启。获准写入的设备可修改或删除本机账号能够访问的文件。')
+        else
+          _FolderSetting(
+            key: ValueKey(('share', config.shareRoot)),
+            initial: config.shareRoot,
+            label: '被控端文件共享目录',
+            description: '限制来访者浏览与传输本机文件的根目录，与「基本设置」中的本机下载保存路径相互独立。',
+            enabled: enabled,
+            onSave: (path) => onReceiverChanged(
+              (host?.settingsDraft ?? config).withLanListener(shareRoot: path),
+            ),
+          ),
+        _toggle(
+          '文件传入/传出时显示桌面提示',
+          '本机接收或被下载文件时在右下角显示进度与完成通知，支持一键中止。',
+          WorkspacePreferences.hostFileTransferNoticeKey,
+          fallback: true,
+        ),
+        if (defaultTargetPlatform == TargetPlatform.macOS)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: NdButton(
+              glyph: NdGlyph.shield,
+              onPressed: enabled ? host?.requestSystemPermissions : null,
+              child: const Text('申请系统录屏与辅助功能权限'),
+            ),
+          ),
+      ]),
+    ];
+  }
+
+  Future<void> _setFileAccessScope(
+    BuildContext context,
+    HostController? host,
+    DesktopSettings config,
+    FileAccessScope scope,
+  ) async {
+    if (config.fileAccessScope == scope) return;
+    if (scope == FileAccessScope.fullSystem) {
+      final confirmed = await NdModal.show<bool>(
+        context,
+        builder: (context) => NdModal(
+          title: '允许浏览本机全部目录？',
+          actions: [
+            NdButton(
+              variant: NdButtonVariant.ghost,
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('取消'),
+            ),
+            NdButton(
+              variant: NdButtonVariant.danger,
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('开启全盘访问'),
+            ),
+          ],
+          child: const Text(
+            '获准传输文件的设备将能访问本机账号可访问的磁盘和目录。拥有写入权限时，也可上传、重命名和删除文件。现有来访会话会断开。',
+          ),
+        ),
+      );
+      if (!context.mounted || confirmed != true) return;
+    }
+    await onReceiverChanged(
+      (host?.settingsDraft ?? config).withLanListener(fileAccessScope: scope),
+    );
+  }
+
+  List<Widget> _networkGroups(
+    HostController? host,
+    DesktopSettings? config,
+    bool enabled,
+  ) {
+    final canApply = enabled && config != null;
+    final proxy =
+        preferences.get<Map>('proxy')?.cast<String, Object?>() ??
+        const <String, Object?>{};
+
+    return [
+      _group('传输协议与路由', '为新会话选择传输方式。', [
+        _row(
+          '传输引擎',
+          '${TransportEnginePreference.supportsNative ? '默认使用自研 Native UDP · FEC。' : '当前平台使用 WebRTC。'}'
+              '启用一项后另一项将完全停用，连接失败时不会自动切换。'
+              '仅启用 Native UDP 时，浏览器与移动端网页无法连接本机。',
+          NdSegmented<TransportEnginePreference>(
+            key: const ValueKey('settings-transport-engine'),
+            value: preferences.transportEngine,
+            options: const {
+              TransportEnginePreference.nativeUdp: 'Native UDP · FEC',
+              TransportEnginePreference.webRtc: 'WebRTC',
+            },
+            disabledOptions: {
+              if (!TransportEnginePreference.supportsNative)
+                TransportEnginePreference.nativeUdp,
+            },
+            onChanged: saving
                 ? null
-                : (value) {
-                    if (value != null) {
-                      onReceiverChanged(config.withLanListener(source: value));
+                : (engine) async {
+                    if (engine != preferences.transportEngine) {
+                      await onSave(preferences.withTransportEngine(engine));
                     }
                   },
           ),
         ),
-        if (Platform.isMacOS)
-          NdButton(
-            variant: NdButtonVariant.ghost,
-            onPressed: enabled ? host.requestSystemPermissions : null,
-            child: const Text('申请系统录屏与辅助功能权限'),
-          ),
-        _FolderSetting(
-          key: ValueKey(('share', config.shareRoot)),
-          initial: config.shareRoot,
-          label: '被控端文件共享目录',
-          enabled: enabled,
-          onSave: (path) => onReceiverChanged(
-            host.settingsDraft.withLanListener(shareRoot: path),
-          ),
-        ),
-        const SizedBox(height: NdSpace.md),
-        _FolderSetting(
-          key: ValueKey(('downloads', config.downloadRoot)),
-          initial: config.downloadRoot,
-          label: '本机文件接收目录',
-          enabled: enabled,
-          onSave: (path) => onReceiverChanged(
-            host.settingsDraft.withLanListener(downloadRoot: path),
-          ),
+        _receiverToggle(
+          '仅通过 TURN 中继',
+          '强制所有新发起的设备 ID 会话经由中继服务器转发。',
+          value: config?.forceRelay == true,
+          onChanged: canApply
+              ? (value) =>
+                    onReceiverChanged(config.withLanListener(forceRelay: value))
+              : null,
         ),
       ]),
-      DesktopMaintenance(host: host),
+      _group('局域网直连', '控制同一局域网内的接入和设备发现。', [
+        _receiverToggle(
+          '允许局域网设备连接本机',
+          '通过局域网监听网卡接受连接。',
+          value: config?.lanAllowed == true,
+          onChanged: canApply
+              ? (value) =>
+                    onReceiverChanged(config.withLanListener(lanAllowed: value))
+              : null,
+        ),
+        _receiverToggle(
+          '局域网自动发现',
+          '在设备页查找同一 IPv4 子网内的设备。开启局域网接收时，本机也可被发现。',
+          value: config?.lanDiscoveryDisabled != true,
+          onChanged: canApply
+              ? (value) => onReceiverChanged(
+                  config.withLanListener(lanDiscoveryDisabled: !value),
+                )
+              : null,
+        ),
+        if (config != null && config.lanAllowed) ...[
+          _row(
+            '监听网卡',
+            '自动模式选择一个可用的私网地址。',
+            _receiverSelection(
+              value: config.address,
+              options: {
+                '': '自动选择私网地址',
+                for (final address in host?.interfaces ?? const <String>[])
+                  address: address,
+                if (config.address.isNotEmpty &&
+                    host?.interfaces.contains(config.address) != true)
+                  config.address: '${config.address}（当前不可用）',
+              },
+              onChanged: canApply
+                  ? (address) => onReceiverChanged(
+                      config.withLanListener(address: address),
+                    )
+                  : null,
+              refreshLabel: '刷新网卡列表',
+              onRefresh: canApply ? host?.refreshDevices : null,
+            ),
+          ),
+          _LanPortSetting(
+            port: config.port,
+            enabled: canApply,
+            onApply: (port) => onReceiverChanged(
+              (host?.settingsDraft ?? config).withLanListener(port: port),
+            ),
+          ),
+        ],
+      ]),
+      _group('自托管 ID 服务', '设备 ID 连接使用当前生效的目录服务。', [
+        _SelfHostedSettings(
+          host: host,
+          enabled: canApply,
+          suggestedDirectory: suggestedDirectory,
+          onSave: onReceiverChanged,
+        ),
+      ]),
+      if (suggestedDirectory == null)
+        _group('网络代理', '代理密码保存在系统凭据库。', [
+          _ProxySettings(
+            key: ValueKey((
+              proxy['enabled'],
+              proxy['socks5'],
+              proxy['host'],
+              proxy['port'],
+              proxy['username'],
+            )),
+            initial: proxy,
+            saving: saving,
+            onSave: onSaveProxy,
+            onTest: switch (host?.directoryOrigin) {
+              final String origin => () => host!.checkDirectory(origin),
+              _ => null,
+            },
+          ),
+        ]),
     ];
   }
 
+  Widget _receiverToggle(
+    String title,
+    String description, {
+    required bool value,
+    required ValueChanged<bool>? onChanged,
+  }) => _row(
+    title,
+    description,
+    NdSwitch(value: value, label: title, onChanged: onChanged),
+  );
+
+  Widget _receiverSelection({
+    required String value,
+    required Map<String, String> options,
+    required ValueChanged<String>? onChanged,
+    required String refreshLabel,
+    required VoidCallback? onRefresh,
+  }) => Wrap(
+    spacing: NdSpace.xs,
+    runSpacing: NdSpace.xs,
+    crossAxisAlignment: WrapCrossAlignment.center,
+    children: [
+      NdSelect<String>(
+        width: 216,
+        value: value,
+        options: options,
+        onChanged: onChanged == null
+            ? null
+            : (next) {
+                if (next != null && next != value) onChanged(next);
+              },
+      ),
+      NdIconButton(
+        size: NdButtonSize.sm,
+        glyph: NdGlyph.refresh,
+        tooltip: refreshLabel,
+        onPressed: onRefresh,
+      ),
+    ],
+  );
+
   Widget _themeSettings(BuildContext context) {
     final blocked = appearanceSaving ?? saving;
-    return _group('外观', '设置工作台与新打开的会话窗口的显示模式。', [
+    return _group('外观与显示', '设置工作台与独立远控窗口的显示方式。', [
       _row(
         '明暗模式',
         '跟随系统会在系统外观改变时自动切换。',
@@ -770,6 +922,19 @@ class SettingsPage extends StatelessWidget {
                 },
         ),
       ),
+      if (defaultTargetPlatform == TargetPlatform.windows ||
+          defaultTargetPlatform == TargetPlatform.macOS)
+        _toggle(
+          '使用多标签模式打开新连接',
+          '开启后弹出多台设备合并在同一个窗口内以标签页切换；关闭后每台设备打开各自独立的系统窗口。',
+          WorkspacePreferences.multiTabWindowKey,
+          fallback: true,
+        ),
+      _toggle(
+        '标签页显示设备代码',
+        '在远控标签页和屏幕墙标签上优先显示设备代码（设备 ID / 地址），便于按编号区分。',
+        WorkspacePreferences.tabShowDeviceCodeKey,
+      ),
       Padding(
         padding: const EdgeInsets.only(top: NdSpace.md),
         child: Text(
@@ -778,6 +943,47 @@ class SettingsPage extends StatelessWidget {
         ),
       ),
     ]);
+  }
+
+  Widget _macModifierSettings() {
+    final keys = preferences.macModifierKeys;
+    final labels = {
+      for (final key in MacModifierKey.values) key.name: key.label,
+    };
+    return _group(
+      '远控 macOS 按键映射',
+      '从 Windows / Linux 远控 macOS 设备时，将本地修饰键自动映射为 Mac 对应按键。',
+      [
+        _toggle(
+          '启用跨平台修饰键映射',
+          '仅在连接 macOS 时生效。',
+          WorkspacePreferences.mapModifiersKey,
+        ),
+        if (preferences.mapModifiers) ...[
+          _select(
+            'Ctrl 键',
+            '',
+            WorkspacePreferences.macCtrlKey,
+            keys.ctrl.name,
+            labels,
+          ),
+          _select(
+            'Windows 键',
+            '',
+            WorkspacePreferences.macMetaKey,
+            keys.meta.name,
+            labels,
+          ),
+          _select(
+            'Alt 键',
+            '',
+            WorkspacePreferences.macAltKey,
+            keys.alt.name,
+            labels,
+          ),
+        ],
+      ],
+    );
   }
 
   Future<void> _restore(BuildContext context) async {
@@ -820,12 +1026,18 @@ class SettingsPage extends StatelessWidget {
   void _set(String field, Object value) =>
       onSave(preferences.withValue(field, value));
 
+  Widget _upcoming(String title, String description) => _row(
+    title,
+    description,
+    NdSwitch(value: false, label: title, onChanged: null),
+    tag: '即将支持',
+  );
+
   Widget _toggle(
     String title,
     String description,
     String field, {
     bool fallback = false,
-    String? tag,
     List<String>? selector,
   }) {
     final value = preferences.enabled(field, defaultValue: fallback);
@@ -848,7 +1060,6 @@ class SettingsPage extends StatelessWidget {
                       if (value != null) _set(field, value);
                     },
             ),
-      tag: tag,
     );
   }
 

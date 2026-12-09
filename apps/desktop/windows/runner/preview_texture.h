@@ -4,15 +4,17 @@
 #include <flutter/method_channel.h>
 #include <flutter/plugin_registrar_windows.h>
 #include <windows.h>
+#include <shellapi.h>
 
 #include <memory>
+#include <optional>
 #include <unordered_map>
 
 namespace nexdesk { class PreviewDevice; }
 
 class PreviewTexture {
  public:
-  PreviewTexture(flutter::PluginRegistrarWindows* registrar, HWND window);
+  PreviewTexture(flutter::PluginRegistrarWindows* registrar, HWND window, HWND view);
   ~PreviewTexture();
 
   PreviewTexture(const PreviewTexture&) = delete;
@@ -24,6 +26,7 @@ class PreviewTexture {
   void OnFileDrop(WPARAM handle);
 
  private:
+  struct DropTarget;
   struct Texture;
   bool Register(std::shared_ptr<Texture> candidate);
   bool SetAcceleration(Texture& texture, bool enabled, bool recreate = false);
@@ -31,8 +34,11 @@ class PreviewTexture {
   std::shared_ptr<nexdesk::PreviewDevice> Graphics();
   void Detach(uint64_t viewer);
   bool SetFullscreen(bool enabled);
+  void ReportFileDrag(std::optional<POINT> screen);
+  void PublishFileDrop(HDROP drop, std::optional<POINT> screen);
 
   HWND window_;
+  HWND view_;
   flutter::PluginRegistrarWindows* plugin_;
   flutter::TextureRegistrar* registrar_;
   flutter::MethodChannel<flutter::EncodableValue> channel_;
@@ -43,6 +49,7 @@ class PreviewTexture {
   WINDOWPLACEMENT placement_{};
   bool fullscreen_ = false;
   bool drops_ = false;
+  DropTarget* drop_target_ = nullptr;
   std::shared_ptr<nexdesk::PreviewDevice> graphics_;
   bool graphics_checked_ = false;
   uint32_t graphics_generation_ = 0;

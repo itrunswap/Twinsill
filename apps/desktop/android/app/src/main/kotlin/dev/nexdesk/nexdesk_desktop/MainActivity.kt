@@ -3,6 +3,9 @@ package dev.nexdesk.nexdesk_desktop
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.Uri
 import android.net.http.SslError
 import android.view.Gravity
@@ -14,9 +17,12 @@ import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.TextView
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -113,8 +119,8 @@ private fun directoryOrigin(value: String): URI? {
     return URI("https", null, url.host, port, null, null, null)
 }
 
-private fun sameOrigin(origin: URI?, candidate: String): Boolean {
-    val url = httpsUrl(candidate) ?: return false
+private fun sameOrigin(origin: URI?, candidate: String?): Boolean {
+    val url = candidate?.let(::httpsUrl) ?: return false
     return origin != null && origin.host.equals(url.host, ignoreCase = true) &&
         (if (origin.port == -1) 443 else origin.port) ==
         (if (url.port == -1) 443 else url.port)
@@ -124,34 +130,102 @@ private class ControllerView(
     context: Context,
     messenger: BinaryMessenger,
     id: Int,
-    origin: URI?,
-    chooseFile: (ValueCallback<Array<Uri>>, Intent) -> Boolean,
+    private val origin: URI?,
+    private val chooseFile: (ValueCallback<Array<Uri>>, Intent) -> Boolean,
 ) : PlatformView {
-    private val panel = FrameLayout(context)
-    private val web = WebView(context)
+    private val panel = object : FrameLayout(context) {
+        override fun onConfigurationChanged(newConfig: Configuration) {
+            super.onConfigurationChanged(newConfig)
+            applyPalette(newConfig)
+        }
+    }
+    private val errorPanel = LinearLayout(context)
     private val message = TextView(context)
+    private val retry = Button(context, null, android.R.attr.borderlessButtonStyle)
     private val events = MethodChannel(messenger, "dev.nexdesk/mobile_web/$id")
+    private var web: WebView? = null
     private var foreground = true
-    private var rendererGone = false
+    private var observingLoad = false
+    private var loadProgress: Int? = null
 
     init {
-        panel.addView(web, FrameLayout.LayoutParams(-1, -1))
+        errorPanel.orientation = LinearLayout.VERTICAL
+        errorPanel.gravity = Gravity.CENTER
+        val inset = (24 * context.resources.displayMetrics.density).toInt()
+        errorPanel.setPadding(inset, inset, inset, inset)
+        errorPanel.visibility = View.GONE
         message.gravity = Gravity.CENTER
-        message.setPadding(24, 24, 24, 24)
-        message.visibility = View.GONE
-        panel.addView(message, FrameLayout.LayoutParams(-1, -1))
-        web.settings.javaScriptEnabled = true
-        web.settings.domStorageEnabled = true
-        web.settings.allowFileAccess = false
-        web.settings.allowContentAccess = false
-        web.settings.javaScriptCanOpenWindowsAutomatically = false
-        web.settings.mediaPlaybackRequiresUserGesture = false
-        web.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
-                !sameOrigin(origin, request.url.toString())
+        message.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        errorPanel.addView(message, LinearLayout.LayoutParams(-1, -2))
+        retry.text = "重试"
+        retry.visibility = if (origin == null) View.GONE else View.VISIBLE
+        retry.setOnClickListener { loadEntry() }
+        errorPanel.addView(retry, LinearLayout.LayoutParams(-2, -2))
+        panel.addView(errorPanel, FrameLayout.LayoutParams(-1, -1))
+        applyPalette(context.resources.configuration)
 
-            override fun onPageFinished(view: WebView, url: String) {
-                if (sameOrigin(origin, url)) notifyActivity()
+        events.setMethodCallHandler { call, reply ->
+            when (call.method) {
+                "foreground" -> {
+                    foreground = call.arguments == true
+                    notifyActivity()
+                    reply.success(null)
+                }
+                "observeLoad" -> {
+                    observingLoad = true
+                    events.invokeMethod("loadProgress", loadProgress)
+                    reply.success(null)
+                }
+                else -> reply.notImplemented()
+            }
+        }
+        loadEntry()
+    }
+
+    private fun loadEntry() {
+        val directory = origin
+        if (directory == null) {
+            showError("目录地址无效。")
+            return
+        }
+        releaseWeb()
+        val view = WebView(panel.context)
+        web = view
+        configure(view)
+        applyPalette(panel.resources.configuration)
+        panel.addView(view, 0, FrameLayout.LayoutParams(-1, -1))
+        errorPanel.visibility = View.GONE
+        setProgress(0)
+        view.loadUrl("$directory/?client=mobile")
+    }
+
+    private fun configure(view: WebView) {
+        view.settings.javaScriptEnabled = true
+        view.settings.domStorageEnabled = true
+        view.settings.allowFileAccess = false
+        view.settings.allowContentAccess = false
+        view.settings.javaScriptCanOpenWindowsAutomatically = false
+        view.settings.mediaPlaybackRequiresUserGesture = false
+        view.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val blocked = !sameOrigin(origin, request.url.toString())
+                if (blocked && request.isForMainFrame && view === web) {
+                    setProgress(null)
+                }
+                return blocked
+            }
+
+            override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                if (view === web && sameOrigin(origin, url) && errorPanel.visibility == View.GONE) {
+                    setProgress(0)
+                }
+            }
+
+            override fun onPageFinished(view: WebView, url: String?) {
+                if (view === web && sameOrigin(origin, url) && errorPanel.visibility == View.GONE) {
+                    setProgress(null)
+                    notifyActivity()
+                }
             }
 
             override fun onReceivedError(
@@ -159,25 +233,43 @@ private class ControllerView(
                 request: WebResourceRequest,
                 error: WebResourceError,
             ) {
-                if (request.isForMainFrame) showError("无法访问目录服务。请检查地址和网络。")
+                if (view === web && request.isForMainFrame) {
+                    showError("无法访问目录服务。请检查地址和网络。")
+                }
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView,
+                request: WebResourceRequest,
+                errorResponse: WebResourceResponse,
+            ) {
+                if (view === web && request.isForMainFrame) {
+                    showError("目录服务返回错误（HTTP ${errorResponse.statusCode}）。")
+                }
             }
 
             override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
                 handler.cancel()
-                if (sameOrigin(origin, error.url)) {
+                if (view === web && sameOrigin(origin, error.url)) {
                     showError("目录证书未受信任。请核对域名和设备的证书设置。")
                 }
             }
 
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-                rendererGone = true
-                panel.removeView(web)
-                web.destroy()
-                showError("页面已暂停，请重新加载连接服务。")
+                if (view === web) {
+                    releaseWeb(stop = false)
+                    showError("页面已停止运行，请重试。")
+                }
                 return true
             }
         }
-        web.webChromeClient = object : WebChromeClient() {
+        view.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView, newProgress: Int) {
+                if (view === web && loadProgress != null) {
+                    setProgress(newProgress.coerceIn(0, 99))
+                }
+            }
+
             override fun onPermissionRequest(request: PermissionRequest) {
                 request.deny()
             }
@@ -188,37 +280,49 @@ private class ControllerView(
                 parameters: FileChooserParams,
             ): Boolean = chooseFile(callback, parameters.createIntent())
         }
-        events.setMethodCallHandler { call, reply ->
-            if (call.method == "foreground") {
-                foreground = call.arguments == true
-                notifyActivity()
-                reply.success(null)
-            } else reply.notImplemented()
-        }
-        if (origin == null) showError("目录地址无效。")
-        else web.loadUrl("$origin/?client=mobile")
+    }
+
+    private fun applyPalette(configuration: Configuration) {
+        val dark = (configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        val canvas = if (dark) Color.rgb(18, 22, 32) else Color.rgb(243, 245, 250)
+        panel.setBackgroundColor(canvas)
+        web?.setBackgroundColor(canvas)
+        message.setTextColor(if (dark) Color.rgb(237, 241, 250) else Color.rgb(22, 27, 41))
+        retry.setTextColor(if (dark) Color.rgb(157, 179, 255) else Color.rgb(41, 78, 216))
     }
 
     private fun notifyActivity() {
-        if (rendererGone) return
         val event = if (foreground) "nexdesk:resume" else "nexdesk:suspend"
-        web.evaluateJavascript("window.dispatchEvent(new Event('$event'));", null)
+        web?.evaluateJavascript("window.dispatchEvent(new Event('$event'));", null)
+    }
+
+    private fun setProgress(value: Int?) {
+        if (loadProgress == value) return
+        loadProgress = value
+        if (observingLoad) events.invokeMethod("loadProgress", value)
     }
 
     private fun showError(text: String) {
-        if (!rendererGone) web.visibility = View.INVISIBLE
+        setProgress(null)
+        web?.visibility = View.INVISIBLE
         message.text = text
-        message.visibility = View.VISIBLE
+        errorPanel.visibility = View.VISIBLE
+    }
+
+    private fun releaseWeb(stop: Boolean = true) {
+        val view = web ?: return
+        web = null
+        if (stop) view.stopLoading()
+        panel.removeView(view)
+        view.destroy()
     }
 
     override fun getView(): View = panel
 
     override fun dispose() {
         events.setMethodCallHandler(null)
-        if (!rendererGone) {
-            web.stopLoading()
-            panel.removeView(web)
-            web.destroy()
-        }
+        observingLoad = false
+        releaseWeb()
     }
 }

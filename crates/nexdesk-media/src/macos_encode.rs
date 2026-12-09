@@ -1,7 +1,7 @@
 //! One capture worker owns the compression session. Only the compressed bytes
 //! cross to the Native UDP actor, and no input surface outlives the encode call.
 use crate::{
-    CaptureTarget, Codec, FrameSize, MediaError, Quality, VideoColorSpace,
+    CaptureRegion, CaptureTarget, Codec, FrameSize, MediaError, Quality, VideoColorSpace,
     annex_b::Format,
     capture::{CaptureFrame, CapturePacer, CaptureSettings, PROBE_HEIGHT, PROBE_WIDTH},
     event_capture::macos_capture,
@@ -350,13 +350,14 @@ pub(crate) fn run(
     };
     while pacer.wait_for_frame(Duration::ZERO) {
         let mut worker = Worker::new(output, settings, pacer);
-        let mut submit = |image: &Image, region, scene, started: Instant| {
+        let mut submit = |image: &Image, region: Option<CaptureRegion>, scene, started: Instant| {
             let prepared = Instant::now();
             let accepted = worker.submit(image, scene)?;
             record(
                 accepted,
                 CaptureFrame {
                     region,
+                    backend: region.map(|_| "ScreenCaptureKit"),
                     text_detail: None,
                     size: image.size,
                     preparation: prepared - started,
@@ -436,7 +437,7 @@ mod tests {
             initial,
         )
         .unwrap();
-        let mut decoder = Decoder::new(format, size, color);
+        let mut decoder = Decoder::new(format, size, color, true);
         let mut bytes = vec![0; MAX_FRAME_BYTES - METADATA_SIZE];
         let mut delta_frames = 0;
         for index in 0..5 {

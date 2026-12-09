@@ -23,6 +23,7 @@ struct NexDeskVTDecoder {
     uint32_t encoded_width;
     uint32_t encoded_height;
     OSType pixel_format;
+    bool hardware;
     bool ready;
 };
 
@@ -100,7 +101,31 @@ static void decoded(void *context, void *frame, OSStatus status, VTDecodeInfoFla
     }
 }
 
+static bool start_session(NexDeskVTDecoder *decoder, CFDictionaryRef attributes, bool hardware) {
+    const void *keys[] = {hardware ? kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder
+                                  : kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder};
+    const void *values[] = {hardware ? kCFBooleanTrue : kCFBooleanFalse};
+    CFDictionaryRef specification = dictionary(keys, values, 1);
+    if (!specification) return false;
+    VTDecompressionOutputCallbackRecord callback = {decoded, NULL};
+    VTDecompressionSessionRef session = NULL;
+    OSStatus status = VTDecompressionSessionCreate(NULL, decoder->format, specification,
+        attributes, &callback, &session);
+    CFRelease(specification);
+    if (status != noErr || !session) {
+        if (session) {
+            VTDecompressionSessionInvalidate(session);
+            CFRelease(session);
+        }
+        return false;
+    }
+    decoder->session = session;
+    decoder->hardware = hardware;
+    return true;
+}
+
 int32_t nexdesk_vt_decode_open(uint32_t codec, uint32_t width, uint32_t height, bool full_range,
+                              bool prefer_hardware,
                               const NexDeskVTNal *sets, size_t count, NexDeskVTDecoder **output) {
     if (!output) return ND_VT_INVALID;
     *output = NULL;
@@ -138,24 +163,23 @@ int32_t nexdesk_vt_decode_open(uint32_t codec, uint32_t width, uint32_t height, 
     decoder->encoded_height = (uint32_t)size.height;
     decoder->pixel_format = full_range ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
                                        : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-    const void *keys[] = {kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder};
-    const void *values[] = {kCFBooleanTrue};
-    CFDictionaryRef hardware = dictionary(keys, values, 1);
     CFDictionaryRef attributes = output_attributes(decoder->pixel_format);
-    VTDecompressionOutputCallbackRecord callback = {decoded, NULL};
-    OSStatus status = hardware && attributes
-        ? VTDecompressionSessionCreate(NULL, format, hardware, attributes, &callback, &decoder->session)
-        : kVTAllocationFailedErr;
-    if (hardware) CFRelease(hardware);
+    bool started = attributes &&
+        ((prefer_hardware && start_session(decoder, attributes, true)) ||
+         start_session(decoder, attributes, false));
     if (attributes) CFRelease(attributes);
-    if (status != noErr || !decoder->session) {
+    if (!started) {
         nexdesk_vt_decode_close(decoder);
         return ND_VT_UNAVAILABLE;
     }
-    // RequireHardware implies EnableHardware. RealTime is a best-effort latency hint.
+    // RealTime is a best-effort latency hint for both decoder paths.
     VTSessionSetProperty(decoder->session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
     *output = decoder;
     return ND_VT_OK;
+}
+
+bool nexdesk_vt_decode_hardware(const NexDeskVTDecoder *decoder) {
+    return decoder && decoder->hardware;
 }
 
 static size_t sample_length(const NexDeskVTNal *nals, size_t count) {

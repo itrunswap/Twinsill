@@ -10,23 +10,23 @@ use std::{
 
 use nexdesk_core::{DeviceId, LanEndpoint, TransportPreference};
 use nexdesk_directory::{DirectoryClient, ServerOrigin};
-use nexdesk_media::{PeerConnectionState, TransportEngine};
+use nexdesk_media::{MediaStats, PeerConnectionState, TransportEngine};
 use nexdesk_session::{
-    ConnectedDesktop, DesktopRequest, SessionError,
+    ConnectedDesktop, DesktopRequest, FileTransferPeer, SessionError,
     collaboration::Capabilities,
     connect_desktop, connect_via_directory,
     control::{
         Action, ActionKind, ControlMessage, DesktopState, EndReason, Grant, INPUT_SILENCE,
         RECOVERY_GRACE,
     },
-    controller::ControllerIdentity,
+    controller::{ControllerIdentity, ControllerKey},
     native_ice::{NativeDiagnostic, NativeDiagnostics},
     pairing::{ConnectionSecret, CredentialKind, HostIdentity, PairingError},
     transport::NativeFallbackReason,
 };
 use nexdesk_store::{
-    DesktopPreferences, HostPreferences, SessionPreset, Store, StoreError, WorkspacePreferences,
-    WorkspaceProxy, controller_key,
+    DesktopPreferences, HostPreferences, SessionPreset, Store, StoreError, TransferHistoryRecord,
+    WorkspacePreferences, WorkspaceProxy, controller_key,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -39,6 +39,8 @@ use crate::{
     json_snapshot::JsonSnapshot,
     preview::{self, BUSY, HOST_CHANGED, MEDIA_FAILED, REJECTED, STOPPED, UNREACHABLE, Viewer},
 };
+
+static FILE_TRANSFER_PEER: Mutex<Option<FileTransferPeer>> = Mutex::new(None);
 
 const WAITING_CONSENT: u32 = 9;
 const DECLINED: u32 = 10;
@@ -76,6 +78,7 @@ const SECURITY_PASSWORD: u32 = 32;
 const RENDERS_SYSTEM_CURSOR: u32 = 64;
 const NATIVE_UDP_ONLY: u32 = 128;
 const WEBRTC_ONLY: u32 = 256;
+const FILES_ONLY: u32 = 512;
 
 pub(crate) struct DesktopContext {
     actions: mpsc::Sender<QueuedAction>,
@@ -85,6 +88,7 @@ pub(crate) struct DesktopContext {
     info: Mutex<DesktopInfo>,
     pub(crate) cursor: Mutex<crate::cursor::CursorPorts>,
     collaboration: Option<Arc<Context>>,
+    file_companion: Mutex<Option<FileCompanion>>,
 }
 
 impl DesktopContext {
@@ -149,14 +153,94 @@ struct ConnectOptions {
     renders_system_cursor: bool,
     force_relay: bool,
     transport_engine: Option<TransportPreference>,
+    video_enabled: bool,
+    approved_host: Option<(HostIdentity, Option<ControllerKey>)>,
 }
 
-enum Target {
+#[derive(Clone)]
+struct FileCompanion {
+    target: Target,
+    identity: HostIdentity,
+    code: ConnectionSecret,
+    controller: Option<ControllerKey>,
+    capabilities: Capabilities,
+    force_relay: bool,
+    transport: TransportPreference,
+}
+
+fn file_capabilities(grant: Option<Capabilities>) -> Option<Capabilities> {
+    let files = Capabilities::FILE_READ.with(Capabilities::FILE_WRITE);
+    grant
+        .map(|grant| grant.intersection(files))
+        .filter(|caps| caps.any_files())
+}
+
+/// Open an independent file connection using the active, authenticated viewer.
+/// Credentials and the pinned identity stay in the native viewer registry.
+#[unsafe(no_mangle)]
+pub extern "C" fn nexdesk_m4_connect_files(source: u64) -> u64 {
+    crate::ffi_guard(0, || {
+        let Some(viewer) = preview::lookup(source) else {
+            return 0;
+        };
+        let Some(companion) = viewer
+            .desktop
+            .as_ref()
+            .and_then(|desktop| desktop.file_companion.lock().ok()?.clone())
+        else {
+            return 0;
+        };
+        if preview::nexdesk_m1_status(source) != preview::STREAMING {
+            return 0;
+        }
+        spawn_viewer(ConnectOptions {
+            target: companion.target,
+            code: Some(companion.code),
+            remember: false,
+            control: false,
+            capabilities: Some(companion.capabilities),
+            device_authorization: companion.controller.is_some(),
+            auto_confirm_identity: false,
+            renders_system_cursor: false,
+            force_relay: companion.force_relay,
+            transport_engine: Some(companion.transport),
+            video_enabled: false,
+            approved_host: Some((companion.identity, companion.controller)),
+        })
+    })
+}
+
+#[derive(Clone)]
+pub(crate) enum Target {
     Lan(SocketAddr),
     Directory(ServerOrigin, DeviceId),
 }
 
 impl Target {
+    pub(crate) fn history_device_id(&self) -> String {
+        match self {
+            Self::Lan(endpoint) => endpoint.to_string(),
+            Self::Directory(_, device) => device.to_string(),
+        }
+    }
+
+    pub(crate) fn history_device_label(&self, store: &Store, id: &str) -> Option<String> {
+        match self {
+            Self::Lan(_) => store
+                .recent()
+                .ok()?
+                .into_iter()
+                .find(|device| device.endpoint == id)
+                .map(|device| device.label),
+            Self::Directory(origin, _) => store
+                .directory_recent()
+                .ok()?
+                .into_iter()
+                .find(|device| device.origin == origin.as_str() && device.device == id)
+                .map(|device| device.label),
+        }
+    }
+
     fn mode(&self) -> &'static str {
         match self {
             Self::Lan(_) => "lan",
@@ -351,9 +435,18 @@ fn start_viewer(
             | SECURITY_PASSWORD
             | RENDERS_SYSTEM_CURSOR
             | NATIVE_UDP_ONLY
-            | WEBRTC_ONLY)
+            | WEBRTC_ONLY
+            | FILES_ONLY)
         != 0
         || flags & DEVICE_AUTHORIZATION != 0 && capabilities.is_none()
+        || flags & FILES_ONLY != 0
+            && (flags & 1 != 0
+                || !capabilities.is_some_and(|caps| {
+                    caps.any_files()
+                        && Capabilities::FILE_READ
+                            .with(Capabilities::FILE_WRITE)
+                            .includes(caps)
+                }))
     {
         return 0;
     }
@@ -376,8 +469,7 @@ fn start_viewer(
         };
         Some(code)
     };
-    nexdesk_session::NativeIceLog::install_if_unset();
-    let options = ConnectOptions {
+    spawn_viewer(ConnectOptions {
         target,
         code: manual,
         remember: flags & 2 != 0,
@@ -388,15 +480,21 @@ fn start_viewer(
         renders_system_cursor: flags & RENDERS_SYSTEM_CURSOR != 0,
         force_relay,
         transport_engine,
-    };
+        video_enabled: flags & FILES_ONLY == 0,
+        approved_host: None,
+    })
+}
+
+fn spawn_viewer(options: ConnectOptions) -> u64 {
+    nexdesk_session::NativeIceLog::install_if_unset();
     let (actions, receive_actions) = mpsc::channel(96);
     let (trusted, trust) = watch::channel(false);
     let (release, release_requests) = watch::channel(0);
     let (video_visible, visibility) = watch::channel(true);
     let (cancel, canceled) = oneshot::channel();
-    let (collaboration, operations) = match capabilities {
+    let (collaboration, operations) = match options.capabilities {
         Some(_) => {
-            let (context, commands) = Context::new();
+            let (context, commands) = Context::new(Some(options.target.clone()));
             (Some(context), Some(commands))
         }
         None => (None, None),
@@ -409,6 +507,7 @@ fn start_viewer(
         info: Mutex::new(DesktopInfo::default()),
         cursor: Mutex::default(),
         collaboration,
+        file_companion: Mutex::default(),
     };
     let Some((id, viewer)) = Viewer::create(Some(state), cancel) else {
         return 0;
@@ -618,17 +717,18 @@ async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -
         .zip(commands.collaboration.take())
         .map(|(context, commands)| context.start(commands));
     let stored = Store::open();
+    let workspace = stored
+        .as_ref()
+        .ok()
+        .and_then(|store| store.workspace_preferences().ok());
     // A session uses the same engine through every reconnect and control upgrade.
-    let transport_engine = match options.transport_engine {
-        Some(engine) => engine,
-        None => match stored
+    let transport_engine = match options.transport_engine.or_else(|| {
+        workspace
             .as_ref()
-            .ok()
-            .and_then(|store| store.transport_engine().ok())
-        {
-            Some(engine) => engine,
-            None => return TRANSPORT_PREFERENCE_UNAVAILABLE,
-        },
+            .map(|preferences| preferences.transport_engine)
+    }) {
+        Some(engine) => engine,
+        None => return TRANSPORT_PREFERENCE_UNAVAILABLE,
     };
     match transport_engine {
         TransportPreference::WebRtc if !cfg!(feature = "webrtc") => return WEBRTC_UNAVAILABLE,
@@ -637,7 +737,9 @@ async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -
         }
         _ => {}
     }
-    let controller = if options.device_authorization {
+    let controller = if let Some((_, controller)) = options.approved_host.as_ref() {
+        controller.clone()
+    } else if options.device_authorization {
         match controller_key() {
             Ok(key) => Some(key),
             Err(_) => return DEVICE_KEY_UNAVAILABLE,
@@ -647,7 +749,11 @@ async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -
     };
     let saved_identity = stored.as_ref().ok().map(|store| options.target.pin(store));
     let confirm_first = options.auto_confirm_identity && matches!(saved_identity, Some(Ok(None)));
-    let pin = saved_identity.and_then(Result::ok).flatten();
+    let pin = options
+        .approved_host
+        .as_ref()
+        .map(|(identity, _)| *identity)
+        .or_else(|| saved_identity.and_then(Result::ok).flatten());
     let (code, mut pin) = if let Some(code) = options.code {
         (code, pin)
     } else {
@@ -661,42 +767,35 @@ async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -
         };
         (code, Some(pin))
     };
+    let file_transfer_peer = FILE_TRANSFER_PEER.lock().ok().and_then(|peer| peer.clone());
     let mut resume = None;
     let mut retries = ReconnectBudget::default();
     let mut noted = false;
     let mut control = options.control;
     let mut capabilities = options.capabilities;
-    let start_chroma_444 = transport_engine == TransportPreference::NativeUdp
+    let mut prefer_hardware_decode = workspace.as_ref().is_none_or(|prefs| prefs.hardware_decode);
+    let start_chroma_444 = prefer_hardware_decode
+        && transport_engine == TransportPreference::NativeUdp
         && cfg!(target_os = "windows")
-        && stored
-            .as_ref()
-            .ok()
-            .and_then(|store| {
-                let prefs = store.workspace_preferences().ok()?;
-                let remembered = prefs
-                    .remember_presets
-                    .then_some(pin)
-                    .flatten()
-                    .and_then(|identity| {
-                        store
-                            .session_preset(options.target.mode(), &identity.to_string())
-                            .ok()
-                            .flatten()
-                    })
-                    .and_then(|preset| preset.quality);
-                Some(remembered.map_or_else(
-                    || {
-                        prefs.chroma_444.unwrap_or_else(|| match prefs.quality {
-                            Some(preset) => preset != 1,
-                            None => store
-                                .desktop_preferences()
-                                .map_or(true, |settings| settings.quality != "smooth"),
-                        })
-                    },
-                    |quality| quality.wants_chroma_444(),
-                ))
-            })
-            .unwrap_or(true);
+        && workspace.as_ref().is_none_or(|prefs| {
+            let remembered = prefs
+                .remember_presets
+                .then_some(pin)
+                .flatten()
+                .and_then(|identity| {
+                    stored
+                        .as_ref()
+                        .ok()?
+                        .session_preset(options.target.mode(), &identity.to_string())
+                        .ok()
+                        .flatten()
+                })
+                .and_then(|preset| preset.quality);
+            remembered.map_or(
+                prefs.chroma_444.unwrap_or(prefs.quality != Some(1)),
+                |quality| quality.wants_chroma_444(),
+            )
+        });
     loop {
         let next_code = code.clone();
         let renewing = resume.is_some();
@@ -720,8 +819,11 @@ async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -
                 force_relay: options.force_relay,
                 system_cursor: options.renders_system_cursor,
                 transport_engine,
+                prefer_hardware_decode,
                 start_chroma_444,
                 native_diagnostics: diagnostics.as_ref(),
+                file_transfer_peer: file_transfer_peer.as_ref(),
+                video_enabled: options.video_enabled,
             };
             let confirm = move |identity: HostIdentity| async move {
                 if let Ok(mut info) = context.info.lock() {
@@ -793,6 +895,20 @@ async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -
                     }
                 }
                 while commands.actions.try_recv().is_ok() {}
+                if options.video_enabled
+                    && let Ok(mut companion) = context.file_companion.lock()
+                {
+                    *companion =
+                        file_capabilities(session.capabilities).map(|capabilities| FileCompanion {
+                            target: options.target.clone(),
+                            identity,
+                            code: code.clone(),
+                            controller: controller.clone(),
+                            capabilities,
+                            force_relay: options.force_relay,
+                            transport: transport_engine,
+                        });
+                }
                 let native = diagnostics.as_ref();
                 let outcome = drive(
                     viewer,
@@ -800,6 +916,7 @@ async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -
                     &mut session,
                     &mut commands,
                     native,
+                    prefer_hardware_decode,
                     |now| {
                         retries.frame(now);
                         if noted {
@@ -824,6 +941,9 @@ async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -
                     },
                 )
                 .await;
+                if let Ok(mut companion) = context.file_companion.lock() {
+                    *companion = None;
+                }
                 if let Outcome::Lost(reason) = &outcome
                     && let Some(native) = native
                 {
@@ -846,6 +966,9 @@ async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -
                         retries = ReconnectBudget::default();
                     }
                     Outcome::Lost(reason) => {
+                        if matches!(reason, RecoveryStage::SoftwareDecoderRetry) {
+                            prefer_hardware_decode = false;
+                        }
                         if let Some(feature) = &context.collaboration {
                             feature.record_recovery(reason);
                         }
@@ -957,18 +1080,68 @@ impl ReconnectBudget {
     }
 }
 
+fn webrtc_decode_stalled(stats: &MediaStats) -> bool {
+    stats.received_video_frames > 0
+        && stats.video_frames == 0
+        && stats.video_codec.as_deref().is_some_and(|mime| {
+            mime.eq_ignore_ascii_case("video/H264") || mime.eq_ignore_ascii_case("video/H265")
+        })
+}
+
+fn resume_media(
+    link: PeerConnectionState,
+    ready: bool,
+    stalled: &mut bool,
+    info: &Mutex<DesktopInfo>,
+) -> Option<RecoveryStage> {
+    if !ready || link != PeerConnectionState::Connected || !std::mem::take(stalled) {
+        return None;
+    }
+    if let Ok(mut info) = info.lock() {
+        info.media_interrupted = false;
+    }
+    Some(RecoveryStage::MediaResumed)
+}
+
 async fn drive(
     viewer: &Viewer,
     context: &DesktopContext,
     session: &mut ConnectedDesktop,
     commands: &mut Commands,
     diagnostics: Option<&NativeDiagnostics>,
+    prefer_hardware_decode: bool,
     mut on_frame: impl FnMut(Instant),
 ) -> Outcome {
     let view = &mut session.connection.view;
+    let video_enabled = session.connection.video_enabled;
+    let retry_software = video_enabled
+        && prefer_hardware_decode
+        && view.engine() == TransportEngine::WebRtc
+        && !cfg!(target_os = "windows");
+    let mut decode_stalled = false;
     let Some(mut pipes) = view.take_pipes() else {
         return Outcome::Done(MEDIA_FAILED);
     };
+    if !video_enabled {
+        let Some(files) = pipes.files.as_ref() else {
+            return Outcome::Done(MEDIA_FAILED);
+        };
+        let opened = async {
+            let (control, files) = tokio::join!(pipes.control.wait_open(), files.wait_open());
+            control && files
+        };
+        let ready = tokio::select! {
+            biased;
+            _ = &mut commands.cancel => {
+                let _ = pipes.control.send(&ControlMessage::Action(Action::simple(ActionKind::Close)).pack());
+                return Outcome::Done(STOPPED);
+            }
+            ready = tokio::time::timeout(Duration::from_secs(8), opened) => ready.unwrap_or(false),
+        };
+        if !ready {
+            return Outcome::Lost(RecoveryStage::ChannelClosed);
+        }
+    }
     let pointer = pipes.pointer.take();
     let mut input = nexdesk_session::pointer::PointerSender::default();
     let feature = context.collaboration.as_ref();
@@ -998,7 +1171,11 @@ async fn drive(
         }
     };
     let mut rendered = false;
-    let mut video_visible = *commands.video_visible.borrow_and_update();
+    let mut video_visible = video_enabled && *commands.video_visible.borrow_and_update();
+    if !video_enabled {
+        on_frame(Instant::now());
+        viewer.set_status(preview::STREAMING);
+    }
     let mut state = DesktopState::default();
     let mut release_pending = false;
     loop {
@@ -1014,7 +1191,7 @@ async fn drive(
                 release_pending = !input.send(Action::simple(ActionKind::Release), &channel, pointer.as_ref());
             }
             _ = commands.video_visible.changed() => {
-                video_visible = *commands.video_visible.borrow_and_update();
+                video_visible = video_enabled && *commands.video_visible.borrow_and_update();
                 video = VideoLiveness::new(Instant::now());
                 sender_probes = tokio::task::JoinSet::new();
                 stats_jobs = tokio::task::JoinSet::new();
@@ -1034,6 +1211,9 @@ async fn drive(
                     Some(ControlMessage::State(mut next)) => {
                         if let Ok(mut cursor) = context.cursor.lock() { cursor.update(next.cursor_kind); }
                         next.can_input &= session.grant == Grant::Control;
+                        if let Some(feature) = feature {
+                            feature.note_session_security(next.security);
+                        }
                         if let Ok(mut info) = context.info.lock() { info.desktop = next.clone(); }
                         state = next;
                     }
@@ -1058,7 +1238,7 @@ async fn drive(
                 }
             }
             _ = timer.tick() => {
-                if let Some(context) = feature
+                if video_enabled && let Some(context) = feature
                     && context.upgrade.swap(false, Relaxed) && session.grant == Grant::View
                 {
                     let _ = channel.send(&ControlMessage::Action(Action::simple(ActionKind::Close)).pack());
@@ -1074,8 +1254,14 @@ async fn drive(
                     ice_interrupted.get_or_insert_with(Instant::now);
                 } else {
                     ice_interrupted = None;
+                    if let Some(stage) = resume_media(link, !video_enabled, &mut stalled, &context.info) {
+                        record(stage);
+                    }
+                    if !video_enabled && link == PeerConnectionState::Connected {
+                        on_frame(Instant::now());
+                    }
                 }
-                let expects_frame = video_visible || !rendered;
+                let expects_frame = video_enabled && (video_visible || !rendered);
                 let now = Instant::now();
                 if video_visible && rendered && !disconnected && sender_probes.is_empty()
                     && video.probe_due(now) && let Some(feature) = feature && let Some(link) = feature.link() {
@@ -1083,8 +1269,15 @@ async fn drive(
                     let id = feature.next();
                     sender_probes.spawn(async move { (now, link.sender_frames(id).await) });
                 }
+                let picture_timeout = expects_frame && video.evidence.elapsed() >= RECOVERY_GRACE;
+                if picture_timeout && !rendered && retry_software && decode_stalled
+                    && link == PeerConnectionState::Connected && channel.is_open() {
+                    // ICE and the control pipe still work and complete video
+                    // pictures arrived. Resume on WebRTC with CPU codecs only.
+                    return Outcome::Lost(RecoveryStage::SoftwareDecoderRetry);
+                }
                 if ice_interrupted.is_some_and(|since| since.elapsed() >= RECOVERY_GRACE)
-                    || (expects_frame && video.evidence.elapsed() >= RECOVERY_GRACE) {
+                    || picture_timeout {
                     return Outcome::Lost(RecoveryStage::Timeout);
                 }
                 if !stalled && (disconnected || (expects_frame && video.evidence.elapsed() >= INPUT_SILENCE)) {
@@ -1097,7 +1290,7 @@ async fn drive(
                     if release_pending {
                         release_pending = !input.send(Action::simple(ActionKind::Release), &channel, pointer.as_ref());
                     }
-                    let heartbeat = Action::heartbeat(video_visible || !rendered);
+                    let heartbeat = Action::heartbeat(expects_frame);
                     // Retry on the next tick when SCTP is busy. The peer and frame
                     // watchdogs still detect actual transport loss.
                     let _ = channel.send(&ControlMessage::Action(heartbeat).pack());
@@ -1110,13 +1303,17 @@ async fn drive(
                     record(RecoveryStage::SourceIdle);
                 }
             }
-            _ = stats_tick.tick(), if video_visible && attachment.is_some() && stats_jobs.is_empty() => {
+            _ = stats_tick.tick(), if (video_visible || !video_enabled) && stats_jobs.is_empty()
+                && (attachment.is_some() || (retry_software && !rendered)) => {
                 let sample = view.stats();
                 stats_jobs.spawn(async move {
                     tokio::time::timeout(Duration::from_millis(180), sample).await.ok().and_then(Result::ok)
                 });
             }
             Some(Ok(sample)) = stats_jobs.join_next(), if !stats_jobs.is_empty() => {
+                if retry_software && !rendered && let Some(stats) = &sample {
+                    decode_stalled = webrtc_decode_stalled(stats);
+                }
                 if let Some(attachment) = &mut attachment {
                     let status = sound.as_ref().map(nexdesk_media::ReceivedSound::status).unwrap_or_default();
                     attachment.update_sample(Instant::now(), sample, status);
@@ -1126,7 +1323,7 @@ async fn drive(
                 // Poll input and video fairly after servicing high-priority lifecycle events.
                 tokio::select! {
                     queued = commands.actions.recv() => InteractiveUpdate::Input(queued),
-                    frame = view.next_frame(), if video_visible || !rendered => InteractiveUpdate::Frame(frame),
+                    frame = view.next_frame(), if video_enabled && (video_visible || !rendered) => InteractiveUpdate::Frame(frame),
                 }
             } => match update {
                 InteractiveUpdate::Frame(Ok(Some(frame))) => {
@@ -1134,10 +1331,8 @@ async fn drive(
                     video = VideoLiveness::new(now);
                     if !viewer.publish(frame) { return Outcome::Done(MEDIA_FAILED); }
                     if !rendered { rendered = true; record(RecoveryStage::FirstFrame); }
-                    if stalled && view.connection_state() == PeerConnectionState::Connected {
-                        stalled = false;
-                        if let Ok(mut info) = context.info.lock() { info.media_interrupted = false; }
-                        record(RecoveryStage::MediaResumed);
+                    if let Some(stage) = resume_media(view.connection_state(), true, &mut stalled, &context.info) {
+                        record(stage);
                     }
                     on_frame(now);
                 }
@@ -1190,6 +1385,7 @@ fn status(error: SessionError) -> u32 {
         },
         SessionError::Busy => BUSY,
         SessionError::Unsupported => UNSUPPORTED,
+        SessionError::Media(nexdesk_media::MediaError::CaptureUnavailable) => CAPTURE_FAILED,
         _ => MEDIA_FAILED,
     }
 }
@@ -1239,6 +1435,13 @@ enum LocalOperation {
         settings: DesktopPreferences,
     },
     WorkspacePreferences,
+    SetPreventSleep {
+        enabled: bool,
+    },
+    SetFileTransferPeer {
+        label: String,
+        code: String,
+    },
     SaveWorkspacePreferences {
         settings: WorkspacePreferences,
         #[serde(default)]
@@ -1265,6 +1468,15 @@ enum LocalOperation {
     },
     SessionHistory,
     ClearSessionHistory,
+    AppendTransferHistory {
+        entry: TransferHistoryRecord,
+    },
+    ListTransferHistory {
+        before_id: Option<i64>,
+        limit: Option<u16>,
+    },
+    TransferHistoryCount,
+    ClearTransferHistory,
 }
 
 /// # Safety
@@ -1331,6 +1543,14 @@ fn store_error_code(error: &StoreError) -> &'static str {
 }
 
 fn local_operation(operation: LocalOperation) -> Result<Value, StoreError> {
+    if let LocalOperation::SetFileTransferPeer { label, code } = &operation {
+        let mut peer = FILE_TRANSFER_PEER.lock().map_err(|_| StoreError::Invalid)?;
+        *peer = Some(FileTransferPeer::new(label, code));
+        return Ok(Value::Null);
+    }
+    if let LocalOperation::SetPreventSleep { enabled } = operation {
+        return Ok(json!(nexdesk_platform::set_prevent_sleep(enabled)));
+    }
     if matches!(operation, LocalOperation::DiscoverLan) {
         use nexdesk_session::discovery::{ScanResult, discover};
         if Store::open()?.desktop_preferences()?.lan_discovery_disabled {
@@ -1384,6 +1604,8 @@ fn local_operation(operation: LocalOperation) -> Result<Value, StoreError> {
     match operation {
         LocalOperation::DirectoryPresence { .. }
         | LocalOperation::DirectoryHealth { .. }
+        | LocalOperation::SetPreventSleep { .. }
+        | LocalOperation::SetFileTransferPeer { .. }
         | LocalOperation::DiscoverLan => {
             unreachable!("handled before database access")
         }
@@ -1445,7 +1667,9 @@ fn local_operation(operation: LocalOperation) -> Result<Value, StoreError> {
         LocalOperation::HostPreferences => Ok(json!(store.host_preferences()?)),
         LocalOperation::DesktopPreferences => Ok(json!(store.desktop_preferences()?)),
         LocalOperation::SaveDesktopPreferences { settings } => {
-            Ok(json!(store.save_desktop_preferences(settings)?))
+            let saved = store.save_desktop_preferences(settings)?;
+            crate::file_transfer::notify_download_root(&saved.download_root);
+            Ok(json!(saved))
         }
         LocalOperation::WorkspacePreferences => Ok(json!(store.workspace_preferences()?)),
         LocalOperation::SaveWorkspacePreferences {
@@ -1488,6 +1712,25 @@ fn local_operation(operation: LocalOperation) -> Result<Value, StoreError> {
             store.clear_session_history()?;
             Ok(json!({}))
         }
+        LocalOperation::AppendTransferHistory { entry } => {
+            let id = store.append_transfer_history(&entry)?;
+            crate::file_transfer::notify_transfer_history();
+            Ok(json!(id))
+        }
+        LocalOperation::ListTransferHistory { before_id, limit } => {
+            let limit = limit.unwrap_or(16);
+            // Path strings can grow when escaped. Bound pages to the snapshot ABI limit.
+            if limit > 24 {
+                return Err(StoreError::Invalid);
+            }
+            Ok(json!(store.list_transfer_history(before_id, limit)?))
+        }
+        LocalOperation::TransferHistoryCount => Ok(json!(store.transfer_history_count()?)),
+        LocalOperation::ClearTransferHistory => {
+            store.clear_transfer_history()?;
+            crate::file_transfer::notify_transfer_history();
+            Ok(Value::Null)
+        }
         LocalOperation::SaveHostPreferences { settings } => {
             LanEndpoint::parse(&settings.address, &settings.port.to_string())
                 .map_err(|_| StoreError::Invalid)?;
@@ -1522,6 +1765,62 @@ pub(crate) unsafe fn write_json(value: &impl Serialize, output: *mut u8, capacit
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn companion_uses_only_granted_file_permissions() {
+        assert_eq!(file_capabilities(None), None);
+        assert_eq!(file_capabilities(Some(Capabilities::CLIPBOARD)), None);
+        let read_only = Capabilities::CLIPBOARD.with(Capabilities::FILE_READ);
+        assert_eq!(
+            file_capabilities(Some(read_only)),
+            Some(Capabilities::FILE_READ)
+        );
+        assert_eq!(
+            file_capabilities(Some(Capabilities::ALL)),
+            Some(Capabilities::FILE_READ.with(Capabilities::FILE_WRITE))
+        );
+        assert_eq!(nexdesk_m4_connect_files(0), 0);
+    }
+
+    #[test]
+    fn file_only_ice_recovers_without_waiting_for_video() {
+        let info = Mutex::new(DesktopInfo {
+            media_interrupted: true,
+            ..DesktopInfo::default()
+        });
+        let mut stalled = true;
+        let connected = PeerConnectionState::Connected;
+        assert!(
+            resume_media(PeerConnectionState::Disconnected, true, &mut stalled, &info).is_none()
+        );
+        assert!(resume_media(connected, false, &mut stalled, &info).is_none());
+        assert!(stalled);
+        assert!(info.lock().is_ok_and(|info| info.media_interrupted));
+
+        assert!(matches!(
+            resume_media(connected, true, &mut stalled, &info),
+            Some(RecoveryStage::MediaResumed)
+        ));
+        assert!(!stalled);
+        assert!(info.lock().is_ok_and(|info| !info.media_interrupted));
+        assert!(resume_media(connected, true, &mut stalled, &info).is_none());
+    }
+
+    #[test]
+    fn software_retry_requires_received_pictures_with_no_decoded_output() {
+        let mut stats = MediaStats {
+            video_codec: Some("video/H264".into()),
+            ..MediaStats::default()
+        };
+        assert!(!webrtc_decode_stalled(&stats));
+        stats.received_video_frames = 3;
+        assert!(webrtc_decode_stalled(&stats));
+        stats.video_frames = 1;
+        assert!(!webrtc_decode_stalled(&stats));
+        stats.video_frames = 0;
+        stats.video_codec = Some("video/VP8".into());
+        assert!(!webrtc_decode_stalled(&stats));
+    }
 
     #[test]
     fn a_static_sender_can_prove_liveness_but_a_missing_picture_cannot() {

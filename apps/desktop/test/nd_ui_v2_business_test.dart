@@ -7,11 +7,13 @@ import 'package:twinsill_desktop/devices/devices_page.dart';
 import 'package:twinsill_desktop/lan/host_controller.dart';
 import 'package:twinsill_desktop/devices/lan_discovery.dart';
 import 'package:twinsill_desktop/lan/native_desktop.dart';
+import 'package:twinsill_desktop/lan/session_deck_screen.dart';
 import 'package:twinsill_desktop/lan/session_screen.dart';
 import 'package:twinsill_desktop/lan/session_terminal.dart';
 import 'package:twinsill_desktop/lan/session_window.dart';
 import 'package:twinsill_desktop/session/session_control_bar.dart';
 import 'package:twinsill_desktop/session/session_display_controller.dart';
+import 'package:twinsill_desktop/settings/settings_page.dart';
 import 'package:twinsill_desktop/settings/workspace_preferences.dart';
 import 'package:twinsill_desktop/ui/app_shell.dart';
 import 'package:twinsill_desktop/ui/components/nd_components.dart';
@@ -26,6 +28,51 @@ import 'package:twinsill_desktop/wall/wall_page.dart';
 import '../test_support/session_menu_fixture.dart';
 
 void main() {
+  testWidgets('security settings persist the default disconnect lock', (
+    tester,
+  ) async {
+    var category = SettingsCategory.appearance;
+    var preferences = const WorkspacePreferences();
+    final saved = <WorkspacePreferences>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildNexDeskTheme(Brightness.light),
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (_, update) => SettingsPage(
+              category: category,
+              onCategory: (next) => update(() => category = next),
+              preferences: preferences,
+              host: null,
+              saving: false,
+              onSave: (value) async {
+                saved.add(value);
+                update(() => preferences = value);
+              },
+              onReceiverChanged: (_) async {},
+              onResetPresets: () {},
+              onSaveProxy: (_, _) async => true,
+              onTemporaryPassword: () {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.byKey(const ValueKey('settings-category-security')));
+    await tester.pumpAndSettle();
+    const label = '远控结束后自动锁定被控屏幕';
+    expect(find.text(label), findsOneWidget);
+    final toggle = find.byWidgetPredicate(
+      (w) => w is NdSwitch && w.label == label,
+    );
+    expect(tester.widget<NdSwitch>(toggle).value, isFalse);
+    await tester.ensureVisible(toggle);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(saved.single.lockRemoteOnDisconnect, isTrue);
+    expect(tester.widget<NdSwitch>(toggle).value, isTrue);
+  });
+
   for (final brightness in Brightness.values) {
     final theme = buildNexDeskTheme(brightness);
     testWidgets(
@@ -52,8 +99,8 @@ void main() {
           for (final (destination, title) in const [
             (WorkspaceDestination.assist, '远程协助'),
             (WorkspaceDestination.devices, '正在访问本机'),
-            (WorkspaceDestination.wall, '尚未打开远程桌面。'),
-            (WorkspaceDestination.transfer, '拖文件到这里'),
+            (WorkspaceDestination.wall, '屏幕墙用于同时监看与群控多台设备'),
+            (WorkspaceDestination.transfer, '确认发送'),
             (WorkspaceDestination.feedback, '脱敏会话事件'),
           ]) {
             final nav = find.byKey(
@@ -81,7 +128,7 @@ void main() {
     );
 
     testWidgets(
-      '${brightness.name} keeps the session toolbar and 1:1 menu usable',
+      '${brightness.name} shows one tab strip and a usable floating 1:1 menu',
       (tester) async {
         final native = MenuDesktopFixture(control: true);
         await tester.binding.setSurfaceSize(const Size(580, 520));
@@ -89,9 +136,9 @@ void main() {
         await tester.pumpWidget(
           MaterialApp(
             theme: theme,
-            home: LanSessionScreen(
+            home: SessionDeckScreen(
               native: native,
-              launch: const SessionWindowLaunch(
+              initial: const SessionWindowLaunch(
                 viewer: 7,
                 address: '123456789',
                 origin: 'https://example.test',
@@ -109,15 +156,15 @@ void main() {
         await tester.pump(const Duration(milliseconds: 110));
         await tester.pumpAndSettle();
         final bar = find.byType(SessionControlBar);
-        expect(find.byTooltip('独立窗口悬浮控制菜单'), findsNothing);
-        expect(tester.getSize(bar).height, 44);
+        final deckBar = find.byKey(const ValueKey('session-deck-bar'));
+        expect(tester.getSize(deckBar).height, 38);
+        expect(bar, findsNothing);
+        expect(find.byTooltip('快速连接新设备').hitTestable(), findsOneWidget);
+        final floating = find.byTooltip('独立窗口悬浮控制菜单');
+        expect(floating.hitTestable(), findsOneWidget);
         expect(
-          tester
-              .widget<Material>(
-                find.descendant(of: bar, matching: find.byType(Material)).first,
-              )
-              .color,
-          NexDeskPalette.resolve(brightness).bgSidebar,
+          tester.getRect(floating).top,
+          greaterThan(tester.getRect(deckBar).bottom),
         );
         final session = tester.state(
           find.byType(LanSessionScreen),
@@ -129,11 +176,9 @@ void main() {
           '--pin',
           'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
         ]);
-        final resolution = find.byKey(
-          const ValueKey('session-display-trigger'),
-        );
-        await tester.ensureVisible(resolution);
-        await tester.tap(resolution);
+        await tester.tap(floating);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('显示'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('画面窗口适配'));
         await tester.pumpAndSettle();
@@ -183,7 +228,7 @@ void main() {
         );
         final expand = find.descendant(
           of: firstTile,
-          matching: find.byTooltip('打开专注视图'),
+          matching: find.byTooltip('墙内放大查看'),
         );
         expect(
           tester.getRect(firstTile).right - tester.getRect(expand).right,
@@ -325,7 +370,12 @@ void main() {
       );
       expect(find.text('123 456 789'), findsWidgets);
       expect(find.text('已信任'), findsOneWidget);
-      expect(find.text('文件传输'), findsNothing);
+      expect(
+        tester
+            .widget<NdButton>(find.widgetWithText(NdButton, '文件传输'))
+            .onPressed,
+        isNull,
+      );
       expect(find.text('远程终端'), findsNothing);
       await tester.tap(find.widgetWithText(NdButton, '仅观看'));
       expect(opened, (trusted, DeviceConnectionMode.view));
@@ -338,9 +388,9 @@ void main() {
       expect(tester.getRect(trustedRow), trustedRect);
       expect(tester.getRect(nearbyRow), nearbyRect);
       await mouse.removePointer();
-      await tester.tap(find.widgetWithText(NdButton, '弹出独立窗'));
+      await tester.tap(find.widgetWithText(NdButton, '加入屏幕墙'));
       expect(opened?.$1.address, discovered.address);
-      expect(opened?.$2, DeviceConnectionMode.window);
+      expect(opened?.$2, DeviceConnectionMode.wall);
       expect(tester.getSize(list).width, 300);
 
       await tester.enterText(find.byType(TextField), '192.168.2.25');
@@ -352,6 +402,74 @@ void main() {
       expect(opened, (savedOnly, DeviceConnectionMode.control));
     },
   );
+
+  for (final brightness in Brightness.values) {
+    testWidgets(
+      '${brightness.name} scales rows and keeps the control icon legible',
+      (tester) async {
+        const device = RecentDevice(
+          endpoint: '192.168.2.25:53980',
+          address: '192.168.2.25',
+          port: 53980,
+          label: '办公室工作站',
+          remembered: true,
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildNexDeskTheme(brightness),
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context)
+                  .copyWith(textScaler: const TextScaler.linear(1.5)),
+              child: child!,
+            ),
+            home: Scaffold(
+              body: DevicesPage(
+                host: null,
+                devices: const [device],
+                presence: (_) => '上次查询在线',
+                onAdd: () {},
+                onConnect: (_, _) {},
+                onAction: (_, _) {},
+              ),
+            ),
+          ),
+        );
+        final row = find.widgetWithText(NdTappable, device.label);
+        expect(tester.getSize(row).height, greaterThan(48));
+        await tester.tap(row);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+
+        final button = find.widgetWithText(NdButton, '远程控制');
+        final p = tester.element(button).nd;
+        final icon = find.descendant(
+          of: button,
+          matching: find.byWidgetPredicate(
+            (widget) => widget is NdIcon && widget.glyph == NdGlyph.mouse,
+          ),
+        );
+        final fill = p.accentFg.withValues(alpha: .16);
+        expect(tester.widget<NdIcon>(icon).color, p.accentFg);
+        expect(
+          find.ancestor(
+            of: icon,
+            matching: find.byWidgetPredicate(
+              (widget) =>
+                  widget is DecoratedBox &&
+                  widget.decoration is BoxDecoration &&
+                  (widget.decoration as BoxDecoration).color == fill,
+            ),
+          ),
+          findsOneWidget,
+        );
+        final bg = Color.alphaBlend(fill, p.accent);
+        expect(
+          (p.accentFg.computeLuminance() + .05) / (bg.computeLuminance() + .05),
+          greaterThanOrEqualTo(3),
+        );
+      },
+    );
+  }
 
   testWidgets(
     'local details replace self history and copy the raw invitation',

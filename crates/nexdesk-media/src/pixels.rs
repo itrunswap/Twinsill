@@ -74,6 +74,7 @@ struct DecodedPixels {
 #[cfg(target_os = "macos")]
 struct VideoToolboxPixels {
     image: crate::macos_decode::Image,
+    hardware: bool,
     visible: crate::FrameSize,
     portable: std::sync::OnceLock<RgbaBytes>,
     pool: PixelPool,
@@ -169,7 +170,11 @@ pub struct PixelFrame {
 
 impl PixelFrame {
     #[cfg(target_os = "macos")]
-    pub(crate) fn videotoolbox(image: crate::macos_decode::Image, pool: PixelPool) -> Self {
+    pub(crate) fn videotoolbox(
+        image: crate::macos_decode::Image,
+        pool: PixelPool,
+        hardware: bool,
+    ) -> Self {
         let size = image.size;
         Self {
             color: match image.color {
@@ -178,6 +183,7 @@ impl PixelFrame {
             },
             rgba: FramePixels(Storage::VideoToolbox(Box::new(VideoToolboxPixels {
                 image,
+                hardware,
                 visible: size,
                 portable: std::sync::OnceLock::new(),
                 pool,
@@ -188,9 +194,14 @@ impl PixelFrame {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", test))]
     pub(crate) fn is_videotoolbox(&self) -> bool {
         matches!(self.rgba.0, Storage::VideoToolbox(_))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn videotoolbox_hardware(&self) -> bool {
+        matches!(&self.rgba.0, Storage::VideoToolbox(pixels) if pixels.hardware)
     }
 
     #[cfg(target_os = "windows")]

@@ -225,3 +225,42 @@ fn evdev(usage: u32) -> Option<u16> {
         _ => return None,
     })
 }
+pub fn set_prevent_sleep(enabled: bool) -> bool {
+    !enabled
+}
+
+pub fn set_keep_display_awake(enabled: bool) -> bool {
+    !enabled
+}
+
+pub fn lock_screen() -> bool {
+    use std::process::{Command, Stdio};
+
+    Command::new("loginctl")
+        .args(["--no-ask-password", "lock-session"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+pub fn restart_computer() -> bool {
+    systemctl_power("reboot")
+}
+
+pub fn shutdown_computer() -> bool {
+    systemctl_power("poweroff")
+}
+
+fn systemctl_power(action: &str) -> bool {
+    use std::process::{Command, Stdio};
+
+    Command::new("systemctl")
+        .args(["--no-ask-password", action])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}

@@ -1,12 +1,17 @@
 import 'dart:async';
+import 'dart:io' show InternetAddress;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:twinsill_desktop/connection/desktop_settings.dart';
 import 'package:twinsill_desktop/ui/components/nd_components.dart';
 import 'package:twinsill_desktop/connection/target_validator.dart';
+import 'package:twinsill_desktop/connection/transport_engine.dart';
 import 'package:twinsill_desktop/connection/video_quality.dart';
+import 'package:twinsill_desktop/lan/connection_password.dart';
 import 'package:twinsill_desktop/lan/media_diagnostics.dart';
 import 'package:twinsill_desktop/lan/native_collaboration.dart';
 import 'package:twinsill_desktop/lan/native_desktop.dart';
@@ -27,22 +32,438 @@ import 'package:twinsill_desktop/ui/workspace_sidebar.dart';
 
 import '../test_support/session_menu_fixture.dart';
 
+import 'package:twinsill_desktop/wall/column_picker_popover.dart';
 import 'package:twinsill_desktop/wall/focus_session_view.dart';
+import 'package:twinsill_desktop/wall/screen_tile.dart';
 import 'package:twinsill_desktop/wall/wall_controller.dart';
 import 'package:twinsill_desktop/wall/wall_page.dart';
 import 'package:twinsill_desktop/wall/wall_session.dart';
 
 void main() {
+  for (final (size, scale, brightness, rows) in const [
+    (Size(720, 440), 1.0, Brightness.light, 1),
+    (Size(280, 440), 1.5, Brightness.dark, 2),
+  ]) {
+    testWidgets('wall column options stay single-line at ${size.width}px', (
+      tester,
+    ) async {
+      final wall = WallController(MenuDesktopFixture(), onEnded: (_) {});
+      addTearDown(wall.dispose);
+      await tester.binding.setSurfaceSize(size);
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildNexDeskTheme(brightness),
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context)
+                .copyWith(textScaler: TextScaler.linear(scale)),
+            child: child!,
+          ),
+          home: Scaffold(
+            body: Align(
+              alignment: Alignment.topRight,
+              child: ColumnPickerPopover(wall: wall, compact: true),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.byTooltip('自动列数'));
+      await tester.pumpAndSettle();
+      Finder option(int count) => find.byKey(ValueKey('wall-column-$count'));
+      final automatic = option(0);
+      final autoBounds = tester.getRect(automatic);
+      expect(tester.widget<NdButton>(automatic).active, isTrue);
+      expect(
+        autoBounds.width,
+        greaterThan(2 * tester.getSize(option(2)).width),
+      );
+      final rowTops = <double>{};
+      for (final count in [0, 2, 3, 4, 5, 6, 7, 8]) {
+        final button = option(count);
+        final bounds = tester.getRect(button);
+        final label = find.descendant(of: button, matching: find.byType(Text));
+        expect(tester.widget<Text>(label).maxLines, 1);
+        expect(
+          tester.renderObject<RenderParagraph>(label).didExceedMaxLines,
+          isFalse,
+        );
+        expect(bounds.height, closeTo(autoBounds.height, .01));
+        expect(bounds.left, greaterThanOrEqualTo(NdSpace.sm));
+        expect(bounds.right, lessThanOrEqualTo(size.width - NdSpace.sm));
+        if (count != 0) {
+          expect(bounds.top, greaterThan(autoBounds.bottom));
+          rowTops.add(bounds.top);
+        }
+      }
+      expect(rowTops.length, rows);
+      await tester.tap(option(8));
+      await tester.pumpAndSettle();
+      expect(wall.columns, 8);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('wall actions stay reachable at narrow widths with larger text', (
+    tester,
+  ) async {
+    final wall = WallController(MenuDesktopFixture(), onEnded: (_) {})
+      ..show(true);
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    try {
+      wall.add(_launch(1, label: '测试工作站'));
+      for (final width in [380.0, 412.0]) {
+        await tester.binding.setSurfaceSize(Size(width, 620));
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: nexdeskTheme(Brightness.light),
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context)
+                  .copyWith(textScaler: const TextScaler.linear(1.5)),
+              child: child!,
+            ),
+            home: Scaffold(
+              body: WallPage(wall: wall, onConnect: () {}),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final actions = find.byTooltip('屏幕墙操作');
+        expect(actions.hitTestable(), findsOneWidget);
+        await tester.tap(actions);
+        await tester.pumpAndSettle();
+        expect(find.text('添加到屏幕墙').hitTestable(), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+      }
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      wall.dispose();
+    }
+  });
+
+  for (final opensWindow in [true, false]) {
+    testWidgets(
+      'assistance ${opensWindow ? 'opens a deck tab in place' : 'falls back to wall focus'}',
+      (tester) async {
+        final native = _ConnectionDesktop();
+        final calls = _recordWindowCalls(tester, opensWindow: opensWindow);
+        await _mountShell(
+          tester,
+          const Size(1160, 740),
+          desktop: native,
+          validator: _ConnectValidator(),
+        );
+        await tester.tap(find.text('局域网直连'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey('assist-ip')),
+          '192.168.1.7',
+        );
+        await tester.enterText(
+          find.byKey(const ValueKey('assist-password')),
+          'Ab12Cd',
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const ValueKey('assist-connect')));
+        await tester.pump();
+        expect(find.text('正在打开远控窗口…'), findsOneWidget);
+        await tester.pumpAndSettle();
+
+        expect(native.attempts, [('192.168.1.7', true)]);
+        final opened = calls.singleWhere((call) => call.method == 'open');
+        expect(opened.arguments['multiTab'], isTrue);
+        final launch = SessionWindowLaunch.decode(
+          opened.arguments['launch'] as String,
+        );
+        expect(launch.fromWall, isTrue);
+        expect(launch.controlPaused, isFalse);
+        final sidebar = tester.widget<WorkspaceSidebar>(
+          find.byType(WorkspaceSidebar),
+        );
+        if (opensWindow) {
+          expect(sidebar.destination, WorkspaceDestination.assist);
+          expect(sidebar.sessions, 0);
+          expect(
+            find.byKey(const ValueKey('assist-local-card')),
+            findsOneWidget,
+          );
+          expect(find.byType(FocusSessionView), findsNothing);
+          await tester.tap(find.byKey(const ValueKey('workspace-nav-wall')));
+          await tester.pumpAndSettle();
+          expect(find.text('已开 0'), findsOneWidget);
+          expect(find.byType(ScreenTile), findsNothing);
+          expect(find.text('独立窗运行中 (1)'), findsOneWidget);
+        } else {
+          expect(sidebar.destination, WorkspaceDestination.wall);
+          expect(sidebar.sessions, 1);
+          expect(
+            tester
+                .widget<FocusSessionView>(find.byType(FocusSessionView))
+                .session
+                .viewer,
+            launch.viewer,
+          );
+        }
+        expect(native.preview.stopped, isEmpty);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
+
+  testWidgets(
+    'device viewing opens read-only and reuses the window until docked',
+    (tester) async {
+      final native = _ConnectionDesktop(saved: [_savedDevice(7, '观察工作站')]);
+      final calls = _recordWindowCalls(tester);
+      await _mountShell(
+        tester,
+        const Size(1160, 740),
+        desktop: native,
+        validator: _ConnectValidator(),
+      );
+      await tester.tap(find.byKey(const ValueKey('workspace-nav-devices')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(NdTappable, '观察工作站'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(NdButton, '仅观看'));
+      await tester.pumpAndSettle();
+
+      expect(native.attempts, [('192.168.1.7', false)]);
+      final opened = calls.singleWhere((call) => call.method == 'open');
+      final launch = SessionWindowLaunch.decode(
+        opened.arguments['launch'] as String,
+      );
+      expect(launch.controlPaused, isTrue);
+      expect(launch.fromWall, isTrue);
+      expect(find.text('远控中'), findsNWidgets(2));
+      expect(find.widgetWithText(NdButton, '仅观看'), findsNothing);
+
+      for (final action in ['聚焦远控', '加入屏幕墙']) {
+        await tester.tap(find.widgetWithText(NdButton, action));
+        await tester.pumpAndSettle();
+        expect(
+          tester
+              .widget<WorkspaceSidebar>(find.byType(WorkspaceSidebar))
+              .destination,
+          WorkspaceDestination.devices,
+        );
+      }
+      expect(native.attempts, hasLength(1));
+      expect(
+        calls
+            .where((call) => call.method == 'focus')
+            .map((call) => call.arguments),
+        [launch.viewer, launch.viewer],
+      );
+
+      await _notifyWindow(tester, 'docked', [
+        launch.viewer,
+        launch.viewer,
+        true,
+      ]);
+      await tester.pumpAndSettle();
+      final wall = tester.widget<WallPage>(find.byType(WallPage)).wall;
+      expect(wall.wallCount, 1);
+      expect(wall.tiles.single.controlPaused, isTrue);
+      expect(wall.focused, isNull);
+      expect(native.preview.stopped, isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets('a file connection shows its own progress message', (
+    tester,
+  ) async {
+    final native = _ConnectionDesktop(
+      saved: [_savedDevice(7, '文件工作站')],
+      wait: const {'192.168.1.7'},
+    );
+    await _mountShell(
+      tester,
+      const Size(1160, 740),
+      desktop: native,
+      validator: _ConnectValidator(),
+    );
+    await tester.tap(find.byKey(const ValueKey('workspace-nav-devices')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(NdTappable, '文件工作站'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(NdButton, '文件传输'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.text('正在建立文件连接…'), findsOneWidget);
+    await tester.tap(find.widgetWithText(NdButton, '取消'));
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+    'counts only wall tiles and closes a deck tab without reclaiming it',
+    (tester) async {
+      final native = _WallShellDesktop();
+      final calls = _recordWindowCalls(tester);
+      final wall = await _openWallShell(
+        tester,
+        const Size(1160, 720),
+        desktop: native,
+      );
+      final inside = wall.add(_launch(1, label: '墙内设备'))!;
+      final outside = wall.add(_launch(2, label: '独立设备'))!;
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(await wall.popOut(outside), isTrue);
+      await tester.pumpAndSettle();
+
+      final sidebar = find.byType(WorkspaceSidebar);
+      final wallNav = find.byKey(const ValueKey('workspace-nav-wall'));
+      final toolbar = find.byKey(const ValueKey('wall-toolbar'));
+      expect(tester.widget<WorkspaceSidebar>(sidebar).sessions, 1);
+      expect(
+        find.descendant(of: wallNav, matching: find.text('1')),
+        findsOneWidget,
+      );
+      expect(find.text('已开 1'), findsOneWidget);
+      expect(
+        find.descendant(of: toolbar, matching: find.text('墙内设备')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: toolbar, matching: find.text('独立设备')),
+        findsNothing,
+      );
+      final activeWindow = find.widgetWithText(NdButton, '独立窗运行中 (1)');
+      await tester.tap(activeWindow);
+      await tester.pumpAndSettle();
+      expect(calls.last.method, 'focus');
+      expect(calls.last.arguments, 2);
+
+      await _notifyWindow(tester, 'closed', 2);
+      await tester.pumpAndSettle();
+      expect(wall.tiles, [inside]);
+      expect(wall.windowSessions, isEmpty);
+      expect(activeWindow, findsNothing);
+      expect(native.preview.stopped, [2]);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'batch adds saved devices in selection order despite failure and cancellation',
+    (tester) async {
+      final native = _ConnectionDesktop(
+        saved: [
+          _savedDevice(6, '最后一台'),
+          _savedDevice(5, '先成功工作站'),
+          _savedDevice(3, '连接失败工作站'),
+          _savedDevice(4, '等待取消工作站'),
+        ],
+        fail: {'192.168.1.3'},
+        wait: {'192.168.1.4'},
+      );
+      final calls = _recordWindowCalls(tester);
+      await _mountShell(
+        tester,
+        const Size(1160, 740),
+        desktop: native,
+        validator: _ConnectValidator(),
+      );
+      await tester.tap(find.byKey(const ValueKey('workspace-nav-wall')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(NdButton, '添加设备到屏幕墙'));
+      await tester.pumpAndSettle();
+      expect(find.text('批量选择已存设备'), findsOneWidget);
+      for (final label in ['连接失败工作站', '等待取消工作站', '先成功工作站', '最后一台']) {
+        await tester.tap(find.widgetWithText(NdCheckbox, label));
+        await tester.pump();
+      }
+      await tester.tap(find.widgetWithText(NdButton, '连接并加入屏幕墙 (4)'));
+      await tester.pumpAndSettle();
+      expect(native.attempts.map((attempt) => attempt.$1), ['192.168.1.3']);
+      expect(find.text('连接失败'), findsOneWidget);
+      await tester.tap(find.widgetWithText(NdButton, '关闭'));
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(native.attempts.map((attempt) => attempt.$1), [
+        '192.168.1.3',
+        '192.168.1.4',
+      ]);
+      expect(find.text('正在加入屏幕墙…'), findsOneWidget);
+      await tester.tap(find.widgetWithText(NdButton, '取消'));
+      await tester.pumpAndSettle();
+
+      expect(native.attempts.map((attempt) => attempt.$1), [
+        '192.168.1.3',
+        '192.168.1.4',
+        '192.168.1.5',
+        '192.168.1.6',
+      ]);
+      final wall = tester.widget<WallPage>(find.byType(WallPage)).wall;
+      expect(wall.tiles.map((session) => session.label), ['先成功工作站', '最后一台']);
+      expect(wall.focused, isNull);
+      expect(find.text('已开 2'), findsOneWidget);
+      expect(calls.where((call) => call.method == 'open'), isEmpty);
+
+      await tester.tap(find.byTooltip('添加到屏幕墙'));
+      await tester.pumpAndSettle();
+      expect(find.text('已加入'), findsNWidgets(2));
+      expect(
+        tester
+            .widget<NdCheckbox>(find.widgetWithText(NdCheckbox, '先成功工作站'))
+            .onChanged,
+        isNull,
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  for (final opensWindow in [true, false]) {
+    testWidgets(
+      'wall thumbnail double click ${opensWindow ? 'opens a deck tab' : 'focuses the tile on fallback'}',
+      (tester) async {
+        final calls = _recordWindowCalls(tester, opensWindow: opensWindow);
+        final wall = await _openWallShell(tester, const Size(1160, 720));
+        final session = wall.add(_launch(1))!;
+        wall.add(_launch(2));
+        await tester.pump(const Duration(milliseconds: 250));
+        await tester.pumpAndSettle();
+        final first = find.byWidgetPredicate(
+          (widget) => widget is ScreenTile && widget.session == session,
+        );
+        final surface = find.descendant(
+          of: first,
+          matching: find.byType(RemoteSurface),
+        );
+        await tester.tap(surface);
+        await tester.pump(kDoubleTapTimeout);
+        expect(wall.selected, session);
+        expect(wall.focused, isNull);
+        expect(calls, isEmpty);
+
+        await tester.tap(surface);
+        await tester.pump(kDoubleTapMinTime + const Duration(milliseconds: 10));
+        await tester.tap(surface);
+        await tester.pumpAndSettle();
+        final opened = calls.single;
+        expect(opened.method, 'open');
+        expect(
+          SessionWindowLaunch.decode(opened.arguments['launch'] as String)
+              .fromWall,
+          isTrue,
+        );
+        expect(session.inWindow, opensWindow);
+        expect(wall.focused, opensWindow ? isNull : session);
+        expect(wall.wallCount, opensWindow ? 1 : 2);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
+
   for (final returnedViewer in [7, 8]) {
     testWidgets(
       'wall reclaims live viewer $returnedViewer from its child window',
       (tester) async {
         final native = MenuDesktopFixture(control: true);
-        final wall = WallController(
-          native,
-          onEnded: (_) {},
-          windowChrome: () => SessionWindowChrome.topBar,
-        );
+        final wall = WallController(native, onEnded: (_) {});
         const channel = MethodChannel('dev.nexdesk/session_window');
         const codec = StandardMethodCodec();
         final messenger = tester.binding.defaultBinaryMessenger;
@@ -50,6 +471,7 @@ void main() {
         messenger.setMockMethodCallHandler(channel, (call) async {
           if (call.method != 'open') return false;
           expect(native.preview.detached, [7]);
+          expect((call.arguments as Map)['multiTab'], returnedViewer == 7);
           detached = SessionWindowLaunch.decode(
             (call.arguments as Map)['launch'] as String,
           );
@@ -57,16 +479,24 @@ void main() {
         });
         try {
           wall.add(_launch(7));
+          wall.applyPreferences(
+            WorkspacePreferences({
+              WorkspacePreferences.multiTabWindowKey: returnedViewer == 7,
+              WorkspacePreferences.tabShowDeviceCodeKey: true,
+            }),
+          );
           final session = wall.sessions.single;
           wall.show(true);
           wall.tileVisibility(session, Object(), true);
           await tester.pump();
           expect(session.texture, 7);
+          final connectedAt = session.connectedAt!;
           expect(await wall.popOut(session), isTrue);
           expect(
-            detached!.preferences.sessionWindowChrome,
-            SessionWindowChrome.topBar,
+            detached!.connectedAt?.millisecondsSinceEpoch,
+            connectedAt.millisecondsSinceEpoch,
           );
+          expect(detached!.preferences.tabShowDeviceCode, isTrue);
           expect(wall.tiles, isEmpty);
           SessionWindow.onClosed(
             wall.windowClosed,
@@ -93,6 +523,7 @@ void main() {
           expect(session.viewer, returnedViewer);
           expect(session.texture, returnedViewer);
           expect(session.ready, isTrue);
+          if (returnedViewer == 7) expect(session.connectedAt, connectedAt);
           expect(session.controlPaused, isTrue);
           expect(native.preview.stopped, isEmpty);
         } finally {
@@ -103,6 +534,67 @@ void main() {
       },
     );
   }
+
+  testWidgets(
+    'the wall reclaims either deck tab without ending the other viewer',
+    (tester) async {
+      final native = MenuDesktopFixture(control: true);
+      final wall = WallController(native, onEnded: (_) {});
+      const channel = MethodChannel('dev.nexdesk/session_window');
+      const codec = StandardMethodCodec();
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final opened = <int>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method != 'open') return false;
+        opened.add((call.arguments as Map)['id'] as int);
+        return true;
+      });
+      SessionWindow.onClosed(
+        wall.windowClosed,
+        onDocked: (tab, viewer, paused) => wall.windowClosed(
+          tab,
+          returnedViewer: viewer,
+          controlPaused: paused,
+        ),
+      );
+      Future<void> returned(String method, Object args) =>
+          messenger.handlePlatformMessage(
+            channel.name,
+            codec.encodeMethodCall(MethodCall(method, args)),
+            (reply) => expect(codec.decodeEnvelope(reply!), isNull),
+          );
+      try {
+        wall.add(_launch(7));
+        wall.add(_launch(8));
+        wall.show(true);
+        final first = wall.sessions.first;
+        final second = wall.sessions.last;
+        for (final session in wall.sessions) {
+          wall.tileVisibility(session, Object(), true);
+        }
+        await tester.pump();
+        expect(await wall.popOut(first), isTrue);
+        expect(await wall.popOut(second), isTrue);
+        expect(opened, [7, 8]);
+        expect(wall.tiles, isEmpty);
+        await returned('docked', [7, 7, true]);
+        await returned('closed', 7);
+        await tester.pump();
+        expect(wall.tiles, [first]);
+        expect(second.inWindow, isTrue);
+        expect(first.controlPaused, isTrue);
+        await returned('docked', [8, 8, false]);
+        await tester.pump();
+        expect(wall.tiles, [first, second]);
+        expect(wall.selected, second);
+        expect(native.preview.stopped, isEmpty);
+      } finally {
+        SessionWindow.onClosed(null);
+        messenger.setMockMethodCallHandler(channel, null);
+        wall.dispose();
+      }
+    },
+  );
 
   testWidgets(
     'independent window retries transient defaults and releases control while video recovers',
@@ -262,49 +754,57 @@ void main() {
       }
     },
   );
-  test(
-    'all display presets match workspace defaults and preserve the chosen fps',
-    () {
-      const expected = [
-        (VideoProfile.auto, StreamResolution.native, null),
-        (VideoProfile.smooth, StreamResolution.fullHd, 6),
-        (VideoProfile.auto, StreamResolution.fullHd, 12),
-        (VideoProfile.clear, StreamResolution.qhd, 24),
-        (VideoProfile.clear, StreamResolution.native, 48),
-      ];
-      for (final p in SessionQualityPreset.values) {
-        final quality = WorkspacePreferences.fromJson({
-          'quality': p.index,
-          'fps': 144,
-        }).videoQuality(const VideoQuality());
-        expect((
-          quality.profile,
-          quality.resolution,
-          quality.maxMbps,
-        ), expected[p.index]);
-        expect(quality.fps, 144);
-        expect(SessionQualityPreset.of(quality), p);
-        for (final cap in [null, 1, 5, 80]) {
-          expect(
-            SessionQualityPreset.of(quality.withMaxMbps(cap)),
-            cap == p.mbps ? p : null,
-          );
-        }
+  test('workspace presets keep their bandwidth unless a limit is set', () {
+    const expected = [
+      (VideoProfile.auto, StreamResolution.native, null),
+      (VideoProfile.smooth, StreamResolution.fullHd, 6),
+      (VideoProfile.auto, StreamResolution.fullHd, 12),
+      (VideoProfile.clear, StreamResolution.qhd, 24),
+      (VideoProfile.clear, StreamResolution.native, 48),
+    ];
+    expect(
+      const WorkspacePreferences().videoQuality().matches(const VideoQuality()),
+      isTrue,
+    );
+    for (final p in SessionQualityPreset.values) {
+      final preferences = WorkspacePreferences.fromJson({
+        'quality': p.index,
+        'fps': 144,
+      });
+      final quality = preferences.videoQuality();
+      expect((
+        quality.profile,
+        quality.resolution,
+        quality.maxMbps,
+      ), expected[p.index]);
+      expect(quality.fps, 144);
+      expect(SessionQualityPreset.of(quality), p);
+      final automatic = preferences.withValue('bandwidth', 0).videoQuality();
+      expect(automatic.maxMbps, expected[p.index].$3);
+      expect(SessionQualityPreset.of(automatic), p);
+      final limited = preferences.withValue('bandwidth', 5).videoQuality();
+      expect(limited.maxMbps, 5);
+      expect(SessionQualityPreset.of(limited), isNull);
+      for (final cap in [1, 5, 80, p.mbps]) {
         expect(
-          SessionQualityPreset.of(
-            quality.withCaps(fixedFps: true, lowLatency: true),
-          ),
-          p,
+          SessionQualityPreset.of(quality.withMaxMbps(cap)),
+          cap == null || cap == p.mbps ? p : null,
         );
       }
       expect(
         SessionQualityPreset.of(
-          const VideoQuality(profile: VideoProfile.smooth, maxMbps: 5),
+          quality.withCaps(fixedFps: true, lowLatency: true),
         ),
-        isNull,
+        p,
       );
-    },
-  );
+    }
+    expect(
+      SessionQualityPreset.of(
+        const VideoQuality(profile: VideoProfile.smooth, maxMbps: 5),
+      ),
+      isNull,
+    );
+  });
 
   test(
     'video quality only writes enabled flags and reads previous presets',
@@ -317,14 +817,17 @@ void main() {
         'fixed_fps': true,
         'low_latency': true,
         'quality': SessionQualityPreset.original.index,
-      }).videoQuality(previous);
+        'bandwidth': 5,
+        'chroma_444': false,
+      }).videoQuality();
       expect(quality.isDefault, isFalse);
       expect(quality.toJson(), {
         'preset': 'clear',
         'fps': 30,
-        'max_mbps': 48,
+        'max_mbps': 5,
         'fixed_fps': true,
         'low_latency': true,
+        'chroma_444': false,
       });
       expect(VideoQuality.fromJson(quality.toJson()).matches(quality), isTrue);
     },
@@ -405,14 +908,62 @@ void main() {
         expect(SessionQualityPreset.of(ultra), SessionQualityPreset.ultra);
         expect(ultra.fixedFps, isTrue);
         await _tap(tester, '显示');
-        await _tap(tester, '媒体状态条');
-        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
-        await tester.pumpAndSettle();
-        expect(find.text('1920×1080 · 等待连接统计'), findsOneWidget);
+        expect(find.text('媒体状态条'), findsNothing);
         expect(native.collaboration.calls, isNot(contains('diagnostics')));
       } finally {
         await tester.pumpWidget(const SizedBox.shrink());
         wall.dispose();
+      }
+    },
+  );
+
+  testWidgets(
+    'focus tools share the guarded power actions and live cursor scaling',
+    (tester) async {
+      final native = _WallShellDesktop(powerActionsSupported: true);
+      final wall = await _openWallShell(
+        tester,
+        const Size(1160, 780),
+        desktop: native,
+      );
+      try {
+        wall.add(_launch(1, label: '办公室电脑'));
+        final session = wall.sessions.single;
+        wall.focus(session);
+        await tester.pumpAndSettle();
+        final more = find.byTooltip('更多工具');
+        await tester.tap(more);
+        await tester.pumpAndSettle();
+        for (final label in ['锁定计算机', '重启计算机', '关闭计算机']) {
+          expect(find.widgetWithText(NdMenuItem, label), findsOneWidget);
+        }
+        await _tap(tester, '重启计算机');
+        expect(find.textContaining('办公室电脑'), findsWidgets);
+        expect(native.collaboration.powerRequests, isEmpty);
+        await _tap(tester, '取消');
+        expect(native.collaboration.powerRequests, isEmpty);
+        await tester.tap(more);
+        await tester.pumpAndSettle();
+        await _tap(tester, '锁定计算机');
+        expect(native.collaboration.powerRequests, [(1, 'lock')]);
+
+        await _tap(tester, '显示');
+        await _tap(tester, '高级设置');
+        await _tap(tester, '根据被控分辨率缩放鼠标大小');
+        final save = native.localCalls.singleWhere(
+          (call) => call['operation'] == 'save_workspace_preferences',
+        );
+        expect(
+          WorkspacePreferences.fromJson(save['settings']).scaleCursor,
+          isFalse,
+        );
+        expect(session.scaleCursor, isFalse);
+        expect(
+          tester.widget<RemoteSurface>(find.byType(RemoteSurface)).scaleCursor,
+          isFalse,
+        );
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
       }
     },
   );
@@ -780,6 +1331,89 @@ void main() {
     },
   );
 
+  testWidgets('synchronized keyboard mapping follows each target OS', (
+    tester,
+  ) async {
+    final native = MenuDesktopFixture(control: true);
+    final wall = WallController(native, onEnded: (_) {});
+    try {
+      final first = await _focusWall(tester, wall);
+      wall.add(_launch(2));
+      final second = wall.sessions.last;
+      wall.tileVisibility(second, Object(), true);
+      wall.setSyncTarget(second, true);
+      wall.setSyncEnabled(true);
+      wall.focus(first);
+      await tester.pump();
+      second.info = const DesktopInfo(
+        generation: 1,
+        canInput: true,
+        remoteOs: 'macOS',
+      );
+      const preferences = WorkspacePreferences({
+        WorkspacePreferences.mapModifiersKey: true,
+      });
+      wall.applyPreferences(preferences);
+      native.actions.clear();
+      bool send(bool down) => wall.sendInput(
+        first.viewer,
+        DesktopAction.key,
+        generation: first.info.generation,
+        code: 0x000700e0,
+        down: down,
+      );
+      expect(send(true), isTrue);
+      wall.applyPreferences(
+        preferences.withValue(WorkspacePreferences.macCtrlKey, 'option'),
+      );
+      expect(send(false), isTrue);
+      expect(send(true), isTrue);
+      expect(send(false), isTrue);
+      expect(
+        native.actions
+            .where((entry) => entry.action == DesktopAction.key)
+            .map((entry) => (entry.viewer, entry.code, entry.down)),
+        [
+          (1, 0x000700e0, true),
+          (2, 0x000700e3, true),
+          (1, 0x000700e0, false),
+          (2, 0x000700e3, false),
+          (1, 0x000700e0, true),
+          (2, 0x000700e2, true),
+          (1, 0x000700e0, false),
+          (2, 0x000700e2, false),
+        ],
+      );
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      wall.dispose();
+    }
+  }, variant: const TargetPlatformVariant({TargetPlatform.windows}));
+
+  testWidgets('wall tabs show an alias or the LAN address as requested', (
+    tester,
+  ) async {
+    final wall = await _openWallShell(tester, const Size(1160, 720));
+    wall.add(_launch(1, label: '办公电脑'));
+    await tester.pumpAndSettle();
+    final toolbar = find.byKey(const ValueKey('wall-toolbar'));
+    Finder tabText(String value) => find.descendant(
+      of: toolbar,
+      matching: find.widgetWithText(NdButton, value),
+    );
+    expect(tabText('办公电脑'), findsOneWidget);
+    wall.applyPreferences(
+      const WorkspacePreferences({
+        WorkspacePreferences.tabShowDeviceCodeKey: true,
+      }),
+    );
+    await tester.pumpAndSettle();
+    expect(tabText('办公电脑'), findsNothing);
+    expect(tabText('192.168.1.1:53980'), findsOneWidget);
+    expect(find.byTooltip('办公电脑 · 192.168.1.1:53980'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets(
     'status disappears, tools update live and fit and follow indicate actual state',
     (tester) async {
@@ -937,7 +1571,14 @@ void main() {
           await tester.pumpAndSettle();
 
           final toolbar = find.byKey(const ValueKey('wall-toolbar'));
-          const actions = ['连接', '自动列数', '群控同步', '传文件', '弹出独立窗口', '断开屏幕墙内所有会话'];
+          const actions = [
+            '添加到屏幕墙',
+            '自动列数',
+            '群控同步',
+            '传文件',
+            '弹出独立窗口',
+            '断开屏幕墙内所有会话',
+          ];
           for (final tooltip in [
             ...actions,
             for (final id in [1, 2]) ...['专注 测试工作站 $id', '断开 测试工作站 $id'],
@@ -1076,8 +1717,31 @@ void main() {
 
         await tester.tap(status);
         await tester.pumpAndSettle();
-        expect(find.widgetWithText(NdModal, '连接与媒体统计'), findsOneWidget);
-        await _tap(tester, '关闭');
+        expect(find.text('网络诊断'), findsOneWidget);
+        expect(find.byType(NdModal), findsNothing);
+        native.actions.clear();
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+        final surface = tester.getRect(find.byType(RemoteSurface));
+        await tester.tapAt(
+          Offset(surface.right - 160, surface.center.dy),
+          kind: PointerDeviceKind.mouse,
+        );
+        expect(
+          native.actions
+              .where((event) => event.action == DesktopAction.key)
+              .map((event) => event.down),
+          [true, false],
+        );
+        expect(
+          native.actions
+              .where((event) => event.action == DesktopAction.button)
+              .map((event) => event.down),
+          [true, false],
+        );
+        expect(find.text('网络诊断'), findsOneWidget);
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+        expect(find.text('网络诊断'), findsNothing);
 
         final panels = find.byKey(const ValueKey('nd-menu-panel'));
         Rect panel(double width) => [
@@ -1226,9 +1890,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byTooltip('自动列数'), findsOneWidget);
 
-    await tester.tap(find.text('连接设备'));
+    await tester.tap(find.widgetWithText(NdButton, '添加设备到屏幕墙'));
     await tester.pumpAndSettle();
-    expect(find.text('快速连接设备'), findsOneWidget);
+    expect(find.text('输入设备代码 / LAN 地址'), findsOneWidget);
     await tester.enterText(find.byType(TextField).last, 'Ab12Cd');
     await tester.tap(find.text('局域网直连'));
     await tester.pumpAndSettle();
@@ -1333,21 +1997,128 @@ WallSession _session(MenuDesktopFixture native) =>
       ..grant = CollaborationCapability.display.bit;
 
 class _WallShellDesktop extends MenuDesktopFixture {
-  _WallShellDesktop() : super(control: true);
+  _WallShellDesktop({super.powerActionsSupported, super.preview})
+    : super(control: true);
 
   @override
   bool get supportsDirectory => false;
 
   @override
-  Future<Object?> local(Map<String, Object?> request) async =>
-      switch (request['operation']) {
-        'desktop_preferences' => throw StateError('No receiver in wall test'),
-        'recent' => const [],
-        _ => super.local(request),
-      };
+  Future<Object?> local(Map<String, Object?> request) async {
+    if (request['operation'] == 'save_workspace_preferences') {
+      localCalls.add(request);
+      return request['settings'];
+    }
+    return switch (request['operation']) {
+      'desktop_preferences' => throw StateError('No receiver in wall test'),
+      'recent' => const [],
+      _ => super.local(request),
+    };
+  }
 }
 
-Future<WallController> _openWallShell(WidgetTester tester, Size size) async {
+class _ConnectionPreview extends MenuPreviewFixture {
+  final waiting = <int>{};
+
+  @override
+  PreviewState inspect(int viewer) => waiting.contains(viewer)
+      ? const PreviewState(status: 1)
+      : super.inspect(viewer);
+}
+
+class _ConnectionDesktop extends _WallShellDesktop {
+  _ConnectionDesktop({
+    this.saved = const [],
+    this.fail = const {},
+    this.wait = const {},
+  }) : super(preview: _ConnectionPreview());
+
+  final List<Map<String, Object?>> saved;
+  final Set<String> fail, wait;
+  final attempts = <(String, bool)>[];
+
+  @override
+  Future<Object?> local(Map<String, Object?> request) =>
+      request['operation'] == 'recent'
+      ? Future.value(saved)
+      : super.local(request);
+
+  @override
+  int connectTarget(
+    String address,
+    int port,
+    String? origin,
+    ConnectionPassword password, {
+    bool forceRelay = false,
+    TransportEnginePreference? transportEngine,
+    bool videoEnabled = true,
+  }) {
+    attempts.add((address, password.control));
+    if (fail.contains(address)) return 0;
+    final viewer = 100 + attempts.length;
+    if (wait.contains(address)) {
+      (preview as _ConnectionPreview).waiting.add(viewer);
+    }
+    return viewer;
+  }
+}
+
+class _ConnectValidator implements TargetValidator {
+  @override
+  int get defaultLanPort => 53980;
+
+  @override
+  TargetIssue? checkDeviceId(String id) =>
+      RegExp(r'^\d{9}$').hasMatch(id) ? null : TargetIssue.deviceId;
+
+  @override
+  TargetIssue? checkLan(String address, String port) {
+    if (InternetAddress.tryParse(address) == null) return TargetIssue.address;
+    final value = int.tryParse(port);
+    return value == null || value < 1 || value > 65535
+        ? TargetIssue.port
+        : null;
+  }
+}
+
+Map<String, Object?> _savedDevice(int id, String label) => {
+  'endpoint': '192.168.1.$id:53980',
+  'address': '192.168.1.$id',
+  'port': 53980,
+  'label': label,
+  'remembered': true,
+  'connected_at': id,
+};
+
+const _sessionWindows = MethodChannel('dev.nexdesk/session_window');
+
+List<MethodCall> _recordWindowCalls(
+  WidgetTester tester, {
+  bool opensWindow = true,
+}) {
+  final calls = <MethodCall>[];
+  final messenger = tester.binding.defaultBinaryMessenger;
+  messenger.setMockMethodCallHandler(_sessionWindows, (call) async {
+    calls.add(call);
+    return call.method != 'open' || opensWindow;
+  });
+  addTearDown(() => messenger.setMockMethodCallHandler(_sessionWindows, null));
+  return calls;
+}
+
+Future<void> _notifyWindow(WidgetTester tester, String method, Object args) =>
+    tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+      _sessionWindows.name,
+      const StandardMethodCodec().encodeMethodCall(MethodCall(method, args)),
+      null,
+    );
+
+Future<void> _mountShell(
+  WidgetTester tester,
+  Size size, {
+  MenuDesktopFixture? desktop,
+  TargetValidator? validator,
+}) async {
   await tester.binding.setSurfaceSize(size);
   addTearDown(() => tester.binding.setSurfaceSize(null));
   await tester.pumpWidget(
@@ -1355,12 +2126,21 @@ Future<WallController> _openWallShell(WidgetTester tester, Size size) async {
       theme: nexdeskTheme(Brightness.light)
           .copyWith(platform: TargetPlatform.windows),
       home: AppShell(
-        validator: null,
-        desktop: _WallShellDesktop(),
+        validator: validator,
+        desktop: desktop ?? _WallShellDesktop(),
         defaultDirectory: '',
       ),
     ),
   );
+  await tester.pumpAndSettle();
+}
+
+Future<WallController> _openWallShell(
+  WidgetTester tester,
+  Size size, {
+  MenuDesktopFixture? desktop,
+}) async {
+  await _mountShell(tester, size, desktop: desktop);
   await tester.tap(find.byKey(const ValueKey('workspace-nav-wall')));
   await tester.pumpAndSettle();
   return tester.widget<WallPage>(find.byType(WallPage)).wall;

@@ -25,6 +25,10 @@ enum NdGlyph {
   sync,
   mouse,
   folder,
+  folderPlus,
+  home,
+  hardDrive,
+  edit,
   file,
   external,
   fullscreen,
@@ -32,6 +36,9 @@ enum NdGlyph {
   fitScreen,
   adjustments,
   metrics,
+  signal,
+  pin,
+  shield,
   more,
   audio,
   mute,
@@ -281,7 +288,23 @@ class _GlyphPainter extends CustomPainter {
       case NdGlyph.mouse:
         box(6.5, 3, 11, 18, 5.5);
         line(12, 3.5, 12, 8.5);
-      case NdGlyph.folder:
+      case NdGlyph.home:
+        canvas.drawPath(
+          Path()
+            ..moveTo(3, 11)
+            ..lineTo(12, 3)
+            ..lineTo(21, 11)
+            ..moveTo(5, 10)
+            ..lineTo(5, 21)
+            ..lineTo(10, 21)
+            ..lineTo(10, 15)
+            ..lineTo(14, 15)
+            ..lineTo(14, 21)
+            ..lineTo(19, 21)
+            ..lineTo(19, 10),
+          pen,
+        );
+      case NdGlyph.folder || NdGlyph.folderPlus:
         path(const [
           Offset(3, 6),
           Offset(9.5, 6),
@@ -290,6 +313,30 @@ class _GlyphPainter extends CustomPainter {
           Offset(21, 19),
           Offset(3, 19),
         ], closed: true);
+        if (glyph == NdGlyph.folderPlus) {
+          line(9, 13.5, 15, 13.5);
+          line(12, 10.5, 12, 16.5);
+        }
+      case NdGlyph.hardDrive:
+        path(const [
+          Offset(3, 13),
+          Offset(6, 5),
+          Offset(18, 5),
+          Offset(21, 13),
+        ]);
+        box(3, 13, 18, 6, 1.5);
+        canvas.drawCircle(const Offset(7, 16), 1, ink);
+        line(11, 16, 17, 16);
+      case NdGlyph.edit:
+        path(const [
+          Offset(4, 20),
+          Offset(5, 15.5),
+          Offset(16.5, 4),
+          Offset(20, 7.5),
+          Offset(8.5, 19),
+          Offset(4, 20),
+        ], closed: true);
+        line(14, 6.5, 17.5, 10);
       case NdGlyph.file:
         path(const [
           Offset(6, 3),
@@ -347,6 +394,34 @@ class _GlyphPainter extends CustomPainter {
         ]);
         line(12, 17, 12, 20);
         line(8, 20, 16, 20);
+      case NdGlyph.signal:
+        line(5, 19, 5, 16);
+        line(10, 19, 10, 12);
+        line(15, 19, 15, 8);
+        line(20, 19, 20, 4);
+      case NdGlyph.pin:
+        final head = Path()
+          ..moveTo(8, 4)
+          ..lineTo(16, 4)
+          ..lineTo(15, 9)
+          ..lineTo(18, 13)
+          ..lineTo(18, 15)
+          ..lineTo(6, 15)
+          ..lineTo(6, 13)
+          ..lineTo(9, 9)
+          ..close();
+        canvas.drawPath(head, filled ? ink : pen);
+        line(12, 15, 12, 21);
+      case NdGlyph.shield:
+        final shield = Path()
+          ..moveTo(12, 3)
+          ..lineTo(20, 6)
+          ..lineTo(20, 11)
+          ..quadraticBezierTo(20, 17, 12, 21)
+          ..quadraticBezierTo(4, 17, 4, 11)
+          ..lineTo(4, 6)
+          ..close();
+        canvas.drawPath(shield, filled ? ink : pen);
       case NdGlyph.more:
         for (final x in [5.5, 12.0, 18.5]) {
           canvas.drawCircle(Offset(x, 12), 1.55, ink);

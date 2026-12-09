@@ -8,7 +8,6 @@ import 'package:twinsill_desktop/ui/components/nd_components.dart';
 import 'package:twinsill_desktop/connection/directory_origin.dart';
 import 'package:twinsill_desktop/connection/session_permissions.dart';
 import 'package:twinsill_desktop/connection/video_quality.dart';
-import 'package:twinsill_desktop/connection/video_quality_fields.dart';
 import 'package:twinsill_desktop/lan/connection_approval_dialog.dart';
 import 'package:twinsill_desktop/lan/connection_password.dart';
 import 'package:twinsill_desktop/lan/host_controller.dart';
@@ -103,51 +102,6 @@ void main() {
     final old = DesktopSettings.fromJson(settings.toJson()..remove('video'));
     expect(old.videoQuality.toJson(), {'preset': 'clear', 'fps': 24});
   });
-
-  testWidgets(
-    'selects a quality preset and overrides limits on a narrow form',
-    (tester) async {
-      var quality = const VideoQuality();
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: Center(
-              child: SizedBox(
-                width: 280,
-                child: StatefulBuilder(
-                  builder: (context, setState) => VideoQualityFields(
-                    value: quality,
-                    onChanged: (selected) => setState(() => quality = selected),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      );
-
-      Future<void> choose(String initial, String next) async {
-        await tester.tap(find.text(initial));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text(next).last);
-        await tester.pumpAndSettle();
-      }
-
-      await choose('自动', '文字清晰');
-      expect(quality.resolution, StreamResolution.native);
-      expect(quality.fps, 30);
-      await choose('按远端尺寸', '2160p · 4K');
-      await choose('30 FPS', '10 FPS');
-      await choose('自动按画质模式', '32 Mbps');
-      expect(quality.toJson(), {
-        'preset': 'clear',
-        'fps': 10,
-        'resolution': 'uhd',
-        'max_mbps': 32,
-      });
-      expect(tester.takeException(), isNull);
-    },
-  );
 
   test(
     'extracts the remote port without confusing an IPv6 component with a port',

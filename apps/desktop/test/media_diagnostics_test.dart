@@ -1,13 +1,24 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:twinsill_desktop/connection/desktop_settings.dart';
+import 'package:twinsill_desktop/connection/video_quality.dart';
 import 'package:twinsill_desktop/lan/media_diagnostics.dart';
 import 'package:twinsill_desktop/lan/native_collaboration.dart';
 import 'package:twinsill_desktop/lan/native_desktop.dart';
 import 'package:twinsill_desktop/lan/remote_surface.dart';
-import 'package:twinsill_desktop/lan/session_tools.dart';
-import 'package:twinsill_desktop/preview/native_preview.dart';
+import 'package:twinsill_desktop/lan/session_window.dart';
+import 'package:twinsill_desktop/session/session_diagnostics_card.dart';
 import 'package:twinsill_desktop/session/session_display_controller.dart';
-import 'package:twinsill_desktop/session/session_media_status.dart';
+import 'package:twinsill_desktop/session/session_popovers.dart';
+import 'package:twinsill_desktop/ui/components/nd_components.dart';
+import 'package:twinsill_desktop/ui/components/nd_popover.dart';
+import 'package:twinsill_desktop/ui/theme/nd_theme.dart';
+
+import '../test_support/session_menu_fixture.dart'
+    show menuLocalSystem, menuRemoteSystem;
 
 void main() {
   test('exports the transport engine from session media', () {
@@ -70,63 +81,263 @@ void main() {
     });
   });
 
-  testWidgets('connection statistics shows the Native UDP fallback cause', (
+  testWidgets(
+    'diagnostics starts with five rows and expands real media details',
+    (tester) async {
+      final session = _DiagnosticSession();
+      await tester.binding.setSurfaceSize(const Size(560, 440));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await _showPopovers(tester, session);
+      await _tap(tester, '打开诊断');
+      final panel = find.ancestor(
+        of: find.byType(SessionDiagnosticsCard),
+        matching: find.byType(NdPopoverSurface),
+      );
+      expect(tester.getSize(panel).width, 340);
+      expect(find.text('网络诊断'), findsOneWidget);
+      for (final label in ['连接时间', '连接方式', '连接质量', '帧率', '网络延时']) {
+        expect(find.text(label), findsOneWidget);
+      }
+      expect(find.textContaining(RegExp(r'^00:12:\d{2}$')), findsOneWidget);
+      expect(find.text('P2P 直连 · Native UDP'), findsOneWidget);
+      expect(find.text('流畅 · 118.6 KB/s'), findsOneWidget);
+      expect(find.text('16 fps'), findsOneWidget);
+      expect(find.text('22 ms'), findsOneWidget);
+      expect(find.text('连接详情'), findsNothing);
+
+      await _tap(tester, '展开');
+      for (final label in [
+        '连接详情',
+        'Native UDP · FEC',
+        'ChaCha20-Poly1305',
+        '0.0% · FEC 恢复 3',
+        '超清 · 上限 24 Mbps',
+        '自动适应窗口',
+        '硬编(Media Foundation) / 硬解(VideoToolbox)',
+        'H.265 (HEVC)',
+        'DXGI Desktop Duplication',
+        'HDR',
+        '已启用（实时视频）',
+        '4:2:0 · BT.709',
+        '分辨率&缩放',
+        '2880×1600 Scale 200% · HiDPI (本地) /\n1920×1080 Scale 125% (远端)',
+        '2.9 ms',
+        '系统性能',
+        'Apple M2 (本地) /\nIntel Core i7-12700 (远端)',
+        'Apple M2 (本地) /\nNVIDIA GeForce RTX 3060 (远端)',
+        '8.0 GB (本地) /\n15.9 GB (远端)',
+        'macOS (本地) /\nWindows (远端)',
+        '0.1.15 (本地) /\n0.1.14 (远端)',
+      ]) {
+        expect(find.text(label), findsOneWidget, reason: label);
+      }
+      final hdr = find.widgetWithText(Row, 'HDR').first;
+      expect(
+        find.descendant(of: hdr, matching: find.text('已关闭')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('1920×1080'), findsOneWidget);
+      expect(find.textContaining('→'), findsNothing);
+      expect(session.collaboration.diagnosticCalls, 1);
+      final collapse = find.text('收起');
+      final position = tester.getCenter(collapse);
+      expect(position.dy, closeTo(tester.getCenter(find.text('网络延时')).dy, .01));
+      await tester.ensureVisible(find.text('邻窗版本'));
+      await tester.pumpAndSettle();
+      expect(tester.getCenter(collapse), position);
+      final panelBounds = tester.getRect(panel);
+      expect(panelBounds.bottom, lessThanOrEqualTo(440));
+      final viewport = tester.getRect(
+        find.byKey(const ValueKey('session-diagnostics-details')),
+      );
+      expect(
+        tester.getRect(find.text('邻窗版本')).bottom,
+        lessThanOrEqualTo(viewport.bottom),
+      );
+
+      session.collaboration.sentSize = const (1280, 720);
+      session.scale = SurfaceScale.original;
+      session.info = const DesktopInfo(
+        transportEngine: 'native-udp-v1',
+        route: 'relay',
+        decodeFps: 40,
+        rttMs: 65,
+        decodeMs: 0,
+      );
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump();
+      expect(find.text('TURN 中继 · Native UDP'), findsOneWidget);
+      expect(find.text('40 fps'), findsOneWidget);
+      expect(find.text('65 ms'), findsOneWidget);
+      expect(find.text('原始尺寸 1:1'), findsOneWidget);
+      expect(find.text('解码耗时'), findsNothing);
+      expect(find.textContaining('1280×720'), findsNothing);
+      expect(session.collaboration.diagnosticCalls, 1);
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump();
+      expect(session.collaboration.diagnosticCalls, 2);
+      expect(find.text('传输缩放'), findsOneWidget);
+      expect(find.text('1920×1080 → 1280×720'), findsOneWidget);
+      await _tap(tester, '收起');
+      expect(find.text('连接详情'), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.macOS}),
+  );
+
+  testWidgets('diagnostics uses only the fields reported by older peers', (
     tester,
   ) async {
     final session = _DiagnosticSession();
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Builder(
-          builder: (context) => TextButton(
-            onPressed: SessionToolActions(context, session).diagnostics,
-            child: const Text('统计'),
-          ),
-        ),
-      ),
-    );
-    await tester.tap(find.text('统计'));
-    await tester.pumpAndSettle();
-    expect(find.text('传输引擎'), findsOneWidget);
-    expect(find.text('WebRTC'), findsOneWidget);
-    expect(find.text('Native UDP 回退原因'), findsOneWidget);
-    expect(find.text('等待首帧超时'), findsOneWidget);
-    expect(find.text('ice_receive_closed · buffer: closed'), findsOneWidget);
-    expect(
-      tester.getTopLeft(find.text('WebRTC')).dx,
-      tester.getTopLeft(find.text('等待首帧超时')).dx,
-    );
-    expect(
-      tester.getTopLeft(find.text('传输引擎')).dx,
-      tester.getTopLeft(find.text('Native UDP 回退原因')).dx,
-    );
-    expect(tester.takeException(), isNull);
+    session.collaboration.reportRemoteHardware = false;
+    await _showPopovers(tester, session);
+    await _tap(tester, '打开诊断');
+    await _tap(tester, '展开');
+    expect(find.text('采集方式'), findsNothing);
+    expect(find.text('HDR'), findsNothing);
+    expect(find.text('系统性能'), findsOneWidget);
+    expect(find.text('8.0 GB (本地)'), findsOneWidget);
+    expect(find.textContaining('15.9 GB'), findsNothing);
+    expect(find.textContaining('1920×1080 (远端)'), findsOneWidget);
+    expect(find.textContaining('1920×1080 Scale'), findsNothing);
+    expect(find.textContaining('null'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('connection statistics shows the decoded BT.709 full range', (
+  testWidgets('diagnostics pins and drags without taking viewport input', (
     tester,
   ) async {
-    final session = _DiagnosticSession(fullRange: true);
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Builder(
-          builder: (context) => TextButton(
-            onPressed: SessionToolActions(context, session).diagnostics,
-            child: const Text('统计'),
-          ),
-        ),
-      ),
-    );
-    await tester.tap(find.text('统计'));
+    final session = _DiagnosticSession();
+    var remoteTaps = 0;
+    await _showPopovers(tester, session, onRemoteTap: () => remoteTaps++);
+    final header = find.byKey(const ValueKey('session-diagnostics-header'));
+    final pin = find.byKey(const ValueKey('session-diagnostics-pin'));
+    await _tap(tester, '打开诊断');
+    await tester.tapAt(const Offset(600, 400));
+    expect(remoteTaps, 1);
+    expect(header, findsOneWidget);
+    await tester.tap(pin);
     await tester.pumpAndSettle();
-    expect(find.text('传输引擎'), findsOneWidget);
-    expect(find.text('Native UDP · FEC'), findsOneWidget);
-    expect(find.text('解码帧颜色'), findsOneWidget);
-    expect(find.text('NV12 · BT.709 Full (0–255)'), findsOneWidget);
+    expect(find.byTooltip('取消固定'), findsOneWidget);
+    final start = tester.getTopLeft(header);
+    await tester.dragFrom(start + const Offset(54, 13), const Offset(86, 60));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(header).dx, greaterThan(start.dx + 30));
+    expect(tester.getTopLeft(header).dy, greaterThan(start.dy + 20));
+    await _tap(tester, '工具栏空白');
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(header, findsOneWidget);
+    await tester.tap(pin);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(header, findsNothing);
+
+    await _tap(tester, '打开诊断');
+    await _tap(tester, '工具栏空白');
+    expect(header, findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('the HUD shows and updates the Native UDP FEC count', (
+  testWidgets(
+    'diagnostics copies full media JSON without file or path details',
+    (tester) async {
+      final session = _DiagnosticSession(engine: 'webrtc');
+      String? clipboard;
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') {
+          clipboard = (call.arguments as Map)['text'] as String?;
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+      await _showPopovers(tester, session);
+      await _tap(tester, '打开诊断');
+      await _tap(tester, '展开');
+      expect(find.text('WebRTC'), findsOneWidget);
+      expect(find.text('DTLS / SRTP'), findsOneWidget);
+      expect(find.text('等待首帧超时'), findsNothing);
+      await _tap(tester, '复制完整诊断');
+      expect(find.text('已复制完整诊断。'), findsOneWidget);
+      final json = jsonDecode(clipboard!) as Map<String, dynamic>;
+      expect(json['local']['native_fallback_reason'], 'first_frame_timeout');
+      expect(json['local']['native_diagnostic']['code'], 'ice_receive_closed');
+      expect(json['local']['system']['cpu'], 'Apple M2');
+      expect(json['remote']['media']['bitrate_ceiling_bps'], 24000000);
+      expect(
+        json['remote']['media']['system']['gpu'],
+        'NVIDIA GeForce RTX 3060',
+      );
+      expect(json['surface']['drawn'], {'width': 2880, 'height': 1478});
+      expect(clipboard, isNot(contains('private-file')));
+      expect(clipboard, isNot(contains('local_root')));
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets('security reflects active grants and uses real session actions', (
+    tester,
+  ) async {
+    final session = _DiagnosticSession(chroma444: true, fromWall: true);
+    await _showPopovers(tester, session);
+    await _tap(tester, '打开安全状态');
+    expect(find.text('ChaCha20-Poly1305 已加密'), findsOneWidget);
+    for (final (label, state) in [
+      ('文件传输', '已授权'),
+      ('剪贴板同步', '未授权'),
+      ('远程终端', '未授权'),
+      ('分辨率控制', '已授权'),
+    ]) {
+      final row = find.widgetWithText(Row, label);
+      expect(
+        find.descendant(of: row, matching: find.text(state)),
+        findsOneWidget,
+      );
+    }
+    Finder toggle(String label) => find.byWidgetPredicate(
+      (widget) => widget is NdSwitch && widget.label == label,
+    );
+    await tester.tap(toggle('允许键鼠控制'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<NdSwitch>(toggle('允许键鼠控制')).value, isFalse);
+    await _tap(tester, '已外放');
+    expect(session.volume, 0);
+    await _tap(tester, '已静音');
+    expect(session.volume, 45);
+    expect(find.text('真彩 4:4:4'), findsNothing);
+    expect(find.text('移入屏幕墙监看'), findsNothing);
+    expect(find.byTooltip('被控端版本不支持会话锁屏。'), findsOneWidget);
+    expect(session.collaboration.diagnosticCalls, 0);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('security requests control for a read-only WebRTC session', (
+    tester,
+  ) async {
+    final session = _DiagnosticSession(
+      engine: 'webrtc',
+      canInput: false,
+      sessionSecuritySupported: true,
+    );
+    await _showPopovers(tester, session);
+    await _tap(tester, '打开安全状态');
+    expect(find.text('DTLS / SRTP 已加密'), findsOneWidget);
+    expect(find.text('移入屏幕墙监看'), findsNothing);
+    expect(find.byTooltip('需要被控端授予键鼠控制权限。'), findsOneWidget);
+    final lock = tester.widget<NdSwitch>(
+      find.byKey(const ValueKey('session-lock-on-disconnect')),
+    );
+    expect(lock.onChanged, isNull);
+    await _tap(tester, '申请控制');
+    expect(session.collaboration.controlRequests, 1);
+  });
+
+  testWidgets('network diagnostics updates the Native UDP FEC count', (
     tester,
   ) async {
     final start = DesktopInfo.fromJson({
@@ -139,41 +350,45 @@ void main() {
     });
     expect(start.matches(updated), isFalse);
 
-    Future<void> show(DesktopInfo info) => tester.pumpWidget(
-      MaterialApp(home: SessionMediaStatus(session: _MediaSession(info))),
-    );
-
-    await show(start);
-    expect(find.textContaining('FEC 恢复 0'), findsOneWidget);
-    await show(updated);
-    expect(find.textContaining('FEC 恢复 7'), findsOneWidget);
-    await show(const DesktopInfo(transportEngine: 'webrtc'));
+    final session = _DiagnosticSession()..info = start;
+    await _showPopovers(tester, session);
+    await _tap(tester, '打开诊断');
+    await _tap(tester, '展开');
     expect(find.textContaining('FEC 恢复'), findsNothing);
+    session.info = updated;
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('FEC 恢复 7'), findsOneWidget);
+    session.info = const DesktopInfo(transportEngine: 'webrtc');
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('FEC 恢复'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('the HUD follows the actual codec after a Native UDP fallback', (
-    tester,
-  ) async {
-    for (final (mime, profile, hardware, label) in [
-      ('video/H265', null, true, 'HEVC 硬编'),
-      ('video/AV1', null, true, 'AV1 硬编'),
-      ('video/H264', 100, false, 'H.264 High 软编'),
+  testWidgets('network diagnostics follows the active codec', (tester) async {
+    final session = _DiagnosticSession();
+    await _showPopovers(tester, session);
+    await _tap(tester, '打开诊断');
+    await _tap(tester, '展开');
+    for (final (mime, label) in [
+      ('video/H265', 'H.265 (HEVC)'),
+      ('video/AV1', 'AV1'),
+      ('video/H264', 'H.264'),
     ]) {
-      final info = DesktopInfo.fromJson({
+      session.info = DesktopInfo.fromJson({
         'transport_engine': 'native-udp-v1',
         'route': 'direct',
         'video_codec': mime,
-        'desktop': {'h264_profile_idc': profile, 'hardware_encoding': hardware},
       });
-      await tester.pumpWidget(
-        MaterialApp(home: SessionMediaStatus(session: _MediaSession(info))),
-      );
-      expect(find.textContaining(label), findsOneWidget);
-      expect(find.textContaining('UDP·FEC 直连'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      expect(find.text(label), findsOneWidget);
     }
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('the HUD and statistics identify actual true color GPU frames', (
+  testWidgets('diagnostics identifies actual true color frames', (
     tester,
   ) async {
     final active = DesktopInfo.fromJson({
@@ -186,84 +401,144 @@ void main() {
       active.matches(const DesktopInfo(videoCodec: 'video/H265')),
       isFalse,
     );
-    await tester.pumpWidget(
-      MaterialApp(home: SessionMediaStatus(session: _MediaSession(active))),
-    );
-    expect(
-      find.textContaining('HEVC 4:4:4 硬编 · BT.709 全色域 · GPU 纹理直出'),
-      findsOneWidget,
-    );
-    final session = _DiagnosticSession(fullRange: true, chroma444: true);
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Builder(
-          builder: (context) => TextButton(
-            onPressed: SessionToolActions(context, session).diagnostics,
-            child: const Text('统计'),
-          ),
-        ),
-      ),
-    );
-    await tester.tap(find.text('统计'));
-    await tester.pumpAndSettle();
-    expect(find.text('视频格式'), findsOneWidget);
-    expect(find.text('HEVC 4:4:4 硬编'), findsOneWidget);
-    expect(find.text('渲染路径'), findsOneWidget);
-    expect(find.text('GPU 纹理直出'), findsOneWidget);
-    expect(find.textContaining('BT.709 全色域'), findsOneWidget);
+    await _showPopovers(tester, _DiagnosticSession(chroma444: true));
+    await _tap(tester, '打开诊断');
+    await _tap(tester, '展开');
+    expect(find.text('色度采样'), findsOneWidget);
+    expect(find.text('4:4:4 真彩 · BT.709'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 }
 
-class _MediaSession extends Fake implements SessionDisplayController {
-  _MediaSession(this.info);
-
-  @override
-  final DesktopInfo info;
-
-  @override
-  final frames = const PreviewState(status: 2, width: 1920, height: 1080);
-}
-
 class _DiagnosticSession extends Fake implements SessionDisplayController {
-  _DiagnosticSession({bool fullRange = false, bool chroma444 = false})
-    : collaboration = _DiagnosticBackend(fullRange, chroma444);
+  _DiagnosticSession({
+    String engine = 'native-udp-v1',
+    bool chroma444 = false,
+    bool fromWall = false,
+    bool canInput = true,
+    bool sessionSecuritySupported = false,
+  }) : collaboration = _DiagnosticBackend(engine, chroma444),
+       launch = SessionWindowLaunch(
+         viewer: 1,
+         address: '123456789',
+         port: 0,
+         origin: 'https://example.test',
+         settings: const DesktopSettings(),
+         saved: false,
+         fromWall: fromWall,
+       ),
+       info = DesktopInfo(
+         canInput: canInput,
+         sessionSecuritySupported: sessionSecuritySupported,
+         transportEngine: engine,
+         route: 'direct',
+         videoCodec: 'video/H265',
+         hardwareEncoding: true,
+         chroma444: chroma444,
+         chroma444Available: chroma444,
+         decodeFps: 16,
+         receiveKbps: 948.8,
+         rttMs: 22,
+         decodeMs: 2.9,
+         fecRecoveredShards: 3,
+       ) {
+    measurements.record(this, (
+      frame: const Size(1920, 1080),
+      viewport: const Size(2880, 1600),
+      drawn: const Size(2880, 1478),
+      scale: 1.369,
+      dpr: 2,
+      filter: FilterQuality.high,
+    ));
+  }
 
   @override
-  final NativeCollaboration collaboration;
+  final _DiagnosticBackend collaboration;
+  @override
+  final SessionWindowLaunch launch;
+  @override
+  DesktopInfo info;
+  @override
+  bool? get lockOnDisconnect => info.lockOnDisconnect;
+  @override
+  bool get canControl => info.canInput;
+  @override
+  final connectedAt = DateTime.now().subtract(const Duration(seconds: 754));
+  @override
+  final ready = true;
   @override
   final displayAvailable = true;
   @override
   final measurements = SurfaceMeasurements();
   @override
+  SurfaceScale scale = SurfaceScale.fit;
+  @override
+  int? zoomPercent;
+  @override
   final viewer = 1;
+  @override
+  final changingQuality = false;
+  @override
+  final preferredQuality = SessionQualityPreset.ultra.at(60);
+  @override
+  VideoQuality appliedQuality = SessionQualityPreset.ultra.at(60);
+  @override
+  int volume = 45;
+  @override
+  int lastAudibleVolume = 45;
+  @override
+  bool allows(CollaborationCapability capability) => const {
+    CollaborationCapability.fileRead,
+    CollaborationCapability.audio,
+    CollaborationCapability.display,
+  }.contains(capability);
+  @override
+  Future<void> setVolume(int level, {bool remember = true}) async {
+    volume = level;
+    if (level > 0) lastAudibleVolume = level;
+  }
+
+  @override
+  Future<VideoQuality> changeQuality(VideoQuality value) async =>
+      appliedQuality = value;
   @override
   void release() {}
 }
 
 class _DiagnosticBackend extends Fake implements NativeCollaboration {
-  _DiagnosticBackend(this.fullRange, this.chroma444);
+  _DiagnosticBackend(this.engine, this.chroma444);
 
-  final bool fullRange;
+  final String engine;
   final bool chroma444;
+  (int, int) sentSize = const (1920, 1080);
+  bool reportRemoteHardware = true;
+  int diagnosticCalls = 0, controlRequests = 0;
 
   @override
   Map<String, Object?> inspect(int viewer) => {
-    'transport_engine': fullRange ? 'native-udp-v1' : 'webrtc',
-    if (chroma444) 'render_backend': 'gpu_native',
-    if (!fullRange) 'native_fallback_reason': 'first_frame_timeout',
-    if (!fullRange)
+    'transport_engine': engine,
+    'system': menuLocalSystem,
+    'render_backend': 'gpu_native',
+    if (engine == 'webrtc') ...{
+      'native_fallback_reason': 'first_frame_timeout',
       'native_diagnostic': {
         'code': 'ice_receive_closed',
         'detail': 'buffer: closed',
       },
+    },
+    'local_root': 'private-file-path',
+    'tasks': [
+      {'name': 'private-file'},
+    ],
     'session': {
       'media': {
-        if (chroma444) ...{
-          'chroma_444': true,
-          'color_conversion': 'YUV 4:4:4 · BT.709 全色域',
-        } else if (fullRange)
-          'color_conversion': 'NV12 · BT.709 Full (0–255)',
+        if (engine == 'native-udp-v1') 'loss_rate_permille': 0,
+        'codec_implementation': 'VideoToolbox',
+        'chroma_444': chroma444,
+        'color_conversion': chroma444
+            ? 'YUV 4:4:4 · BT.709 全色域'
+            : 'NV12 · BT.709 Full (0–255)',
+        'still_rgb': true,
       },
     },
   };
@@ -274,5 +549,103 @@ class _DiagnosticBackend extends Fake implements NativeCollaboration {
     String kind, {
     Map<String, Object?> fields = const {},
     bool remember = false,
-  }) async => const {};
+  }) async {
+    expect(kind, 'diagnostics');
+    diagnosticCalls++;
+    return {
+      'ok': {
+        'media': {
+          'source_size': {'width': 1920, 'height': 1080},
+          'frame_size': {'width': sentSize.$1, 'height': sentSize.$2},
+          'bitrate_ceiling_bps': 24000000,
+          if (reportRemoteHardware) ...{
+            'codec_implementation': 'Media Foundation HEVC Main 4:2:0',
+            'capture_backend': 'DXGI Desktop Duplication',
+            'display_scale_percent': 125,
+            'hdr': false,
+            'system': menuRemoteSystem,
+          },
+        },
+      },
+    };
+  }
+
+  @override
+  Future<Map<String, Object?>> request(
+    int viewer,
+    Map<String, Object?> request,
+  ) async {
+    expect(request, {'operation': 'request_control'});
+    controlRequests++;
+    return const {};
+  }
+}
+
+Future<void> _showPopovers(
+  WidgetTester tester,
+  _DiagnosticSession session, {
+  VoidCallback? onRemoteTap,
+}) async {
+  final controller = SessionPopoverController(focusRemote: () {});
+  var paused = false;
+  await tester.pumpWidget(
+    MaterialApp(
+      theme: buildNexDeskTheme(Brightness.light),
+      home: Scaffold(
+        body: NdToastOverlay(
+          child: StatefulBuilder(
+            builder: (context, update) => Focus(
+              autofocus: true,
+              onKeyEvent: (_, event) => controller.handleEscape(event)
+                  ? KeyEventResult.handled
+                  : KeyEventResult.ignored,
+              child: Column(
+                children: [
+                  Row(
+                    children: [
+                      TapRegion(
+                        groupId: controller.tapGroup,
+                        child: NdButton(
+                          onPressed: controller.toggleDiagnostics,
+                          child: const Text('打开诊断'),
+                        ),
+                      ),
+                      TapRegion(
+                        groupId: controller.tapGroup,
+                        child: NdButton(
+                          onPressed: controller.toggleSecurity,
+                          child: const Text('打开安全状态'),
+                        ),
+                      ),
+                      const Text('工具栏空白'),
+                    ],
+                  ),
+                  Expanded(
+                    child: SessionPopovers(
+                      controller: controller,
+                      session: session,
+                      paused: paused,
+                      onToggleControl: () => update(() => paused = !paused),
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: onRemoteTap,
+                        child: const SizedBox.expand(),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+Future<void> _tap(WidgetTester tester, String label) async {
+  final target = find.text(label);
+  await tester.ensureVisible(target);
+  await tester.tap(target);
+  await tester.pumpAndSettle();
 }

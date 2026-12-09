@@ -7,6 +7,7 @@ class MainFlutterWindow: NSWindow {
   private var remoteTexture: RemoteTextureChannel?
   private var background: NexDeskBackground?
   private var sessions: SessionWindows?
+  private var hostNotices: HostNoticeWindows?
 
   func startFlutter() {
     let flutterViewController = FlutterViewController()
@@ -27,54 +28,359 @@ class MainFlutterWindow: NSWindow {
     let messenger = flutterViewController.engine.binaryMessenger
     let sessions = SessionWindows(messenger: messenger, homeWindow: self)
     self.sessions = sessions
+    hostNotices = HostNoticeWindows(messenger: messenger)
     background = NexDeskBackground(
       window: self, messenger: messenger,
       hasSessions: { [weak sessions] in sessions?.hasWindows == true },
-      dropFiles: { [weak self] urls in self?.remoteTexture?.drop(urls) ?? false })
+      remoteTexture: remoteTexture)
+  }
+
+  func closeHostNotices() {
+    let notices = hostNotices
+    hostNotices = nil
+    notices?.close()
+  }
+}
+
+private final class HostNoticePanel: NSPanel {
+  override var canBecomeKey: Bool { false }
+  override var canBecomeMain: Bool { false }
+}
+
+private final class HostNoticeWindows {
+  private static let channelName = "dev.nexdesk/host_notice_window"
+  private let home: FlutterMethodChannel
+  private var channel: FlutterMethodChannel?
+  private var panel: HostNoticePanel?
+  private var controller: FlutterViewController?
+  private var snapshot: [String: Any] = [:]
+  private var revision = 0
+  private var lastSizedRevision = 0
+  private var ready = false
+  private var visible = false
+
+  init(messenger: FlutterBinaryMessenger) {
+    home = FlutterMethodChannel(name: Self.channelName, binaryMessenger: messenger)
+    home.setMethodCallHandler { [weak self] call, reply in
+      guard call.method == "present" else {
+        reply(FlutterMethodNotImplemented)
+        return
+      }
+      guard let self,
+            let snapshot = call.arguments as? [String: Any],
+            let revision = snapshot["revision"] as? Int else {
+        reply(false)
+        return
+      }
+      self.present(snapshot, revision: revision)
+      reply(true)
+    }
+  }
+
+  private func present(_ snapshot: [String: Any], revision: Int) {
+    guard revision >= self.revision else { return }
+    self.revision = revision
+    self.snapshot = snapshot
+    visible = snapshot["notices"] is [String: Any]
+    if visible && panel == nil { createPanel() }
+    if !visible { hide() }
+    sendSnapshot()
+  }
+
+  private func hide() {
+    visible = false
+    lastSizedRevision = 0
+    panel?.orderOut(nil)
+  }
+
+  func close() {
+    hide()
+    ready = false
+    channel?.setMethodCallHandler(nil)
+    channel = nil
+    panel?.close()
+    panel?.contentViewController = nil
+    panel = nil
+    controller = nil
+  }
+
+  private func createPanel() {
+    let project = FlutterDartProject()
+    project.dartEntrypointArguments = ["--nexdesk-host-transfer-notice"]
+    let controller = FlutterViewController(project: project)
+    let panel = HostNoticePanel(
+      contentRect: NSRect(x: 0, y: 0, width: 356, height: 1),
+      styleMask: [.borderless, .nonactivatingPanel],
+      backing: .buffered, defer: false)
+    panel.isFloatingPanel = true
+    panel.level = .floating
+    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+    panel.hidesOnDeactivate = false
+    panel.isExcludedFromWindowsMenu = true
+    panel.isReleasedWhenClosed = false
+    panel.isMovable = false
+    panel.becomesKeyOnlyIfNeeded = true
+    panel.acceptsMouseMovedEvents = true
+    panel.backgroundColor = .clear
+    panel.isOpaque = false
+    panel.hasShadow = true
+    panel.contentViewController = controller
+    controller.view.wantsLayer = true
+    controller.view.layer?.cornerRadius = 12
+    controller.view.layer?.masksToBounds = true
+    self.panel = panel
+    self.controller = controller
+
+    let channel = FlutterMethodChannel(
+      name: Self.channelName, binaryMessenger: controller.engine.binaryMessenger)
+    self.channel = channel
+    channel.setMethodCallHandler { [weak self] call, reply in
+      guard let self else { reply(nil); return }
+      switch call.method {
+      case "ready":
+        self.ready = true
+        self.sendSnapshot()
+      case "size":
+        if self.visible,
+           let arguments = call.arguments as? [String: Any],
+           let revision = arguments["revision"] as? Int,
+           revision > 0, revision <= self.revision, revision >= self.lastSizedRevision,
+           let height = arguments["height"] as? Int, (1...4096).contains(height) {
+          self.lastSizedRevision = revision
+          self.layout(height: CGFloat(height))
+        }
+      case "action":
+        if self.visible { self.home.invokeMethod("action", arguments: call.arguments) }
+      default:
+        reply(FlutterMethodNotImplemented)
+        return
+      }
+      reply(nil)
+    }
+  }
+
+  private func sendSnapshot() {
+    if ready { channel?.invokeMethod("snapshot", arguments: snapshot) }
+  }
+
+  private func layout(height: CGFloat) {
+    guard let panel, let work = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame else {
+      return
+    }
+    let margin: CGFloat = 16
+    let width = min(356, work.width - margin * 2)
+    let fittedHeight = min(height, work.height - margin * 2)
+    let frame = NSRect(x: work.maxX - width - margin, y: work.minY + margin,
+                       width: width, height: fittedHeight)
+    if panel.frame != frame { panel.setFrame(frame, display: true) }
+    if !panel.isVisible { panel.orderFrontRegardless() }
+  }
+
+  deinit {
+    home.setMethodCallHandler(nil)
+    close()
   }
 }
 
 private final class SessionWindows {
   private let channel: FlutterMethodChannel
+  private let fileChannel: FlutterMethodChannel
   private weak var homeWindow: NSWindow?
-  private var windows: [Int64: SessionFlutterWindow] = [:]
+  private var sessionDeck: SessionFlutterWindow?
+  private var fileDeck: SessionFlutterWindow?
+  private var standaloneWindows: [Int64: SessionFlutterWindow] = [:]
+  private var themeMode: String?
 
-  var hasWindows: Bool { !windows.isEmpty }
+  var hasWindows: Bool { sessionDeck != nil || fileDeck != nil || !standaloneWindows.isEmpty }
 
   init(messenger: FlutterBinaryMessenger, homeWindow: NSWindow) {
     self.homeWindow = homeWindow
     channel = FlutterMethodChannel(name: "dev.nexdesk/session_window", binaryMessenger: messenger)
+    fileChannel = FlutterMethodChannel(name: "dev.nexdesk/file_transfer_window", binaryMessenger: messenger)
     channel.setMethodCallHandler { [weak self] call, reply in
       guard let self else { reply(false); return }
+      self.handle(call, files: false, reply: reply)
+    }
+    fileChannel.setMethodCallHandler { [weak self] call, reply in
+      guard let self else { reply(false); return }
+      self.handle(call, files: true, reply: reply)
+    }
+  }
+
+  private func handle(_ call: FlutterMethodCall, files: Bool, reply: FlutterResult) {
+    switch call.method {
+    case "open":
+      guard let values = call.arguments as? [String: Any],
+            let id = (values["id"] as? NSNumber)?.int64Value, id > 0,
+            let title = values["title"] as? String, !title.isEmpty, title.utf8.count <= 1024,
+            let launch = values["launch"] as? String, !launch.isEmpty,
+            launch.utf8.count <= 16384, sessionFor(id) == nil,
+            fileDeck?.containsTab(id) != true else { reply(false); return }
+      let multiTab: Bool
+      if let value = values["multiTab"] {
+        guard let enabled = value as? Bool, !files || enabled else { reply(false); return }
+        multiTab = enabled
+      } else {
+        multiTab = true
+      }
+      if multiTab, let deck = files ? fileDeck : sessionDeck {
+        reply(deck.addTab(id, launch: launch))
+        return
+      }
+      let deck = SessionFlutterWindow(
+        initialTab: id, title: title, launch: launch, screen: homeWindow?.screen,
+        homeChannel: files ? fileChannel : channel, files: files,
+        fileChannel: fileChannel, showHome: { [weak self] in self?.showHome() },
+        onClosed: { [weak self] in
+          if files { self?.fileDeck = nil }
+          else if multiTab { self?.sessionDeck = nil }
+          else { self?.standaloneWindows.removeValue(forKey: id) }
+        })
+      if files { fileDeck = deck }
+      else if multiTab { sessionDeck = deck }
+      else { standaloneWindows[id] = deck }
+      if let themeMode { deck.updateSetting("themeMode", value: themeMode) }
+      deck.show()
+      reply(true)
+    case "focus", "requestClose":
+      guard let id = (call.arguments as? NSNumber)?.int64Value,
+            let deck = files ? fileDeck : sessionFor(id) else { reply(false); return }
+      reply(deck.focusTab(id, close: call.method == "requestClose"))
+    case "tabShowDeviceCode" where !files:
+      guard let enabled = call.arguments as? Bool else { reply(false); return }
+      broadcastSetting(call.method, value: enabled)
+      reply(true)
+    case "themeMode" where !files:
+      guard let mode = call.arguments as? String,
+            ["system", "light", "dark"].contains(mode) else { reply(false); return }
+      themeMode = mode
+      broadcastSetting(call.method, value: mode)
+      reply(true)
+    default:
+      reply(FlutterMethodNotImplemented)
+    }
+  }
+
+  private func broadcastSetting(_ method: String, value: Any) {
+    sessionDeck?.updateSetting(method, value: value)
+    fileDeck?.updateSetting(method, value: value)
+    for window in standaloneWindows.values { window.updateSetting(method, value: value) }
+  }
+
+  private func sessionFor(_ id: Int64) -> SessionFlutterWindow? {
+    if let window = standaloneWindows[id], window.containsTab(id) { return window }
+    if let deck = sessionDeck, deck.containsTab(id) { return deck }
+    return nil
+  }
+
+  private func showHome() {
+    guard let homeWindow else { return }
+    if homeWindow.isMiniaturized { homeWindow.deminiaturize(nil) }
+    homeWindow.makeKeyAndOrderFront(nil)
+    NSApp.activate(ignoringOtherApps: true)
+  }
+
+  deinit {
+    channel.setMethodCallHandler(nil)
+    fileChannel.setMethodCallHandler(nil)
+  }
+}
+
+private final class SessionDeckWindow: NSWindow {
+  private var mouseDown: NSEvent?
+
+  override func sendEvent(_ event: NSEvent) {
+    if event.type == .leftMouseDown { mouseDown = event }
+    if event.type == .leftMouseUp { mouseDown = nil }
+    super.sendEvent(event)
+  }
+
+  func startTitleDrag() -> Bool {
+    // Flutter recognizes the drag after the initial press. AppKit needs that
+    // original mouse-down event to hand the drag to the window server.
+    guard !styleMask.contains(.fullScreen), NSEvent.pressedMouseButtons & 1 != 0,
+          let event = mouseDown else { return false }
+    mouseDown = nil
+    performDrag(with: event)
+    return true
+  }
+}
+
+private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDraggingDestination {
+  private let window: SessionDeckWindow
+  private let channel: FlutterMethodChannel
+  private let windowChannel: FlutterMethodChannel
+  private let homeChannel: FlutterMethodChannel
+  private let fileChannel: FlutterMethodChannel
+  private let files: Bool
+  private let showHome: () -> Void
+  private let onClosed: () -> Void
+  private var remoteTexture: RemoteTextureChannel?
+  private var tabs: Set<Int64>
+  private var pending: [(method: String, arguments: Any?)] = []
+  private var pendingDock: [(id: Int64, viewer: Int64, paused: Bool)] = []
+  private var ready = false
+  private var transitioningFullscreen = false
+
+  init(initialTab: Int64, title: String, launch: String, screen: NSScreen?,
+       homeChannel: FlutterMethodChannel, files: Bool, fileChannel: FlutterMethodChannel,
+       showHome: @escaping () -> Void,
+       onClosed: @escaping () -> Void) {
+    let project = FlutterDartProject()
+    project.dartEntrypointArguments = [
+      files ? "--nexdesk-file-transfer-deck" : "--nexdesk-session-deck", launch
+    ]
+    let controller = FlutterViewController(project: project)
+    let window = SessionDeckWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 1060, height: 720),
+      styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+      backing: .buffered, defer: false)
+    self.window = window
+    self.homeChannel = homeChannel
+    self.fileChannel = fileChannel
+    self.files = files
+    self.showHome = showHome
+    self.onClosed = onClosed
+    tabs = [initialTab]
+    let messenger = controller.engine.binaryMessenger
+    channel = FlutterMethodChannel(
+      name: files ? "dev.nexdesk/file_transfer_window" : "dev.nexdesk/session_window",
+      binaryMessenger: messenger)
+    windowChannel = FlutterMethodChannel(name: "dev.nexdesk/window", binaryMessenger: messenger)
+    super.init()
+    window.title = title
+    window.titlebarAppearsTransparent = true
+    window.titleVisibility = .hidden
+    window.isMovableByWindowBackground = false
+    window.tabbingMode = .disallowed
+    window.isReleasedWhenClosed = false
+    configureSessionContent(window, controller: controller, visibleFrame: (screen ?? NSScreen.main)?.visibleFrame)
+    if files {
+      let minimum = window.contentMinSize
+      window.contentMinSize = NSSize(width: min(480, minimum.width), height: min(320, minimum.height))
+    }
+    window.delegate = self
+    RegisterGeneratedPlugins(registry: controller)
+    remoteTexture = RemoteTextureChannel(controller.registrar(forPlugin: "NexDeskTexture"), window: window)
+    channel.setMethodCallHandler { [weak self] call, reply in
+      guard let self else { reply(false); return }
+      self.handleSessionCall(call, reply: reply)
+    }
+    windowChannel.setMethodCallHandler { [weak self] call, reply in
+      guard let self else { reply(false); return }
       switch call.method {
-      case "open":
-        guard let values = call.arguments as? [String: Any],
-              let id = (values["id"] as? NSNumber)?.int64Value, id > 0,
-              let title = values["title"] as? String, !title.isEmpty, title.utf8.count <= 1024,
-              let launch = values["launch"] as? String, !launch.isEmpty, launch.utf8.count <= 16384,
-              self.windows[id] == nil else { reply(false); return }
-        let window = SessionFlutterWindow(title: title, launch: launch, screen: self.homeWindow?.screen, homeChannel: self.channel) { [weak self] returned in
-          guard let self else { return }
-          self.windows.removeValue(forKey: id)
-          if let returned {
-            if let home = self.homeWindow {
-              if home.isMiniaturized { home.deminiaturize(nil) }
-              home.makeKeyAndOrderFront(nil)
-              NSApp.activate(ignoringOtherApps: true)
-            }
-            self.channel.invokeMethod("docked", arguments: [id] + returned)
-          } else {
-            self.channel.invokeMethod("closed", arguments: id)
-          }
-        }
-        self.windows[id] = window
-        window.show()
+      case "startDrag":
+        reply(self.window.startTitleDrag())
+      case "minimize":
+        self.window.miniaturize(nil)
         reply(true)
-      case "focus", "requestClose":
-        guard let id = (call.arguments as? NSNumber)?.int64Value,
-              let window = self.windows[id] else { reply(false); return }
-        window.show()
-        if call.method == "requestClose" { window.requestClose() }
+      case "toggleMaximize":
+        self.window.zoom(nil)
+        reply(true)
+      case "isMaximized":
+        reply(self.window.isZoomed)
+      case "close":
+        self.window.performClose(nil)
         reply(true)
       default:
         reply(FlutterMethodNotImplemented)
@@ -82,78 +388,78 @@ private final class SessionWindows {
     }
   }
 
-  deinit { channel.setMethodCallHandler(nil) }
-}
-
-private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDraggingDestination {
-  private let window: NSWindow
-  private let channel: FlutterMethodChannel
-  private var remoteTexture: RemoteTextureChannel?
-  private let onClosed: ([Any]?) -> Void
-  private var pendingDock: (viewer: Int64, paused: Bool, reply: FlutterResult)?
-  private var returned: [Any]?
-  private var transitioningFullscreen = false
-
-  init(title: String, launch: String, screen: NSScreen?, homeChannel: FlutterMethodChannel, onClosed: @escaping ([Any]?) -> Void) {
-    let project = FlutterDartProject()
-    project.dartEntrypointArguments = ["--nexdesk-session-window", launch]
-    let controller = FlutterViewController(project: project)
-    let window = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 1060, height: 720),
-      styleMask: [.titled, .closable, .miniaturizable, .resizable],
-      backing: .buffered, defer: false)
-    self.window = window
-    self.onClosed = onClosed
-    channel = FlutterMethodChannel(name: "dev.nexdesk/session_window", binaryMessenger: controller.engine.binaryMessenger)
-    super.init()
-    window.title = title
-    window.tabbingMode = .disallowed
-    window.isReleasedWhenClosed = false
-    configureSessionContent(window, controller: controller, visibleFrame: (screen ?? NSScreen.main)?.visibleFrame)
-    window.delegate = self
-    RegisterGeneratedPlugins(registry: controller)
-    remoteTexture = RemoteTextureChannel(controller.registrar(forPlugin: "NexDeskTexture"), window: window)
-    channel.setMethodCallHandler { [weak self] call, reply in
-      if call.method == "displayPreferences" {
-        homeChannel.invokeMethod("displayPreferences", arguments: call.arguments, result: reply)
+  private func handleSessionCall(_ call: FlutterMethodCall, reply: @escaping FlutterResult) {
+    switch call.method {
+    case "displayPreferences":
+      homeChannel.invokeMethod(call.method, arguments: call.arguments, result: reply)
+    case "fileTransfer" where !files:
+      guard let args = call.arguments as? [Any], args.count == 3,
+            let id = (args[0] as? NSNumber)?.int64Value, tabs.contains(id) else {
+        reply(nil)
         return
       }
-      if call.method == "minimize" {
-        self?.window.miniaturize(nil)
-        reply(self != nil)
-        return
-      }
-      if call.method == "fitFrame" {
-        guard let window = self?.window, let screen = window.screen,
-              !window.styleMask.contains(.fullScreen),
-              let dims = call.arguments as? [Int], dims.count == 2,
-              dims.allSatisfy({ (1...8192).contains($0) }) else { reply(false); return }
-        let work = screen.visibleFrame
-        let area = window.contentRect(forFrameRect: work)
-        let w = CGFloat(dims[0]) / window.backingScaleFactor
-        let h = CGFloat(dims[1]) / window.backingScaleFactor
-        let factor = min(1, area.width / w, area.height / h)
-        let size = NSSize(width: ceil(w * factor), height: ceil(h * factor))
-        var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
-        frame.origin.x = max(work.minX, min(window.frame.minX, work.maxX - frame.width))
-        frame.origin.y = max(work.minY, min(window.frame.maxY - frame.height, work.maxY - frame.height))
-        window.setFrame(frame, display: true)
-        reply(true)
-        return
-      }
-      if call.method == "dock" {
-        guard let self, self.pendingDock == nil,
-              let args = call.arguments as? [Any], args.count == 2,
-              let viewer = (args[0] as? NSNumber)?.int64Value, viewer > 0,
-              let paused = args[1] as? Bool else { reply(false); return }
-        self.pendingDock = (viewer, paused, reply)
-        DispatchQueue.main.async { [weak self] in self?.finishDock() }
-        return
-      }
-      guard call.method == "close" else { reply(FlutterMethodNotImplemented); return }
+      fileChannel.invokeMethod("fromRemote", arguments: args, result: reply)
+    case "minimize":
+      window.miniaturize(nil)
       reply(true)
-      DispatchQueue.main.async { [weak self] in self?.window.close() }
+    case "fitFrame":
+      reply(fitFrame(call.arguments))
+    case "deckReady":
+      ready = true
+      for command in pending {
+        channel.invokeMethod(command.method, arguments: command.arguments)
+      }
+      pending.removeAll()
+      reply(true)
+    case "quickConnect":
+      let fileTarget = call.arguments as? [Any]
+      let tab = files ? (fileTarget?.count == 4 ? fileTarget?.first : nil) : call.arguments
+      guard let id = (tab as? NSNumber)?.int64Value, tabs.contains(id)
+      else { reply(false); return }
+      showHome()
+      homeChannel.invokeMethod(call.method, arguments: call.arguments)
+      reply(true)
+    case "dockTab" where !files:
+      guard let args = call.arguments as? [Any], args.count == 3,
+            let id = (args[0] as? NSNumber)?.int64Value,
+            let viewer = (args[1] as? NSNumber)?.int64Value, viewer > 0,
+            let paused = args[2] as? Bool, tabs.remove(id) != nil
+      else { reply(false); return }
+      // Dart can report the dock while AppKit is still leaving its fullscreen Space.
+      if tabs.isEmpty && (transitioningFullscreen || window.styleMask.contains(.fullScreen)) {
+        pendingDock.append((id, viewer, paused))
+      } else {
+        showHome()
+        homeChannel.invokeMethod("docked", arguments: [id, viewer, paused] as [Any])
+      }
+      reply(true)
+      scheduleDockOrClose()
+    case "tabClosed":
+      guard let id = (call.arguments as? NSNumber)?.int64Value, tabs.remove(id) != nil
+      else { reply(false); return }
+      homeChannel.invokeMethod("closed", arguments: id)
+      reply(true)
+      scheduleDockOrClose()
+    default:
+      reply(FlutterMethodNotImplemented)
     }
+  }
+
+  private func fitFrame(_ arguments: Any?) -> Bool {
+    guard let screen = window.screen, !window.styleMask.contains(.fullScreen),
+          let dims = arguments as? [Int], dims.count == 2,
+          dims.allSatisfy({ (1...8192).contains($0) }) else { return false }
+    let work = screen.visibleFrame
+    let area = window.contentRect(forFrameRect: work)
+    let w = CGFloat(dims[0]) / window.backingScaleFactor
+    let h = CGFloat(dims[1]) / window.backingScaleFactor
+    let factor = min(1, area.width / w, area.height / h)
+    let size = NSSize(width: ceil(w * factor), height: ceil(h * factor))
+    var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
+    frame.origin.x = max(work.minX, min(window.frame.minX, work.maxX - frame.width))
+    frame.origin.y = max(work.minY, min(window.frame.maxY - frame.height, work.maxY - frame.height))
+    window.setFrame(frame, display: true)
+    return true
   }
 
   func show() {
@@ -162,33 +468,89 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
     NSApp.activate(ignoringOtherApps: true)
   }
 
+  func addTab(_ id: Int64, launch: String) -> Bool {
+    guard tabs.count < 16, tabs.insert(id).inserted else { return false }
+    send("addTab", arguments: launch)
+    show()
+    return true
+  }
+
+  func containsTab(_ id: Int64) -> Bool {
+    tabs.contains(id) || pendingDock.contains { $0.id == id }
+  }
+
+  func updateSetting(_ method: String, value: Any) {
+    send(method, arguments: value)
+  }
+
+  func focusTab(_ id: Int64, close: Bool) -> Bool {
+    // Let the pending dock finish transferring this viewer back to the wall.
+    if pendingDock.contains(where: { $0.id == id }) { return true }
+    guard tabs.contains(id) else { return false }
+    show()
+    send(close ? "requestCloseTab" : "selectTab", arguments: id)
+    return true
+  }
+
+  private func send(_ method: String, arguments: Any? = nil) {
+    if ready {
+      channel.invokeMethod(method, arguments: arguments)
+      return
+    }
+    // The Flutter engine starts before its Dart method handler is installed.
+    pending.removeAll { call in
+      call.method == method &&
+        (method == "selectTab" || method == "requestCloseWindow" ||
+         method == "tabShowDeviceCode" || method == "themeMode" ||
+         (method == "requestCloseTab" &&
+          (call.arguments as? Int64) == (arguments as? Int64)))
+    }
+    pending.append((method, arguments))
+  }
+
   func windowShouldClose(_ sender: NSWindow) -> Bool {
-    channel.invokeMethod("requestClose", arguments: nil)
+    if tabs.isEmpty { return true }
+    send("requestCloseWindow")
     return false
   }
 
   func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-    sender.draggingSourceOperationMask.contains(.copy) ? .copy : []
+    remoteTexture?.drag(sender) ?? []
   }
+
+  func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+    remoteTexture?.drag(sender) ?? []
+  }
+
+  func draggingExited(_ sender: NSDraggingInfo?) { remoteTexture?.clearDrag() }
 
   func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-    let urls = sender.draggingPasteboard.readObjects(
-      forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-    return remoteTexture?.drop(urls) ?? false
+    remoteTexture?.drop(sender) ?? false
   }
 
-  func requestClose() { window.performClose(nil) }
+  private func scheduleDockOrClose() {
+    guard tabs.isEmpty || !pendingDock.isEmpty else { return }
+    DispatchQueue.main.async { [weak self] in self?.finishDockOrClose() }
+  }
 
-  private func finishDock() {
-    guard let pending = pendingDock, !transitioningFullscreen else { return }
+  private func finishDockOrClose() {
+    guard !transitioningFullscreen, tabs.isEmpty || !pendingDock.isEmpty else { return }
     if window.styleMask.contains(.fullScreen) {
       window.toggleFullScreen(nil)
-      return
+    } else {
+      publishPendingDock()
+      if tabs.isEmpty { window.close() }
     }
-    pendingDock = nil
-    returned = [pending.viewer, pending.paused]
-    pending.reply(true)
-    DispatchQueue.main.async { [weak self] in self?.window.close() }
+  }
+
+  private func publishPendingDock() {
+    guard !pendingDock.isEmpty else { return }
+    let docked = pendingDock
+    pendingDock.removeAll()
+    showHome()
+    for tab in docked {
+      homeChannel.invokeMethod("docked", arguments: [tab.id, tab.viewer, tab.paused] as [Any])
+    }
   }
 
   func windowWillEnterFullScreen(_ notification: Notification) {
@@ -204,23 +566,28 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
   func windowDidFailToEnterFullScreen(_ window: NSWindow) { fullscreenTransitionEnded() }
 
   func windowDidFailToExitFullScreen(_ window: NSWindow) {
-    let pending = pendingDock
-    pendingDock = nil
-    pending?.reply(false)
-    fullscreenTransitionEnded()
+    if tabs.isEmpty { window.close() }
+    else {
+      publishPendingDock()
+      fullscreenTransitionEnded()
+    }
   }
 
   private func fullscreenTransitionEnded() {
     transitioningFullscreen = false
     channel.invokeMethod("fullscreenChanged", arguments: window.styleMask.contains(.fullScreen))
-    DispatchQueue.main.async { [weak self] in self?.finishDock() }
+    scheduleDockOrClose()
   }
 
   func windowWillClose(_ notification: Notification) {
     channel.setMethodCallHandler(nil)
+    windowChannel.setMethodCallHandler(nil)
     window.unregisterDraggedTypes()
     remoteTexture = nil
-    onClosed(returned)
+    publishPendingDock()
+    for id in tabs { homeChannel.invokeMethod("closed", arguments: id) }
+    tabs.removeAll()
+    onClosed()
   }
 }
 
@@ -229,13 +596,13 @@ private final class NexDeskBackground: NSObject, NSWindowDelegate, NSDraggingDes
   private let channel: FlutterMethodChannel
   private var item: NSStatusItem?
   private let hasSessions: () -> Bool
-  private let dropFiles: ([URL]) -> Bool
+  private weak var remoteTexture: RemoteTextureChannel?
 
   init(window: NSWindow, messenger: FlutterBinaryMessenger,
-       hasSessions: @escaping () -> Bool, dropFiles: @escaping ([URL]) -> Bool) {
+       hasSessions: @escaping () -> Bool, remoteTexture: RemoteTextureChannel?) {
     self.window = window
     self.hasSessions = hasSessions
-    self.dropFiles = dropFiles
+    self.remoteTexture = remoteTexture
     self.channel = FlutterMethodChannel(name: "dev.nexdesk/background", binaryMessenger: messenger)
     super.init()
     window.delegate = self
@@ -293,13 +660,17 @@ private final class NexDeskBackground: NSObject, NSWindowDelegate, NSDraggingDes
   }
 
   func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-    sender.draggingSourceOperationMask.contains(.copy) ? .copy : []
+    remoteTexture?.drag(sender) ?? []
   }
 
+  func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+    remoteTexture?.drag(sender) ?? []
+  }
+
+  func draggingExited(_ sender: NSDraggingInfo?) { remoteTexture?.clearDrag() }
+
   func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-    let urls = sender.draggingPasteboard.readObjects(
-      forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-    return dropFiles(urls)
+    remoteTexture?.drop(sender) ?? false
   }
 
   private func configureTray(_ enabled: Bool) {
@@ -336,6 +707,10 @@ private final class NexDeskBackground: NSObject, NSWindowDelegate, NSDraggingDes
       return false
     }
     return true
+  }
+
+  func windowWillClose(_ notification: Notification) {
+    (notification.object as? MainFlutterWindow)?.closeHostNotices()
   }
 
   @objc private func showWindow() {
@@ -568,6 +943,7 @@ private final class RemoteTextureChannel {
   private var timer: Timer?
   private weak var window: NSWindow?
   private var acceptsDrops = false
+  private var lastDragPoint: [Double]?
 
   init(_ registrar: FlutterPluginRegistrar, window: NSWindow) {
     self.window = window
@@ -596,8 +972,21 @@ private final class RemoteTextureChannel {
     } else if call.method == "acceptFileDrops" {
       acceptsDrops = call.arguments as? Bool == true
       if acceptsDrops { window?.registerForDraggedTypes([.fileURL]) }
-      else { window?.unregisterDraggedTypes() }
+      else { clearDrag(); window?.unregisterDraggedTypes() }
       result(nil)
+    } else if call.method == "fileLocations" {
+      let manager = FileManager.default
+      var locations: [String: Any] = ["volumes": manager.mountedVolumeURLs(
+        includingResourceValuesForKeys: nil, options: [.skipHiddenVolumes])?.map(\.path) ?? ["/"]]
+      locations["desktop"] = manager.urls(for: .desktopDirectory, in: .userDomainMask).first?.path
+      locations["downloads"] = manager.urls(for: .downloadsDirectory, in: .userDomainMask).first?.path
+      locations["documents"] = manager.urls(for: .documentDirectory, in: .userDomainMask).first?.path
+      locations["pictures"] = manager.urls(for: .picturesDirectory, in: .userDomainMask).first?.path
+      locations["videos"] = manager.urls(for: .moviesDirectory, in: .userDomainMask).first?.path
+      locations["music"] = manager.urls(for: .musicDirectory, in: .userDomainMask).first?.path
+      result(locations)
+    } else if call.method == "defaultDownloadDirectory" {
+      result(FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first?.path)
     } else if call.method == "selectDirectory" || call.method == "selectFiles" {
       guard let window else { result(nil); return }
       let folders = call.method == "selectDirectory"
@@ -684,9 +1073,44 @@ private final class RemoteTextureChannel {
     }
   }
 
-  func drop(_ urls: [URL]) -> Bool {
-    guard acceptsDrops, !urls.isEmpty else { return false }
-    channel.invokeMethod("filesDropped", arguments: urls.prefix(33).map(\.path))
+  private func dropPoint(_ sender: NSDraggingInfo) -> [Double]? {
+    guard let view = window?.contentViewController?.view else { return nil }
+    let point = view.convert(sender.draggingLocation, from: nil)
+    let y = view.isFlipped ? point.y - view.bounds.minY : view.bounds.maxY - point.y
+    return [Double(point.x - view.bounds.minX), Double(y)]
+  }
+
+  func drag(_ sender: NSDraggingInfo) -> NSDragOperation {
+    guard acceptsDrops, sender.draggingSourceOperationMask.contains(.copy),
+          sender.draggingPasteboard.availableType(from: [.fileURL]) != nil else {
+      clearDrag()
+      return []
+    }
+    let point = dropPoint(sender)
+    if point != lastDragPoint {
+      lastDragPoint = point
+      channel.invokeMethod("fileDrag", arguments: point)
+    }
+    return .copy
+  }
+
+  func clearDrag() {
+    if lastDragPoint != nil {
+      lastDragPoint = nil
+      channel.invokeMethod("fileDrag", arguments: nil)
+    }
+  }
+
+  func drop(_ sender: NSDraggingInfo) -> Bool {
+    defer { clearDrag() }
+    guard acceptsDrops, sender.draggingSourceOperationMask.contains(.copy),
+          let urls = sender.draggingPasteboard.readObjects(
+            forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+          !urls.isEmpty else { return false }
+    var event: [String: Any] = ["paths": urls.prefix(33).map(\.path)]
+    if let point = dropPoint(sender) { event["position"] = point }
+    else { event["position"] = NSNull() }
+    channel.invokeMethod("filesDropped", arguments: event)
     return true
   }
 

@@ -45,7 +45,7 @@ curl -fsS https://desk.example.com/healthz
 适用于已有 Nginx 的服务器。下载并校验对应版本的 `Twinsill-<版本号>-SelfHost-Linux-x64.tar.gz`，放到当前目录。以下命令适用于 Debian/Ubuntu 上的首次部署。已有同名服务、目录或 Nginx 站点时，在复制前核对现有配置。
 
 ```sh
-version=0.1.15
+version=1.0.0
 sudo apt-get install nginx certbot
 getent passwd nexdesk >/dev/null || sudo useradd --system --no-create-home --user-group --shell /usr/sbin/nologin nexdesk
 sudo install -d -m 755 "/opt/nexdesk/releases/$version" /var/lib/nexdesk-acme
@@ -90,6 +90,18 @@ sudo journalctl -u nexdesk-signaling -n 50 --no-pager
 
 `54000` 和 `54001` 保持回环监听。公网访问经 HTTPS 入口。[Nginx WebSocket 代理](https://nginx.org/en/docs/http/websocket.html) · [Certbot webroot](https://eff-certbot.readthedocs.io/en/stable/using.html#webroot)
 
+## 升级与回滚
+
+先核对线上目录版本、数据库路径、Web 静态目录和服务管理方式。目录重启会中断当前信令连接，请在合适的维护窗口操作。保留现有域名、证书、TURN 配置、注册密钥和 SQLite 目录。
+
+1. 从同一个发行版本获取目录程序与 Web 资源，核对 `SHA256SUMS.txt`。使用 Linux 自托管归档时，先在目标机器执行新程序的 `--version`，确认系统运行库兼容。
+2. 用当前运行版本的 `twinsill-signaling backup DATABASE NEW_FILE` 获取在线 SQLite 快照。快照文件须位于受控目录并具有唯一文件名。
+3. systemd 部署应在独立版本目录中解包。用 `systemctl cat nexdesk-signaling` 和 `readlink -f /opt/nexdesk/current` 确认既有单元与版本目录。核对新版本目录中的二进制位置满足现有 `ExecStart`，Web 目录满足现有 `NEXDESK_WEB_ROOT`。准备好后原子切换 `current` 符号链接，再重启目录服务。
+4. Compose 部署在原项目中构建新的 `directory` 镜像。复用现有 `deploy/.env`、项目名和持久卷，保留升级前的目录镜像标识。仅升级目录服务时可用 `docker compose --env-file deploy/.env -f deploy/compose.yaml up -d --no-deps --build directory`。HTTPS 与 TURN 继续使用已有配置。
+5. 验证进程运行的版本和内外网 `/healthz`，再请求首页引用的 JS、CSS 和 `/core/nexdesk_core_bg.wasm`，确认页面与目录是同一版本。任选已授权的设备验证注册与建立会话，启用 TURN 的部署另外确认跨网中继。
+
+如果升级后的目录或 Web 资源检查失败，systemd 部署可将 `current` 链接切回升级前的目录并重启。Compose 部署可用上一目录镜像恢复同一个服务。保留原数据库和快照，只有确认数据库确实需要恢复时才停服务并恢复快照，避免覆盖升级后新增的注册。
+
 ## TURN 与跨网连接
 
 被控端和主控端没有可用的 ICE 直连路径时，需要一个两端都能访问的 TURN 服务。Compose 可以使用附带的 coturn。在 `deploy/.env` 或目录进程环境里配置下面两个变量。
@@ -122,4 +134,4 @@ docker compose --env-file deploy/.env -f deploy/compose.yaml --profile turn up -
 1. 被控电脑在「设置 → 网络与代理」启用自托管，填写域名和 HTTPS 端口。主控桌面使用同一地址，浏览器或移动端打开同一 HTTPS 服务。
 2. 确认设备 ID 在线，输入该 ID 和被控端显示的密码完成连接。单独测试局域网 IP 直连时使用被控端 IP、监听端口和 IP 模式密码。
 3. 需要限制新设备注册时配置 `NEXDESK_ENROLLMENT_KEY`，并在首次注册的被控应用进程环境中提供同一值。
-4. 运行 `twinsill-signaling backup DATABASE NEW_FILE` 生成在线 SQLite 快照。保存部署配置和证书，升级前停掉目录进程，切换到新版本目录，安装包内更新后的 `nexdesk-signaling.service`，运行 `systemctl daemon-reload` 后启动服务并检查 `/healthz`。备份文件和配置中的密钥应存放在受控位置。
+4. 保存部署配置、证书及数据库快照。按[升级与回滚](#升级与回滚)核对版本和站点健康。备份文件和配置中的密钥应存放在受控位置。

@@ -7,7 +7,20 @@
 #include <wrl/client.h>
 
 #include <array>
+#include <atomic>
 #include <memory>
+
+namespace nexdesk {
+// The single producer publishes a lease after writing the surface. Every
+// consumer copy shares the deleter that marks the slot free.
+template <typename Surface>
+std::shared_ptr<Surface> LeaseSurface(const std::shared_ptr<Surface>& slot) {
+  slot->leased.store(true, std::memory_order_relaxed);
+  return std::shared_ptr<Surface>(slot.get(), [slot](Surface*) noexcept {
+    slot->leased.store(false, std::memory_order_release);
+  });
+}
+}  // namespace nexdesk
 
 // An NV12 slot stays leased until both the submitting worker and the MFT
 // (through IMFTrackedSample) give it back. Textures use a multithread-protected
@@ -17,6 +30,7 @@ struct NexDeskGpuSurface {
   Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView> output;
   Microsoft::WRL::ComPtr<ID3D11RenderTargetView> ayuv;
   VideoColorSpace color_space = VideoColorSpace::Bt601Studio;
+  std::atomic<bool> leased{false};
 };
 using NexDeskGpuFrame = std::shared_ptr<NexDeskGpuSurface>;
 

@@ -51,7 +51,7 @@ pub struct NativeView {
     still: Option<StillReceiver>,
     scene: Option<(u32, FrameSize)>,
     exact: bool,
-    _stop: oneshot::Sender<()>,
+    _stop: Option<oneshot::Sender<()>>,
 }
 
 impl Drop for NativeView {
@@ -128,20 +128,34 @@ impl NativeView {
         extended: bool,
         shell: bool,
         still_rgb: bool,
+        prefer_hardware: bool,
+        video_enabled: bool,
     ) -> Result<Self, MediaError> {
-        let pipes = DesktopPipes::native(&link.endpoint, extended, shell)?;
+        let pipes = DesktopPipes::native(&link.endpoint, extended, shell, video_enabled)?;
+        let pictures = Arc::new(Pictures::default());
+        if !video_enabled {
+            if !pipes.control.send(NATIVE_ACTIVATE) {
+                return Err(MediaError::NativeTransport);
+            }
+            return Ok(Self {
+                link,
+                pipes: Some(pipes),
+                first: None,
+                pictures,
+                still: None,
+                scene: None,
+                exact: false,
+                _stop: None,
+            });
+        }
         let still = (extended && still_rgb)
             .then(|| ControlPipe::native_still(&link.endpoint))
             .transpose()?
             .map(|pipe| StillReceiver::start(pipe, true));
-        let pictures = Arc::new(Pictures::default());
         let (stop, stopped) = oneshot::channel();
         let runtime = Handle::current();
         let worker = pictures.clone();
-        let endpoint = link.endpoint.clone();
-        let negotiated = link.codec;
-        let bt709_full = link.bt709_full;
-        let chroma_444 = link.chroma_444;
+        let receive_link = link.clone();
         let control = pipes
             .control
             .native_sender()
@@ -150,7 +164,11 @@ impl NativeView {
             .name(platform::WORKER_NAME.into())
             .spawn(move || {
                 runtime.block_on(decode_video(
-                    endpoint, stopped, &worker, negotiated, bt709_full, chroma_444, control,
+                    &receive_link,
+                    stopped,
+                    &worker,
+                    control,
+                    prefer_hardware,
                 ));
                 if let Ok(mut state) = worker.state.lock() {
                     state.ended = true;
@@ -166,7 +184,7 @@ impl NativeView {
             still,
             scene: None,
             exact: false,
-            _stop: stop,
+            _stop: Some(stop),
         };
         let first = timeout(FIRST_PICTURE, view.next_frame())
             .await
@@ -184,6 +202,9 @@ impl NativeView {
     }
 
     pub(super) async fn next_frame(&mut self) -> Result<Option<PixelFrame>, MediaError> {
+        if self._stop.is_none() {
+            return Ok(None);
+        }
         if let Some(first) = self.first.take() {
             return Ok(Some(first));
         }
@@ -357,22 +378,25 @@ impl<'a> AccessUnit<'a> {
 }
 
 async fn decode_video(
-    endpoint: Arc<nexdesk_transport::Endpoint>,
+    link: &NativeLink,
     mut stopped: oneshot::Receiver<()>,
     pictures: &Pictures,
-    negotiated: Codec,
-    bt709_full: bool,
-    chroma_444: bool,
     control: mpsc::Sender<Vec<u8>>,
+    prefer_hardware: bool,
 ) {
+    let endpoint = &link.endpoint;
     let mut decoder: Option<(FrameSize, Codec, VideoColorSpace, bool, platform::Decoder)> = None;
     // Allow one new submission while an output may still match the oldest entry.
     let mut pending = VecDeque::with_capacity(MAX_PENDING_PICTURES + 1);
     let mut last_id: Option<u32> = None;
     let mut needs_idr = true;
-    let mut selected = negotiated;
+    let mut selected = if prefer_hardware {
+        link.codec
+    } else {
+        Codec::H264
+    };
     let mut waiting_for_picture = None;
-    let mut allow_444 = chroma_444;
+    let mut allow_444 = prefer_hardware && link.chroma_444;
     while let Some(packet) = tokio::select! {
         biased;
         _ = &mut stopped => None,
@@ -381,7 +405,7 @@ async fn decode_video(
         let Some(AccessUnit { metadata, payload }) = AccessUnit::parse(&packet) else {
             continue;
         };
-        if packet.flags.bt709_full && !bt709_full {
+        if packet.flags.bt709_full && !link.bt709_full {
             continue;
         }
         if metadata.chroma_444 && !allow_444 {
@@ -423,6 +447,7 @@ async fn decode_video(
                 metadata.coded,
                 metadata.color_space,
                 metadata.chroma_444,
+                prefer_hardware,
             ) {
                 Ok(next) if !advanced || next.hardware() => {
                     decoder = Some((
@@ -550,6 +575,14 @@ async fn decode_video(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn software_receive_only_advertises_portable_h264() {
+        assert_eq!(
+            crate::native_decode_capabilities_for(false).await,
+            (vec![Codec::H264], false),
+        );
+    }
 
     #[test]
     fn delayed_and_busy_outputs_retire_the_matching_access_units() {

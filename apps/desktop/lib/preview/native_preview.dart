@@ -52,7 +52,8 @@ interface class NativePreview {
 
   static const _textureChannel = MethodChannel('dev.nexdesk/m1_texture');
   static final _textureChanges = <int, void Function(int)>{};
-  static void Function(List<String>)? _dropListener;
+  static void Function(List<String>, Offset?)? _dropListener;
+  static void Function(Offset?)? _dragListener;
 
   final String _libraryPath;
   String get libraryPath => _libraryPath;
@@ -154,22 +155,46 @@ interface class NativePreview {
   static Future<String?> selectDirectory() =>
       _textureChannel.invokeMethod<String>('selectDirectory');
 
+  static Future<String?> defaultDownloadDirectory() =>
+      _textureChannel.invokeMethod<String>('defaultDownloadDirectory');
+
   static Future<List<String>> selectFiles() async =>
       await _textureChannel.invokeListMethod<String>('selectFiles') ?? const [];
 
+  static Future<Map<String, Object?>> fileLocations() async =>
+      await _textureChannel.invokeMapMethod<String, Object?>('fileLocations') ??
+      const {};
+
   static Future<void> watchDroppedFiles(
-    void Function(List<String>)? onDrop,
-  ) async {
+    void Function(List<String>, Offset?)? onDrop, {
+    void Function(Offset?)? onDrag,
+  }) async {
     _dropListener = onDrop;
+    _dragListener = onDrag;
     _installTextureHandler();
     await _textureChannel.invokeMethod<void>('acceptFileDrops', onDrop != null);
   }
 
+  static Offset? _dropPosition(Object? value) => switch (value) {
+    [final num x, final num y] => Offset(x.toDouble(), y.toDouble()),
+    _ => null,
+  };
+
   static void _installTextureHandler() {
     _textureChannel.setMethodCallHandler((call) async {
       final arguments = call.arguments;
-      if (call.method == 'filesDropped' && arguments is List) {
-        _dropListener?.call(arguments.whereType<String>().toList());
+      if (call.method == 'filesDropped') {
+        switch (arguments) {
+          case {'paths': final List paths, 'position': final location}:
+            _dropListener?.call(
+              paths.whereType<String>().toList(),
+              _dropPosition(location),
+            );
+          case final List paths:
+            _dropListener?.call(paths.whereType<String>().toList(), null);
+        }
+      } else if (call.method == 'fileDrag') {
+        _dragListener?.call(_dropPosition(arguments));
       }
       if ((call.method, arguments)
           case ('textureFallback', [final int viewer, final int texture])

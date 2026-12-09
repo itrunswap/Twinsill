@@ -1,44 +1,52 @@
 part of 'settings_page.dart';
 
-class _ConnectionSettings extends StatefulWidget {
-  const _ConnectionSettings({
-    super.key,
-    required this.host,
+class _LanPortSetting extends StatefulWidget {
+  const _LanPortSetting({
+    required this.port,
     required this.enabled,
-    required this.suggestedDirectory,
-    required this.onSave,
+    required this.onApply,
   });
 
-  final HostController host;
+  final int port;
   final bool enabled;
-  final String? suggestedDirectory;
-  final Future<void> Function(DesktopSettings) onSave;
+  final Future<void> Function(int) onApply;
 
   @override
-  State<_ConnectionSettings> createState() => _ConnectionSettingsState();
+  State<_LanPortSetting> createState() => _LanPortSettingState();
 }
 
-class _ConnectionSettingsState extends State<_ConnectionSettings> {
-  late final _initial = widget.host.settingsDraft;
-  late final _default = normalizeDirectoryOrigin(widget.host.defaultDirectory);
-  late final _suggested = normalizeDirectoryOrigin(
-    widget.suggestedDirectory ?? '',
-  );
-  late bool _custom = _suggested == null
-      ? _initial.useSelfHosted
-      : _suggested != _default;
-  late String _directory = _suggested != null && _suggested != _default
-      ? _suggested
-      : _initial.directory;
-  late String _address = _initial.address;
-  late bool _allowed = _initial.lanAllowed, _relay = _initial.forceRelay;
-  late final _port = TextEditingController(text: _initial.port.toString());
-  bool _working = false, _testing = false;
-  String? _issue, _testStatus;
+class _LanPortSettingState extends State<_LanPortSetting> {
+  late final _port = TextEditingController(text: widget.port.toString());
+  bool _applying = false;
+  String? _issue;
 
-  bool get _enabled => widget.enabled && !_working;
-  String? get _origin =>
-      _custom ? normalizeDirectoryOrigin(_directory) : _default;
+  @override
+  void didUpdateWidget(_LanPortSetting oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.port != widget.port) {
+      _port.text = widget.port.toString();
+      _issue = null;
+    }
+  }
+
+  Future<void> _apply() async {
+    if (!widget.enabled || _applying) return;
+    final value = int.tryParse(_port.text.trim());
+    if (value == null || value < 1 || value > 65535) {
+      setState(() => _issue = '本机监听端口须为 1–65535。');
+      return;
+    }
+    if (value == widget.port) return;
+    setState(() {
+      _issue = null;
+      _applying = true;
+    });
+    try {
+      await widget.onApply(value);
+    } finally {
+      if (mounted) setState(() => _applying = false);
+    }
+  }
 
   @override
   void dispose() {
@@ -46,183 +54,222 @@ class _ConnectionSettingsState extends State<_ConnectionSettings> {
     super.dispose();
   }
 
-  Future<void> _editDirectory({bool enable = false}) async {
-    final value = await NdModal.show<String>(
-      context,
-      builder: (_) => _SelfHostedDialog(origin: _directory),
+  @override
+  Widget build(BuildContext context) {
+    final enabled = widget.enabled && !_applying;
+    return _SettingRow(
+      title: '本机监听端口',
+      description: '填写 1–65535 之间的端口后应用。',
+      control: SizedBox(
+        width: 248,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          spacing: NdSpace.xs,
+          children: [
+            Wrap(
+              spacing: NdSpace.sm,
+              runSpacing: NdSpace.sm,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                SizedBox(
+                  width: 128,
+                  child: Semantics(
+                    label: '本机监听端口',
+                    child: _PortField(
+                      fieldKey: const ValueKey('settings-lan-port'),
+                      controller: _port,
+                      enabled: enabled,
+                      onChanged: (_) {
+                        if (_issue != null) setState(() => _issue = null);
+                      },
+                    ),
+                  ),
+                ),
+                NdButton(
+                  variant: NdButtonVariant.accent,
+                  onPressed: enabled ? _apply : null,
+                  child: const Text('应用端口'),
+                ),
+              ],
+            ),
+            if (_issue case final issue?)
+              Semantics(
+                liveRegion: true,
+                child: Text(
+                  issue,
+                  style: NdTextStyle.caption.copyWith(
+                    color: context.nd.dangerText,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
     );
-    if (!mounted || value == null) return;
-    setState(() {
-      _directory = value;
-      _custom = _custom || enable;
-      _testStatus = null;
-      _issue = null;
-    });
+  }
+}
+
+class _SelfHostedSettings extends StatefulWidget {
+  const _SelfHostedSettings({
+    required this.host,
+    required this.enabled,
+    required this.suggestedDirectory,
+    required this.onSave,
+  });
+
+  final HostController? host;
+  final bool enabled;
+  final String? suggestedDirectory;
+  final Future<void> Function(DesktopSettings) onSave;
+
+  @override
+  State<_SelfHostedSettings> createState() => _SelfHostedSettingsState();
+}
+
+class _SelfHostedSettingsState extends State<_SelfHostedSettings> {
+  bool _saving = false, _testing = false;
+  (String origin, String message, bool ok)? _testResult;
+
+  bool get _enabled => widget.enabled && !_saving;
+  String? get _origin {
+    final host = widget.host;
+    return host?.settings.activeDirectory(host.defaultDirectory);
   }
 
-  Future<void> _test() async {
-    final origin = _origin;
-    if (origin == null) return;
+  Future<void> _save(DesktopSettings Function(DesktopSettings) update) async {
+    final host = widget.host;
+    if (!_enabled || host == null) return;
     setState(() {
-      _testing = true;
-      _testStatus = null;
-    });
-    final issue = await widget.host.checkDirectory(origin);
-    if (!mounted) return;
-    setState(() {
-      _testing = false;
-      _testStatus = origin == _origin
-          ? issue ?? '邻窗 Twinsill 目录可达，协议版本兼容。'
-          : null;
-    });
-  }
-
-  Future<void> _save() async {
-    final port = int.tryParse(_port.text);
-    final validPort = port != null && port >= 1 && port <= 65535;
-    final origin = normalizeDirectoryOrigin(_directory);
-    if (_allowed && !validPort || _custom && origin == null) {
-      setState(() {
-        _issue = _allowed && !validPort
-            ? '本机监听端口须为 1–65535。'
-            : '请填写有效的自托管服务地址。';
-      });
-      return;
-    }
-    setState(() {
-      _working = true;
-      _issue = null;
+      _saving = true;
+      _testResult = null;
     });
     try {
-      final config = widget.host.settingsDraft;
-      await widget.onSave(
-        config.withLanListener(
-          useSelfHosted: _custom,
-          directory: origin ?? '',
-          forceRelay: _relay,
-          lanAllowed: _allowed,
-          address: _address,
-          port: validPort ? port : config.port,
-        ),
-      );
+      await widget.onSave(update(host.settingsDraft));
     } finally {
-      if (mounted) setState(() => _working = false);
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<void> _toggle(bool custom) async {
+    final directory = widget.host?.settingsDraft.directory ?? '';
+    if (custom && normalizeDirectoryOrigin(directory) == null) {
+      await _editDirectory(enable: true);
+    } else {
+      await _save(
+        (settings) => settings.withLanListener(useSelfHosted: custom),
+      );
+    }
+  }
+
+  Future<void> _editDirectory({bool enable = false}) async {
+    final initial = widget.host?.settingsDraft.directory ?? '';
+    final value = await NdModal.show<String>(
+      context,
+      builder: (_) => _SelfHostedDialog(origin: initial),
+    );
+    if (!mounted || value == null) return;
+    await _save(
+      (settings) => settings.withLanListener(
+        directory: value,
+        useSelfHosted: enable ? true : null,
+      ),
+    );
+  }
+
+  Future<void> _applySuggested(String origin) => _save((settings) {
+    final custom =
+        origin != normalizeDirectoryOrigin(widget.host!.defaultDirectory);
+    return settings.withLanListener(
+      useSelfHosted: custom,
+      directory: custom ? origin : null,
+    );
+  });
+
+  Future<void> _test() async {
+    final host = widget.host;
+    final origin = _origin;
+    if (host == null || origin == null || !_enabled || _testing) return;
+    setState(() {
+      _testing = true;
+      _testResult = null;
+    });
+    try {
+      final issue = await host.checkDirectory(origin);
+      if (mounted && origin == _origin) {
+        _testResult = (
+          origin,
+          issue ?? '邻窗 Twinsill 目录可达，协议版本兼容。',
+          issue == null,
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _testing = false);
     }
   }
 
   @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      _SettingRow(
-        title: '使用自托管服务',
-        description: _origin ?? '尚未配置 ID 服务。',
-        control: NdSwitch(
-          label: '使用自托管服务',
-          value: _custom,
-          onChanged: !_enabled
-              ? null
-              : (value) {
-                  if (value && normalizeDirectoryOrigin(_directory) == null) {
-                    _editDirectory(enable: true);
-                  } else {
-                    setState(() {
-                      _custom = value;
-                      _testStatus = null;
-                    });
-                  }
-                },
-        ),
-      ),
-      Wrap(
-        spacing: NdSpace.sm,
-        runSpacing: NdSpace.sm,
-        children: [
-          NdButton(
-            onPressed: _enabled ? _editDirectory : null,
-            child: const Text('编辑自托管地址'),
+  Widget build(BuildContext context) {
+    final origin = _origin;
+    final suggested = normalizeDirectoryOrigin(widget.suggestedDirectory ?? '');
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _SettingRow(
+          title: '使用自托管服务',
+          description: '开启后，设备 ID 连接使用你配置的目录服务。',
+          control: NdSwitch(
+            label: '使用自托管服务',
+            value: widget.host?.settingsDraft.useSelfHosted == true,
+            onChanged: _enabled ? _toggle : null,
           ),
-          NdButton(
-            onPressed: _enabled && !_testing && _origin != null ? _test : null,
-            child: Text(_testing ? '正在测试…' : '测试连接'),
+        ),
+        Divider(height: 1, color: context.nd.border),
+        _SettingRow(
+          title: '当前生效的目录服务',
+          description: origin ?? '尚未配置 ID 服务。',
+          control: Wrap(
+            spacing: NdSpace.sm,
+            runSpacing: NdSpace.sm,
+            children: [
+              NdButton(
+                onPressed: _enabled ? _editDirectory : null,
+                child: const Text('编辑地址'),
+              ),
+              NdButton(
+                onPressed: _enabled && !_testing && origin != null
+                    ? _test
+                    : null,
+                child: Text(_testing ? '正在测试…' : '测试连接'),
+              ),
+            ],
           ),
-        ],
-      ),
-      if (_testStatus case final status?)
-        Padding(
-          padding: const EdgeInsets.only(top: NdSpace.sm),
-          child: Semantics(liveRegion: true, child: Text(status)),
         ),
-      _SettingRow(
-        title: '仅通过 TURN 中继',
-        description: '用于本机发起的新 ID 会话。',
-        control: NdSwitch(
-          value: _relay,
-          label: '仅通过 TURN 中继',
-          onChanged: _enabled
-              ? (value) => setState(() => _relay = value)
-              : null,
-        ),
-      ),
-      _SettingRow(
-        title: '允许局域网设备连接本机',
-        description: '通过局域网监听网卡接受连接。',
-        control: NdSwitch(
-          value: _allowed,
-          label: '允许局域网设备连接本机',
-          onChanged: _enabled
-              ? (value) => setState(() => _allowed = value)
-              : null,
-        ),
-      ),
-      _SettingRow(
-        title: '监听网卡',
-        description: '自动模式选择一个可用的私网地址。',
-        control: NdSelect<String>(
-          width: 216,
-          value: _address,
-          options: {
-            '': '自动选择私网地址',
-            for (final address in widget.host.interfaces) address: address,
-            if (_address.isNotEmpty &&
-                !widget.host.interfaces.contains(_address))
-              _address: '$_address（当前不可用）',
-          },
-          onChanged: !_enabled || !_allowed
-              ? null
-              : (value) {
-                  if (value != null) setState(() => _address = value);
-                },
-        ),
-      ),
-      _PortField(
-        controller: _port,
-        label: '本机监听端口',
-        enabled: _enabled && _allowed,
-      ),
-      if (_issue case final issue?)
-        Padding(
-          padding: const EdgeInsets.only(top: NdSpace.sm),
-          child: Text(issue, style: TextStyle(color: context.nd.dangerText)),
-        ),
-      const SizedBox(height: NdSpace.md),
-      Wrap(
-        spacing: NdSpace.sm,
-        runSpacing: NdSpace.sm,
-        children: [
-          NdButton(
-            onPressed: _enabled ? widget.host.refreshDevices : null,
-            child: const Text('刷新网卡和显示器'),
+        if (_testResult case (final tested, final status, final ok)
+            when tested == origin)
+          Semantics(
+            liveRegion: true,
+            child: Text(
+              status,
+              style: NdTextStyle.caption.copyWith(
+                color: ok ? context.nd.greenText : context.nd.dangerText,
+              ),
+            ),
           ),
-          NdButton(
-            variant: NdButtonVariant.accent,
-            onPressed: _enabled ? _save : null,
-            child: const Text('保存连接服务'),
+        if (suggested != null) ...[
+          Divider(height: 1, color: context.nd.border),
+          _SettingRow(
+            title: '本次连接请求的目录服务',
+            description: suggested,
+            control: NdButton(
+              variant: NdButtonVariant.accent,
+              onPressed: _enabled ? () => _applySuggested(suggested) : null,
+              child: const Text('切换并继续连接'),
+            ),
           ),
         ],
-      ),
-    ],
-  );
+      ],
+    );
+  }
 }
 
 class _FolderSetting extends StatefulWidget {
@@ -230,11 +277,12 @@ class _FolderSetting extends StatefulWidget {
     super.key,
     required this.initial,
     required this.label,
+    required this.description,
     required this.enabled,
     required this.onSave,
   });
 
-  final String initial, label;
+  final String initial, label, description;
   final bool enabled;
   final Future<void> Function(String) onSave;
 
@@ -283,6 +331,10 @@ class _FolderSettingState extends State<_FolderSetting> {
           enabled: widget.enabled,
           label: widget.label,
         ),
+        Text(
+          widget.description,
+          style: NdTextStyle.caption.copyWith(color: context.nd.textSecondary),
+        ),
         Wrap(
           spacing: NdSpace.sm,
           runSpacing: NdSpace.sm,
@@ -312,7 +364,8 @@ Future<bool> applyReceiverSettings(
   DesktopSettings settings,
 ) async {
   var afterSession = false;
-  if (host.affectsCurrentSession(settings)) {
+  if (settings.fileAccessScope == host.settings.fileAccessScope &&
+      host.affectsCurrentSession(settings)) {
     final choice = await NdModal.show<bool>(
       context,
       builder: (context) => NdModal(
@@ -454,7 +507,8 @@ class _SelfHostedDialogState extends State<_SelfHostedDialog> {
 class _PortField extends StatelessWidget {
   const _PortField({
     required this.controller,
-    required this.label,
+    this.label,
+    this.fieldKey,
     this.hint,
     this.enabled = true,
     this.onChanged,
@@ -462,13 +516,14 @@ class _PortField extends StatelessWidget {
   });
 
   final TextEditingController controller;
-  final String label;
-  final String? hint;
+  final String? label, hint;
+  final Key? fieldKey;
   final bool enabled;
   final ValueChanged<String>? onChanged, onSubmitted;
 
   @override
   Widget build(BuildContext context) => NdInput(
+    fieldKey: fieldKey,
     controller: controller,
     enabled: enabled,
     keyboardType: TextInputType.number,

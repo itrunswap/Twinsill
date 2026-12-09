@@ -6,28 +6,29 @@
 
 ## 下载
 
-当前版本为 **v0.1.15**。[发行页与 SHA-256 校验](https://github.com/itrunswap/Twinsill/releases/tag/v0.1.15)提供完整下载列表。
+当前版本为 **v1.0.0**。[发行页与 SHA-256 校验](https://github.com/itrunswap/Twinsill/releases/tag/v1.0.0)提供完整下载列表。 变更、升级和平台签名说明见 [1.0.0 发行说明](docs/releases/1.0.0.md)。
 
 | 平台 | 发行资产 | 使用方式 |
 | --- | --- | --- |
-| Windows x64 | [桌面 ZIP](https://github.com/itrunswap/Twinsill/releases/download/v0.1.15/Twinsill-0.1.15-Desktop-Windows-x64.zip) | 完整解压后运行 `twinsill_desktop.exe` |
-| macOS | [Apple Silicon](https://github.com/itrunswap/Twinsill/releases/download/v0.1.15/Twinsill-0.1.15-Desktop-macOS-arm64.zip) · [Intel](https://github.com/itrunswap/Twinsill/releases/download/v0.1.15/Twinsill-0.1.15-Desktop-macOS-x64.zip) | 解压后打开 `Twinsill.app`。[签名和系统权限](docs/build.md#macos) |
-| Linux x64 | [桌面 tar.gz](https://github.com/itrunswap/Twinsill/releases/download/v0.1.15/Twinsill-0.1.15-Desktop-Linux-x64.tar.gz) | 完整解压后运行 `./twinsill_desktop` |
-| Android ARM64 | [预览 APK](https://github.com/itrunswap/Twinsill/releases/download/v0.1.15/Twinsill-0.1.15-Android-ARM64-Preview.apk) | 使用预览签名，覆盖安装需要相同签名 |
-| iOS / iPadOS | [未签名原生构建](https://github.com/itrunswap/Twinsill/releases/download/v0.1.15/Twinsill-0.1.15-iOS-Unsigned.zip) | 原生应用须使用 Apple 开发团队签名。可直接在 Safari 使用 HTTPS 服务 |
-| Web | [静态包](https://github.com/itrunswap/Twinsill/releases/download/v0.1.15/Twinsill-0.1.15-Web.zip) | 与目录接口经同一个 HTTPS 来源提供 |
-| 终端与 Pi | 桌面包自带 `twinsill-cli` · [Pi 扩展](https://github.com/itrunswap/Twinsill/releases/download/v0.1.15/Twinsill-0.1.15-Pi-Extension.tgz) | 用 `twinsill-cli view` 连接，或在 Pi 内运行 `/twinsill` |
-| 自托管 | [Linux x64](https://github.com/itrunswap/Twinsill/releases/download/v0.1.15/Twinsill-0.1.15-SelfHost-Linux-x64.tar.gz) · [Windows x64](https://github.com/itrunswap/Twinsill/releases/download/v0.1.15/Twinsill-0.1.15-SelfHost-Windows-x64.zip) | 目录和 Web 界面随包附带 |
+| Windows x64 | [桌面 ZIP](https://github.com/itrunswap/Twinsill/releases/download/v1.0.0/Twinsill-1.0.0-Desktop-Windows-x64.zip) | 完整解压后运行 `twinsill_desktop.exe` |
+| macOS | [Apple Silicon](https://github.com/itrunswap/Twinsill/releases/download/v1.0.0/Twinsill-1.0.0-Desktop-macOS-arm64.zip) · [Intel](https://github.com/itrunswap/Twinsill/releases/download/v1.0.0/Twinsill-1.0.0-Desktop-macOS-x64.zip) | 解压后打开 `Twinsill.app`。[签名和系统权限](docs/build.md#macos) |
+| Linux x64 | [桌面 tar.gz](https://github.com/itrunswap/Twinsill/releases/download/v1.0.0/Twinsill-1.0.0-Desktop-Linux-x64.tar.gz) | 完整解压后运行 `./twinsill_desktop` |
+| Android ARM64 | [预览 APK](https://github.com/itrunswap/Twinsill/releases/download/v1.0.0/Twinsill-1.0.0-Android-ARM64-Preview.apk) | 使用预览签名，覆盖安装需要相同签名 |
+| iOS / iPadOS | [未签名原生构建](https://github.com/itrunswap/Twinsill/releases/download/v1.0.0/Twinsill-1.0.0-iOS-Unsigned.zip) | 原生应用须使用 Apple 开发团队签名。可直接在 Safari 使用 HTTPS 服务 |
+| Web | [静态包](https://github.com/itrunswap/Twinsill/releases/download/v1.0.0/Twinsill-1.0.0-Web.zip) | 与目录接口经同一个 HTTPS 来源提供 |
+| 终端与 Pi | 桌面包自带 `twinsill-cli` · [Pi 扩展](https://github.com/itrunswap/Twinsill/releases/download/v1.0.0/Twinsill-1.0.0-Pi-Extension.tgz) | 用 `twinsill-cli view` 连接，或在 Pi 内运行 `/twinsill` |
+| 自托管 | [Linux x64](https://github.com/itrunswap/Twinsill/releases/download/v1.0.0/Twinsill-1.0.0-SelfHost-Linux-x64.tar.gz) · [Windows x64](https://github.com/itrunswap/Twinsill/releases/download/v1.0.0/Twinsill-1.0.0-SelfHost-Windows-x64.zip) | 目录和 Web 界面随包附带 |
 
 ## 连接一台电脑
 
 在被控电脑打开邻窗 Twinsill。默认服务地址是 [desk.zoukaixin.cn](https://desk.zoukaixin.cn)。也可以在「设置 → 网络与代理」更换自托管目录。
 
 - **同一局域网**。在「远程协助」选择「局域网直连」。主控输入被控端显示的 IP、端口和对应密码，端口省略时使用 `53980`。这条路径独立于设备目录。
-- **设备 ID**。两台电脑使用同一目录服务。主控输入被控端展示的九位 ID 和对应密码。浏览器或移动端打开同一个 HTTPS 服务，也可按 ID 连接。
-- **桌面连接**。输入密码即可发起连接。应用会记录通过验证的设备身份，近期连接可直接使用已保存的密码。
+- **设备 ID**。两台电脑使用同一目录服务。主控输入被控端展示的九位 ID 和对应密码。使用浏览器或移动端主控时，在被控端选择 WebRTC，再打开同一个 HTTPS 服务。
+- **桌面连接**。点击「发起远程控制」进入独立多标签远控窗。用「加入屏幕墙」集中监看多个设备。近期连接可使用与已验证设备身份绑定的密码。
+- **文件中心**。选择设备或输入设备代码即可发起独立文件连接。双栏窗口负责目录浏览和收发，主窗口集中显示发送任务和传输记录。
 - **被控授权**。在被控电脑的设置内选择接入方式，并为来访会话配置键鼠、剪贴板和文件等权限。
-- **会话画质**。在「显示」菜单中调整画质、刷新率、屏幕分辨率和窗口适配。「连接与媒体统计」显示实际接收尺寸、帧率及连接路径。
+- **会话画质**。在「显示」菜单中调整画质、刷新率、屏幕分辨率和窗口适配。点击会话的延迟指标打开「网络诊断」，可固定浮卡观察帧率、连接路径和编解码状态。
 
 阅读代码或表格时，可在「显示 → 画质调整」选择「原画」，再用「画面窗口适配 → 1:1 原始像素」检查解码画面的细节。实际画面仍取决于远端尺寸、网络带宽和双方协商的编解码能力。
 

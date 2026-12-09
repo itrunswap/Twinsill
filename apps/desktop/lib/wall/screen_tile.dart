@@ -60,6 +60,13 @@ class _ScreenTileState extends State<ScreenTile> {
     }
   }
 
+  Future<void> _openRemoteWindow() async {
+    final session = widget.session;
+    final wall = widget.wall;
+    if (session.handoff || session.inWindow) return;
+    if (!await wall.popOut(session) && mounted) wall.focus(session);
+  }
+
   @override
   Widget build(BuildContext context) {
     final session = widget.session;
@@ -69,13 +76,13 @@ class _ScreenTileState extends State<ScreenTile> {
         label: session.label,
         selected: widget.selected,
         button: true,
-        onTap: () => widget.wall.focus(session),
+        onTap: () => widget.wall.select(session),
         child: MouseRegion(
           cursor: SystemMouseCursors.click,
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
             onTap: () => widget.wall.select(session),
-            onDoubleTap: () => widget.wall.focus(session),
+            onDoubleTap: _openRemoteWindow,
             child: NdCard(
               padding: EdgeInsets.zero,
               active: widget.selected,
@@ -159,7 +166,7 @@ class _ScreenTileState extends State<ScreenTile> {
                             iconOnly: true,
                             frosted: false,
                             glyph: NdGlyph.fullscreen,
-                            label: '打开专注视图',
+                            label: '墙内放大查看',
                             onPressed: session.handoff
                                 ? null
                                 : () => widget.wall.focus(session),
@@ -202,12 +209,13 @@ class _ScreenTileState extends State<ScreenTile> {
         wheelSpeed: preferences.wheelSpeed,
         invertWheel: preferences.enabled('invert_wheel'),
         swapButtons: preferences.enabled('swap_buttons'),
+        scaleCursor: session.scaleCursor,
         forwardShortcuts: preferences.enabled(
           'forward_shortcuts',
           defaultValue: true,
         ),
         onSelectPreview: () => widget.wall.select(session),
-        onOpenPreview: () => widget.wall.focus(session),
+        onOpenPreview: _openRemoteWindow,
       );
     }
     return Center(

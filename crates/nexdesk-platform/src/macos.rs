@@ -1,6 +1,7 @@
 use std::{
     ffi::c_void,
     ptr::{NonNull, null},
+    sync::Mutex,
 };
 
 use crate::{Injector, Input, InputError, Region};
@@ -67,6 +68,87 @@ unsafe extern "C" {
 }
 
 pub fn initialize() {}
+
+unsafe extern "C" {
+    fn nexdesk_prevent_idle_sleep(assertion: *mut u32) -> bool;
+    fn nexdesk_prevent_idle_display_sleep(assertion: *mut u32) -> bool;
+    fn IOPMAssertionRelease(assertion: u32) -> i32;
+}
+
+pub fn set_prevent_sleep(enabled: bool) -> bool {
+    static ASSERTION: Mutex<Option<u32>> = Mutex::new(None);
+    set_idle_assertion(&ASSERTION, enabled, nexdesk_prevent_idle_sleep)
+}
+
+pub fn set_keep_display_awake(enabled: bool) -> bool {
+    static ASSERTION: Mutex<Option<u32>> = Mutex::new(None);
+    set_idle_assertion(&ASSERTION, enabled, nexdesk_prevent_idle_display_sleep)
+}
+
+fn set_idle_assertion(
+    assertion: &Mutex<Option<u32>>,
+    enabled: bool,
+    create: unsafe extern "C" fn(*mut u32) -> bool,
+) -> bool {
+    let Ok(mut assertion) = assertion.lock() else {
+        return false;
+    };
+    match (*assertion, enabled) {
+        (None, true) => {
+            let mut id = 0;
+            // SAFETY: The shim writes to this live IOPMAssertionID and retains
+            // no pointer. IOKit clears the assertion when the process exits.
+            if !unsafe { create(&mut id) } {
+                return false;
+            }
+            *assertion = Some(id);
+        }
+        (Some(id), false) => {
+            // SAFETY: This ID was acquired by this process under ASSERTION.
+            if unsafe { IOPMAssertionRelease(id) } != 0 {
+                return false;
+            }
+            *assertion = None;
+        }
+        _ => {}
+    }
+    true
+}
+
+pub fn lock_screen() -> bool {
+    use std::process::{Command, Stdio};
+
+    let suspended = Command::new(
+        "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession",
+    )
+    .arg("-suspend")
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .status()
+    .is_ok_and(|status| status.success());
+    suspended || crate::remote_devices::lock_with_login_framework()
+}
+
+pub fn restart_computer() -> bool {
+    system_events_power(r#"tell application "System Events" to restart"#)
+}
+
+pub fn shutdown_computer() -> bool {
+    system_events_power(r#"tell application "System Events" to shut down"#)
+}
+
+fn system_events_power(script: &str) -> bool {
+    use std::process::{Command, Stdio};
+
+    Command::new("/usr/bin/osascript")
+        .args(["-e", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
 
 pub fn request_permissions() -> bool {
     // SAFETY: Invoked by the foreground operator, with no borrowed objects.

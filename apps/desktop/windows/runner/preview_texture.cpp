@@ -1,7 +1,9 @@
 #include "preview_texture.h"
 
 #include <flutter/standard_method_codec.h>
+#include <ole2.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <shobjidl.h>
 #include <wrl/client.h>
 
@@ -392,13 +394,98 @@ struct PreviewTexture::Texture {
   }
 };
 
+struct PreviewTexture::DropTarget final : IDropTarget {
+  explicit DropTarget(PreviewTexture* owner) : owner_(owner) {}
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** result) override {
+    if (!result) return E_POINTER;
+    *result = nullptr;
+    if (id != __uuidof(IUnknown) && id != __uuidof(IDropTarget)) return E_NOINTERFACE;
+    *result = static_cast<IDropTarget*>(this);
+    AddRef();
+    return S_OK;
+  }
+
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++references_; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    const ULONG left = --references_;
+    if (!left) delete this;
+    return left;
+  }
+
+  HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* data, DWORD, POINTL position, DWORD* effect) override {
+    auto format = Files();
+    files_ = data && SUCCEEDED(data->QueryGetData(&format));
+    return DragOver(0, position, effect);
+  }
+
+  HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL position, DWORD* effect) override {
+    if (!effect) return E_POINTER;
+    const bool copy = files_ && owner_ && owner_->drops_ && (*effect & DROPEFFECT_COPY);
+    *effect = copy ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+    if (copy) {
+      if (!point_ || point_->x != position.x || point_->y != position.y) {
+        point_ = POINT{position.x, position.y};
+        owner_->ReportFileDrag(point_);
+      }
+    } else {
+      ClearHover();
+    }
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE DragLeave() override {
+    files_ = false;
+    ClearHover();
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE Drop(IDataObject* data, DWORD, POINTL position, DWORD* effect) override {
+    DragLeave();
+    if (!effect) return E_POINTER;
+    const bool copy = (*effect & DROPEFFECT_COPY) && data && owner_ && owner_->drops_;
+    *effect = DROPEFFECT_NONE;
+    if (copy) {
+      auto format = Files();
+      STGMEDIUM medium{};
+      if (SUCCEEDED(data->GetData(&format, &medium))) {
+        if (owner_ && owner_->drops_ && medium.tymed == TYMED_HGLOBAL && medium.hGlobal) {
+          owner_->PublishFileDrop(reinterpret_cast<HDROP>(medium.hGlobal), POINT{position.x, position.y});
+          *effect = DROPEFFECT_COPY;
+        }
+        ::ReleaseStgMedium(&medium);
+      }
+    }
+    return S_OK;
+  }
+
+  void Detach() { owner_ = nullptr; }
+
+ private:
+  static FORMATETC Files() { return {CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL}; }
+  void ClearHover() {
+    if (point_ && owner_) owner_->ReportFileDrag(std::nullopt);
+    point_.reset();
+  }
+  std::atomic<ULONG> references_{1};
+  PreviewTexture* owner_;
+  std::optional<POINT> point_;
+  bool files_ = false;
+};
+
 PreviewTexture::PreviewTexture(flutter::PluginRegistrarWindows* registrar,
-                               HWND window)
+                               HWND window, HWND view)
     : window_(window),
+      view_(view),
       plugin_(registrar),
       registrar_(registrar->texture_registrar()),
       channel_(registrar->messenger(), "dev.nexdesk/m1_texture",
                &flutter::StandardMethodCodec::GetInstance()) {
+  if (view_) {
+    auto* candidate = new DropTarget(this);
+    if (SUCCEEDED(::RegisterDragDrop(view_, candidate))) drop_target_ = candidate;
+    else candidate->Release();
+  }
   channel_.SetMethodCallHandler([this](const auto& call, auto result) {
     if (call.method_name() == "fullscreen") {
       const auto* enabled = std::get_if<bool>(call.arguments());
@@ -409,8 +496,51 @@ PreviewTexture::PreviewTexture(flutter::PluginRegistrarWindows* registrar,
     if (call.method_name() == "acceptFileDrops") {
       const auto* enabled = std::get_if<bool>(call.arguments());
       drops_ = enabled && *enabled;
-      DragAcceptFiles(window_, drops_);
+      if (!drop_target_) DragAcceptFiles(window_, drops_);
+      if (!drops_ && drop_target_) drop_target_->DragLeave();
       result->Success();
+      return;
+    }
+    if (call.method_name() == "fileLocations") {
+      flutter::EncodableMap locations;
+      auto add_folder = [&](const char* name, int id) {
+        wchar_t value[MAX_PATH]{};
+        if (SUCCEEDED(::SHGetFolderPathW(nullptr, id, nullptr, SHGFP_TYPE_CURRENT, value))) {
+          locations[flutter::EncodableValue(name)] = flutter::EncodableValue(std::filesystem::path(value).u8string());
+        }
+      };
+      add_folder("desktop", CSIDL_DESKTOPDIRECTORY);
+      add_folder("documents", CSIDL_PERSONAL);
+      add_folder("pictures", CSIDL_MYPICTURES);
+      add_folder("videos", CSIDL_MYVIDEO);
+      add_folder("music", CSIDL_MYMUSIC);
+      flutter::EncodableList volumes;
+      const DWORD length = ::GetLogicalDriveStringsW(0, nullptr);
+      if (length) {
+        std::wstring drives(length, L'\0');
+        const DWORD copied = ::GetLogicalDriveStringsW(length, drives.data());
+        if (copied < length) {
+          for (auto path = drives.c_str(); *path; path += wcslen(path) + 1) {
+            volumes.emplace_back(std::filesystem::path(path).u8string());
+          }
+        }
+      }
+      locations[flutter::EncodableValue("volumes")] = flutter::EncodableValue(std::move(volumes));
+      result->Success(flutter::EncodableValue(std::move(locations)));
+      return;
+    }
+    if (call.method_name() == "defaultDownloadDirectory") {
+      // FOLDERID_Downloads
+      constexpr GUID downloads{0x374de290, 0x123f, 0x4565,
+                               {0x91, 0x64, 0x39, 0xc4, 0x92, 0x5e, 0x46, 0x7b}};
+      PWSTR path = nullptr;
+      const auto status = ::SHGetKnownFolderPath(downloads, KF_FLAG_DONT_VERIFY, nullptr, &path);
+      const std::unique_ptr<wchar_t, decltype(&::CoTaskMemFree)> value(path, ::CoTaskMemFree);
+      if (SUCCEEDED(status) && value) {
+        result->Success(flutter::EncodableValue(std::filesystem::path(value.get()).u8string()));
+      } else {
+        result->Success();
+      }
       return;
     }
     if (call.method_name() == "selectDirectory" || call.method_name() == "selectFiles") {
@@ -609,7 +739,13 @@ bool PreviewTexture::SetFullscreen(bool enabled) {
 }
 
 PreviewTexture::~PreviewTexture() {
-  if (drops_) DragAcceptFiles(window_, FALSE);
+  if (drop_target_) {
+    drop_target_->Detach();
+    ::RevokeDragDrop(view_);
+    drop_target_->Release();
+  } else if (drops_) {
+    DragAcceptFiles(window_, FALSE);
+  }
   if (recovery_timer_) ::KillTimer(window_, recovery_timer_);
   channel_.SetMethodCallHandler(nullptr);
   while (!textures_.empty()) Detach(textures_.begin()->first);
@@ -617,6 +753,29 @@ PreviewTexture::~PreviewTexture() {
 
 void PreviewTexture::OnFileDrop(WPARAM handle) {
   const auto drop = reinterpret_cast<HDROP>(handle);
+  POINT screen{};
+  const bool located = (::DragQueryPoint(drop, &screen) && ::ClientToScreen(window_, &screen)) ||
+                       ::GetCursorPos(&screen);
+  PublishFileDrop(drop, located ? std::optional<POINT>(screen) : std::nullopt);
+  DragFinish(drop);
+}
+
+namespace {
+flutter::EncodableValue LogicalDropPosition(HWND window, std::optional<POINT> screen) {
+  if (!screen || !::ScreenToClient(window, &*screen)) return {};
+  const UINT dpi = ::GetDpiForWindow(window);
+  const double scale = dpi ? dpi / 96.0 : 1.0;
+  return flutter::EncodableValue(flutter::EncodableList{
+      flutter::EncodableValue(screen->x / scale), flutter::EncodableValue(screen->y / scale)});
+}
+}  // namespace
+
+void PreviewTexture::ReportFileDrag(std::optional<POINT> screen) {
+  channel_.InvokeMethod("fileDrag", std::make_unique<flutter::EncodableValue>(
+      LogicalDropPosition(view_, screen)));
+}
+
+void PreviewTexture::PublishFileDrop(HDROP drop, std::optional<POINT> screen) {
   try {
     flutter::EncodableList paths;
     const UINT count = DragQueryFileW(drop, 0xffffffff, nullptr, 0);
@@ -630,13 +789,13 @@ void PreviewTexture::OnFileDrop(WPARAM handle) {
       }
     }
     if (!paths.empty()) {
-      channel_.InvokeMethod("filesDropped",
-          std::make_unique<flutter::EncodableValue>(std::move(paths)));
+      channel_.InvokeMethod("filesDropped", std::make_unique<flutter::EncodableValue>(
+          flutter::EncodableMap{{flutter::EncodableValue("paths"), flutter::EncodableValue(std::move(paths))},
+            {flutter::EncodableValue("position"), LogicalDropPosition(view_, screen)}}));
     }
   } catch (const std::exception&) {
     // A native path may not be representable as UTF-8.
   }
-  DragFinish(drop);
 }
 
 bool PreviewTexture::OnTimer(WPARAM timer) {

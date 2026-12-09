@@ -6,10 +6,12 @@ import 'package:flutter/services.dart';
 import '../lan/native_desktop.dart';
 import '../lan/remote_surface.dart';
 import '../lan/session_status.dart';
+import '../lan/session_tools.dart';
 import '../session/session_control_bar.dart';
 import '../session/display_preview_bar.dart';
 import '../session/session_display_menu.dart';
-import '../session/session_media_status.dart';
+import '../session/session_file_overlay.dart';
+import '../session/session_popovers.dart';
 import '../settings/workspace_preferences.dart';
 import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
@@ -23,11 +25,9 @@ class FocusSessionView extends StatefulWidget {
     super.key,
     required this.wall,
     required this.session,
-    this.onTransfer,
   });
   final WallController wall;
   final WallSession session;
-  final VoidCallback? onTransfer;
 
   @override
   State<FocusSessionView> createState() => _FocusSessionViewState();
@@ -35,6 +35,9 @@ class FocusSessionView extends StatefulWidget {
 
 class _FocusSessionViewState extends State<FocusSessionView> {
   final _focus = FocusNode(debugLabel: 'focused remote desktop');
+  late final _popovers = SessionPopoverController(
+    focusRemote: _focus.requestFocus,
+  );
   late final _modes = session.displayModes;
   late final _updates = Listenable.merge([session, _modes]);
   final _shortcuts = <PhysicalKeyboardKey>{};
@@ -96,6 +99,11 @@ class _FocusSessionViewState extends State<FocusSessionView> {
     widget.wall.back();
   }
 
+  void _toggleControl() {
+    _release();
+    session.toggleControl();
+  }
+
   Future<void> _fullScreen(bool value, {bool remember = true}) async {
     if (_switchingWindowMode) return;
     _switchingWindowMode = true;
@@ -125,6 +133,7 @@ class _FocusSessionViewState extends State<FocusSessionView> {
 
   bool _shortcut(KeyEvent event) {
     if (_menuOpen) return false;
+    if (_popovers.handleEscape(event)) return true;
     if (event is KeyUpEvent) return _shortcuts.remove(event.physicalKey);
     if (event is! KeyDownEvent) return _shortcuts.contains(event.physicalKey);
     // A key released while another view had focus can arrive as a fresh down.
@@ -228,15 +237,13 @@ class _FocusSessionViewState extends State<FocusSessionView> {
               layout: (context, actions, _) => SessionControlBar(
                 session: session,
                 modes: _modes,
+                popovers: _popovers,
                 label: session.label,
                 displayActions: actions,
                 paused: session.controlPaused,
                 fullscreen: _fullscreen,
                 onMenuChanged: _menuVisibilityChanged,
-                onToggleControl: () {
-                  _release();
-                  session.toggleControl();
-                },
+                onToggleControl: _toggleControl,
                 onKeys: _sendKeys,
                 onFullscreen: () => _fullScreen(!_fullscreen),
                 onBack: _back,
@@ -248,12 +255,7 @@ class _FocusSessionViewState extends State<FocusSessionView> {
                   size: NdButtonSize.sm,
                 ),
                 onFiles: () {
-                  _release();
-                  if (widget.onTransfer case final transfer?) {
-                    transfer();
-                  } else {
-                    showWallFiles(context, session);
-                  }
+                  unawaited(requestSessionFiles(context, session));
                 },
                 onPopOut: () {
                   _release();
@@ -263,10 +265,20 @@ class _FocusSessionViewState extends State<FocusSessionView> {
             ),
             if (_modes.preview != null) DisplayPreviewBar(_modes),
             Expanded(
-              child: ClipRect(
-                child: ColoredBox(
-                  color: NexDeskPalette.videoBackdrop,
-                  child: _canvas(),
+              child: SessionPopovers(
+                controller: _popovers,
+                session: session,
+                paused: session.controlPaused,
+                onToggleControl: _toggleControl,
+                child: ClipRect(
+                  child: ColoredBox(
+                    color: NexDeskPalette.videoBackdrop,
+                    child: SessionFileArea(
+                      session: session,
+                      preview: session.native.preview,
+                      child: _canvas(),
+                    ),
+                  ),
                 ),
               ),
             ),
@@ -328,21 +340,13 @@ class _FocusSessionViewState extends State<FocusSessionView> {
           wheelSpeed: preferences.wheelSpeed,
           invertWheel: preferences.enabled('invert_wheel'),
           swapButtons: preferences.enabled('swap_buttons'),
+          scaleCursor: session.scaleCursor,
           forwardShortcuts: preferences.enabled(
             'forward_shortcuts',
             defaultValue: true,
           ),
           onShortcut: _shortcut,
         ),
-        if (session.showMediaStatus)
-          Positioned(
-            left: NdSpace.md,
-            right: NdSpace.md,
-            bottom: NdSpace.md,
-            child: IgnorePointer(
-              child: Center(child: SessionMediaStatus(session: session)),
-            ),
-          ),
         Positioned(
           top: NdSpace.md,
           left: NdSpace.sm,

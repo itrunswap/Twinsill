@@ -91,7 +91,7 @@ enum SessionQualityPreset {
         (item) =>
             item.profile == quality.profile &&
             item.resolution == quality.resolution &&
-            item.mbps == quality.maxMbps,
+            (quality.maxMbps == null || item.mbps == quality.maxMbps),
       )
       .firstOrNull;
 }
@@ -140,16 +140,6 @@ final class VideoQuality {
       !fixedFps &&
       !lowLatency &&
       chroma444 == null;
-
-  VideoQuality withProfile(VideoProfile next) => VideoQuality(
-    profile: next,
-    fps: fps,
-    resolution: resolution,
-    maxMbps: maxMbps,
-    fixedFps: fixedFps,
-    lowLatency: lowLatency,
-    chroma444: chroma444,
-  );
 
   VideoQuality withCaps({
     int? fps,

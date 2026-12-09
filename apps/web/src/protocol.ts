@@ -84,6 +84,7 @@ class Channel {
   constructor(
     private readonly channel: RTCDataChannel,
     private readonly core: BrowserCore,
+    private readonly sessionClosed: () => boolean,
   ) {
     channel.binaryType = "arraybuffer";
     channel.bufferedAmountLowThreshold = channelHighWater;
@@ -140,7 +141,7 @@ class Channel {
   }
 
   private flush = () => {
-    if (this.channel.readyState !== "open") return;
+    if (this.sessionClosed() || this.channel.readyState !== "open") return;
     for (const [serial, packet] of this.outgoing) {
       if (this.channel.bufferedAmount > channelHighWater) return;
       this.outgoing.delete(serial);
@@ -160,6 +161,7 @@ class Channel {
   ): Promise<Reply<T>> {
     signal?.throwIfAborted();
     if (
+      this.sessionClosed() ||
       this.channel.readyState !== "open" ||
       this.pending.size >= channelRequests
     ) {
@@ -193,7 +195,7 @@ class Channel {
   onOpen(callback: () => void) {
     let active = true;
     const ready = () => {
-      if (active) callback();
+      if (active && !this.sessionClosed()) callback();
     };
     if (this.channel.readyState === "open") queueMicrotask(ready);
     else this.channel.addEventListener("open", ready, { once: true });
@@ -384,10 +386,12 @@ export class RemoteSession {
     stream: MediaStream,
   ) {
     this.stream = stream;
-    this.collaboration = new Channel(collaboration, core);
-    this.files = new Channel(files, core);
+    const sessionClosed = () => this.closed;
+    this.collaboration = new Channel(collaboration, core, sessionClosed);
+    this.files = new Channel(files, core, sessionClosed);
     control.binaryType = "arraybuffer";
     control.addEventListener("open", () => {
+      if (this.closed) return;
       clearTimeout(this.openTimer);
       this.send(ActionKind.Heartbeat);
       this.heartbeat = window.setInterval(
@@ -396,6 +400,7 @@ export class RemoteSession {
       );
     });
     control.addEventListener("message", (event: MessageEvent<unknown>) => {
+      if (this.closed) return;
       try {
         if (!(event.data instanceof ArrayBuffer)) throw new Error();
         const reply = JSON.parse(
@@ -606,8 +611,12 @@ export class RemoteSession {
         channels[2],
         stream,
       );
+      peer = undefined;
       try {
-        await peer.setRemoteDescription({ type: "answer", sdp: answer.sdp });
+        await session.peer.setRemoteDescription({
+          type: "answer",
+          sdp: answer.sdp,
+        });
         signal.throwIfAborted();
         try {
           localStorage.setItem(pin(device), proof.identity);
@@ -619,7 +628,6 @@ export class RemoteSession {
         throw error;
       }
       session.installed = true;
-      peer = undefined;
       return session;
     } finally {
       context.free();
@@ -628,9 +636,12 @@ export class RemoteSession {
   }
 
   send(kind: ActionKind, fields: Partial<Action> = {}) {
+    const releaseOrClose =
+      kind === ActionKind.Release || kind === ActionKind.Close;
     if (
+      this.closed ||
       this.control.readyState !== "open" ||
-      this.control.bufferedAmount > 32 * 1024
+      (!releaseOrClose && this.control.bufferedAmount > 32 * 1024)
     )
       return false;
     if (
@@ -759,16 +770,19 @@ export class RemoteSession {
 
   close(reason = "", recover = false) {
     if (this.closed) return;
-    this.closed = true;
     this.send(ActionKind.Release);
     if (!recover) this.send(ActionKind.Close);
+    this.closed = true;
     clearInterval(this.heartbeat);
     clearTimeout(this.openTimer);
     clearTimeout(this.disconnectTimer);
-    this.collaboration.close();
-    this.files.close();
-    for (const track of this.stream.getTracks()) track.stop();
-    this.peer.close();
+    window.setTimeout(() => {
+      this.control.close();
+      this.collaboration.close();
+      this.files.close();
+      for (const track of this.stream.getTracks()) track.stop();
+      this.peer.close();
+    }, 60);
     if (this.installed) {
       const resume =
         recover && this.latest

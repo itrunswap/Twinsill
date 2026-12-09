@@ -1,6 +1,7 @@
 #include <flutter/dart_project.h>
 #include <flutter/flutter_view_controller.h>
 #include <flutter_windows.h>
+#include <ole2.h>
 #include <windows.h>
 
 #include <algorithm>
@@ -12,6 +13,11 @@
 namespace {
 constexpr wchar_t kMainWindowTitle[] = L"邻窗 Twinsill";
 constexpr wchar_t kSingleInstance[] = L"Local\\dev.nexdesk.twinsill.single-instance";
+
+struct OleApartment {
+  const HRESULT initialized = ::OleInitialize(nullptr);
+  ~OleApartment() { if (SUCCEEDED(initialized)) ::OleUninitialize(); }
+};
 
 void ActivatePreviousInstance() {
   const UINT message = TwinsillActivateMessage();
@@ -63,9 +69,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     CreateAndAttachConsole();
   }
 
-  // Initialize COM, so that it is available for use in the library and/or
-  // plugins.
-  ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  // Keep the STA and OLE drag/drop alive until all windows are gone.
+  const OleApartment ole;
 
   flutter::DartProject project(L"data");
 
@@ -86,6 +91,5 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     ::DispatchMessage(&msg);
   }
 
-  ::CoUninitialize();
   return EXIT_SUCCESS;
 }

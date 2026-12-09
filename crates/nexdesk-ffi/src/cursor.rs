@@ -1,28 +1,38 @@
 //! Dart native ports accept messages from any thread and safely reject closed ports.
 use nexdesk_core::CursorKind;
-use std::ffi::c_void;
+use std::ffi::{CStr, c_char, c_void};
 
 pub(crate) type Post = extern "C" fn(i64, *mut c_void) -> bool;
 
-// Dart Native API v2 Dart_CObject_kInt32. The union has pointer/64-bit
+// Dart Native API v2 Dart_CObject. The union has pointer/64-bit
 // alignment; reserve its entire storage (including external-typed-data fields).
 #[repr(C)]
 union DartValue {
     integer: i32,
+    string: *const c_char,
     storage: [u64; 5],
 }
 #[repr(C)]
-struct DartInteger {
+struct DartObject {
     tag: i32,
     value: DartValue,
 }
 
 pub(crate) fn post_integer(port: i64, send: Post, value: i32) -> bool {
-    let mut object = DartInteger {
+    let mut object = DartObject {
         tag: 2,
         value: DartValue { storage: [0; 5] },
     };
     object.value.integer = value;
+    send(port, (&raw mut object).cast())
+}
+
+pub(crate) fn post_string(port: i64, send: Post, value: &CStr) -> bool {
+    let mut object = DartObject {
+        tag: 5, // Dart_CObject_kString, copied by the VM before it returns.
+        value: DartValue { storage: [0; 5] },
+    };
+    object.value.string = value.as_ptr();
     send(port, (&raw mut object).cast())
 }
 
@@ -87,7 +97,7 @@ mod tests {
 
     extern "C" fn record(port: i64, raw: *mut c_void) -> bool {
         // SAFETY: the test invokes this callback only from CursorPorts::post.
-        let item = unsafe { &*raw.cast::<DartInteger>() };
+        let item = unsafe { &*raw.cast::<DartObject>() };
         if item.tag != 2 {
             return false;
         }
@@ -110,5 +120,17 @@ mod tests {
         cursor.update(None);
         cursor.update(Some(u32::MAX));
         EVENTS.with_borrow(|events| assert_eq!(events, &[(3, 0), (3, 2), (4, 2), (4, 11), (4, 0)]));
+    }
+
+    #[test]
+    fn download_directory_events_keep_utf8_paths() {
+        extern "C" fn record_path(port: i64, raw: *mut c_void) -> bool {
+            // SAFETY: post_string supplies a live Dart object and C string.
+            let object = unsafe { &*raw.cast::<DartObject>() };
+            port == 7
+                && object.tag == 5
+                && unsafe { CStr::from_ptr(object.value.string) } == c"/Downloads/接收"
+        }
+        assert!(post_string(7, record_path, c"/Downloads/接收"));
     }
 }

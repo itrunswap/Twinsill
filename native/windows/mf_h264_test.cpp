@@ -311,18 +311,18 @@ bool TracksInputLifetime() {
   ComPtr<IMFSample> retained;
   {
     ComPtr<IMFTrackedSample> sample;
-    const auto lease = Make<SurfaceLease>(slot);
+    const auto lease = Make<SurfaceLease>(nexdesk::LeaseSurface(slot));
     if (!lease || FAILED(MFCreateTrackedSample(&sample)) ||
         FAILED(sample.As(&retained)) ||
         FAILED(sample->SetAllocator(lease.Get(), nullptr))) return false;
   }
-  if (slot.use_count() != 2) return false;
+  if (!slot->leased.load(std::memory_order_acquire)) return false;
   retained.Reset();
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-  while (slot.use_count() != 1 && std::chrono::steady_clock::now() < deadline) {
+  while (slot->leased.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
-  return slot.use_count() == 1;
+  return !slot->leased.load(std::memory_order_acquire);
 }
 
 bool GpuCaptureToEncoder() {

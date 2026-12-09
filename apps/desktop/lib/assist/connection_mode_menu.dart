@@ -147,7 +147,12 @@ class _SecurityPasswordDialogState extends State<SecurityPasswordDialog> {
               Text(issue, style: TextStyle(color: context.nd.dangerText))
             else if (_confirmation.text.isNotEmpty &&
                 _confirmation.text != _password.text)
-              const Text('两次输入的密码不一致。'),
+              Text(
+                '两次输入的密码不一致。',
+                style: NdTextStyle.caption.copyWith(
+                  color: context.nd.dangerText,
+                ),
+              ),
           ],
         ),
       ),

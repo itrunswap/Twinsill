@@ -7,6 +7,7 @@ import 'package:flutter/widgets.dart';
 import '../devices/device_history.dart';
 import '../lan/media_diagnostics.dart';
 import '../lan/native_desktop.dart';
+import '../lan/remote_modifiers.dart';
 import '../lan/session_status.dart';
 import '../lan/session_window.dart';
 import '../session/session_controller.dart';
@@ -15,12 +16,7 @@ import 'synchronized_input.dart';
 import 'wall_session.dart';
 
 final class WallController extends ChangeNotifier with WidgetsBindingObserver {
-  WallController(
-    this.native, {
-    required this.onEnded,
-    this.appearance,
-    this.windowChrome,
-  }) {
+  WallController(this.native, {required this.onEnded, this.appearance}) {
     WidgetsBinding.instance.addObserver(this);
   }
 
@@ -28,12 +24,14 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
   final NativeDesktop? native;
   final void Function(String? issue) onEnded;
   final ThemeMode Function()? appearance;
-  final SessionWindowChrome Function()? windowChrome;
   final _sessions = <SessionTarget, WallSession>{};
   final _visibleTiles = <WallSession, Object>{};
   final _syncTargets = <int>{};
-  late final _input = native == null ? null : SynchronizedInput(native!.send);
+  late final _input = native == null
+      ? null
+      : SynchronizedInput(native!.send, keyMapper: _mapKey);
   final _poller = SessionPoller();
+  WorkspacePreferences? _preferences;
   WallSession? _selected, _focused;
   SessionMediaReport? _lastEndedMedia;
   int _columns = 0;
@@ -41,8 +39,12 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
   bool _syncEnabled = false, _syncInitialized = false;
 
   Iterable<WallSession> get sessions => _sessions.values;
+
   List<WallSession> get tiles =>
       sessions.where((session) => !session.inWindow).toList(growable: false);
+  List<WallSession> get windowSessions =>
+      sessions.where((session) => session.inWindow).toList(growable: false);
+  int get wallCount => tiles.length;
   WallSession? get selected => _selected;
   WallSession? get focused => _focused;
   int get columns => _columns;
@@ -52,6 +54,33 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
   WallSession? sessionFor(SessionTarget target) => _sessions[target];
   bool get syncEnabled => _syncEnabled;
   bool syncTarget(WallSession session) => _syncTargets.contains(session.viewer);
+
+  void applyPreferences(WorkspacePreferences preferences) {
+    final previous = _preferences;
+    _preferences = preferences;
+    if (previous?.scaleCursor != preferences.scaleCursor) {
+      for (final session in sessions) {
+        session.setScaleCursor(preferences.scaleCursor);
+      }
+    }
+    if (previous?.tabShowDeviceCode != preferences.tabShowDeviceCode) {
+      notifyListeners();
+    }
+  }
+
+  bool showDeviceCode(WallSession session) =>
+      (_preferences ?? session.preferences).tabShowDeviceCode;
+
+  int _mapKey(int viewer, int usage) {
+    final session = sessions.where((item) => item.viewer == viewer).firstOrNull;
+    if (session == null) return usage;
+    final settings = _preferences ?? session.preferences;
+    return remoteKeyUsage(
+      usage,
+      session.info.remoteOs,
+      settings.mapModifiers ? settings.macModifierKeys : null,
+    );
+  }
 
   Iterable<SessionMediaReport> mediaReports() sync* {
     if (_lastEndedMedia case final report?) yield report;
@@ -161,43 +190,33 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
   }
 
-  void add(SessionWindowLaunch launch) {
+  WallSession? add(SessionWindowLaunch launch, {bool activate = true}) {
     final desktop = native;
-    if (desktop == null || _disposed) return;
+    if (desktop == null || _disposed || !launch.videoEnabled) return null;
     final session = WallSession(desktop, launch);
     if (isFull || _sessions.containsKey(session.target)) {
       session.dispose();
-      return;
+      return null;
     }
     _sessions[session.target] = session;
-    _input?.release();
-    _focused = session.fullscreen ? session : null;
-    _selected = session;
+    if (activate) {
+      _input?.release();
+      _focused = session.fullscreen ? session : null;
+      _selected = session;
+    }
     _startPoll();
     _updatePresentation();
     notifyListeners();
-  }
-
-  bool openTarget(SessionTarget target) {
-    final session = _sessions[target];
-    if (session == null) return false;
-    if (session.inWindow) {
-      unawaited(_focusWindow(session));
-    } else if (!session.handoff) {
-      focus(session);
-    }
-    return true;
-  }
-
-  Future<void> _focusWindow(WallSession session) async {
-    final viewer = session.viewer;
-    if (!await SessionWindow.focus(viewer) && !_disposed && session.inWindow) {
-      windowClosed(viewer);
-    }
+    return session;
   }
 
   void select(WallSession session) {
-    if (_selected == session) return;
+    if (_selected == session ||
+        _sessions[session.target] != session ||
+        session.inWindow ||
+        session.handoff) {
+      return;
+    }
     _input?.release();
     _selected = session;
     _updatePresentation();
@@ -205,7 +224,12 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void focus(WallSession session) {
-    if (_focused == session || session.inWindow || session.handoff) return;
+    if (_focused == session ||
+        _sessions[session.target] != session ||
+        session.inWindow ||
+        session.handoff) {
+      return;
+    }
     _input?.release();
     _focused?.release();
     _selected = _focused = session;
@@ -253,7 +277,7 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
 
   bool _isPreviewingMany = false;
   void _updatePresentation() {
-    _isPreviewingMany = _columns != 0 || tiles.length > 1;
+    _isPreviewingMany = _columns != 0 || wallCount > 1;
     for (final session in sessions) {
       _updateSession(session);
     }
@@ -276,16 +300,17 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<bool> popOut(WallSession session) async {
+    if (_disposed || _sessions[session.target] != session) return false;
     _input?.release();
     final opened = await session.openWindow(
       appearance: appearance,
-      chrome: windowChrome,
+      workspace: () => _preferences,
     );
-    if (_disposed || !_sessions.containsKey(session.target)) return opened;
+    if (_disposed || _sessions[session.target] != session) return opened;
     if (opened) {
       _syncTargets.remove(session.viewer);
       if (_focused == session) _focused = null;
-      if (_selected == session) _selected = tiles.firstOrNull ?? session;
+      if (_selected == session) _selected = tiles.firstOrNull;
     }
     _updatePresentation();
     notifyListeners();
@@ -297,28 +322,33 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
     final session = sessions
         .where((session) => session.viewer == viewer)
         .firstOrNull;
-    if (session == null) {
-      // A window may outlive its row. Clean up an unclaimed viewer it returned.
+    if (session == null || !session.inWindow && !session.handoff) {
+      // A tab may outlive its row, or report an event after it was reclaimed.
+      // Only an unclaimed replacement viewer needs to be stopped.
       if (returnedViewer != null &&
           !sessions.any((session) => session.viewer == returnedViewer)) {
         unawaited(native!.preview.stop(returnedViewer));
       }
       return false;
     }
-    final activeViewer = returnedViewer ?? viewer;
-    final status = native!.preview.inspect(activeViewer).status;
-    if (sessionIssue(status, session) != null) {
-      if (activeViewer != viewer) unawaited(native!.preview.stop(activeViewer));
+    if (returnedViewer == null) {
       session.inWindow = false;
       _remove(session);
       return false;
     }
-    if (returnedViewer != null) {
-      _input?.release();
-      _focused?.release();
-      _focused = null;
-      _selected = session;
+    final status = native!.preview.inspect(returnedViewer).status;
+    if (sessionIssue(status, session) != null) {
+      if (returnedViewer != viewer) {
+        unawaited(native!.preview.stop(returnedViewer));
+      }
+      session.inWindow = false;
+      _remove(session);
+      return false;
     }
+    _input?.release();
+    _focused?.release();
+    _focused = null;
+    _selected = session;
     session.reclaimWindow(
       returnedViewer: returnedViewer,
       paused: controlPaused,
@@ -375,7 +405,7 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
     _visibleTiles.remove(session);
     if (_focused == session) _focused = null;
     if (_selected == session) {
-      _selected = tiles.firstOrNull ?? sessions.firstOrNull;
+      _selected = tiles.firstOrNull;
     }
     session.dispose();
     if (_sessions.isEmpty) {

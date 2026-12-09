@@ -1,18 +1,22 @@
 import '../lan/native_desktop.dart';
+import '../lan/remote_modifiers.dart';
 import '../lan/remote_surface.dart';
 
 /// Routes input from one surface to explicitly selected live viewers.
 final class SynchronizedInput {
-  SynchronizedInput(this._send);
+  SynchronizedInput(this._send, {this.keyMapper});
 
   final DesktopActionSender _send;
+  final int Function(int viewer, int usage)? keyMapper;
   final _active = <int, int>{};
+  final _pressed = <int, Map<int, int>>{};
 
   void release() {
     for (final viewer in _active.keys) {
       _send(viewer, DesktopAction.release);
     }
     _active.clear();
+    _pressed.clear();
   }
 
   void reconcile(Map<int, int> eligible) {
@@ -46,15 +50,26 @@ final class SynchronizedInput {
       ...eligible.keys.where((id) => id != source),
     ]) {
       final current = eligible[viewer]!;
-      if (!_send(
+      bool send(int usage) => _send(
         viewer,
         action,
         generation: current,
         x: x,
         y: y,
-        code: code,
+        code: usage,
         down: down,
-      )) {
+      );
+      final mapper = keyMapper;
+      final sent = action == DesktopAction.key && mapper != null
+          ? sendMappedKey(
+              _pressed.putIfAbsent(viewer, () => {}),
+              code,
+              mapper(viewer, code),
+              down: down,
+              send: send,
+            )
+          : send(code);
+      if (!sent) {
         _send(viewer, DesktopAction.release);
         release();
         return false;

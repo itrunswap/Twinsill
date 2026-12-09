@@ -33,6 +33,7 @@ pub enum TransportRejection {
     EngineMismatch,
     WebRtcUnavailable,
     WebRtcStartupFailed,
+    CaptureUnavailable,
     Native(NativeFallbackReason),
 }
 

@@ -6,7 +6,9 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../ui/theme/nd_palette.dart';
 import 'native_desktop.dart';
+import 'remote_modifiers.dart';
 
 enum SurfaceScale {
   fit('自动适应窗口'),
@@ -128,6 +130,9 @@ class RemoteSurface extends StatefulWidget {
     this.invertWheel = false,
     this.swapButtons = false,
     this.forwardShortcuts = true,
+    this.scaleCursor = true,
+    this.remoteOs,
+    this.modifierMapping,
     this.onShortcut,
     this.onSelectPreview,
     this.onOpenPreview,
@@ -144,6 +149,9 @@ class RemoteSurface extends StatefulWidget {
   final bool liftShadows;
   final int wheelSpeed;
   final bool invertWheel, swapButtons, forwardShortcuts;
+  final bool scaleCursor;
+  final String? remoteOs;
+  final MacModifierMapping? modifierMapping;
   final bool Function(KeyEvent)? onShortcut;
   final VoidCallback? onSelectPreview, onOpenPreview;
 
@@ -159,6 +167,8 @@ class _RemoteSurfaceState extends State<RemoteSurface>
   Offset _wheelRemainder = Offset.zero;
   final _vertical = ScrollController();
   final _horizontal = ScrollController();
+  final _cursorPosition = ValueNotifier<Offset?>(null);
+  final _pressedMappedKeys = <PhysicalKeyboardKey, int>{};
   StreamSubscription<int>? _cursorSubscription;
   MouseCursor _cursor = SystemMouseCursors.basic;
   bool get _usesRemoteCursor => widget.canInput && widget.onOpenPreview == null;
@@ -222,11 +232,14 @@ class _RemoteSurfaceState extends State<RemoteSurface>
     WidgetsBinding.instance.removeObserver(this);
     _vertical.dispose();
     _horizontal.dispose();
+    _cursorPosition.dispose();
     super.dispose();
   }
 
   void _release() {
     _cancelMove();
+    _cursorPosition.value = null;
+    _pressedMappedKeys.clear();
     _buttons = 0;
     _wheelRemainder = Offset.zero;
     widget.send(widget.viewer, DesktopAction.release);
@@ -254,9 +267,16 @@ class _RemoteSurfaceState extends State<RemoteSurface>
   }
 
   KeyEventResult _key(FocusNode _, KeyEvent event) {
+    final physical = event.physicalKey;
+    if (widget.canInput &&
+        event is KeyUpEvent &&
+        _pressedMappedKeys.containsKey(physical)) {
+      _sendKey(physical, false);
+      return KeyEventResult.handled;
+    }
     if (widget.onShortcut?.call(event) == true) return KeyEventResult.handled;
     if (!widget.canInput) return KeyEventResult.ignored;
-    final usage = event.physicalKey.usbHidUsage;
+    final usage = physical.usbHidUsage;
     if (usage < 0x00070004 || usage > 0x000700e7) return KeyEventResult.ignored;
     if (!widget.forwardShortcuts) {
       final keyboard = HardwareKeyboard.instance;
@@ -271,14 +291,29 @@ class _RemoteSurfaceState extends State<RemoteSurface>
         return KeyEventResult.ignored;
       }
     }
-    widget.send(
-      widget.viewer,
-      DesktopAction.key,
-      generation: widget.generation,
-      code: usage,
-      down: event is! KeyUpEvent,
-    );
+    _sendKey(physical, event is! KeyUpEvent);
     return KeyEventResult.handled;
+  }
+
+  void _sendKey(PhysicalKeyboardKey physical, bool down) {
+    final sent = sendMappedKey(
+      _pressedMappedKeys,
+      physical,
+      remoteKeyUsage(
+        physical.usbHidUsage,
+        widget.remoteOs,
+        widget.modifierMapping,
+      ),
+      down: down,
+      send: (usage) => widget.send(
+        widget.viewer,
+        DesktopAction.key,
+        generation: widget.generation,
+        code: usage,
+        down: down,
+      ),
+    );
+    if (!sent) _release();
   }
 
   (int, int) _point(Offset offset, Size size) {
@@ -288,11 +323,9 @@ class _RemoteSurfaceState extends State<RemoteSurface>
   }
 
   void _pointer(PointerEvent event, Size size, {bool buttonEvent = false}) {
-    if (!widget.canInput ||
-        size.isEmpty ||
-        event.kind != PointerDeviceKind.mouse) {
-      return;
-    }
+    if (size.isEmpty || event.kind != PointerDeviceKind.mouse) return;
+    _trackCursor(event.localPosition, size);
+    if (!widget.canInput) return;
     final (x, y) = _point(event.localPosition, size);
     final changed = _buttons ^ event.buttons;
     if (buttonEvent || changed != 0) {
@@ -322,6 +355,10 @@ class _RemoteSurfaceState extends State<RemoteSurface>
     } else {
       _pendingMove ??= Timer(Duration(milliseconds: remaining), _flushMove);
     }
+  }
+
+  void _trackCursor(Offset position, Size size) {
+    _cursorPosition.value = size.contains(position) ? position : null;
   }
 
   void _wheel(Offset position, Offset delta, Size size) {
@@ -427,6 +464,31 @@ class _RemoteSurfaceState extends State<RemoteSurface>
           filter: layout.filter,
         );
       }
+      final logicalScale = layout.physicalScale / ratio;
+      final scaledCursor =
+          _usesRemoteCursor &&
+          widget.scaleCursor &&
+          _cursor == SystemMouseCursors.basic &&
+          (logicalScale < 0.85 || logicalScale > 1.25);
+      final picture = Stack(
+        fit: StackFit.expand,
+        children: [
+          texture,
+          if (scaledCursor)
+            IgnorePointer(
+              child: RepaintBoundary(
+                child: CustomPaint(
+                  key: const ValueKey('remote-scaled-cursor'),
+                  painter: _ScaledCursorPainter(
+                    _cursorPosition,
+                    logicalScale.clamp(0.75, 1.75),
+                  ),
+                  willChange: true,
+                ),
+              ),
+            ),
+        ],
+      );
       double snap(double available, double drawn) {
         final centered = math.max(0.0, (available - drawn) / 2);
         return (centered * ratio).round() / ratio - centered;
@@ -438,7 +500,7 @@ class _RemoteSurfaceState extends State<RemoteSurface>
             snap(constraints.maxWidth, size.width),
             snap(constraints.maxHeight, size.height),
           ),
-          child: _surface(size, texture),
+          child: _surface(size, picture, scaledCursor: scaledCursor),
         ),
       );
       if (size.width <= constraints.maxWidth &&
@@ -492,74 +554,126 @@ class _RemoteSurfaceState extends State<RemoteSurface>
     }
   }
 
-  Widget _surface(Size size, Widget texture) => SizedBox.fromSize(
-    size: size,
-    child: Focus(
-      focusNode: widget.focus,
-      onKeyEvent: _key,
-      onFocusChange: (focused) {
-        if (!focused) _release();
-      },
-      child: MouseRegion(
-        cursor: _usesRemoteCursor ? _cursor : SystemMouseCursors.basic,
-        onExit: (_) {
-          _cancelMove();
-          if (_buttons != 0) _release();
-        },
-        child: widget.onOpenPreview != null
-            ? GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTapUp: (details) =>
-                    _previewTap(details.localPosition, size, 1),
-                onSecondaryTapUp: (details) =>
-                    _previewTap(details.localPosition, size, 2),
-                onDoubleTap: widget.onOpenPreview,
-                child: Listener(
-                  onPointerSignal: (event) {
-                    if (widget.canInput &&
-                        widget.focus.hasFocus &&
-                        event is PointerScrollEvent) {
-                      GestureBinding.instance.pointerSignalResolver.register(
-                        event,
-                        (_) => _wheel(
-                          event.localPosition,
-                          event.scrollDelta,
-                          size,
-                        ),
-                      );
-                    }
-                  },
-                  child: texture,
-                ),
-              )
-            : Listener(
-                behavior: HitTestBehavior.opaque,
-                onPointerDown: (event) {
-                  if (widget.canInput || widget.onShortcut != null) {
-                    widget.focus.requestFocus();
-                  }
-                  _pointer(event, size, buttonEvent: true);
-                },
-                onPointerUp: (event) =>
-                    _pointer(event, size, buttonEvent: true),
-                onPointerCancel: (_) => _release(),
-                onPointerMove: (event) => _pointer(event, size),
-                onPointerHover: (event) => _pointer(event, size),
-                onPointerSignal: (event) {
-                  if (event is PointerScrollEvent) {
-                    _wheel(event.localPosition, event.scrollDelta, size);
-                  }
-                },
-                onPointerPanZoomUpdate: (event) {
-                  if (event.scale == 1 && event.rotation == 0) {
-                    _wheel(event.localPosition, -event.localPanDelta, size);
-                  }
-                },
-                child: texture,
-              ),
-      ),
-    ),
-  );
+  Widget _surface(Size size, Widget texture, {required bool scaledCursor}) =>
+      SizedBox.fromSize(
+        size: size,
+        child: Focus(
+          focusNode: widget.focus,
+          onKeyEvent: _key,
+          onFocusChange: (focused) {
+            if (!focused) _release();
+          },
+          child: MouseRegion(
+            cursor: scaledCursor
+                ? SystemMouseCursors.none
+                : _usesRemoteCursor
+                ? _cursor
+                : SystemMouseCursors.basic,
+            onEnter: (event) {
+              if (event.kind == PointerDeviceKind.mouse) {
+                _trackCursor(event.localPosition, size);
+              }
+            },
+            onExit: (_) {
+              _cursorPosition.value = null;
+              _cancelMove();
+              if (_buttons != 0) _release();
+            },
+            child: widget.onOpenPreview != null
+                ? GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTapUp: (details) =>
+                        _previewTap(details.localPosition, size, 1),
+                    onSecondaryTapUp: (details) =>
+                        _previewTap(details.localPosition, size, 2),
+                    onDoubleTap: widget.onOpenPreview,
+                    child: Listener(
+                      onPointerSignal: (event) {
+                        if (widget.canInput &&
+                            widget.focus.hasFocus &&
+                            event is PointerScrollEvent) {
+                          GestureBinding.instance.pointerSignalResolver
+                              .register(
+                                event,
+                                (_) => _wheel(
+                                  event.localPosition,
+                                  event.scrollDelta,
+                                  size,
+                                ),
+                              );
+                        }
+                      },
+                      child: texture,
+                    ),
+                  )
+                : Listener(
+                    behavior: HitTestBehavior.opaque,
+                    onPointerDown: (event) {
+                      if (widget.canInput || widget.onShortcut != null) {
+                        widget.focus.requestFocus();
+                      }
+                      _pointer(event, size, buttonEvent: true);
+                    },
+                    onPointerUp: (event) =>
+                        _pointer(event, size, buttonEvent: true),
+                    onPointerCancel: (_) => _release(),
+                    onPointerMove: (event) => _pointer(event, size),
+                    onPointerHover: (event) => _pointer(event, size),
+                    onPointerSignal: (event) {
+                      if (event is PointerScrollEvent) {
+                        _wheel(event.localPosition, event.scrollDelta, size);
+                      }
+                    },
+                    onPointerPanZoomUpdate: (event) {
+                      if (event.scale == 1 && event.rotation == 0) {
+                        _wheel(event.localPosition, -event.localPanDelta, size);
+                      }
+                    },
+                    child: texture,
+                  ),
+          ),
+        ),
+      );
+}
+
+class _ScaledCursorPainter extends CustomPainter {
+  _ScaledCursorPainter(this.position, this.scale) : super(repaint: position);
+
+  final ValueListenable<Offset?> position;
+  final double scale;
+
+  static final _arrow = Path()
+    ..moveTo(0, 0)
+    ..lineTo(0, 17)
+    ..lineTo(4.5, 13)
+    ..lineTo(7.8, 20)
+    ..lineTo(10.7, 18.6)
+    ..lineTo(7.5, 12)
+    ..lineTo(14, 12)
+    ..close();
+  static final _fill = Paint()..color = NexDeskPalette.glassText;
+  static final _outline = Paint()
+    ..color = NexDeskPalette.glassBase
+    ..style = PaintingStyle.stroke
+    ..strokeJoin = StrokeJoin.round
+    ..strokeWidth = 1.3;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final point = position.value;
+    if (point == null || !size.contains(point)) return;
+    canvas.save();
+    canvas.clipRect(Offset.zero & size);
+    canvas.translate(point.dx, point.dy);
+    canvas.scale(scale);
+    canvas.drawPath(_arrow, _fill);
+    canvas.drawPath(_arrow, _outline);
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_ScaledCursorPainter oldDelegate) =>
+      oldDelegate.scale != scale || oldDelegate.position != position;
 }
 
 class _NativeVideoTexture extends StatefulWidget {

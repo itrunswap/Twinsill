@@ -8,5 +8,41 @@ fn main() {
             .compile("nexdesk_cursor");
         println!("cargo:rustc-link-lib=framework=AppKit");
         println!("cargo:rustc-link-lib=framework=ApplicationServices");
+        let source = "../../native/macos/system_info.m";
+        println!("cargo:rerun-if-changed={source}");
+        cc::Build::new()
+            .file(source)
+            .flag("-fobjc-arc")
+            .compile("nexdesk_metal_info");
+        println!("cargo:rustc-link-lib=framework=Metal");
+        println!("cargo:rustc-link-lib=framework=CoreGraphics");
+        let source = "../../native/macos/remote_devices.m";
+        let power = "../../native/macos/power.m";
+        println!("cargo:rerun-if-changed={source}");
+        println!("cargo:rerun-if-changed={power}");
+        cc::Build::new()
+            .file(source)
+            .file(power)
+            .flag("-fobjc-arc")
+            .compile("nexdesk_av_devices");
+        println!("cargo:rustc-link-lib=framework=CoreAudio");
+        println!("cargo:rustc-link-lib=framework=AVFoundation");
+        println!("cargo:rustc-link-lib=framework=IOKit");
+    } else if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let source = "../../native/windows/system_info.cpp";
+        println!("cargo:rerun-if-changed={source}");
+        println!("cargo:rerun-if-changed=../../native/windows/dxgi_adapters.h");
+        let devices = "../../native/windows/remote_devices.cpp";
+        println!("cargo:rerun-if-changed={devices}");
+        cc::Build::new()
+            .cpp(true)
+            .std("c++17")
+            .file(source)
+            .file(devices)
+            .compile("nexdesk_dxgi_info");
+        println!("cargo:rustc-link-lib=dxgi");
+        for library in ["mf", "mfplat", "mfuuid", "ole32"] {
+            println!("cargo:rustc-link-lib={library}");
+        }
     }
 }

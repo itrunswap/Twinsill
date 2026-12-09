@@ -104,15 +104,8 @@ abstract final class NdTextStyle {
   static TextStyle get mono => monospace(defaultTargetPlatform);
 
   /// Resolves typography while retaining the context's configured font stack.
-  static TextStyle inheritFont(BuildContext context, TextStyle style) {
-    final inherited = DefaultTextStyle.of(context).style;
-    return inherited.merge(
-      style.copyWith(
-        fontFamily: inherited.fontFamily,
-        fontFamilyFallback: inherited.fontFamilyFallback,
-      ),
-    );
-  }
+  static TextStyle inheritFont(BuildContext context, TextStyle style) =>
+      DefaultTextStyle.of(context).style.merge(style);
 
   static TextStyle monospace(TargetPlatform platform) {
     final fonts = NdFonts.of(platform).monospace;
@@ -123,15 +116,11 @@ abstract final class NdTextStyle {
   }
 
   static const title = TextStyle(
-    fontFamily: NdFonts.latin,
-    fontFamilyFallback: _fontFallback,
     fontSize: 18,
     fontWeight: FontWeight.w600,
     height: 1.25,
   );
   static const identifier = TextStyle(
-    fontFamily: NdFonts.latin,
-    fontFamilyFallback: _fontFallback,
     fontSize: 24,
     fontWeight: FontWeight.w400,
     letterSpacing: 0.4,
@@ -139,48 +128,36 @@ abstract final class NdTextStyle {
     fontFeatures: _tabularFigures,
   );
   static const heading = TextStyle(
-    fontFamily: NdFonts.latin,
-    fontFamilyFallback: _fontFallback,
     fontSize: 14,
     fontWeight: FontWeight.w600,
     height: 1.35,
     leadingDistribution: TextLeadingDistribution.even,
   );
   static const body = TextStyle(
-    fontFamily: NdFonts.latin,
-    fontFamilyFallback: _fontFallback,
     fontSize: 13.5,
     height: 1.4,
     leadingDistribution: TextLeadingDistribution.even,
     fontWeight: FontWeight.w400,
   );
   static const label = TextStyle(
-    fontFamily: NdFonts.latin,
-    fontFamilyFallback: _fontFallback,
     fontSize: 13.5,
     height: 1.3,
     leadingDistribution: TextLeadingDistribution.even,
     fontWeight: FontWeight.w400,
   );
   static const button = TextStyle(
-    fontFamily: NdFonts.latin,
-    fontFamilyFallback: _fontFallback,
     fontSize: 13.5,
     height: 1.3,
     leadingDistribution: TextLeadingDistribution.even,
     fontWeight: FontWeight.w500,
   );
   static const caption = TextStyle(
-    fontFamily: NdFonts.latin,
-    fontFamilyFallback: _fontFallback,
     fontSize: 12.5,
     height: 1.35,
     leadingDistribution: TextLeadingDistribution.even,
     fontWeight: FontWeight.w400,
   );
   static const tableHeader = TextStyle(
-    fontFamily: NdFonts.latin,
-    fontFamilyFallback: _fontFallback,
     fontSize: 11.5,
     fontWeight: FontWeight.w600,
     height: 1.25,

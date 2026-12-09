@@ -272,29 +272,36 @@ class _FieldSurface extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = context.nd;
-    return AnimatedContainer(
-      duration: NdMotion.feedback,
-      curve: NdMotion.ease,
-      height: height,
-      alignment: Alignment.centerLeft,
-      padding: EdgeInsets.symmetric(
-        horizontal: NdSpace.sm,
-        vertical: multiline ? NdSpace.sm : 0,
-      ),
-      decoration: BoxDecoration(
-        color: hovered ? Color.alphaBlend(p.bgHover, p.bgSubtle) : p.bgSubtle,
-        borderRadius: BorderRadius.circular(NdRadius.md),
-        border: Border.all(
-          color: focused
-              ? p.borderFocus
-              : hasError
-              ? p.danger
-              : p.border,
-          strokeAlign: BorderSide.strokeAlignInside,
+    return ConstrainedBox(
+      constraints: multiline
+          ? BoxConstraints.tightFor(height: height)
+          : BoxConstraints(minHeight: height),
+      child: AnimatedContainer(
+        duration: NdMotion.feedback,
+        curve: NdMotion.ease,
+        padding: EdgeInsets.symmetric(
+          horizontal: NdSpace.sm,
+          vertical: multiline ? NdSpace.sm : NdSpace.xs / 4,
         ),
-        boxShadow: [p.keyboardFocusShadow(keyboardFocused)],
+        decoration: BoxDecoration(
+          color: hovered ? Color.alphaBlend(p.bgHover, p.bgSubtle) : p.bgSubtle,
+          borderRadius: BorderRadius.circular(NdRadius.md),
+          border: Border.all(
+            color: focused
+                ? p.borderFocus
+                : hasError
+                ? p.danger
+                : p.border,
+            strokeAlign: BorderSide.strokeAlignInside,
+          ),
+          boxShadow: [p.keyboardFocusShadow(keyboardFocused)],
+        ),
+        child: Align(
+          alignment: Alignment.centerLeft,
+          heightFactor: 1,
+          child: child,
+        ),
       ),
-      child: child,
     );
   }
 }

@@ -45,10 +45,12 @@ unsafe extern "C" {
         width: u32,
         height: u32,
         full_range: bool,
+        prefer_hardware: bool,
         sets: *const NalView,
         count: usize,
         output: *mut *mut c_void,
     ) -> i32;
+    fn nexdesk_vt_decode_hardware(decoder: *const c_void) -> bool;
     fn nexdesk_vt_decode_push(
         decoder: *mut c_void,
         nals: *const NalView,
@@ -84,9 +86,6 @@ pub(crate) fn native_codecs() -> Vec<Codec> {
     static CODECS: OnceLock<Vec<Codec>> = OnceLock::new();
     CODECS
         .get_or_init(|| {
-            if !hardware_supported(Format::H264) {
-                return Vec::new();
-            }
             if hardware_supported(Format::Hevc) {
                 vec![Codec::Hevc, Codec::H264]
             } else {
@@ -96,12 +95,15 @@ pub(crate) fn native_codecs() -> Vec<Codec> {
         .clone()
 }
 
-struct Session(NonNull<c_void>);
+struct Session {
+    handle: NonNull<c_void>,
+    hardware: bool,
+}
 
 impl Drop for Session {
     fn drop(&mut self) {
         // SAFETY: The decode worker owns the session and no decode call is running.
-        unsafe { nexdesk_vt_decode_close(self.0.as_ptr()) };
+        unsafe { nexdesk_vt_decode_close(self.handle.as_ptr()) };
     }
 }
 
@@ -109,17 +111,24 @@ pub(crate) struct Decoder {
     format: Format,
     size: FrameSize,
     color: VideoColorSpace,
+    prefer_hardware: bool,
     parameters: ParameterSets,
     session: Option<Session>,
     pool: PixelPool,
 }
 
 impl Decoder {
-    pub(crate) fn new(format: Format, size: FrameSize, color: VideoColorSpace) -> Self {
+    pub(crate) fn new(
+        format: Format,
+        size: FrameSize,
+        color: VideoColorSpace,
+        prefer_hardware: bool,
+    ) -> Self {
         Self {
             format,
             size,
             color,
+            prefer_hardware,
             parameters: ParameterSets::default(),
             session: None,
             pool: PixelPool::default(),
@@ -127,9 +136,9 @@ impl Decoder {
     }
 
     pub(crate) fn hardware(&self) -> bool {
-        // The native bridge requires hardware for every VideoToolbox session.
-        // Before the first keyframe the session has not yet been created.
-        true
+        self.session
+            .as_ref()
+            .map_or(self.prefer_hardware, |session| session.hardware)
     }
 
     pub(crate) fn push(
@@ -164,7 +173,7 @@ impl Decoder {
         // descriptors borrow bytes that remain live for the synchronous call.
         let status = unsafe {
             nexdesk_vt_decode_push(
-                session.0.as_ptr(),
+                session.handle.as_ptr(),
                 nals.as_ptr(),
                 nals.len(),
                 timestamp_us,
@@ -188,6 +197,7 @@ impl Decoder {
                     // SAFETY: The decoder validated the NV12 layout and returned a +1 reference.
                     unsafe { Image::from_owned(buffer, self.size, self.color) },
                     self.pool.clone(),
+                    self.hardware(),
                 );
                 Ok(DecodeOutput::Frame {
                     frame,
@@ -218,15 +228,19 @@ impl Decoder {
                 self.size.width,
                 self.size.height,
                 self.color == VideoColorSpace::Bt709Full,
+                self.prefer_hardware,
                 sets.as_ptr(),
                 sets.len(),
                 &mut decoder,
             )
         };
         match status {
-            0 => NonNull::new(decoder)
-                .map(Session)
-                .ok_or(MediaError::CodecUnavailable),
+            0 => {
+                let handle = NonNull::new(decoder).ok_or(MediaError::CodecUnavailable)?;
+                // SAFETY: Opening transferred ownership of this live session.
+                let hardware = unsafe { nexdesk_vt_decode_hardware(handle.as_ptr()) };
+                Ok(Session { handle, hardware })
+            }
             UNAVAILABLE => Err(MediaError::CodecUnavailable),
             _ => Err(MediaError::DecodeFailed),
         }
@@ -371,6 +385,7 @@ mod tests {
                 height: 1080,
             },
             VideoColorSpace::Bt601Studio,
+            true,
         );
         let delta = [0, 0, 1, 0x41, 0x80];
         assert!(matches!(
@@ -392,7 +407,7 @@ mod tests {
             eprintln!("VideoToolbox {format:?} hardware unavailable. Skipping hardware decode.");
             return None;
         }
-        Some(Decoder::new(format, size, color))
+        Some(Decoder::new(format, size, color, true))
     }
 
     fn decode(
@@ -455,6 +470,22 @@ mod tests {
             }
         ));
         assert!(decoder.session.is_some());
+    }
+
+    #[test]
+    fn videotoolbox_can_decode_h264_with_hardware_disabled() {
+        let size = FrameSize {
+            width: 1920,
+            height: 1080,
+        };
+        let mut decoder = Decoder::new(Format::H264, size, VideoColorSpace::Bt601Studio, false);
+        let keyframe = include_bytes!("../fixtures/windows-openh264-sdr-1080p.h264");
+        let DecodeOutput::Frame { frame, .. } = decoder.push(keyframe, 1, true).unwrap() else {
+            panic!("software H.264 decoder did not publish its first picture");
+        };
+        assert!(!decoder.hardware());
+        assert!(!frame.videotoolbox_hardware());
+        assert_eq!((frame.width, frame.height), (size.width, size.height));
     }
 
     #[test]

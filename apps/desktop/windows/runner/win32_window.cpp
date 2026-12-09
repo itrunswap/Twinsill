@@ -46,8 +46,12 @@ void ExtendFrame(HWND window) {
   DwmExtendFrameIntoClientArea(window, &margins);
 }
 
+bool HasResizeFrame(HWND window) {
+  return (GetWindowLongPtrW(window, GWL_STYLE) & WS_THICKFRAME) != 0;
+}
+
 void FitMaximizedClient(HWND window, RECT& client) {
-  if (!IsZoomed(window)) return;
+  if (!HasResizeFrame(window) || !IsZoomed(window)) return;
   MONITORINFO monitor{};
   monitor.cbSize = sizeof(monitor);
   if (GetMonitorInfoW(MonitorFromRect(&client, MONITOR_DEFAULTTONEAREST),
@@ -59,7 +63,10 @@ void FitMaximizedClient(HWND window, RECT& client) {
 
 LRESULT FrameHitTest(HWND window, LPARAM point) {
   RECT bounds{};
-  if (IsZoomed(window) || !GetWindowRect(window, &bounds)) return HTCLIENT;
+  // Fullscreen removes WS_THICKFRAME. Flutter must receive the screen edges,
+  // including the narrow hover target that reveals the session tabs.
+  if (!HasResizeFrame(window) || IsZoomed(window) ||
+      !GetWindowRect(window, &bounds)) return HTCLIENT;
 
   const UINT dpi = GetDpiForWindow(window);
   const int padding = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
@@ -167,7 +174,8 @@ void WindowClassRegistrar::UnregisterWindowClass() {
   class_registered_ = false;
 }
 
-Win32Window::Win32Window(bool custom_frame) : custom_frame_(custom_frame) {
+Win32Window::Win32Window(bool custom_frame, bool no_activate)
+    : custom_frame_(custom_frame), no_activate_(no_activate) {
   ++g_active_window_count;
 }
 
@@ -197,8 +205,11 @@ bool Win32Window::CreateAtPixelBounds(const std::wstring& title,
   const wchar_t* window_class =
       WindowClassRegistrar::GetInstance()->GetWindowClass();
 
-  HWND window = CreateWindow(
-      window_class, title.c_str(), WS_OVERLAPPEDWINDOW,
+  const DWORD ex_style = no_activate_
+      ? WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW : 0;
+  HWND window = CreateWindowExW(
+      ex_style, window_class, title.c_str(),
+      no_activate_ ? WS_POPUP : WS_OVERLAPPEDWINDOW,
       bounds.left, bounds.top, bounds.right - bounds.left,
       bounds.bottom - bounds.top,
       nullptr, nullptr, GetModuleHandle(nullptr), this);
@@ -221,7 +232,7 @@ bool Win32Window::CreateAtPixelBounds(const std::wstring& title,
 }
 
 bool Win32Window::Show() {
-  return ShowWindow(window_handle_, SW_SHOWNORMAL);
+  return ShowWindow(window_handle_, no_activate_ ? SW_SHOWNOACTIVATE : SW_SHOWNORMAL);
 }
 
 // static
@@ -288,10 +299,14 @@ Win32Window::MessageHandler(HWND hwnd,
     }
 
     case WM_ACTIVATE:
-      if (child_content_ != nullptr) {
+      if (!no_activate_ && child_content_ != nullptr) {
         SetFocus(child_content_);
       }
       return 0;
+
+    case WM_MOUSEACTIVATE:
+      if (no_activate_) return MA_NOACTIVATE;
+      break;
 
     case WM_DWMCOLORIZATIONCOLORCHANGED:
       UpdateTheme(hwnd);
@@ -331,7 +346,7 @@ void Win32Window::SetChildContent(HWND content) {
   MoveWindow(content, frame.left, frame.top, frame.right - frame.left,
              frame.bottom - frame.top, true);
 
-  SetFocus(child_content_);
+  if (!no_activate_) SetFocus(child_content_);
 }
 
 RECT Win32Window::GetClientArea() {

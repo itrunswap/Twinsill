@@ -70,7 +70,12 @@ extension _WorkspaceCommands on _AppShellState {
           label: '前往${destination.label}',
           glyph: destination.glyph,
           keywords: switch (destination) {
-            WorkspaceDestination.transfer => const ['传输', 'transfer', 'files'],
+            WorkspaceDestination.transfer => const [
+              '文件传输',
+              '传输',
+              'transfer',
+              'files',
+            ],
             WorkspaceDestination.feedback => const [
               '问题反馈',
               'feedback',
@@ -99,7 +104,8 @@ extension _WorkspaceCommands on _AppShellState {
         ? device.endpoint
         : formatDeviceId(device.address),
     keywords: [device.address, device.group, status],
-    run: () => unawaited(_connect(recent: device)),
+    run: () =>
+        unawaited(_connect(recent: device, mode: DeviceConnectionMode.control)),
   );
 
   NdCommand? _directCommand(String query) {
@@ -125,6 +131,7 @@ extension _WorkspaceCommands on _AppShellState {
       detail: isId ? formatDeviceId(id) : endpoint.endpoint,
       run: () => unawaited(
         _connect(
+          mode: DeviceConnectionMode.control,
           input: (
             lan: !isId,
             address: address,

@@ -14,6 +14,20 @@ pub const BLOCK: usize = 12 * 1024;
 pub const MAX_ITEMS: usize = 4096;
 pub const MAX_FILE_SIZE: u64 = 512 * 1024 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileAccessScope {
+    #[default]
+    ShareRoot,
+    FullSystem,
+}
+
+impl FileAccessScope {
+    pub fn is_share_root(&self) -> bool {
+        *self == Self::ShareRoot
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Conflict {
@@ -35,6 +49,12 @@ pub enum FileError {
     Changed,
     #[error("the destination has an incompatible item")]
     Conflict,
+    #[error("a transfer is writing to the shared filesystem")]
+    Busy,
+    #[error("the directory changed during deletion")]
+    NotEmpty,
+    #[error("select a real destination directory first")]
+    ChooseDirectory,
     #[error("the transfer was canceled")]
     Canceled,
     #[error("the file connection could not be restored")]
@@ -57,6 +77,7 @@ impl From<io::Error> for FileError {
         match error.kind() {
             ErrorKind::NotFound => Self::Missing,
             ErrorKind::AlreadyExists => Self::Conflict,
+            ErrorKind::DirectoryNotEmpty => Self::NotEmpty,
             ErrorKind::PermissionDenied | ErrorKind::NotADirectory => Self::Denied,
             ErrorKind::StorageFull => Self::Full,
             _ => Self::Io,
@@ -75,6 +96,13 @@ pub enum FileRequest {
         id: u64,
         path: RelativePath,
         conflict: Conflict,
+    },
+    Rename {
+        from: RelativePath,
+        to: RelativePath,
+    },
+    Delete {
+        path: RelativePath,
     },
     ReadOpen {
         path: RelativePath,
@@ -111,5 +139,7 @@ pub enum FileReply {
     Destination { status: Opened },
     Written { offset: u64 },
     Complete { name: Option<String> },
+    Renamed,
+    Deleted,
     Canceled,
 }

@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     io::{self, BufRead, Write},
     net::{IpAddr, SocketAddr},
     path::PathBuf,
@@ -6,7 +7,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use axum::http::StatusCode;
@@ -20,15 +21,17 @@ use nexdesk_session::{
     controller::ControllerIdentity,
     pairing::{AccessCode, ConnectionSecret, CredentialKind, HostPairing},
 };
-use nexdesk_store::ApprovalPolicy;
+use nexdesk_store::{ApprovalPolicy, Store, StoreError};
 use ring::{
     digest,
     rand::{SecureRandom, SystemRandom},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use subtle::ConstantTimeEq;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
+    time::{Instant, sleep_until},
+};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -38,16 +41,18 @@ use crate::{
 
 const CONSENT_TIME: Duration = Duration::from_secs(24);
 const RESUME_TIME: Duration = Duration::from_secs(20);
+const MAX_RESUMES: usize = 8;
 
 pub(crate) struct DesktopHost {
-    capture: watch::Sender<CaptureTarget>,
+    capture: watch::Sender<Option<CaptureTarget>>,
     encoding: watch::Sender<Option<EncodingPreference>>,
     share: watch::Sender<Option<Arc<Root>>>,
     permissions: watch::Sender<(bool, Capabilities)>,
     persistent: bool,
     approval_policy: watch::Sender<ApprovalPolicy>,
     trust_changes: Arc<Mutex<()>>,
-    slots: Arc<Semaphore>,
+    desktop_slot: Arc<Semaphore>,
+    file_slots: Arc<Semaphore>,
     next_request: AtomicU64,
     local: Mutex<LocalState>,
     revoked: [watch::Sender<u64>; 2],
@@ -57,16 +62,48 @@ pub(crate) struct DesktopHost {
 
 #[derive(Default)]
 struct LocalState {
-    pending: Option<PendingApproval>,
-    resume: Option<Resume>,
+    pending: HashMap<u64, PendingApproval>,
+    active: HashMap<u64, Active>,
+    resume: HashMap<[u8; 32], Resume>,
+    lock_after_resume: Option<u64>,
+}
+
+pub(crate) struct SessionSlot {
+    permit: OwnedSemaphorePermit,
+    video_enabled: bool,
+}
+
+struct Active {
+    digest: Option<[u8; 32]>,
+    ip: IpAddr,
+    access: Access,
+    connected: bool,
+    abort_file: watch::Sender<u64>,
+}
+
+impl Active {
+    fn companion_for(
+        &self,
+        ip: IpAddr,
+        remote: Option<&RemoteIdentity>,
+        controller: Option<&ControllerIdentity>,
+    ) -> bool {
+        self.connected
+            && self.access.video_enabled
+            && self.access.remote.as_ref() == remote
+            && match (self.access.controller.as_ref(), controller) {
+                (Some(approved), Some(requesting)) => approved == requesting,
+                (None, None) => remote.is_none() && self.ip == ip,
+                _ => false,
+            }
+    }
 }
 
 struct Resume {
     id: u64,
-    digest: [u8; 32],
     ip: IpAddr,
     access: Access,
-    expires: Option<Instant>,
+    expires: Instant,
 }
 
 #[derive(Clone)]
@@ -74,7 +111,10 @@ pub(crate) struct Access {
     pub input: Grant,
     pub capabilities: Capabilities,
     pub files: Option<Arc<Mutex<TransferStore>>>,
+    pub lock_on_disconnect: Option<bool>,
+    video_enabled: bool,
     remote: Option<RemoteIdentity>,
+    controller: Option<ControllerIdentity>,
     approval: ApprovalPolicy,
 }
 
@@ -89,7 +129,9 @@ fn access(
     input: Grant,
     capabilities: Capabilities,
     remote: Option<RemoteIdentity>,
+    controller: Option<ControllerIdentity>,
     approval: ApprovalPolicy,
+    video_enabled: bool,
 ) -> Access {
     let capabilities = if input == Grant::Control {
         capabilities
@@ -102,7 +144,10 @@ fn access(
         files: capabilities
             .any_files()
             .then(|| Arc::new(Mutex::new(TransferStore::default()))),
+        lock_on_disconnect: None,
+        video_enabled,
         remote,
+        controller,
         approval,
     }
 }
@@ -114,6 +159,7 @@ pub(crate) struct Incoming {
     pub capabilities: Capabilities,
     pub remote: Option<RemoteIdentity>,
     pub controller: Option<ControllerIdentity>,
+    pub video_enabled: bool,
 }
 
 struct Approval {
@@ -123,7 +169,6 @@ struct Approval {
 }
 
 struct PendingApproval {
-    id: u64,
     directory: bool,
     send: oneshot::Sender<Approval>,
 }
@@ -148,6 +193,9 @@ enum LocalCommand {
         remember_controller: bool,
     },
     Revoke,
+    AbortFileTransfer {
+        session: u64,
+    },
     Rotate {
         #[serde(default)]
         directory: bool,
@@ -191,7 +239,7 @@ impl DesktopHost {
     ) -> Arc<Self> {
         let permissions = nexdesk_store::DesktopPermissions::default();
         Arc::new(Self {
-            capture: watch::channel(capture).0,
+            capture: watch::channel(Some(capture)).0,
             encoding: watch::channel(None).0,
             share: watch::channel(share).0,
             permissions: watch::channel((
@@ -202,7 +250,8 @@ impl DesktopHost {
             persistent,
             approval_policy: watch::channel(ApprovalPolicy::Manual).0,
             trust_changes: Arc::new(Mutex::new(())),
-            slots: Arc::new(Semaphore::new(1)),
+            desktop_slot: Arc::new(Semaphore::new(1)),
+            file_slots: Arc::new(Semaphore::new(4)),
             next_request: AtomicU64::new(1),
             local: Mutex::new(LocalState::default()),
             revoked: std::array::from_fn(|_| watch::channel(0).0),
@@ -246,18 +295,27 @@ impl DesktopHost {
         report(event);
     }
 
-    pub(crate) fn reserve(&self) -> Result<OwnedSemaphorePermit, StatusCode> {
-        self.slots
+    pub(crate) fn reserve(&self, video_enabled: bool) -> Result<SessionSlot, StatusCode> {
+        let slots = if video_enabled {
+            &self.desktop_slot
+        } else {
+            &self.file_slots
+        };
+        let permit = slots
             .clone()
             .try_acquire_owned()
-            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)
+            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+        Ok(SessionSlot {
+            permit,
+            video_enabled,
+        })
     }
 
     pub(crate) fn revocation(&self, directory: bool) -> watch::Receiver<u64> {
         self.revoked[usize::from(directory)].subscribe()
     }
 
-    pub(crate) fn capture(&self) -> CaptureTarget {
+    pub(crate) fn capture(&self) -> Option<CaptureTarget> {
         *self.capture.borrow()
     }
 
@@ -284,6 +342,16 @@ impl DesktopHost {
         incoming: Incoming,
         token: Option<&str>,
     ) -> Result<(u64, Access), StatusCode> {
+        self.authorize_with_store(incoming, token, Store::open)
+            .await
+    }
+
+    async fn authorize_with_store(
+        &self,
+        incoming: Incoming,
+        token: Option<&str>,
+        open_store: impl Fn() -> Result<Store, StoreError> + Clone + Send + 'static,
+    ) -> Result<(u64, Access), StatusCode> {
         let Incoming {
             ip,
             request_input,
@@ -291,9 +359,11 @@ impl DesktopHost {
             capabilities,
             remote,
             controller,
+            video_enabled,
         } = incoming;
+        let requested = capabilities;
         let (allow_control, allowed) = *self.permissions.borrow();
-        let can_input = can_input && allow_control;
+        let can_input = video_enabled && can_input && allow_control;
         let grant = if request_input && can_input {
             Grant::Control
         } else {
@@ -307,21 +377,24 @@ impl DesktopHost {
         };
         let id = self.next_request.fetch_add(1, Ordering::Relaxed);
         if let Some(token) = token {
+            if token.len() != 43 {
+                return Err(StatusCode::GONE);
+            }
+            let digest = token_digest(token);
             let mut local = self
                 .local
                 .lock()
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            let Some(resume) = &local.resume else {
+            let now = Instant::now();
+            local.resume.retain(|_, resume| resume.expires > now);
+            let Some(resume) = local.resume.get(&digest) else {
                 return Err(StatusCode::GONE);
             };
-            if token.len() != 43
-                || (remote.is_none() && resume.ip != ip)
+            if (remote.is_none() && resume.ip != ip)
                 || resume.access.remote != remote
+                || resume.access.controller.is_some() && resume.access.controller != controller
+                || resume.access.video_enabled != video_enabled
                 || !resume.access.permitted_by(*self.approval_policy.borrow())
-                || !bool::from(resume.digest.ct_eq(&token_digest(token)))
-                || resume
-                    .expires
-                    .is_none_or(|deadline| deadline <= Instant::now())
             {
                 return Err(StatusCode::GONE);
             }
@@ -342,34 +415,84 @@ impl DesktopHost {
             } else if previous.without(access.capabilities).any_files() {
                 access.files = Some(Arc::new(Mutex::new(TransferStore::default())));
             }
-            local.resume = None;
+            local.resume.remove(&digest);
             return Ok((id, access));
         }
         let policy = *self.approval_policy.borrow();
         if policy == ApprovalPolicy::Password && !capabilities.includes(Capabilities::SHELL) {
-            return Ok((id, access(grant, capabilities, remote, policy)));
+            return Ok((
+                id,
+                access(
+                    grant,
+                    capabilities,
+                    remote,
+                    controller,
+                    policy,
+                    video_enabled,
+                ),
+            ));
         }
-        let can_enroll = policy == ApprovalPolicy::TrustedDevices;
+        if !video_enabled
+            && matches!(
+                policy,
+                ApprovalPolicy::Manual | ApprovalPolicy::TrustedDevices
+            )
+            && requested.any_files()
+            && capabilities.includes(requested)
+        {
+            let local = self
+                .local
+                .lock()
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            if let Some(desktop) = local.active.values().find(|active| {
+                active.companion_for(ip, remote.as_ref(), controller.as_ref())
+                    && active.access.capabilities.includes(requested)
+            }) {
+                return Ok((
+                    id,
+                    access(
+                        Grant::View,
+                        requested,
+                        remote,
+                        controller,
+                        desktop.access.approval,
+                        false,
+                    ),
+                ));
+            }
+        }
+        let trust_devices = policy == ApprovalPolicy::TrustedDevices;
+        let can_enroll = trust_devices && video_enabled;
         let trusted_only = policy == ApprovalPolicy::TrustedOnly;
         let trust_epoch = self.revocation(remote.is_some());
         let scope = remote
             .as_ref()
             .map_or("lan", |identity| identity.origin.as_str());
         if self.persistent
-            && (can_enroll || trusted_only)
+            && (trust_devices || trusted_only)
             && let Some(identity) = controller.clone()
         {
             let mode = scope.to_owned();
+            let open_store = open_store.clone();
             let stored = tokio::task::spawn_blocking(move || {
-                nexdesk_store::Store::open()
-                    .and_then(|store| store.controller_grant(&mode, &identity))
+                open_store().and_then(|store| store.controller_grant(&mode, &identity))
             })
             .await;
             if let Ok(Ok(Some((control, permitted)))) = stored
                 && (grant == Grant::View || control)
                 && permitted.includes(capabilities)
             {
-                return Ok((id, access(grant, capabilities, remote, policy)));
+                return Ok((
+                    id,
+                    access(
+                        grant,
+                        capabilities,
+                        remote,
+                        controller,
+                        policy,
+                        video_enabled,
+                    ),
+                ));
             }
         }
         if trusted_only {
@@ -384,23 +507,26 @@ impl DesktopHost {
             if *self.approval_policy.borrow() == ApprovalPolicy::TrustedOnly {
                 return Err(StatusCode::FORBIDDEN);
             }
-            local.pending = Some(PendingApproval {
+            local.pending.insert(
                 id,
-                directory: remote.is_some(),
-                send,
-            });
+                PendingApproval {
+                    directory: remote.is_some(),
+                    send,
+                },
+            );
         }
         let _prompt = Prompt { owner: self, id };
-        let displays = matches!(
-            self.capture(),
-            CaptureTarget::Source {
-                kind: CaptureKind::Screen,
-                ..
-            }
-        );
+        let displays = video_enabled
+            && matches!(
+                self.capture(),
+                Some(CaptureTarget::Source {
+                    kind: CaptureKind::Screen,
+                    ..
+                })
+            );
         let mut event = json!({"event":"request", "request":id, "peer":ip.to_string(),
             "request_input":request_input, "can_input":can_input, "displays":displays, "capabilities":capabilities,
-            "mode": if remote.is_some() {"id"} else {"lan"}});
+            "mode": if remote.is_some() {"id"} else {"lan"}, "video_enabled": video_enabled});
         if can_enroll && let Some(identity) = &controller {
             event["controller"] = json!(identity.encoded());
         }
@@ -419,7 +545,7 @@ impl DesktopHost {
         }
         if can_enroll
             && approval.remember_controller
-            && let Some(identity) = controller
+            && let Some(identity) = controller.clone()
         {
             let mode = scope.to_owned();
             let changes = self.trust_changes.clone();
@@ -430,7 +556,7 @@ impl DesktopHost {
                 if trust_epoch.has_changed().unwrap_or(true) {
                     return Ok(());
                 }
-                let store = nexdesk_store::Store::open()?;
+                let store = open_store()?;
                 store.trust_controller(
                     &mode,
                     &identity,
@@ -443,7 +569,17 @@ impl DesktopHost {
                 report(json!({"event":"issue", "code":"trust_store"}));
             }
         }
-        Ok((id, access(input, accepted, remote, ApprovalPolicy::Manual)))
+        Ok((
+            id,
+            access(
+                input,
+                accepted,
+                remote,
+                controller,
+                ApprovalPolicy::Manual,
+                video_enabled,
+            ),
+        ))
     }
 
     pub(crate) fn begin(
@@ -476,48 +612,153 @@ impl DesktopHost {
         let capabilities = access.capabilities;
         let mode = if access.remote.is_some() { "id" } else { "lan" };
         let unattended = access.approval != ApprovalPolicy::Manual;
-        local.resume = Some(Resume {
+        let video_enabled = access.video_enabled;
+        local.active.insert(
             id,
-            digest: token_digest(&token),
-            ip,
-            access,
-            expires: None,
-        });
+            Active {
+                digest: Some(token_digest(&token)),
+                ip,
+                access,
+                connected: false,
+                abort_file: watch::channel(0).0,
+            },
+        );
         report(
             json!({"event":"active", "request":id, "peer":ip.to_string(), "grant":grant,
-                "capabilities":capabilities, "mode":mode, "unattended":unattended}),
+                "capabilities":capabilities, "mode":mode, "unattended":unattended, "video_enabled":video_enabled}),
         );
         self.record(mode, "connected");
         Ok(token)
     }
 
-    pub(crate) fn end(self: &Arc<Self>, id: u64, resumable: bool, directory: bool) {
-        if let Ok(mut local) = self.local.lock()
-            && local.resume.as_ref().is_some_and(|resume| resume.id == id)
+    pub(crate) fn file_abort(&self, id: u64) -> Option<watch::Receiver<u64>> {
+        let local = self.local.lock().ok()?;
+        Some(local.active.get(&id)?.abort_file.subscribe())
+    }
+
+    fn abort_file_transfer(&self, id: u64) {
+        if let Ok(local) = self.local.lock()
+            && let Some(active) = local.active.get(&id)
+            && active.digest.is_some()
         {
-            if resumable {
-                if let Some(resume) = &mut local.resume {
-                    resume.expires = Some(Instant::now() + RESUME_TIME);
-                }
-                let owner = Arc::downgrade(self);
-                tokio::spawn(async move {
-                    tokio::time::sleep(RESUME_TIME).await;
-                    if let Some(owner) = owner.upgrade()
-                        && let Ok(mut local) = owner.local.lock()
-                        && local
-                            .resume
-                            .as_ref()
-                            .is_some_and(|resume| resume.id == id && resume.expires.is_some())
-                    {
-                        local.resume = None;
-                    }
-                });
-            } else {
-                local.resume = None;
+            active
+                .abort_file
+                .send_modify(|stamp| *stamp = stamp.wrapping_add(1));
+        }
+    }
+
+    pub(crate) fn control_ready(&self, id: u64, connected: bool) {
+        if let Ok(mut local) = self.local.lock()
+            && let Some(session) = local.active.get_mut(&id)
+            && session.digest.is_some()
+        {
+            session.connected = connected;
+            if connected && session.access.video_enabled {
+                local.lock_after_resume = None;
             }
         }
+    }
+
+    pub(crate) async fn end(
+        self: &Arc<Self>,
+        id: u64,
+        resumable: bool,
+        directory: bool,
+        lock_on_disconnect: Option<bool>,
+        slot: SessionSlot,
+        lock_screen: impl FnOnce() -> bool + Send + 'static,
+    ) {
+        let lock_requested = slot.video_enabled && lock_on_disconnect == Some(true);
+        let now = Instant::now();
+        let deadline = now + RESUME_TIME;
+        let mut expire = None;
+        if let Ok(mut local) = self.local.lock() {
+            let previous = local.active.remove(&id);
+            if resumable
+                && let Some(mut previous) = previous
+                && let Some(digest) = previous.digest
+            {
+                if slot.video_enabled && lock_on_disconnect.is_some() {
+                    previous.access.lock_on_disconnect = lock_on_disconnect;
+                }
+                local.resume.retain(|_, resume| resume.expires > now);
+                local.resume.insert(
+                    digest,
+                    Resume {
+                        id,
+                        ip: previous.ip,
+                        access: previous.access,
+                        expires: deadline,
+                    },
+                );
+                if local.resume.len() > MAX_RESUMES
+                    && let Some(oldest) = local
+                        .resume
+                        .iter()
+                        .min_by_key(|(_, resume)| {
+                            (resume.access.video_enabled, resume.expires, resume.id)
+                        })
+                        .map(|(key, _)| *key)
+                {
+                    local.resume.remove(&oldest);
+                }
+                if local.resume.contains_key(&digest) {
+                    if lock_requested {
+                        // The token can be consumed before the new desktop transport is ready.
+                        local.lock_after_resume = Some(id);
+                    }
+                    expire = Some(digest);
+                }
+            }
+        }
+        let _slot = if let Some(digest) = expire {
+            let owner = Arc::downgrade(self);
+            tokio::spawn(async move {
+                sleep_until(deadline).await;
+                if let Some(owner) = owner.upgrade() {
+                    owner.expire_resume(digest, id, lock_screen).await;
+                }
+            });
+            Some(slot.permit)
+        } else if lock_requested {
+            lock_with_slot(slot.permit, lock_screen).await
+        } else {
+            Some(slot.permit)
+        };
         report(json!({"event":"ended", "request":id}));
         self.record(if directory { "id" } else { "lan" }, "ended");
+    }
+
+    async fn expire_resume(
+        &self,
+        digest: [u8; 32],
+        id: u64,
+        lock_screen: impl FnOnce() -> bool + Send + 'static,
+    ) {
+        let pending_lock = if let Ok(mut local) = self.local.lock() {
+            local.resume.remove(&digest);
+            local.lock_after_resume == Some(id)
+        } else {
+            false
+        };
+        if !pending_lock {
+            return;
+        }
+        let Ok(slot) = self.desktop_slot.clone().acquire_owned().await else {
+            return;
+        };
+        // A controller may have established a new session while we were
+        // waiting for the desktop permit. Recheck with the permit held.
+        let lock = match self.local.lock() {
+            Ok(mut local) if local.lock_after_resume == Some(id) => {
+                local.lock_after_resume = None;
+                true
+            }
+            _ => false,
+        };
+        if lock {
+            lock_with_slot(slot, lock_screen).await;
+        }
     }
 
     fn record(&self, mode: &'static str, outcome: &'static str) {
@@ -538,14 +779,20 @@ impl DesktopHost {
         if let Ok(mut local) = self.local.lock() {
             self.approval_policy.send_replace(policy);
             if policy == ApprovalPolicy::TrustedOnly {
-                local.pending = None;
+                local.pending.clear();
             }
-            if let Some(resume) = &local.resume
-                && !resume.access.permitted_by(policy)
-            {
-                self.revoked[usize::from(resume.access.remote.is_some())]
-                    .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
-                local.resume = None;
+            for directory in [false, true] {
+                if local
+                    .active
+                    .values()
+                    .map(|active| &active.access)
+                    .chain(local.resume.values().map(|resume| &resume.access))
+                    .any(|access| {
+                        access.remote.is_some() == directory && !access.permitted_by(policy)
+                    })
+                {
+                    self.revoke_mode_locked(&mut local, directory);
+                }
             }
         }
     }
@@ -567,60 +814,76 @@ impl DesktopHost {
     }
 
     fn revoke(&self) {
-        if let Ok(mut local) = self.local.lock() {
+        drop(self.revoke_with_lock(nexdesk_platform::lock_screen));
+    }
+
+    fn revoke_with_lock(
+        &self,
+        lock_screen: impl FnOnce() -> bool + Send + 'static,
+    ) -> Option<tokio::task::JoinHandle<bool>> {
+        let lock = {
+            let mut local = self.local.lock().ok()?;
             for revoked in &self.revoked {
                 revoked.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
             }
-            *local = LocalState::default();
-        }
+            local.pending.clear();
+            local.active.clear();
+            local.resume.clear();
+            local.lock_after_resume.take().is_some()
+        };
+        lock.then(|| tokio::task::spawn_blocking(lock_screen))
     }
 
     pub(crate) fn revoke_mode(&self, directory: bool) {
         if let Ok(mut local) = self.local.lock() {
-            self.revoked[usize::from(directory)]
-                .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
-            if local
-                .pending
-                .as_ref()
-                .is_some_and(|pending| pending.directory == directory)
-            {
-                local.pending = None;
-            }
-            if local
-                .resume
-                .as_ref()
-                .is_some_and(|resume| resume.access.remote.is_some() == directory)
-            {
-                local.resume = None;
-            }
+            self.revoke_mode_locked(&mut local, directory);
         }
     }
 
+    fn revoke_mode_locked(&self, local: &mut LocalState, directory: bool) {
+        self.revoked[usize::from(directory)].send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        local
+            .pending
+            .retain(|_, pending| pending.directory != directory);
+        local
+            .active
+            .retain(|_, active| active.access.remote.is_some() != directory);
+        local
+            .resume
+            .retain(|_, resume| resume.access.remote.is_some() != directory);
+    }
+
     pub(crate) fn clear_resume(&self, directory: bool) {
-        if let Ok(mut local) = self.local.lock()
-            && local
+        if let Ok(mut local) = self.local.lock() {
+            local
                 .resume
-                .as_ref()
-                .is_some_and(|resume| resume.access.remote.is_some() == directory)
-        {
-            local.resume = None;
+                .retain(|_, resume| resume.access.remote.is_some() != directory);
+            for active in local
+                .active
+                .values_mut()
+                .filter(|session| session.access.remote.is_some() == directory)
+            {
+                active.digest = None;
+                active.connected = false;
+            }
         }
     }
 
     pub(crate) fn configure_shared(
         &self,
-        target: Option<CaptureTarget>,
+        target: Option<Option<CaptureTarget>>,
         share: Option<Option<Arc<Root>>>,
     ) {
         let target = target.filter(|target| *target != self.capture());
-        if target.is_some() || share.is_some() {
-            self.revoke();
-        }
+        let changed = target.is_some() || share.is_some();
         if let Some(target) = target {
             self.capture.send_replace(target);
         }
         if let Some(share) = share {
             self.share.send_replace(share);
+        }
+        if changed {
+            self.revoke();
         }
     }
 
@@ -667,11 +930,7 @@ impl DesktopHost {
                         remember_controller,
                     }) => {
                         if let Ok(mut local) = self.local.lock()
-                            && local
-                                .pending
-                                .as_ref()
-                                .is_some_and(|pending| pending.id == request)
-                            && let Some(pending) = local.pending.take()
+                            && let Some(pending) = local.pending.remove(&request)
                         {
                             let _ = pending.send.send(Approval {
                                 decision,
@@ -681,6 +940,9 @@ impl DesktopHost {
                         }
                     }
                     Some(LocalCommand::Revoke) => self.revoke(),
+                    Some(LocalCommand::AbortFileTransfer { session }) => {
+                        self.abort_file_transfer(session);
+                    }
                     Some(LocalCommand::ApplySettings { config }) => {
                         if let Some(receivers) = &mut receivers {
                             receivers.apply(&self, &host, *config).await;
@@ -719,9 +981,7 @@ impl DesktopHost {
                         })
                         .await;
                         if let Ok(Some((target, root))) = selected {
-                            self.revoke();
-                            self.capture.send_replace(target);
-                            self.share.send_replace(root);
+                            self.configure_shared(Some(Some(target)), Some(root));
                             report(json!({"event":"configure_result", "ok":true}));
                         } else {
                             report(json!({"event":"configure_result", "ok":false}));
@@ -732,10 +992,7 @@ impl DesktopHost {
                         if let Ok(Some(target)) =
                             tokio::task::spawn_blocking(move || capture_target(&selection)).await
                         {
-                            if target != self.capture() {
-                                self.capture.send_replace(target);
-                                self.revoke();
-                            }
+                            self.configure_shared(Some(Some(target)), None);
                             report(json!({"event":"source_result", "source":source, "ok":true}));
                         } else {
                             report(json!({"event":"source_result", "source":source, "ok":false}));
@@ -842,7 +1099,10 @@ impl DesktopHost {
                     Some(LocalCommand::Stop) | None => break,
                 }
             }
-            self.revoke();
+            // Let a pending disconnect lock finish before signalling shutdown.
+            if let Some(lock) = self.revoke_with_lock(nexdesk_platform::lock_screen) {
+                let _ = lock.await;
+            }
             let _ = shutdown.send(true);
         });
     }
@@ -861,13 +1121,8 @@ struct Prompt<'a> {
 
 impl Drop for Prompt<'_> {
     fn drop(&mut self) {
-        if let Ok(mut local) = self.owner.local.lock()
-            && local
-                .pending
-                .as_ref()
-                .is_some_and(|pending| pending.id == self.id)
-        {
-            local.pending = None;
+        if let Ok(mut local) = self.owner.local.lock() {
+            local.pending.remove(&self.id);
         }
         report(json!({"event":"request_closed", "request":self.id}));
     }
@@ -892,6 +1147,19 @@ fn read_command(stdin: &mut impl BufRead, line: &mut Vec<u8>) -> bool {
             return true;
         }
     }
+}
+
+async fn lock_with_slot(
+    slot: OwnedSemaphorePermit,
+    lock_screen: impl FnOnce() -> bool + Send + 'static,
+) -> Option<OwnedSemaphorePermit> {
+    // Keep the desktop reserved even if the async caller is canceled.
+    tokio::task::spawn_blocking(move || {
+        lock_screen();
+        slot
+    })
+    .await
+    .ok()
 }
 
 fn token_digest(token: &str) -> [u8; 32] {
@@ -928,6 +1196,501 @@ pub(crate) fn report(event: Value) {
 mod tests {
     use super::*;
 
+    fn incoming(video_enabled: bool, capabilities: Capabilities) -> Incoming {
+        Incoming {
+            ip: IpAddr::from([127, 0, 0, 1]),
+            request_input: false,
+            can_input: false,
+            capabilities,
+            remote: None,
+            controller: None,
+            video_enabled,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn desktop_and_file_slots_keep_independent_grants_and_resume_tokens()
+    -> Result<(), StatusCode> {
+        let host = DesktopHost::new(CaptureTarget::Pattern, false, None);
+        host.configure_approval(ApprovalPolicy::Password);
+        let caps = Capabilities::FILE_READ;
+        let desktop_slot = host.reserve(true)?;
+        let (desktop, grant) = host.authorize(incoming(true, caps), None).await?;
+        let ip = incoming(true, caps).ip;
+        let desktop_token = host.begin(desktop, ip, grant, 0)?;
+        host.control_ready(desktop, true);
+        assert_eq!(
+            host.reserve(true).err(),
+            Some(StatusCode::TOO_MANY_REQUESTS)
+        );
+
+        let mut files = Vec::new();
+        for _ in 0..4 {
+            let slot = host.reserve(false)?;
+            let (id, grant) = host.authorize(incoming(false, caps), None).await?;
+            let store = grant.files.clone().unwrap();
+            let token = host.begin(id, ip, grant, 0)?;
+            host.control_ready(id, true);
+            files.push((id, token, slot, store));
+        }
+        assert_eq!(
+            host.reserve(false).err(),
+            Some(StatusCode::TOO_MANY_REQUESTS)
+        );
+        let (first, first_token, slot, store) = files.pop().unwrap();
+        let file_abort = host.file_abort(first).unwrap();
+        let desktop_abort = host.file_abort(desktop).unwrap();
+        host.abort_file_transfer(first);
+        assert!(file_abort.has_changed().unwrap());
+        assert!(!desktop_abort.has_changed().unwrap());
+        assert!(host.local.lock().unwrap().active[&first].connected);
+        host.end(first, true, false, None, slot, || false).await;
+        assert!(host.local.lock().unwrap().active[&desktop].connected);
+        assert!(host.reserve(false).is_ok());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        host.end(desktop, true, false, None, desktop_slot, || false)
+            .await;
+        assert!(
+            files
+                .iter()
+                .all(|(id, ..)| host.local.lock().unwrap().active[id].connected)
+        );
+        assert!(host.reserve(true).is_ok());
+
+        let (second, second_token, slot, second_store) = files.pop().unwrap();
+        host.end(second, true, false, None, slot, || false).await;
+        let (_, second_grant) = host
+            .authorize(incoming(false, caps), Some(&second_token))
+            .await?;
+        let (_, first_grant) = host
+            .authorize(incoming(false, caps), Some(&first_token))
+            .await?;
+        let (_, desktop_grant) = host
+            .authorize(incoming(true, caps), Some(&desktop_token))
+            .await?;
+        assert!(Arc::ptr_eq(&first_grant.files.unwrap(), &store));
+        assert!(Arc::ptr_eq(&second_grant.files.unwrap(), &second_store));
+        assert!(!Arc::ptr_eq(&desktop_grant.files.unwrap(), &store));
+        assert_eq!(
+            host.authorize(incoming(false, caps), Some(&second_token))
+                .await
+                .err(),
+            Some(StatusCode::GONE)
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resume_retains_eight_recent_sessions_with_individual_expiry() -> Result<(), StatusCode>
+    {
+        let host = DesktopHost::new(CaptureTarget::Pattern, false, None);
+        host.configure_approval(ApprovalPolicy::Password);
+        let request = || incoming(false, Capabilities::FILE_READ);
+        let mut tokens = Vec::new();
+        for _ in 0..=MAX_RESUMES {
+            let slot = host.reserve(false)?;
+            let (id, access) = host.authorize(request(), None).await?;
+            tokens.push(host.begin(id, request().ip, access, 0)?);
+            host.end(id, true, false, None, slot, || false).await;
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        assert_eq!(host.local.lock().unwrap().resume.len(), MAX_RESUMES);
+        assert_eq!(
+            host.authorize(request(), Some(&tokens[0])).await.err(),
+            Some(StatusCode::GONE)
+        );
+        tokio::time::advance(Duration::from_secs(12)).await;
+        assert_eq!(
+            host.authorize(request(), Some(&tokens[1])).await.err(),
+            Some(StatusCode::GONE)
+        );
+        assert!(
+            host.authorize(request(), Some(&tokens[MAX_RESUMES]))
+                .await
+                .is_ok()
+        );
+        let revoked = host.revocation(false);
+        host.revoke();
+        assert!(revoked.has_changed().unwrap());
+        assert!(host.local.lock().unwrap().resume.is_empty());
+        assert_eq!(
+            host.authorize(request(), Some(&tokens[3])).await.err(),
+            Some(StatusCode::GONE)
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn file_resume_pressure_preserves_desktop_tokens() -> Result<(), StatusCode> {
+        async fn disconnect(
+            host: &Arc<DesktopHost>,
+            video_enabled: bool,
+        ) -> Result<Zeroizing<String>, StatusCode> {
+            let slot = host.reserve(video_enabled)?;
+            let request = incoming(video_enabled, Capabilities::FILE_READ);
+            let ip = request.ip;
+            let (id, grant) = host.authorize(request, None).await?;
+            let token = host.begin(id, ip, grant, 0)?;
+            host.end(id, true, false, None, slot, || false).await;
+            Ok(token)
+        }
+
+        let host = DesktopHost::new(CaptureTarget::Pattern, false, None);
+        host.configure_approval(ApprovalPolicy::Password);
+        let desktop = disconnect(&host, true).await?;
+        let oldest_file = disconnect(&host, false).await?;
+        for _ in 1..MAX_RESUMES {
+            disconnect(&host, false).await?;
+        }
+        let file_request = || incoming(false, Capabilities::FILE_READ);
+        assert_eq!(host.local.lock().unwrap().resume.len(), MAX_RESUMES);
+        assert_eq!(
+            host.authorize(file_request(), Some(&oldest_file))
+                .await
+                .err(),
+            Some(StatusCode::GONE)
+        );
+
+        for _ in 1..MAX_RESUMES {
+            disconnect(&host, true).await?;
+        }
+        let overflow_file = disconnect(&host, false).await?;
+        assert_eq!(host.local.lock().unwrap().resume.len(), MAX_RESUMES);
+        assert_eq!(
+            host.authorize(file_request(), Some(&overflow_file))
+                .await
+                .err(),
+            Some(StatusCode::GONE)
+        );
+        assert!(
+            host.authorize(incoming(true, Capabilities::FILE_READ), Some(&desktop))
+                .await
+                .is_ok()
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn file_connect_and_close_cannot_lock_or_clear_a_desktop_pending_lock()
+    -> Result<(), StatusCode> {
+        let host = DesktopHost::new(CaptureTarget::Pattern, false, None);
+        host.configure_approval(ApprovalPolicy::Password);
+        let ip = incoming(true, Capabilities::FILE_READ).ip;
+        let slot = host.reserve(true)?;
+        let (desktop, grant) = host
+            .authorize(incoming(true, Capabilities::FILE_READ), None)
+            .await?;
+        host.begin(desktop, ip, grant, 0)?;
+        let (on_lock, mut desktop_locked) = oneshot::channel();
+        host.end(desktop, true, false, Some(true), slot, || {
+            on_lock.send(()).is_ok()
+        })
+        .await;
+
+        let spare = host.reserve(false)?;
+        let (id, grant) = host
+            .authorize(incoming(false, Capabilities::FILE_READ), None)
+            .await?;
+        host.begin(id, ip, grant, 0)?;
+        host.control_ready(id, true);
+        let (on_lock, mut file_locked) = oneshot::channel();
+        host.end(id, false, false, Some(true), spare, || {
+            on_lock.send(()).is_ok()
+        })
+        .await;
+        assert_eq!(
+            file_locked.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        assert_eq!(
+            desktop_locked.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
+        let _files_remain_connected = host.reserve(false)?;
+        tokio::time::advance(RESUME_TIME).await;
+        assert_eq!(desktop_locked.await, Ok(()));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn companions_inherit_only_the_live_matching_desktop_grant() -> Result<(), StatusCode> {
+        let file_read = Capabilities::FILE_READ;
+        let host = DesktopHost::new(CaptureTarget::Pattern, false, None);
+        let ip = incoming(true, file_read).ip;
+        let controller = ControllerIdentity::parse(&BASE64.encode([2; 32])).unwrap();
+        let remote = RemoteIdentity {
+            origin: "https://directory.test".into(),
+            device: "162534897".into(),
+        };
+        let matched = |capabilities| Incoming {
+            controller: Some(controller.clone()),
+            remote: Some(remote.clone()),
+            ..incoming(false, capabilities)
+        };
+        let start = |id, caps, policy| {
+            host.begin(
+                id,
+                ip,
+                access(
+                    Grant::View,
+                    caps,
+                    Some(remote.clone()),
+                    Some(controller.clone()),
+                    policy,
+                    true,
+                ),
+                0,
+            )
+        };
+        let slot = host.reserve(true)?;
+        start(1, file_read, ApprovalPolicy::Manual)?;
+        assert_eq!(
+            host.authorize(matched(file_read), None).await.err(),
+            Some(StatusCode::FORBIDDEN)
+        );
+        host.control_ready(1, true);
+
+        for policy in [ApprovalPolicy::Manual, ApprovalPolicy::TrustedDevices] {
+            host.approval_policy.send_replace(policy);
+            let (_, grant) = host.authorize(matched(file_read), None).await?;
+            assert_eq!(grant.capabilities, file_read);
+            assert_eq!(grant.input, Grant::View);
+            assert!(host.local.lock().unwrap().pending.is_empty());
+        }
+        let foreign = ControllerIdentity::parse(&BASE64.encode([3; 32])).unwrap();
+        assert_eq!(
+            host.authorize(
+                Incoming {
+                    controller: Some(foreign),
+                    ..matched(file_read)
+                },
+                None
+            )
+            .await
+            .err(),
+            Some(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(
+            host.authorize(
+                Incoming {
+                    controller: None,
+                    ..matched(file_read)
+                },
+                None
+            )
+            .await
+            .err(),
+            Some(StatusCode::FORBIDDEN)
+        );
+        host.end(1, false, true, None, slot, || false).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn trusted_only_checks_the_stored_grant_with_a_live_desktop()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open_in(directory.path())?;
+        let controller = ControllerIdentity::parse(&BASE64.encode([4; 32]))?;
+        let mut settings = nexdesk_store::DesktopPreferences {
+            approval_policy: ApprovalPolicy::TrustedDevices,
+            ..Default::default()
+        };
+        let read = Capabilities::FILE_READ;
+        let files = read.with(Capabilities::FILE_WRITE);
+        store.save_desktop_preferences(settings.clone())?;
+        store.trust_controller("lan", &controller, false, files)?;
+        settings.approval_policy = ApprovalPolicy::TrustedOnly;
+        store.save_desktop_preferences(settings)?;
+
+        let host = DesktopHost::new(CaptureTarget::Pattern, true, None);
+        host.configure_approval(ApprovalPolicy::TrustedOnly);
+        let _slot = host.reserve(true).unwrap();
+        let request = || Incoming {
+            controller: Some(controller.clone()),
+            ..incoming(false, files)
+        };
+        host.local.lock().unwrap().active.insert(
+            0,
+            Active {
+                digest: Some([0; 32]),
+                ip: request().ip,
+                access: access(
+                    Grant::View,
+                    read,
+                    None,
+                    Some(controller.clone()),
+                    ApprovalPolicy::TrustedOnly,
+                    true,
+                ),
+                connected: true,
+                abort_file: watch::channel(0).0,
+            },
+        );
+        let path = directory.path().to_owned();
+        let open_store = move || Store::open_in(&path);
+        let (_, grant) = host
+            .authorize_with_store(request(), None, open_store.clone())
+            .await
+            .unwrap();
+        assert_eq!(grant.capabilities, files);
+        assert_eq!(grant.approval, ApprovalPolicy::TrustedOnly);
+        assert!(host.local.lock().unwrap().pending.is_empty());
+        store.revoke_controller("lan", &controller)?;
+        assert_eq!(
+            host.authorize_with_store(request(), None, open_store)
+                .await
+                .err(),
+            Some(StatusCode::FORBIDDEN)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn trusted_companion_is_revoked_when_policy_becomes_manual() -> Result<(), StatusCode> {
+        let host = DesktopHost::new(CaptureTarget::Pattern, false, None);
+        host.approval_policy
+            .send_replace(ApprovalPolicy::TrustedDevices);
+        let read = Capabilities::FILE_READ;
+        let ip = incoming(true, read).ip;
+        let desktop_slot = host.reserve(true)?;
+        host.begin(
+            0,
+            ip,
+            access(
+                Grant::View,
+                read,
+                None,
+                None,
+                ApprovalPolicy::TrustedDevices,
+                true,
+            ),
+            0,
+        )?;
+        host.control_ready(0, true);
+        let _file_slot = host.reserve(false)?;
+        let (file, grant) = host.authorize(incoming(false, read), None).await?;
+        assert_eq!(grant.approval, ApprovalPolicy::TrustedDevices);
+        host.begin(file, ip, grant, 0)?;
+        host.control_ready(file, true);
+        host.end(0, false, false, None, desktop_slot, || false)
+            .await;
+        let revoked = host.revocation(false);
+
+        host.configure_approval(ApprovalPolicy::Manual);
+
+        assert!(revoked.has_changed().unwrap());
+        assert!(!host.local.lock().unwrap().active.contains_key(&file));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn companion_beyond_desktop_file_grant_can_use_manual_approval() -> Result<(), StatusCode>
+    {
+        let read = Capabilities::FILE_READ;
+        let requested = read.with(Capabilities::FILE_WRITE);
+        for granted in [Capabilities::default(), read] {
+            let host = DesktopHost::new(CaptureTarget::Pattern, false, None);
+            let _desktop_slot = host.reserve(true)?;
+            let ip = incoming(true, granted).ip;
+            host.begin(
+                0,
+                ip,
+                access(
+                    Grant::View,
+                    granted,
+                    None,
+                    None,
+                    ApprovalPolicy::Manual,
+                    true,
+                ),
+                0,
+            )?;
+            host.control_ready(0, true);
+            let request = host.authorize(incoming(false, requested), None);
+            tokio::pin!(request);
+            assert!(futures_util::poll!(&mut request).is_pending());
+            let pending = host.local.lock().unwrap().pending.remove(&1).unwrap();
+            assert!(
+                pending
+                    .send
+                    .send(Approval {
+                        decision: Decision::View,
+                        capabilities: requested,
+                        remember_controller: false,
+                    })
+                    .is_ok()
+            );
+            assert_eq!(request.await?.1.capabilities, requested);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_approval_requests_can_be_answered_independently() {
+        let host = DesktopHost::new(CaptureTarget::Pattern, false, None);
+        let first = host.authorize(incoming(true, Capabilities::CLIPBOARD), None);
+        let second = host.authorize(incoming(false, Capabilities::FILE_READ), None);
+        tokio::pin!(first, second);
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        let finish = |id, decision, capabilities| {
+            let pending = host.local.lock().unwrap().pending.remove(&id).unwrap();
+            assert!(
+                pending
+                    .send
+                    .send(Approval {
+                        decision,
+                        capabilities,
+                        remember_controller: false
+                    })
+                    .is_ok()
+            );
+        };
+        finish(2, Decision::View, Capabilities::FILE_READ);
+        assert_eq!(
+            second.await.unwrap().1.capabilities,
+            Capabilities::FILE_READ
+        );
+        assert!(futures_util::poll!(&mut first).is_pending());
+        finish(1, Decision::Deny, Capabilities::default());
+        assert_eq!(first.await.err(), Some(StatusCode::FORBIDDEN));
+    }
+
+    #[tokio::test]
+    async fn file_resume_cannot_become_a_screen_session_and_scope_changes_revoke_it()
+    -> Result<(), StatusCode> {
+        let host = DesktopHost::new(CaptureTarget::Pattern, false, None);
+        host.configure_approval(ApprovalPolicy::Password);
+        let request = |video_enabled| Incoming {
+            ip: IpAddr::from([127, 0, 0, 1]),
+            request_input: false,
+            can_input: false,
+            capabilities: Capabilities::FILE_READ,
+            remote: None,
+            controller: None,
+            video_enabled,
+        };
+        let (id, grant) = host.authorize(request(false), None).await?;
+        let revoked = host.revocation(false);
+        let directory_revoked = host.revocation(true);
+        let token = host.begin(id, request(false).ip, grant, *revoked.borrow())?;
+        host.end(id, true, false, None, host.reserve(false)?, || false)
+            .await;
+        assert_eq!(
+            host.authorize(request(true), Some(&token)).await.err(),
+            Some(StatusCode::GONE)
+        );
+        host.configure_shared(None, Some(None));
+        assert!(revoked.has_changed().unwrap());
+        assert!(directory_revoked.has_changed().unwrap());
+        assert_eq!(
+            host.authorize(request(false), Some(&token)).await.err(),
+            Some(StatusCode::GONE)
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn password_policy_limits_automatic_access_and_revokes_it_on_change()
     -> Result<(), StatusCode> {
@@ -946,6 +1709,7 @@ mod tests {
             capabilities: Capabilities::ALL.without(Capabilities::SHELL),
             remote: None,
             controller: None,
+            video_enabled: true,
         };
         let (_, viewing) = host.authorize(request(false), None).await?;
         assert_eq!(viewing.input, Grant::View);
@@ -979,7 +1743,9 @@ mod tests {
             Grant::Control,
             Capabilities::default(),
             None,
+            None,
             ApprovalPolicy::Manual,
+            true,
         );
         let token = host.begin(1, ip, manual.clone(), *revoked.borrow())?;
         host.configure_approval(ApprovalPolicy::TrustedOnly);
@@ -995,6 +1761,7 @@ mod tests {
             capabilities: Capabilities::default(),
             remote: None,
             controller: None,
+            video_enabled: true,
         };
         assert_eq!(
             host.authorize(request(), None).await.err(),
@@ -1004,7 +1771,7 @@ mod tests {
             host.authorize(request(), Some(&token)).await.err(),
             Some(StatusCode::GONE)
         );
-        assert!(host.local.lock().unwrap().pending.is_none());
+        assert!(host.local.lock().unwrap().pending.is_empty());
         Ok(())
     }
 
@@ -1022,6 +1789,7 @@ mod tests {
                 device: "162534897".into(),
             }),
             controller: None,
+            video_enabled: true,
         };
         let approval = host.authorize(request, None);
         tokio::pin!(approval);
@@ -1030,7 +1798,7 @@ mod tests {
             _ = &mut approval => panic!("Shell must wait for an explicit decision"),
             _ = tokio::task::yield_now() => {},
         }
-        let pending = host.local.lock().unwrap().pending.take().unwrap();
+        let pending = host.local.lock().unwrap().pending.remove(&1).unwrap();
         assert!(pending.directory);
         let _ = pending.send.send(Approval {
             decision: Decision::Deny,
@@ -1049,7 +1817,10 @@ mod tests {
             input,
             capabilities: caps,
             files: None,
+            lock_on_disconnect: None,
+            video_enabled: true,
             remote: None,
+            controller: None,
             approval: ApprovalPolicy::Manual,
         };
         let request = |ip, can_input| Incoming {
@@ -1059,13 +1830,15 @@ mod tests {
             capabilities: caps,
             remote: None,
             controller: None,
+            video_enabled: true,
         };
         let token = host.begin(1, ip, access(Grant::Control), 0)?;
         assert_eq!(
             host.authorize(request(ip, true), Some(&token)).await.err(),
             Some(StatusCode::GONE)
         );
-        host.end(1, true, false);
+        host.end(1, true, false, None, host.reserve(true)?, || false)
+            .await;
         assert_eq!(
             host.authorize(request(IpAddr::from([127, 0, 0, 2]), true), Some(&token))
                 .await
@@ -1081,12 +1854,53 @@ mod tests {
         );
 
         let token = host.begin(2, ip, access(Grant::View), 0)?;
-        host.end(2, true, false);
+        host.end(2, true, false, None, host.reserve(true)?, || false)
+            .await;
         host.revoke();
         assert_eq!(
             host.authorize(request(ip, true), Some(&token)).await.err(),
             Some(StatusCode::GONE)
         );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revoke_during_resume_locks_once_before_expiry() -> Result<(), StatusCode> {
+        let host = DesktopHost::new(CaptureTarget::Pattern, false, None);
+        let id = 1;
+        host.begin(
+            id,
+            IpAddr::from([127, 0, 0, 1]),
+            access(
+                Grant::Control,
+                Capabilities::default(),
+                None,
+                None,
+                ApprovalPolicy::Manual,
+                true,
+            ),
+            0,
+        )?;
+        let (on_expiry, mut expired) = oneshot::channel();
+        host.end(id, true, false, Some(true), host.reserve(true)?, || {
+            on_expiry.send(()).is_ok()
+        })
+        .await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(expired.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+
+        let (on_revoke, locked) = oneshot::channel();
+        let task = host.revoke_with_lock(|| on_revoke.send(()).is_ok());
+        assert!(task.expect("pending disconnect lock").await.unwrap());
+        assert_eq!(locked.await, Ok(()));
+        assert!(host.local.lock().unwrap().resume.is_empty());
+        assert!(
+            host.revoke_with_lock(|| panic!("already locked on revoke"))
+                .is_none()
+        );
+
+        tokio::time::advance(RESUME_TIME).await;
+        assert!(expired.await.is_err());
         Ok(())
     }
 
@@ -1105,11 +1919,14 @@ mod tests {
                 Grant::View,
                 Capabilities::CLIPBOARD,
                 Some(remote.clone()),
+                None,
                 ApprovalPolicy::Manual,
+                true,
             ),
             0,
         )?;
-        host.end(1, true, false);
+        host.end(1, true, true, None, host.reserve(true)?, || false)
+            .await;
         let request = |origin: RemoteIdentity| Incoming {
             ip: IpAddr::from([192, 168, 3, 10]),
             request_input: true,
@@ -1117,6 +1934,7 @@ mod tests {
             capabilities: Capabilities::CLIPBOARD.with(Capabilities::SHELL),
             remote: Some(origin),
             controller: None,
+            video_enabled: true,
         };
         let different = RemoteIdentity {
             origin: "https://different.test".into(),

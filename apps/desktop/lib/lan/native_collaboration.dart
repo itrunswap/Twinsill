@@ -21,6 +21,11 @@ enum CollaborationCapability {
   final String label;
 }
 
+bool canReadFiles(int capabilities) =>
+    capabilities & CollaborationCapability.fileRead.bit != 0;
+bool canWriteFiles(int capabilities) =>
+    capabilities & CollaborationCapability.fileWrite.bit != 0;
+
 typedef M3Connect = int Function(
   ffi.Pointer<ffi.Uint8>,
   int,
@@ -249,6 +254,39 @@ interface class NativeCollaboration {
       });
 }
 
+extension SessionSecurityRequests on NativeCollaboration {
+  Future<bool> setLockOnDisconnect(
+    int viewer,
+    bool enabled, {
+    bool onlyIfUnset = false,
+  }) async {
+    final reply = await remote(
+      viewer,
+      'set_lock_on_disconnect',
+      fields: {'enabled': enabled, if (onlyIfUnset) 'only_if_unset': true},
+    );
+    if (reply case {
+      'ok': {'kind': 'lock_on_disconnect', 'enabled': final bool applied},
+    }) {
+      return applied;
+    }
+    throw const CollaborationIssue('unsupported');
+  }
+
+  Future<void> powerAction(int viewer, String action) async {
+    if (!const {'lock', 'restart', 'shutdown'}.contains(action)) {
+      throw const CollaborationIssue('invalid');
+    }
+    final reply = await remote(
+      viewer,
+      'power_action',
+      fields: {'action': action},
+    );
+    if (reply case {'ok': {'kind': 'ok'}}) return;
+    throw const CollaborationIssue('unsupported');
+  }
+}
+
 class CollaborationIssue implements Exception {
   const CollaborationIssue(this.code);
   final String code;
@@ -257,10 +295,13 @@ class CollaborationIssue implements Exception {
 
   String get message => switch (code) {
     'denied' => '本次会话没有授予该权限。',
+    'unsupported' => '被控端版本不支持此操作。',
     'unavailable' => '系统暂时无法完成此操作。',
     'invalid' => '输入无效，或文本超出会话限制。',
     'limit' => '所选内容超过单次操作的限制。',
     'missing' => '该文件或目录已不存在。',
+    'not_empty' => '目录内容已经变化，请刷新后重试。',
+    'choose_directory' => '请打开远端的目标目录，再上传文件。',
     'changed' => '来源或目标已变化，请刷新后重试。',
     'busy' => '操作尚未就绪，请稍候。',
     'expired' => '确认已超时，请重新选择显示模式。',

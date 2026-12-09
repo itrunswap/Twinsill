@@ -204,7 +204,7 @@ class Capture {
     } else if (FAILED(DwmGetWindowAttribute(window_, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds, sizeof(bounds))) &&
                !GetWindowRect(window_, &bounds)) return -2;
     if (gpu_) {
-      result = {nullptr, UINT(size.Width), UINT(size.Height), 0, bounds.left, bounds.top};
+      result = {nullptr, UINT(size.Width), UINT(size.Height), 0, bounds.left, bounds.top, NEXDESK_CAPTURE_WGC};
       retained_ = surface_.Retain(texture.get(), result);
       return retained_ ? 1 : -1;
     }
@@ -243,7 +243,7 @@ class Capture {
       pixels = last_pixels_.data();
       stride = static_cast<UINT>(row);
     }
-    result = {pixels, UINT(size.Width), UINT(size.Height), stride, bounds.left, bounds.top};
+    result = {pixels, UINT(size.Width), UINT(size.Height), stride, bounds.left, bounds.top, NEXDESK_CAPTURE_WGC};
     return 1;
   }
   // First member so all WinRT and D3D resources are released before COM.

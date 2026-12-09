@@ -1,0 +1,180 @@
+part of 'settings_page.dart';
+
+class _BackgroundSettings extends StatefulWidget {
+  const _BackgroundSettings({required this.preventSleep});
+
+  final Widget preventSleep;
+
+  @override
+  State<_BackgroundSettings> createState() => _BackgroundSettingsState();
+}
+
+class _BackgroundSettingsState extends State<_BackgroundSettings> {
+  static const _native = MethodChannel('dev.nexdesk/background');
+  Map<String, Object?> _status = const {};
+  bool _working = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _refresh();
+  }
+
+  Future<void> _refresh() async {
+    try {
+      final status = await _native.invokeMapMethod<String, Object?>('status');
+      if (mounted) setState(() => _status = status ?? const {});
+    } on MissingPluginException {
+      if (mounted) setState(() => _status = const {});
+    } on PlatformException {
+      if (mounted) setState(() => _error = '无法读取后台运行设置。');
+    }
+  }
+
+  Future<void> _change(String method, bool enabled) async {
+    setState(() {
+      _working = true;
+      _error = null;
+    });
+    try {
+      await _native.invokeMethod<void>(method, enabled);
+      await _refresh();
+      if (mounted &&
+          method == 'setTray' &&
+          enabled &&
+          _status['trayVisible'] == false) {
+        setState(() => _error = '托盘图标暂不可见，关闭窗口时仍会退出。');
+      }
+    } on PlatformException {
+      if (mounted) setState(() => _error = '系统未能应用此设置。');
+    } on MissingPluginException {
+      if (mounted) setState(() => _error = '当前构建不支持此后台运行设置。');
+    } finally {
+      if (mounted) setState(() => _working = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => SettingsSection(
+    title: '系统运行',
+    children: [
+      _SettingRow(
+        title: '开机自动启动',
+        description: '无人值守请禁用系统休眠',
+        control: NdSwitch(
+          label: '开机自动启动',
+          value: _status['startupEnabled'] == true,
+          onChanged: _status['startupSupported'] == true && !_working
+              ? (value) => _change('setStartup', value)
+              : null,
+        ),
+      ),
+      Divider(height: 1, color: context.nd.border),
+      widget.preventSleep,
+      Divider(height: 1, color: context.nd.border),
+      _SettingRow(
+        title: '系统托盘常驻',
+        description: '关闭主窗口时最小化到系统托盘继续保持可被控',
+        control: NdSwitch(
+          label: '系统托盘常驻',
+          value: _status['trayEnabled'] == true,
+          onChanged: _status['traySupported'] == true && !_working
+              ? (value) => _change('setTray', value)
+              : null,
+        ),
+      ),
+      if (_error case final message?)
+        Semantics(liveRegion: true, child: Text(message)),
+    ],
+  );
+}
+
+class _DownloadFolderSettings extends StatefulWidget {
+  const _DownloadFolderSettings({
+    required this.directory,
+    required this.openDirectory,
+    required this.onChangeDirectory,
+    required this.autoOpen,
+    required this.onAutoOpen,
+  });
+
+  final String directory;
+  final DirectoryOpener openDirectory;
+  final Future<void> Function(String)? onChangeDirectory;
+  final bool autoOpen;
+  final ValueChanged<bool>? onAutoOpen;
+
+  @override
+  State<_DownloadFolderSettings> createState() =>
+      _DownloadFolderSettingsState();
+}
+
+class _DownloadFolderSettingsState extends State<_DownloadFolderSettings> {
+  late final _defaultFolder = defaultDownloadDirectory();
+  bool _picking = false;
+
+  Future<void> _change() async {
+    setState(() => _picking = true);
+    try {
+      final path = await NativePreview.selectDirectory();
+      if (mounted && path != null && path != widget.directory) {
+        await widget.onChangeDirectory?.call(path);
+      }
+    } on PlatformException {
+      _pickerError();
+    } on MissingPluginException {
+      _pickerError();
+    } finally {
+      if (mounted) setState(() => _picking = false);
+    }
+  }
+
+  void _pickerError() {
+    if (mounted) NdToastOverlay.show(context, '无法打开目录选择器。');
+  }
+
+  @override
+  Widget build(BuildContext context) => SettingsSection(
+    title: '文件默认存储路径',
+    children: [
+      FutureBuilder<String?>(
+        future: widget.directory.isEmpty ? _defaultFolder : null,
+        builder: (_, snapshot) => _SettingRow(
+          title: '本机文件接收目录',
+          description: widget.directory.isNotEmpty
+              ? widget.directory
+              : snapshot.data ?? '系统默认下载目录',
+          control: Wrap(
+            spacing: NdSpace.sm,
+            runSpacing: NdSpace.sm,
+            children: [
+              NdButton(
+                onPressed: _picking || widget.onChangeDirectory == null
+                    ? null
+                    : _change,
+                child: const Text('更改目录'),
+              ),
+              NdButton(
+                glyph: NdGlyph.folder,
+                onPressed: () => openDownloadDirectory(
+                  context,
+                  widget.directory,
+                  open: widget.openDirectory,
+                ),
+                child: const Text('打开'),
+              ),
+            ],
+          ),
+        ),
+      ),
+      Divider(height: 1, color: context.nd.border),
+      NdCheckbox(
+        key: const ValueKey('settings-auto-open-download-dir'),
+        label: '传输完成后自动打开该目录',
+        value: widget.autoOpen,
+        onChanged: widget.onAutoOpen,
+      ),
+    ],
+  );
+}

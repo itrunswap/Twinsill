@@ -58,15 +58,50 @@ impl Capabilities {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
-    Quality { quality: Quality },
-    Diagnostics,
+    Quality {
+        quality: Quality,
+    },
+    Diagnostics {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_devices: bool,
+    },
+    SetLockOnDisconnect {
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        only_if_unset: bool,
+    },
+    PowerAction {
+        action: PowerAction,
+    },
     ClipboardRead,
-    ClipboardWrite { text: String },
-    Text { generation: u64, text: String },
-    Modes { display: String },
-    Apply { display: String, mode: DisplayMode },
-    Confirm { token: u64 },
-    Rollback { token: u64 },
+    ClipboardWrite {
+        text: String,
+    },
+    Text {
+        generation: u64,
+        text: String,
+    },
+    Modes {
+        display: String,
+    },
+    Apply {
+        display: String,
+        mode: DisplayMode,
+    },
+    Confirm {
+        token: u64,
+    },
+    Rollback {
+        token: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerAction {
+    Lock,
+    Restart,
+    Shutdown,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -77,8 +112,13 @@ pub enum Reply {
         quality: Quality,
     },
     Diagnostics {
+        // Older controllers reject unknown fields on this tagged reply.
+        // Extend the MediaStats object so they can still read the old fields.
         media: Box<MediaStats>,
         audio: AudioStatus,
+    },
+    LockOnDisconnect {
+        enabled: bool,
     },
     Clipboard {
         text: String,
@@ -107,6 +147,7 @@ pub enum Reply {
 #[serde(rename_all = "snake_case")]
 pub enum Problem {
     Denied,
+    Unsupported,
     Unavailable,
     Invalid,
     Changed,
@@ -121,4 +162,129 @@ pub fn valid_text(text: &str) -> bool {
         && !text
             .chars()
             .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexdesk_platform::{RemoteDevices, SystemInfo};
+
+    #[test]
+    fn power_actions_have_explicit_wire_values() {
+        for (action, name) in [
+            (PowerAction::Lock, "lock"),
+            (PowerAction::Restart, "restart"),
+            (PowerAction::Shutdown, "shutdown"),
+        ] {
+            let request = Request::PowerAction { action };
+            assert_eq!(
+                serde_json::to_value(&request).unwrap(),
+                serde_json::json!({
+                    "kind": "power_action", "action": name,
+                })
+            );
+            let packet = encode(1, &request, Vec::new()).unwrap();
+            assert!(matches!(decode::<Request>(&packet),
+                Some((1, Request::PowerAction { action: sent }, body)) if sent == action && body.is_empty()));
+        }
+        assert!(
+            serde_json::from_str::<Request>(r#"{"kind":"power_action","action":"other"}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn plain_diagnostics_keep_the_legacy_request_shape() {
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+        enum LegacyRequest {
+            Diagnostics,
+        }
+
+        let plain = Request::Diagnostics {
+            include_devices: false,
+        };
+        let packet = encode(1, &plain, Vec::new()).unwrap();
+        assert!(matches!(
+            decode::<LegacyRequest>(&packet),
+            Some((1, LegacyRequest::Diagnostics, _))
+        ));
+        let request: Request = serde_json::from_str(r#"{"kind":"diagnostics"}"#).unwrap();
+        assert!(matches!(
+            request,
+            Request::Diagnostics {
+                include_devices: false
+            }
+        ));
+    }
+
+    #[test]
+    fn expanded_diagnostics_keep_the_reply_compatible_with_old_controllers() {
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+        enum LegacyReply {
+            Diagnostics {
+                media: LegacyStats,
+                audio: AudioStatus,
+            },
+        }
+        #[derive(Deserialize)]
+        struct LegacyStats {
+            video_frames: u32,
+        }
+
+        let reply = Reply::Diagnostics {
+            media: Box::new(MediaStats {
+                video_frames: 12,
+                capture_backend: Some("DXGI Desktop Duplication".into()),
+                hdr: Some(false),
+                display_scale_percent: Some(125),
+                system: Some(SystemInfo {
+                    os: "Windows".into(),
+                    ..SystemInfo::default()
+                }),
+                devices: Some(RemoteDevices {
+                    speaker: Some("Speakers".into()),
+                    ..RemoteDevices::default()
+                }),
+                ..MediaStats::default()
+            }),
+            audio: AudioStatus::default(),
+        };
+        let packet = encode(1, &reply, Vec::new()).unwrap();
+        let (_, LegacyReply::Diagnostics { media, audio }, _) =
+            decode::<LegacyReply>(&packet).unwrap();
+        assert_eq!(media.video_frames, 12);
+        assert!(!audio.available);
+
+        let (_, Reply::Diagnostics { media, .. }, _) = decode::<Reply>(&packet).unwrap() else {
+            panic!("expected a diagnostics reply");
+        };
+        assert_eq!(
+            media.capture_backend.as_deref(),
+            Some("DXGI Desktop Duplication")
+        );
+        assert_eq!(media.hdr, Some(false));
+        assert_eq!(media.display_scale_percent, Some(125));
+        assert_eq!(media.system.unwrap().os, "Windows");
+        assert_eq!(media.devices.unwrap().speaker.as_deref(), Some("Speakers"));
+    }
+
+    #[test]
+    fn legacy_diagnostics_leave_new_values_unknown() {
+        let reply = serde_json::from_value::<Reply>(serde_json::json!({
+            "kind": "diagnostics",
+            "media": {"video_frames": 12},
+            "audio": {"available": false, "frames": 0, "dropped": 0}
+        }))
+        .unwrap();
+        let Reply::Diagnostics { media, .. } = reply else {
+            panic!("expected a diagnostics reply");
+        };
+        assert!(media.system.is_none());
+        assert!(media.devices.is_none());
+        assert!(media.capture_backend.is_none());
+        assert!(media.display_scale_percent.is_none());
+        assert!(media.hdr.is_none());
+        assert_eq!(media.video_frames, 12);
+    }
 }

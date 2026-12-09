@@ -41,6 +41,12 @@ String? mediaTransportEngine(Object? media, Object? reported) =>
             : null,
     };
 
+String? sessionEncryption(String? engine) => switch (engine) {
+  'native-udp-v1' => 'ChaCha20-Poly1305',
+  'webrtc' => 'DTLS / SRTP',
+  _ => null,
+};
+
 const _nativeFallbackLabels = {
   'remote_unsupported': '被控端不支持此会话使用 Native UDP',
   'local_gather_failed': '本机收集 UDP 候选失败',
@@ -88,6 +94,7 @@ class VideoQuantizer {
 const recoveryStageLabels = {
   'first_frame': '收到连接首帧',
   'media_stalled': '画面暂停更新，等待原连接恢复',
+  'software_decoder_retry': '正在尝试使用软件解码重连',
   'ice_interrupted': 'ICE 暂时失联',
   'media_resumed': '原连接恢复画面',
   'source_idle': '被控端在线，编码帧数保持不变',

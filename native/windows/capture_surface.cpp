@@ -1,4 +1,5 @@
 #include "capture_surface.h"
+#include "dxgi_adapters.h"
 #include <d3dcompiler.h>
 
 namespace {
@@ -43,11 +44,7 @@ bool CreateCaptureDevice(IDXGIAdapter* adapter, bool video, ID3D11Device** devic
 }
 
 bool FindCaptureOutput(HMONITOR monitor, IDXGIAdapter1** adapter, IDXGIOutput** output) {
-  ComPtr<IDXGIFactory1> factory;
-  if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
-  for (UINT i = 0;; ++i) {
-    ComPtr<IDXGIAdapter1> candidate;
-    if (FAILED(factory->EnumAdapters1(i, &candidate))) return false;
+  return VisitDxgiAdapters([&](auto& candidate) {
     for (UINT j = 0;; ++j) {
       ComPtr<IDXGIOutput> display;
       if (FAILED(candidate->EnumOutputs(j, &display))) break;
@@ -58,7 +55,8 @@ bool FindCaptureOutput(HMONITOR monitor, IDXGIAdapter1** adapter, IDXGIOutput** 
         return true;
       }
     }
-  }
+    return false;
+  });
 }
 
 bool CaptureSurface::Retain(ID3D11Texture2D* texture, const NexDeskDesktopFrame& layout) {
@@ -163,7 +161,7 @@ int CaptureSurface::Convert(UINT width, UINT height, UINT coded_width, UINT code
 
 int CaptureSurface::Blit(NexDeskGpuFrame& frame) {
   for (auto& slot : slots_) {
-    if (slot && slot.use_count() != 1) continue;
+    if (slot && slot->leased.load(std::memory_order_acquire)) continue;
     if (!slot) {
       auto fresh = std::make_shared<NexDeskGpuSurface>();
       D3D11_TEXTURE2D_DESC desc{};
@@ -184,7 +182,7 @@ int CaptureSurface::Blit(NexDeskGpuFrame& frame) {
     stream.Enable = TRUE;
     stream.pInputSurface = input_.Get();
     if (FAILED(video_context_->VideoProcessorBlt(processor_.Get(), slot->output.Get(), 0, 1, &stream))) return -1;
-    frame = slot;
+    frame = nexdesk::LeaseSurface(slot);
     return 1;
   }
   return 0;
@@ -210,7 +208,7 @@ int CaptureSurface::Convert444(UINT width, UINT height, UINT coded_width, UINT c
         FAILED(device_->CreateShaderResourceView(texture_.Get(), nullptr, &ayuv_input_))) return -1;
   }
   for (auto& slot : ayuv_slots_) {
-    if (slot && slot.use_count() != 1) continue;
+    if (slot && slot->leased.load(std::memory_order_acquire)) continue;
     if (slot) {
       D3D11_TEXTURE2D_DESC desc{};
       slot->texture->GetDesc(&desc);
@@ -254,7 +252,7 @@ int CaptureSurface::Convert444(UINT width, UINT height, UINT coded_width, UINT c
     context_->PSSetShaderResources(0, 1, &source);
     context_->OMSetRenderTargets(0, nullptr, nullptr);
     threading->Leave();
-    frame = slot;
+    frame = nexdesk::LeaseSurface(slot);
     return 1;
   }
   return 0;

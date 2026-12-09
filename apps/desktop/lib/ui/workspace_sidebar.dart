@@ -9,7 +9,7 @@ enum WorkspaceDestination {
   assist('远程协助', NdGlyph.link),
   wall('屏幕墙', NdGlyph.wall),
   devices('设备', NdGlyph.desktop),
-  transfer('文件传输', NdGlyph.transfer),
+  transfer('文件中心', NdGlyph.transfer),
   settings('设置', NdGlyph.settings),
   feedback('诊断与反馈', NdGlyph.feedback);
 
@@ -54,7 +54,6 @@ class WorkspaceSidebar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = context.nd;
-    final shortcut = commandKey(Theme.of(context).platform);
     final receiverLabel = identity;
     return Container(
       width: compact ? compactWidth : wideWidth,
@@ -93,26 +92,7 @@ class WorkspaceSidebar extends StatelessWidget {
             ),
           ),
           const SizedBox(height: NdSpace.xs),
-          if (compact)
-            Center(
-              child: NdIconButton(
-                key: const ValueKey('workspace-commands'),
-                glyph: NdGlyph.search,
-                variant: NdButtonVariant.subtle,
-                tooltip: '搜索与命令（$shortcut）',
-                onPressed: onCommands,
-              ),
-            )
-          else
-            NdButton(
-              key: const ValueKey('workspace-commands'),
-              variant: NdButtonVariant.subtle,
-              glyph: NdGlyph.search,
-              expand: true,
-              onPressed: onCommands,
-              trailing: NdBadge(shortcut),
-              child: const Text('搜索与命令'),
-            ),
+          _commandButton(context),
           const SizedBox(height: NdSpace.md),
           Expanded(
             child: ListView.separated(
@@ -181,6 +161,82 @@ class WorkspaceSidebar extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _commandButton(BuildContext context) {
+    final p = context.nd;
+    final shortcut = commandKey(Theme.of(context).platform);
+    final tooltip = '搜索与命令（$shortcut）';
+    const key = ValueKey('workspace-commands');
+    if (compact) {
+      return Center(
+        child: NdIconButton(
+          key: key,
+          glyph: NdGlyph.search,
+          size: NdButtonSize.lg,
+          variant: NdButtonVariant.secondary,
+          tooltip: tooltip,
+          onPressed: onCommands,
+        ),
+      );
+    }
+    return Tooltip(
+      message: tooltip,
+      excludeFromSemantics: true,
+      child: NdButton(
+        key: key,
+        variant: NdButtonVariant.secondary,
+        size: NdButtonSize.lg,
+        padding: const EdgeInsets.symmetric(
+          horizontal: NdSpace.sm,
+          vertical: NdSpace.xs,
+        ),
+        expand: true,
+        onPressed: onCommands,
+        child: Row(
+          spacing: NdSpace.sm,
+          children: [
+            NdIcon(NdGlyph.search, size: NdSpace.lg, color: p.accentText),
+            Expanded(
+              child: Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: NdSpace.sm,
+                runSpacing: NdSpace.xs,
+                children: [
+                  const Text(
+                    '搜索与命令',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  Container(
+                    key: const ValueKey('workspace-commands-shortcut'),
+                    decoration: BoxDecoration(
+                      color: p.accentSoft,
+                      border: Border.all(color: p.borderStrong),
+                      borderRadius: BorderRadius.circular(NdRadius.xs),
+                    ),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: NdSpace.xs,
+                      vertical: NdSpace.xs / 2,
+                    ),
+                    child: Text(
+                      shortcut,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: NdTextStyle.caption.copyWith(
+                        color: p.text,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

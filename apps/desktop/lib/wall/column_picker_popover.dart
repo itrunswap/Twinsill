@@ -16,7 +16,7 @@ class ColumnPickerPopover extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => AnchoredPopover(
-    width: 270,
+    width: 320,
     anchor: (_, menu) => compact
         ? NdIconButton(
             glyph: NdGlyph.columns,
@@ -32,19 +32,77 @@ class ColumnPickerPopover extends StatelessWidget {
               style: NdTextStyle.tnum,
             ),
           ),
-    panel: (_, menu) => PopoverGrid(
-      columns: 4,
-      children: [
-        for (final columns in const [0, 2, 3, 4, 5, 6, 7, 8])
-          PopoverOption(
-            columns == 0 ? '自动' : '$columns',
-            selected: columns == wall.columns,
-            onPressed: () {
-              wall.setColumns(columns);
-              menu.close();
+    panel: (context, menu) {
+      final p = context.nd;
+      final automatic = wall.columns == 0;
+      const counts = [2, 3, 4, 5, 6, 7, 8];
+      void select(int columns) {
+        wall.setColumns(columns);
+        menu.close();
+      }
+
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: NdSpace.sm,
+        children: [
+          NdButton(
+            key: const ValueKey('wall-column-0'),
+            size: NdButtonSize.lg,
+            variant: automatic
+                ? NdButtonVariant.navigation
+                : NdButtonVariant.secondary,
+            active: automatic,
+            expand: true,
+            glyph: NdGlyph.fitScreen,
+            onPressed: () => select(0),
+            trailing: automatic
+                ? NdIcon(NdGlyph.check, size: NdSpace.lg, color: p.accentText)
+                : null,
+            child: const Text('自动', maxLines: 1, softWrap: false),
+          ),
+          LayoutBuilder(
+            builder: (context, box) {
+              final digitWidth = MediaQuery.textScalerOf(context)
+                  .scale(NdTextStyle.button.fontSize!);
+              final cellWidth =
+                  (digitWidth + 2 * (NdSpace.xs + NexDeskPalette.line)).clamp(
+                    NdButtonSize.md.height,
+                    double.infinity,
+                  );
+              final columns =
+                  ((box.maxWidth + NdSpace.sm) / (cellWidth + NdSpace.sm))
+                      .floor();
+              return PopoverGrid(
+                columns: columns >= counts.length
+                    ? counts.length
+                    : columns.clamp(1, 4),
+                children: [
+                  for (final count in counts)
+                    NdButton(
+                      key: ValueKey('wall-column-$count'),
+                      size: NdButtonSize.lg,
+                      active: count == wall.columns,
+                      variant: count == wall.columns
+                          ? NdButtonVariant.navigation
+                          : NdButtonVariant.secondary,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: NdSpace.xs,
+                      ),
+                      onPressed: () => select(count),
+                      child: Text(
+                        '$count',
+                        maxLines: 1,
+                        softWrap: false,
+                        style: NdTextStyle.tnum,
+                      ),
+                    ),
+                ],
+              );
             },
           ),
-      ],
-    ),
+        ],
+      );
+    },
   );
 }

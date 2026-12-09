@@ -26,6 +26,8 @@ class ConnectDialog extends StatefulWidget {
     required this.settings,
     this.preferences = const WorkspacePreferences(),
     this.permissions,
+    this.videoEnabled = true,
+    this.joinWall = false,
   });
 
   final NativeDesktop native;
@@ -36,6 +38,8 @@ class ConnectDialog extends StatefulWidget {
   final DesktopSettings settings;
   final WorkspacePreferences preferences;
   final DesktopPermissions? permissions;
+  final bool videoEnabled;
+  final bool joinWall;
 
   @override
   State<ConnectDialog> createState() => _ConnectDialogState();
@@ -48,6 +52,13 @@ class _ConnectDialogState extends State<ConnectDialog> {
   String? _fingerprint, _error;
   bool _opening = false;
   bool _retryPassword = false;
+
+  String get _destinationProgress =>
+      switch ((widget.videoEnabled, widget.joinWall)) {
+        (false, _) => '正在建立文件连接…',
+        (true, true) => '正在加入屏幕墙…',
+        (true, false) => '正在打开远控窗口…',
+      };
 
   @override
   void initState() {
@@ -63,9 +74,12 @@ class _ConnectDialogState extends State<ConnectDialog> {
       password,
       forceRelay: widget.settings.forceRelay,
       transportEngine: widget.preferences.configuredTransportEngine,
+      videoEnabled: widget.videoEnabled,
     );
     if (id == 0) {
-      _fail('无法发起连接，请核对连接信息。');
+      _fail(
+        widget.videoEnabled ? '无法发起连接，请核对连接信息。' : '无法发起纯文件连接，请确认当前版本支持该模式。',
+      );
       return;
     }
     setState(() {
@@ -94,7 +108,8 @@ class _ConnectDialogState extends State<ConnectDialog> {
             : null;
       });
     }
-    if (status == 2 && frame.width > 0 && frame.height > 0) {
+    if (status == 2 &&
+        (!widget.videoEnabled || frame.width > 0 && frame.height > 0)) {
       final remembered = widget.native.inspect(_viewer).savedCredentials;
       unawaited(_finish(remembered ?? widget.password.stored));
     }
@@ -112,7 +127,7 @@ class _ConnectDialogState extends State<ConnectDialog> {
       _ => widget.preferences.transportEngine,
     };
     var preset = const SavedSessionPreset();
-    if (widget.preferences.rememberPresets) {
+    if (widget.videoEnabled && widget.preferences.rememberPresets) {
       try {
         preset = await SavedSessionPreset.load(
           widget.native,
@@ -136,6 +151,7 @@ class _ConnectDialogState extends State<ConnectDialog> {
       permissions: widget.permissions,
       identity: identity,
       preset: preset,
+      videoEnabled: widget.videoEnabled,
     );
     if (widget.native.preview.inspect(id).status != 2) {
       _opening = false;
@@ -182,6 +198,7 @@ class _ConnectDialogState extends State<ConnectDialog> {
       target: widget.label,
       saved: false,
       offersCollaboration: widget.native.collaboration != null,
+      videoEnabled: widget.videoEnabled,
       permissions: widget.permissions ?? widget.settings.permissions,
       allowRemember: widget.preferences.savePasswords,
     );
@@ -233,7 +250,12 @@ class _ConnectDialogState extends State<ConnectDialog> {
             Semantics(
               liveRegion: true,
               child: Text(
-                _error ?? (_opening ? '正在加入屏幕墙…' : sessionProgress(_status)),
+                _error ??
+                    switch (_status) {
+                      2 when !_opening => '正在等待首帧画面…',
+                      1 || 2 => _destinationProgress,
+                      _ => sessionProgress(_status),
+                    },
               ),
             ),
             if (_error == null && _status != 12) ...[

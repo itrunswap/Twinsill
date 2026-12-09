@@ -7,21 +7,15 @@ import '../ui/theme/nd_theme.dart';
 import 'cascading_menu.dart';
 import 'session_display_controller.dart';
 import 'session_display_modes.dart';
+import 'session_popovers.dart';
 import 'session_volume_menu.dart';
-
-const windowsSecurityKeys = [0x000700e0, 0x000700e2, 0x0007004c];
-const sessionKeyCombinations = [
-  ('发送 Ctrl + Alt + Del', windowsSecurityKeys, '发送普通组合键，受被控系统安全桌面限制'),
-  ('Alt + Tab', [0x000700e2, 0x0007002b], null),
-  ('Ctrl + Esc', [0x000700e0, 0x00070029], null),
-  ('Command / Win + Tab', [0x000700e3, 0x0007002b], null),
-];
 
 class SessionControlBar extends StatelessWidget {
   const SessionControlBar({
     super.key,
     required this.session,
     required this.modes,
+    required this.popovers,
     required this.label,
     required this.displayActions,
     required this.paused,
@@ -32,8 +26,6 @@ class SessionControlBar extends StatelessWidget {
     required this.onFullscreen,
     required this.onEnd,
     this.onBack,
-    this.onDockToWall,
-    this.onSwitchToFloating,
     this.onFiles,
     this.onPopOut,
     this.sync,
@@ -41,6 +33,7 @@ class SessionControlBar extends StatelessWidget {
 
   final SessionDisplayController session;
   final SessionDisplayModes modes;
+  final SessionPopoverController popovers;
   final String label;
   final List<Widget> displayActions;
   final bool paused, fullscreen;
@@ -48,7 +41,6 @@ class SessionControlBar extends StatelessWidget {
   final ValueChanged<List<int>> onKeys;
   final VoidCallback onToggleControl, onFullscreen;
   final VoidCallback? onEnd, onBack, onFiles, onPopOut;
-  final VoidCallback? onDockToWall, onSwitchToFloating;
   final Widget Function(bool compact)? sync;
 
   @override
@@ -93,13 +85,6 @@ class SessionControlBar extends StatelessWidget {
                   label: '返回',
                   onPressed: back,
                 ),
-              if (onDockToWall case final dock?)
-                _action(
-                  compact: compact,
-                  glyph: NdGlyph.wall,
-                  label: '收回屏幕墙',
-                  onPressed: dock,
-                ),
               ConstrainedBox(
                 constraints: BoxConstraints(maxWidth: compact ? 104 : 156),
                 child: Tooltip(
@@ -130,37 +115,63 @@ class SessionControlBar extends StatelessWidget {
               runSpacing: NdSpace.xs,
               children: [
                 ...displayActions,
-                Tooltip(
-                  message: '连接与媒体统计',
-                  child: SizedBox(
-                    key: const ValueKey('session-media-button'),
-                    width: 122,
-                    child: NdButton(
-                      onPressed: canInspect ? tools.diagnostics : null,
-                      size: NdButtonSize.sm,
-                      padding: const EdgeInsets.symmetric(horizontal: 6),
-                      expand: true,
-                      child: Row(
-                        spacing: NdSpace.xs,
-                        children: [
-                          NdStatusDot(
-                            color: session.ready ? p.green : p.iconMuted,
-                          ),
-                          Expanded(
-                            child: FittedBox(
-                              fit: BoxFit.scaleDown,
-                              alignment: Alignment.centerRight,
-                              child: Text(
-                                session.timing,
-                                style: NdTextStyle.caption.merge(
-                                  NdTextStyle.tnum,
-                                ),
-                                maxLines: 1,
+                TapRegion(
+                  groupId: popovers.tapGroup,
+                  child: Tooltip(
+                    message: '连接与媒体统计',
+                    child: SizedBox(
+                      key: const ValueKey('session-media-button'),
+                      width: 122,
+                      child: Builder(
+                        builder: (anchor) => NdButton(
+                          onPressed: canInspect
+                              ? () => popovers.toggleDiagnostics(
+                                  anchor: SessionPopoverController.anchorOf(
+                                    anchor,
+                                  ),
+                                )
+                              : null,
+                          size: NdButtonSize.sm,
+                          padding: const EdgeInsets.symmetric(horizontal: 6),
+                          expand: true,
+                          child: Row(
+                            spacing: NdSpace.xs,
+                            children: [
+                              NdStatusDot(
+                                color: session.ready ? p.green : p.iconMuted,
                               ),
-                            ),
+                              Expanded(
+                                child: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  alignment: Alignment.centerRight,
+                                  child: Text(
+                                    session.timing,
+                                    style: NdTextStyle.caption.merge(
+                                      NdTextStyle.tnum,
+                                    ),
+                                    maxLines: 1,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
-                        ],
+                        ),
                       ),
+                    ),
+                  ),
+                ),
+                TapRegion(
+                  groupId: popovers.tapGroup,
+                  child: Builder(
+                    builder: (anchor) => NdIconButton(
+                      tooltip: '隐私与安全',
+                      glyph: NdGlyph.shield,
+                      size: NdButtonSize.sm,
+                      onPressed: available
+                          ? () => popovers.toggleSecurity(
+                              anchor: SessionPopoverController.anchorOf(anchor),
+                            )
+                          : null,
                     ),
                   ),
                 ),
@@ -253,10 +264,17 @@ class SessionControlBar extends StatelessWidget {
                       onPressed: session.ready ? tools.copyRemoteInfo : null,
                     ),
                     menuDivider,
-                    NdMenuItem(
-                      '连接与媒体统计',
-                      glyph: NdGlyph.metrics,
-                      onPressed: canInspect ? tools.diagnostics : null,
+                    ...tools.powerItems(canInput: canInput),
+                    menuDivider,
+                    TapRegion(
+                      groupId: popovers.tapGroup,
+                      child: NdMenuItem(
+                        '连接与媒体统计',
+                        glyph: NdGlyph.metrics,
+                        onPressed: canInspect
+                            ? popovers.toggleDiagnostics
+                            : null,
+                      ),
                     ),
                   ],
                 ),
@@ -288,13 +306,6 @@ class SessionControlBar extends StatelessWidget {
                   glyph: NdGlyph.external,
                   size: NdButtonSize.sm,
                   onPressed: available && !previewing ? onPopOut : null,
-                ),
-              if (onSwitchToFloating case final hide?)
-                NdIconButton(
-                  tooltip: '隐藏顶部栏（切为悬浮球）',
-                  glyph: NdGlyph.adjustments,
-                  size: NdButtonSize.sm,
-                  onPressed: hide,
                 ),
               NdIconButton(
                 tooltip: '断开连接',
@@ -371,24 +382,3 @@ class SessionControlBar extends StatelessWidget {
           child: Text(label),
         );
 }
-
-Future<bool?> confirmSessionEnd(BuildContext context, String label) =>
-    NdModal.show<bool>(
-      context,
-      builder: (context) => NdModal(
-        title: '断开远程连接？',
-        actions: [
-          NdButton(
-            variant: NdButtonVariant.ghost,
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('继续会话'),
-          ),
-          NdButton(
-            variant: NdButtonVariant.danger,
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('断开连接'),
-          ),
-        ],
-        child: Text('将结束与 $label 的当前会话。'),
-      ),
-    );

@@ -4,15 +4,18 @@ import 'dart:io';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:twinsill_desktop/connection/desktop_settings.dart';
+import 'package:twinsill_desktop/connection/native_library.dart';
 import 'package:twinsill_desktop/connection/target_validator.dart';
 import 'package:twinsill_desktop/lan/native_desktop.dart';
 import 'package:twinsill_desktop/lan/session_window.dart';
-import 'package:twinsill_desktop/main.dart';
+import 'package:twinsill_desktop/main.dart' as app;
 import 'package:twinsill_desktop/preview/native_preview.dart';
 import 'package:twinsill_desktop/settings/workspace_preferences.dart';
+import 'package:twinsill_desktop/transfer/file_transfer_window.dart';
 import 'package:twinsill_desktop/ui/app_shell.dart';
 import 'package:twinsill_desktop/ui/components/nd_components.dart';
 import 'package:twinsill_desktop/ui/brand.dart';
@@ -111,8 +114,8 @@ void main() {
         NdTextStyle.caption,
         NdTextStyle.tableHeader,
       ]) {
-        expect(style.fontFamily, 'Inter');
-        expect(style.fontFamilyFallback, textFallback);
+        expect(style.fontFamily, isNull);
+        expect(style.fontFamilyFallback, isNull);
       }
       expect(NdTextStyle.caption.fontSize, 12.5);
       for (final (platform, fallback, mono) in const [
@@ -202,12 +205,13 @@ void main() {
     },
   );
 
-  testWidgets('button and segmented labels inherit the themed font stack', (
+  testWidgets('regular text and controls inherit the selected font stack', (
     tester,
   ) async {
     final theme = buildNexDeskTheme(
       Brightness.light,
       platform: TargetPlatform.windows,
+      bundledFontFamily: 'MiSans',
     );
     await tester.pumpWidget(
       MaterialApp(
@@ -215,6 +219,7 @@ void main() {
         home: Scaffold(
           body: Column(
             children: [
+              const Text('正文', style: NdTextStyle.body),
               NdButton(onPressed: () {}, child: const Text('连接')),
               NdButton(
                 variant: NdButtonVariant.navigation,
@@ -233,20 +238,88 @@ void main() {
       ),
     );
 
-    for (final label in ['连接', '设备', '设备 ID', '局域网直连']) {
-      final style = DefaultTextStyle.of(tester.element(find.text(label))).style;
+    for (final label in ['正文', '连接', '设备', '设备 ID', '局域网直连']) {
+      final style = tester
+          .widget<RichText>(
+            find.descendant(
+              of: find.text(label),
+              matching: find.byType(RichText),
+            ),
+          )
+          .text
+          .style!;
       expect(style.fontFamily, 'Inter', reason: label);
-      expect(
-        style.fontFamilyFallback,
-        contains('HarmonyOS Sans SC'),
-        reason: label,
-      );
       expect(
         style.fontFamilyFallback,
         theme.textTheme.bodyMedium!.fontFamilyFallback,
         reason: label,
       );
     }
+  });
+
+  testWidgets('badge, field and buttons fit at 150 percent text size', (
+    tester,
+  ) async {
+    const badge = ValueKey('scaled-badge');
+    const input = ValueKey('scaled-input');
+    final controller = TextEditingController(text: '远程设备');
+    addTearDown(controller.dispose);
+    Widget surface(double scale, {int lines = 1}) => MaterialApp(
+      theme: buildNexDeskTheme(Brightness.light),
+      builder: (context, child) => MediaQuery(
+        data: MediaQuery.of(context)
+            .copyWith(textScaler: TextScaler.linear(scale)),
+        child: child!,
+      ),
+      home: Scaffold(
+        body: Column(
+          children: [
+            const NdBadge('本设备', key: badge, dot: true),
+            NdInput(
+              key: input,
+              controller: controller,
+              lines: lines,
+              prefixGlyph: NdGlyph.desktop,
+              suffix: NdIconButton(
+                glyph: NdGlyph.copy,
+                tooltip: '复制',
+                size: NdButtonSize.sm,
+                onPressed: () {},
+              ),
+            ),
+            for (final size in NdButtonSize.values)
+              NdButton(
+                key: ValueKey(size),
+                size: size,
+                onPressed: () {},
+                child: const Text('连接设备'),
+              ),
+          ],
+        ),
+      ),
+    );
+
+    await tester.pumpWidget(surface(1));
+    expect(tester.getSize(find.byKey(badge)).height, 20);
+    expect(tester.getSize(find.byKey(input)).height, 32);
+    for (final size in NdButtonSize.values) {
+      expect(tester.getSize(find.byKey(ValueKey(size))).height, size.height);
+    }
+
+    await tester.pumpWidget(surface(1.5));
+    await tester.pumpAndSettle();
+    expect(tester.getSize(find.byKey(badge)).height, greaterThan(20));
+    expect(tester.getSize(find.byKey(input)).height, greaterThanOrEqualTo(32));
+    expect(
+      tester.getSize(find.byKey(const ValueKey(NdButtonSize.sm))).height,
+      greaterThan(28),
+    );
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(surface(1.5, lines: 3));
+    await tester.pumpAndSettle();
+    expect(tester.getSize(find.byKey(input)).height, 3 * 20 + 2 * NdSpace.sm);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('light surfaces, badges and selected navigation use fills', (
@@ -357,11 +430,26 @@ void main() {
       isFalse,
     );
     final commands = decoration(const ValueKey('workspace-commands'));
-    expect(
-      commands.border,
-      Border.all(color: p.borderFocus.withValues(alpha: 0)),
+    expect(commands.border, Border.all(color: p.borderStrong));
+    expect(commands.color, p.bgCard);
+    final shortcut =
+        tester
+                .widget<Container>(
+                  find.byKey(const ValueKey('workspace-commands-shortcut')),
+                )
+                .decoration!
+            as BoxDecoration;
+    expect(shortcut.color, p.accentSoft);
+    expect(shortcut.border, Border.all(color: p.borderStrong));
+    expect(tester.widget<Text>(find.text('Ctrl+K')).style!.color, p.text);
+    final searchIcon = glyphs.singleWhere(
+      (icon) => icon.glyph == NdGlyph.search,
     );
-    expect(commands.color, p.bgSubtle);
+    expect(searchIcon.color, p.accentText);
+    expect(
+      tester.getCenter(find.text('搜索与命令')).dy,
+      closeTo(tester.getCenter(find.text('Ctrl+K')).dy, 1),
+    );
     final logo = tester.widget<Image>(
       find.descendant(
         of: find.byType(TwinsillMark),
@@ -372,6 +460,68 @@ void main() {
     expect(find.text(twinsillDisplayName), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'command entry fits enlarged text and stays usable when compact',
+    (tester) async {
+      var opened = 0;
+      Widget sidebar({required bool compact}) => MaterialApp(
+        theme: buildNexDeskTheme(
+          Brightness.dark,
+          platform: compact ? TargetPlatform.macOS : TargetPlatform.windows,
+        ),
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context)
+              .copyWith(textScaler: const TextScaler.linear(1.5)),
+          child: child!,
+        ),
+        home: Scaffold(
+          body: Align(
+            alignment: Alignment.topLeft,
+            child: WorkspaceSidebar(
+              destination: WorkspaceDestination.assist,
+              onSelect: (_) {},
+              onCommands: () => opened++,
+              compact: compact,
+              online: false,
+              status: '本机已就绪',
+              sessions: 0,
+              onlineDevices: 0,
+              transfers: 0,
+              receiverEnabled: false,
+              onReceiverChanged: (_) {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpWidget(sidebar(compact: false));
+      final trigger = find.byKey(const ValueKey('workspace-commands'));
+      final bounds = tester.getRect(trigger);
+      for (final label in ['搜索与命令', 'Ctrl+K']) {
+        final text = find.text(label);
+        expect(
+          tester.renderObject<RenderParagraph>(text).didExceedMaxLines,
+          isFalse,
+        );
+        expect(bounds.contains(tester.getRect(text).topLeft), isTrue);
+        expect(bounds.contains(tester.getRect(text).bottomRight), isTrue);
+      }
+      await tester.tap(trigger);
+      expect(opened, 1);
+
+      await tester.pumpWidget(sidebar(compact: true));
+      await tester.pumpAndSettle();
+      expect(tester.getSize(find.byType(WorkspaceSidebar)).width, 64);
+      expect(find.byTooltip('搜索与命令（⌘K）'), findsOneWidget);
+      expect(
+        tester.widget<NdIconButton>(trigger).variant,
+        NdButtonVariant.secondary,
+      );
+      await tester.tap(trigger);
+      expect(opened, 2);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('bundles three static weights for each desktop font', (
     tester,
@@ -739,12 +889,20 @@ void main() {
   testWidgets(
     'appearance is configured in settings and follows platform brightness',
     (tester) async {
+      const channel = MethodChannel('dev.nexdesk/session_window');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final broadcasts = <Object?>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'themeMode') broadcasts.add(call.arguments);
+        return true;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
       await tester.binding.setSurfaceSize(const Size(1040, 720));
       addTearDown(() => tester.binding.setSurfaceSize(null));
       final platform = tester.binding.platformDispatcher;
       addTearDown(platform.clearPlatformBrightnessTestValue);
       platform.platformBrightnessTestValue = Brightness.dark;
-      await tester.pumpWidget(const TwinsillApp(validator: _Targets()));
+      await tester.pumpWidget(const app.TwinsillApp(validator: _Targets()));
       await tester.pumpAndSettle();
       expect(_palette(tester).bgShell, NexDeskPalette.obsidian.bgShell);
       expect(find.byKey(const ValueKey('workspace-top-bar')), findsNothing);
@@ -779,13 +937,99 @@ void main() {
       platform.platformBrightnessTestValue = Brightness.dark;
       await tester.pumpAndSettle();
       expect(_palette(tester).bgShell, NexDeskPalette.obsidian.bgShell);
+      expect(broadcasts, ['light', 'dark', 'system']);
     },
   );
+
+  for (final (argument, channelName) in const [
+    (SessionWindowLaunch.deckArgument, 'dev.nexdesk/session_window'),
+    (SessionWindowLaunch.argument, 'dev.nexdesk/session_window'),
+    (FileTransferWindowLaunch.deckArgument, 'dev.nexdesk/file_transfer_window'),
+  ]) {
+    testWidgets(
+      '$argument applies live theme messages and follows the system again',
+      (tester) async {
+        final messenger = tester.binding.defaultBinaryMessenger;
+        final channel = MethodChannel(channelName);
+        final platform = tester.binding.platformDispatcher;
+        final files = argument == FileTransferWindowLaunch.deckArgument;
+        final launch = SessionWindowLaunch(
+          viewer: 1,
+          address: '192.168.1.20',
+          port: 53980,
+          origin: null,
+          settings: const DesktopSettings(),
+          saved: false,
+          preferences: const WorkspacePreferences().withThemeMode(
+            ThemeMode.dark,
+          ),
+          videoEnabled: !files,
+        );
+        final wire = files
+            ? FileTransferWindowLaunch(session: launch).encode()
+            : launch.encode();
+        var ready = false;
+        rootBundle.evict('FontManifest.json');
+        messenger.setMockMessageHandler('flutter/assets', (_) async {
+          return ByteData.sublistView(Uint8List.fromList(utf8.encode('[]')));
+        });
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'deckReady') ready = true;
+          return true;
+        });
+        addTearDown(() {
+          rootBundle.evict('FontManifest.json');
+          messenger.setMockMessageHandler('flutter/assets', null);
+          messenger.setMockMethodCallHandler(channel, null);
+          platform.clearPlatformBrightnessTestValue();
+          SessionWindow.onCloseRequested(null);
+        });
+        platform.platformBrightnessTestValue = Brightness.dark;
+        await app.main([argument, wire]);
+        await tester.pumpAndSettle();
+        expect(ready, isTrue);
+        expect(
+          tester.widget<MaterialApp>(find.byType(MaterialApp)).themeMode,
+          ThemeMode.dark,
+        );
+
+        Future<void> receive(String mode) async {
+          await messenger.handlePlatformMessage(
+            channelName,
+            const StandardMethodCodec().encodeMethodCall(
+              MethodCall('themeMode', mode),
+            ),
+            (_) {},
+          );
+          await tester.pumpAndSettle();
+        }
+
+        bool isDark() => tester.element(find.byType(Scaffold).first).nd.isDark;
+        await receive('light');
+        expect(isDark(), isFalse);
+        await receive('invalid-theme');
+        expect(isDark(), isFalse);
+        await receive('dark');
+        expect(isDark(), isTrue);
+        await receive('system');
+        expect(
+          tester.widget<MaterialApp>(find.byType(MaterialApp)).themeMode,
+          ThemeMode.system,
+        );
+        expect(isDark(), isTrue);
+        platform.platformBrightnessTestValue = Brightness.light;
+        await tester.pumpAndSettle();
+        expect(isDark(), isFalse);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+      skip: locateCoreLibrary() != null,
+    );
+  }
 
   testWidgets(
     'Ctrl+K and command+K filter, navigate, and resolve an IP and ID',
     (tester) async {
-      await tester.pumpWidget(const TwinsillApp(validator: _Targets()));
+      await tester.pumpWidget(const app.TwinsillApp(validator: _Targets()));
       await tester.pumpAndSettle();
       final search = find.descendant(
         of: find.byKey(const ValueKey('nd-command-search')),
@@ -899,7 +1143,7 @@ void main() {
   testWidgets('a lost shortcut key-up does not consume a later plain K', (
     tester,
   ) async {
-    await tester.pumpWidget(const TwinsillApp(validator: _Targets()));
+    await tester.pumpWidget(const app.TwinsillApp(validator: _Targets()));
     await tester.pumpAndSettle();
     await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
     await tester.sendKeyDownEvent(LogicalKeyboardKey.keyK);

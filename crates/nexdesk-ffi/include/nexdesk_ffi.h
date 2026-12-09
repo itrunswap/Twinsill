@@ -153,7 +153,14 @@ bool nexdesk_m2_action(uint64_t id, int32_t kind, uint64_t generation,
                        const uint8_t *display, size_t length);
 /* Dart_PostCObject VM entry, native port scoped to one surface. NULL unsubscribes. */
 bool nexdesk_m2_cursor_port(uint64_t viewer, int64_t port, bool (*post)(int64_t, void *));
+/* Set the main Dart port for completed download directories. Pass NULL to unsubscribe. */
+bool nexdesk_m3_download_directory_port(int64_t port, bool (*post)(int64_t, void *));
+bool nexdesk_m3_download_root_port(int64_t port, bool (*post)(int64_t, void *));
+bool nexdesk_m3_transfer_history_port(int64_t port, bool (*post)(int64_t, void *));
 size_t nexdesk_m2_info(uint64_t id, uint8_t *output, size_t capacity);
+/* Transfer history operations on the local store:
+ * append_transfer_history (entry), list_transfer_history (before_id, limit),
+ * and clear_transfer_history. Pages contain at most 24 entries, newest first. */
 size_t nexdesk_m2_local(const uint8_t *request, size_t length,
                         uint8_t *output, size_t capacity);
 /* Optional snapshot API. A query executes once and returns an owned result.
@@ -168,6 +175,7 @@ void nexdesk_json_release(nexdesk_json_snapshot *snapshot);
 /* M3 uses the M2 control, trust and frame ABI. Request capabilities by bit:
  * 1 system audio, 2 clipboard, 4 file read, 8 file write, 16 display mode,
  * 32 committed text. The host grants a subset after local consent.
+ * Set flag 512 on M3 or M4 with only file capabilities for a data-only session.
  * Requests and replies use bounded UTF-8 JSON. Poll removes a returned reply.
  */
 uint64_t nexdesk_m3_connect(const uint8_t *address, size_t address_len,
@@ -191,6 +199,9 @@ uint64_t nexdesk_m3_toolbar_state(uint64_t id);
  * and an optional force_relay boolean that defaults to false.
  */
 uint64_t nexdesk_m4_connect(const uint8_t *request, size_t length);
+/* Opens a file-only sibling of an authenticated desktop viewer. Returns 0
+ * when the source is unavailable or has no file permissions. */
+uint64_t nexdesk_m4_connect_files(uint64_t source);
 
 #ifdef __cplusplus
 }
