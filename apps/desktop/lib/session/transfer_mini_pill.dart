@@ -33,8 +33,16 @@ class TransferMiniPill extends StatelessWidget {
           (finished.where((task) => task.downloading).lastOrNull ??
                   finished.lastOrNull)
               ?.localDirectory;
+      final skipped = tasks.fold(0, (n, task) => n + task.skipped);
+      final omitted = tasks.fold(0, (n, task) => n + task.omitted);
       final caption = active.isNotEmpty
           ? '${active.length} 项传输中'
+          : tasks.every((task) => task.phase == 'skipped')
+          ? '已跳过'
+          : (skipped > 0 || omitted > 0) && tasks.every((task) => task.finished)
+          ? '已完成（${TransferTask.exclusions(skipped, omitted)}）'
+          : omitted > 0
+          ? '文件传输已结束（遗漏 $omitted 项）'
           : finished.length == tasks.length
           ? '文件传输已完成'
           : '文件传输已结束';

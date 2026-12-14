@@ -7,7 +7,7 @@ import 'local_directories.dart';
 
 enum HostTransferDirection { incoming, outgoing }
 
-enum HostTransferPhase { open, progress, complete, canceled }
+enum HostTransferPhase { open, progress, paused, complete, canceled }
 
 enum HostTransferNoticeAction {
   abort,
@@ -195,6 +195,7 @@ final class HostTransferNoticeController extends ChangeNotifier {
       case HostTransferPhase.progress:
         _active[transfer.id] = transfer;
         if (_hidden.contains(transfer.id)) return;
+      case HostTransferPhase.paused:
       case HostTransferPhase.canceled:
         _retire(transfer);
       case HostTransferPhase.complete:

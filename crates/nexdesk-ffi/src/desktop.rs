@@ -26,7 +26,7 @@ use nexdesk_session::{
 };
 use nexdesk_store::{
     DesktopPreferences, HostPreferences, SessionPreset, Store, StoreError, TransferHistoryRecord,
-    WorkspacePreferences, WorkspaceProxy, controller_key,
+    WorkspacePreferences, WorkspaceProxy, controller_key, credential_write_token,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -34,7 +34,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use zeroize::Zeroizing;
 
 use crate::{
-    collaboration::{Command, Context, DesktopMetrics, RecoveryStage},
+    collaboration::{Command, Context, DesktopMetrics, FileFeatures, RecoveryStage},
     input_text,
     json_snapshot::JsonSnapshot,
     preview::{self, BUSY, HOST_CHANGED, MEDIA_FAILED, REJECTED, STOPPED, UNREACHABLE, Viewer},
@@ -85,7 +85,7 @@ pub(crate) struct DesktopContext {
     trusted: watch::Sender<bool>,
     release: watch::Sender<u64>,
     video_visible: watch::Sender<bool>,
-    info: Mutex<DesktopInfo>,
+    info: Arc<Mutex<DesktopInfo>>,
     pub(crate) cursor: Mutex<crate::cursor::CursorPorts>,
     collaboration: Option<Arc<Context>>,
     file_companion: Mutex<Option<FileCompanion>>,
@@ -143,6 +143,7 @@ struct DesktopSnapshot<'a> {
 }
 
 struct ConnectOptions {
+    credential_token: u64,
     target: Target,
     code: Option<ConnectionSecret>,
     remember: bool,
@@ -194,6 +195,7 @@ pub extern "C" fn nexdesk_m4_connect_files(source: u64) -> u64 {
             return 0;
         }
         spawn_viewer(ConnectOptions {
+            credential_token: credential_write_token(),
             target: companion.target,
             code: Some(companion.code),
             remember: false,
@@ -265,16 +267,19 @@ impl Target {
         }
     }
 
-    fn connected(
+    fn connected_if_current(
         &self,
         store: &Store,
         identity: HostIdentity,
         code: Option<&ConnectionSecret>,
-    ) -> Result<bool, StoreError> {
+        token: u64,
+    ) -> Result<Option<bool>, StoreError> {
         match self {
-            Self::Lan(address) => store.connected_secret(*address, identity, code),
+            Self::Lan(address) => {
+                store.connected_secret_if_current(*address, identity, code, token)
+            }
             Self::Directory(origin, device) => {
-                store.directory_connected_secret(origin, device, identity, code)
+                store.directory_connected_secret_if_current(origin, device, identity, code, token)
             }
         }
     }
@@ -470,6 +475,7 @@ fn start_viewer(
         Some(code)
     };
     spawn_viewer(ConnectOptions {
+        credential_token: credential_write_token(),
         target,
         code: manual,
         remember: flags & 2 != 0,
@@ -504,7 +510,7 @@ fn spawn_viewer(options: ConnectOptions) -> u64 {
         trusted,
         release,
         video_visible,
-        info: Mutex::new(DesktopInfo::default()),
+        info: Arc::default(),
         cursor: Mutex::default(),
         collaboration,
         file_companion: Mutex::default(),
@@ -523,29 +529,12 @@ fn spawn_viewer(options: ConnectOptions) -> u64 {
     if thread::Builder::new()
         .name("nexdesk-desktop-viewer".into())
         .spawn(move || {
-            let mode = options.target.mode();
             let status = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_or(MEDIA_FAILED, |runtime| {
                     runtime.block_on(run(&viewer, options, commands))
                 });
-            let outcome = match status {
-                CREDENTIALS | SAVED_CREDENTIAL_UNAVAILABLE => "credentials",
-                UNREACHABLE => "unreachable",
-                DEVICE_OFFLINE => "device_offline",
-                DIRECTORY_UNAVAILABLE => "directory_unavailable",
-                RELAY_UNAVAILABLE => "relay_unavailable",
-                PROTOCOL_UPGRADE => "protocol_upgrade",
-                DEVICE_KEY_UNAVAILABLE => "device_authorization_unavailable",
-                HOST_CHANGED => "identity",
-                BUSY => "busy",
-                DECLINED | REJECTED => "declined",
-                REVOKED => "revoked",
-                STOPPED => "ended",
-                _ => "transport",
-            };
-            let _ = Store::open().and_then(|store| store.record_session("outgoing", mode, outcome));
             viewer.set_status(status);
             viewer.clear();
         })
@@ -707,15 +696,20 @@ fn desktop_snapshot<T>(id: u64, read: impl FnOnce(&DesktopSnapshot<'_>) -> T) ->
     }))
 }
 
-async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -> u32 {
-    let Some(context) = &viewer.desktop else {
-        return MEDIA_FAILED;
-    };
-    let _collaboration = context
-        .collaboration
-        .as_ref()
-        .zip(commands.collaboration.take())
-        .map(|(context, commands)| context.start(commands));
+struct PreparedConnection {
+    options: ConnectOptions,
+    transport_engine: TransportPreference,
+    controller: Option<ControllerKey>,
+    code: ConnectionSecret,
+    pin: Option<HostIdentity>,
+    confirm_first: bool,
+    prefer_hardware_decode: bool,
+    start_chroma_444: bool,
+}
+
+// Includes the credential lock, OS key store and preset reads. The SQLite
+// connection is opened and dropped on the blocking pool.
+fn prepare_connection(mut options: ConnectOptions) -> Result<PreparedConnection, u32> {
     let stored = Store::open();
     let workspace = stored
         .as_ref()
@@ -728,12 +722,12 @@ async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -
             .map(|preferences| preferences.transport_engine)
     }) {
         Some(engine) => engine,
-        None => return TRANSPORT_PREFERENCE_UNAVAILABLE,
+        None => return Err(TRANSPORT_PREFERENCE_UNAVAILABLE),
     };
     match transport_engine {
-        TransportPreference::WebRtc if !cfg!(feature = "webrtc") => return WEBRTC_UNAVAILABLE,
+        TransportPreference::WebRtc if !cfg!(feature = "webrtc") => return Err(WEBRTC_UNAVAILABLE),
         TransportPreference::NativeUdp if !TransportPreference::NATIVE_SUPPORTED => {
-            return NATIVE_UNAVAILABLE;
+            return Err(NATIVE_UNAVAILABLE);
         }
         _ => {}
     }
@@ -742,7 +736,7 @@ async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -
     } else if options.device_authorization {
         match controller_key() {
             Ok(key) => Some(key),
-            Err(_) => return DEVICE_KEY_UNAVAILABLE,
+            Err(_) => return Err(DEVICE_KEY_UNAVAILABLE),
         }
     } else {
         None
@@ -754,26 +748,20 @@ async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -
         .as_ref()
         .map(|(identity, _)| *identity)
         .or_else(|| saved_identity.and_then(Result::ok).flatten());
-    let (code, mut pin) = if let Some(code) = options.code {
+    let (code, pin) = if let Some(code) = options.code.take() {
         (code, pin)
     } else {
         let (pin, code) = match stored.as_ref() {
             Ok(store) => match options.target.remembered(store) {
                 Ok(Some(saved)) => saved,
-                Ok(None) => return CREDENTIALS,
-                Err(_) => return SAVED_CREDENTIAL_UNAVAILABLE,
+                Ok(None) => return Err(CREDENTIALS),
+                Err(_) => return Err(SAVED_CREDENTIAL_UNAVAILABLE),
             },
-            Err(_) => return SAVED_CREDENTIAL_UNAVAILABLE,
+            Err(_) => return Err(SAVED_CREDENTIAL_UNAVAILABLE),
         };
         (code, Some(pin))
     };
-    let file_transfer_peer = FILE_TRANSFER_PEER.lock().ok().and_then(|peer| peer.clone());
-    let mut resume = None;
-    let mut retries = ReconnectBudget::default();
-    let mut noted = false;
-    let mut control = options.control;
-    let mut capabilities = options.capabilities;
-    let mut prefer_hardware_decode = workspace.as_ref().is_none_or(|prefs| prefs.hardware_decode);
+    let prefer_hardware_decode = workspace.as_ref().is_none_or(|prefs| prefs.hardware_decode);
     let start_chroma_444 = prefer_hardware_decode
         && transport_engine == TransportPreference::NativeUdp
         && cfg!(target_os = "windows")
@@ -796,6 +784,117 @@ async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -
                 |quality| quality.wants_chroma_444(),
             )
         });
+    Ok(PreparedConnection {
+        options,
+        transport_engine,
+        controller,
+        code,
+        pin,
+        confirm_first,
+        prefer_hardware_decode,
+        start_chroma_444,
+    })
+}
+
+async fn run(viewer: &Viewer, options: ConnectOptions, commands: Commands) -> u32 {
+    let mode = options.target.mode();
+    let mut connected = None;
+    let status = run_session(viewer, options, commands, &mut connected).await;
+    // Only wait for the first-frame write after media has stopped. Preserve
+    // connected -> ended ordering even for a very short session.
+    if let Some(write) = connected {
+        let _ = write.await;
+    }
+    let outcome = match status {
+        CREDENTIALS | SAVED_CREDENTIAL_UNAVAILABLE => "credentials",
+        UNREACHABLE => "unreachable",
+        DEVICE_OFFLINE => "device_offline",
+        DIRECTORY_UNAVAILABLE => "directory_unavailable",
+        RELAY_UNAVAILABLE => "relay_unavailable",
+        PROTOCOL_UPGRADE => "protocol_upgrade",
+        DEVICE_KEY_UNAVAILABLE => "device_authorization_unavailable",
+        HOST_CHANGED => "identity",
+        BUSY => "busy",
+        DECLINED | REJECTED => "declined",
+        REVOKED => "revoked",
+        STOPPED => "ended",
+        _ => "transport",
+    };
+    let _ = tokio::task::spawn_blocking(move || {
+        Store::open()?.record_session("outgoing", mode, outcome)
+    })
+    .await;
+    status
+}
+
+fn record_connected(
+    info: Arc<Mutex<DesktopInfo>>,
+    target: Target,
+    identity: HostIdentity,
+    remember: Option<ConnectionSecret>,
+    token: u64,
+    open_store: impl FnOnce() -> Result<Store, StoreError> + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    tokio::task::spawn_blocking(move || {
+        let result = open_store().map(|store| {
+            let logged = store
+                .record_session("outgoing", target.mode(), "connected")
+                .is_ok();
+            let saved = target.connected_if_current(&store, identity, remember.as_ref(), token);
+            // A temporarily unavailable OS key store need not
+            // hide a successful connection from recent devices.
+            if remember.is_some() && matches!(&saved, Err(StoreError::Credentials(_))) {
+                let _ = target.connected_if_current(&store, identity, None, token);
+            }
+            // Superseded callbacks did not fail to access storage.
+            (saved.ok().map(Option::unwrap_or_default), logged)
+        });
+        let (saved, logged) = result.unwrap_or((None, false));
+        if let Ok(mut info) = info.lock() {
+            info.saved_credentials = saved;
+            info.storage_failed = !logged || saved.is_none();
+        }
+    })
+}
+
+async fn run_session(
+    viewer: &Viewer,
+    options: ConnectOptions,
+    mut commands: Commands,
+    initial_write: &mut Option<tokio::task::JoinHandle<()>>,
+) -> u32 {
+    let Some(context) = &viewer.desktop else {
+        return MEDIA_FAILED;
+    };
+    let _collaboration = context
+        .collaboration
+        .as_ref()
+        .zip(commands.collaboration.take())
+        .map(|(context, commands)| context.start(commands));
+    let loaded = tokio::select! {
+        biased;
+        _ = &mut commands.cancel => return STOPPED,
+        result = tokio::task::spawn_blocking(move || prepare_connection(options)) => result,
+    };
+    let PreparedConnection {
+        options,
+        transport_engine,
+        controller,
+        code,
+        mut pin,
+        confirm_first,
+        mut prefer_hardware_decode,
+        start_chroma_444,
+    } = match loaded {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(status)) => return status,
+        Err(_) => return MEDIA_FAILED,
+    };
+    let file_transfer_peer = FILE_TRANSFER_PEER.lock().ok().and_then(|peer| peer.clone());
+    let mut resume = None;
+    let mut retries = ReconnectBudget::default();
+    let mut control = options.control;
+    let mut capabilities = options.capabilities;
     loop {
         let next_code = code.clone();
         let renewing = resume.is_some();
@@ -919,25 +1018,17 @@ async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -
                     prefer_hardware_decode,
                     |now| {
                         retries.frame(now);
-                        if noted {
+                        if initial_write.is_some() {
                             return;
                         }
-                        noted = true;
-                        let saved = stored.as_ref().ok().and_then(|store| {
-                            let _ = store.record_session(
-                                "outgoing",
-                                options.target.mode(),
-                                "connected",
-                            );
-                            options
-                                .target
-                                .connected(store, identity, options.remember.then_some(&code))
-                                .ok()
-                        });
-                        if let Ok(mut info) = context.info.lock() {
-                            info.saved_credentials = saved;
-                            info.storage_failed = saved.is_none();
-                        }
+                        *initial_write = Some(record_connected(
+                            context.info.clone(),
+                            options.target.clone(),
+                            identity,
+                            options.remember.then(|| code.clone()),
+                            options.credential_token,
+                            Store::open,
+                        ));
                     },
                 )
                 .await;
@@ -1146,7 +1237,15 @@ async fn drive(
     let mut input = nexdesk_session::pointer::PointerSender::default();
     let feature = context.collaboration.as_ref();
     let (mut channel, mut attachment) = match feature {
-        Some(context) => context.attach(pipes, session.capabilities, session.connection.identity),
+        Some(context) => context.attach(
+            pipes,
+            session.capabilities,
+            session.connection.identity,
+            FileFeatures {
+                stat_and_suspend: session.file_ops_v2,
+                cancel_reports_commit: session.cancel_reports_commit,
+            },
+        ),
         None => (pipes.control, None),
     };
     let sound = feature
@@ -1765,6 +1864,171 @@ pub(crate) unsafe fn write_json(value: &impl Serialize, output: *mut u8, capacit
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn delayed_first_frame_cannot_undo_forget_or_remove()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".parse()?;
+        let code = || ConnectionSecret::parse(b"test00", CredentialKind::Temporary);
+        for target in [
+            Target::Lan("127.0.0.1:54003".parse()?),
+            Target::Directory("https://recent.test".parse()?, "123456782".parse()?),
+        ] {
+            for remove in [false, true] {
+                let store = Store::open_in_memory()?;
+                let info = Arc::new(Mutex::new(DesktopInfo::default()));
+                let token = credential_write_token();
+                assert_eq!(
+                    target.connected_if_current(&store, pin, Some(&code()?), token)?,
+                    Some(true)
+                );
+                let (release, wait) = std::sync::mpsc::channel();
+                let old = record_connected(
+                    info.clone(),
+                    target.clone(),
+                    pin,
+                    Some(code()?),
+                    token,
+                    move || {
+                        wait.recv_timeout(Duration::from_secs(5))
+                            .map_err(|_| StoreError::DataDirectory)
+                    },
+                );
+                match &target {
+                    Target::Lan(addr) => store.forget(*addr, remove)?,
+                    Target::Directory(origin, device) => {
+                        store.directory_forget(origin, device, remove)?
+                    }
+                }
+                assert!(target.remembered(&store)?.is_none());
+                assert_eq!(target.connected_if_current(&store, pin, None, token)?, None);
+                assert_eq!(
+                    store.recent()?.len() + store.directory_recent()?.len(),
+                    usize::from(!remove)
+                );
+                release.send(store).map_err(|_| StoreError::Invalid)?;
+                old.await?;
+                assert!(info.lock().is_ok_and(
+                    |state| !state.storage_failed && state.saved_credentials == Some(false)
+                ));
+                record_connected(
+                    info.clone(),
+                    target.clone(),
+                    pin,
+                    Some(code()?),
+                    credential_write_token(),
+                    Store::open_in_memory,
+                )
+                .await?;
+                assert!(info.lock().is_ok_and(
+                    |state| !state.storage_failed && state.saved_credentials == Some(true)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn forgotten_between_credential_read_and_first_frame_stays_forgotten()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".parse()?;
+        let code = ConnectionSecret::parse(b"test01", CredentialKind::Temporary)?;
+        let fresh = ConnectionSecret::parse(b"test02", CredentialKind::Temporary)?;
+        for target in [
+            Target::Lan("127.0.0.1:54004".parse()?),
+            Target::Directory("https://early.test".parse()?, "123456782".parse()?),
+        ] {
+            let store = Store::open_in_memory()?;
+            for remove in [false, true] {
+                target.connected_if_current(&store, pin, Some(&code), credential_write_token())?;
+                let token = credential_write_token();
+                let (_, held) = target.remembered(&store)?.ok_or(StoreError::Invalid)?;
+                match &target {
+                    Target::Lan(addr) => store.forget(*addr, remove)?,
+                    Target::Directory(origin, device) => {
+                        store.directory_forget(origin, device, remove)?
+                    }
+                }
+                assert_eq!(
+                    target.connected_if_current(&store, pin, Some(&held), token)?,
+                    None
+                );
+                assert!(target.remembered(&store)?.is_none());
+                assert_eq!(
+                    store.recent()?.len() + store.directory_recent()?.len(),
+                    usize::from(!remove)
+                );
+                let first = credential_write_token();
+                let second = credential_write_token();
+                assert_eq!(
+                    target.connected_if_current(&store, pin, Some(&fresh), second)?,
+                    Some(true)
+                );
+                assert_eq!(
+                    target.connected_if_current(&store, pin, Some(&held), first)?,
+                    None
+                );
+                assert!(
+                    target
+                        .remembered(&store)?
+                        .is_some_and(|(_, value)| value.keyring_bytes() == fresh.keyring_bytes())
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn slow_first_frame_storage_does_not_hold_the_viewer_thread()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().to_owned();
+        let target = Target::Lan("127.0.0.1:53980".parse()?);
+        let pin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".parse()?;
+        let info = Arc::new(Mutex::new(DesktopInfo::default()));
+        let (entered, started) = oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let write = record_connected(
+            info.clone(),
+            target.clone(),
+            pin,
+            None,
+            credential_write_token(),
+            move || {
+                let _ = entered.send(thread::current().id());
+                wait.recv_timeout(Duration::from_secs(3))
+                    .map_err(|_| StoreError::DataDirectory)?;
+                Store::open_in(&path)
+            },
+        );
+        assert_ne!(started.await?, thread::current().id());
+        assert!(!write.is_finished());
+        assert!(info.try_lock().is_ok());
+        release.send(())?;
+        write.await?;
+        assert_eq!(
+            info.lock().ok().and_then(|state| state.saved_credentials),
+            Some(false)
+        );
+        let store = Store::open_in(directory.path())?;
+        assert_eq!(store.session_history()?.len(), 1);
+        assert_eq!(store.recent()?.len(), 1);
+
+        record_connected(
+            info.clone(),
+            target,
+            pin,
+            None,
+            credential_write_token(),
+            || Err(StoreError::DataDirectory),
+        )
+        .await?;
+        assert!(
+            info.lock()
+                .is_ok_and(|state| state.storage_failed && state.saved_credentials.is_none())
+        );
+        Ok(())
+    }
 
     #[test]
     fn companion_uses_only_granted_file_permissions() {

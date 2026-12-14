@@ -1,0 +1,347 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>Recover uploads and reject stale workspace replies</title>
+<!-- Run with the Vite dev server at /tests/files-resume.html. -->
+<div id="test-root"></div>
+<script type="module">
+  import { act, createElement } from "react";
+  import { createRoot } from "react-dom/client";
+  import { Files } from "../src/files";
+  import {
+    advertisesCancelResult,
+    browserCore,
+    Capability,
+  } from "../src/protocol";
+
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const root = createRoot(document.querySelector("#test-root"));
+  const check = (condition, message) => {
+    if (!condition) throw Error(message);
+  };
+  const button = (label) =>
+    [...document.querySelectorAll("button")].find(
+      (b) => b.textContent === label,
+    );
+  const status = () => document.querySelector("output").textContent;
+  const mount = async (
+    pendingCancels,
+    request,
+    cancelReportsCommit = false,
+  ) => {
+    const session = {
+      capabilities: Capability.FileWrite,
+      files: { request },
+      cancelReportsCommit,
+    };
+    await act(() =>
+      root.render(createElement(Files, { session, pendingCancels })),
+    );
+  };
+  const upload = () =>
+    act(async () => {
+      const dataTransfer = new DataTransfer();
+      dataTransfer.items.add(new File([], "file.txt"));
+      document.querySelector(".files").dispatchEvent(
+        new DragEvent("drop", {
+          bubbles: true,
+          cancelable: true,
+          dataTransfer,
+        }),
+      );
+    });
+  const page = { value: { page: { entries: [], next: null } } };
+  try {
+    await browserCore();
+    for (const ack of ["canceled", "complete"]) {
+      const pending = new Set();
+      let writer, opening, cleanup;
+      await mount(pending, async (message, _, signal) => {
+        if (message.kind === "list") return page;
+        if (message.kind === "write_open") {
+          writer = message.id;
+          opening = signal;
+          return new Promise((_, reject) =>
+            signal?.addEventListener("abort", () => reject(signal.reason)),
+          );
+        }
+        if (message.kind === "cancel") {
+          cleanup = signal;
+          throw Error("old channel closed");
+        }
+        throw Error(message.kind);
+      });
+      await upload();
+      check(opening && !opening.aborted, "write_open signal missing");
+      await act(() => button("取消传输").click());
+      check(
+        opening.aborted && cleanup && !cleanup.aborted,
+        "cleanup shared an aborted signal",
+      );
+      check(
+        pending.has(writer) && status() === "已取消。",
+        "lost unconfirmed writer",
+      );
+      await act(() => root.render(null));
+
+      const old = writer;
+      const order = [];
+      let invalid = true;
+      await mount(pending, async (message, _, signal) => {
+        if (message.kind === "list") return page;
+        check(signal && !signal.aborted, "missing live request signal");
+        order.push([message.kind, message.id]);
+        if (message.kind === "cancel") {
+          if (invalid) return { value: { kind: "suspended" } };
+          if (message.id === writer) writer = undefined;
+          return { value: { kind: ack } };
+        }
+        if (message.kind === "write_open") {
+          if (writer !== undefined) throw Error("changed");
+          writer = message.id;
+          return { value: { status: { state: "writing", offset: 0 } } };
+        }
+        if (message.kind === "commit" && message.id === writer) {
+          writer = undefined;
+          return { value: { kind: "complete", name: "file.txt" } };
+        }
+        throw Error(message.kind);
+      });
+      await upload();
+      check(
+        order.length === 1 && pending.has(old),
+        "invalid ack admitted a writer",
+      );
+      invalid = false;
+      order.length = 0;
+      await upload();
+      check(
+        order.map(([op]) => op).join() === "cancel,write_open,commit",
+        "incorrect recovery order",
+      );
+      check(order[0][1] === old && order[1][1] !== old, "incorrect cleanup ID");
+      check(pending.size === 0 && status().includes("传输完成"), status());
+      await act(() => root.render(null));
+    }
+    const marker = "a=x-nexdesk-cancel-result:";
+    check(
+      advertisesCancelResult(`v=0\r\n${marker}1\r\nm=application\r\n`),
+      "missing session capability",
+    );
+    check(
+      advertisesCancelResult(`v=0\n${marker}2\n`),
+      "future cancel result capability",
+    );
+    for (const sdp of [
+      `v=0\nm=application\n${marker}1`,
+      `${marker}0`,
+      `${marker}1x`,
+      "a=x-nexdesk-file-ops:2",
+    ])
+      check(!advertisesCancelResult(sdp), "invalid SDP capability");
+
+    const unknown = "上传结果尚未确认，请核对远端目录后再重试。";
+    for (const [supported, ack, expected] of [
+      [false, "canceled", unknown],
+      [true, "canceled", "已取消。"],
+      [true, "complete", "文件已保存到远端，请刷新目录核对。"],
+      [true, "timeout", unknown],
+    ]) {
+      const pending = new Set();
+      let committing;
+      let old;
+      let cleaned;
+      const timedOut = new Promise((resolve) => {
+        cleaned = resolve;
+      });
+      await mount(
+        pending,
+        async (message, _, signal) => {
+          if (message.kind === "list") return page;
+          if (message.kind === "write_open") {
+            old = message.id;
+            return { value: { status: { state: "writing", offset: 0 } } };
+          }
+          if (message.kind === "commit") {
+            committing = signal;
+            return new Promise((_, reject) =>
+              signal.addEventListener("abort", () => reject(signal.reason)),
+            );
+          }
+          if (message.kind === "cancel") {
+            check(message.id === old && !signal.aborted, "invalid cleanup");
+            if (ack === "timeout")
+              return new Promise((_, reject) =>
+                signal.addEventListener("abort", () => {
+                  reject(signal.reason);
+                  cleaned();
+                }),
+              );
+            return { value: { kind: ack } };
+          }
+          throw Error(message.kind);
+        },
+        supported,
+      );
+      await upload();
+      check(committing && !committing.aborted, "commit did not start");
+      await act(async () => {
+        button("取消传输").click();
+        if (ack === "timeout") await timedOut;
+      });
+      check(
+        committing.aborted && status() === expected,
+        `commit ${ack}: ${status()}`,
+      );
+      check(
+        pending.has(old) === (ack === "timeout"),
+        "unexpected pending state",
+      );
+      await act(() => root.render(null));
+      if (ack !== "timeout") continue;
+      const sent = [];
+      await mount(
+        pending,
+        async (message) => {
+          if (message.kind === "list") return page;
+          sent.push(message.kind);
+          if (message.kind === "cancel" && message.id === old)
+            return { value: { kind: "complete" } };
+          if (message.kind === "write_open" && message.id !== old)
+            return { value: { status: { state: "writing", offset: 0 } } };
+          if (message.kind === "commit")
+            return { value: { kind: "complete", name: "file.txt" } };
+          throw Error(message.kind);
+        },
+        true,
+      );
+      await upload();
+      check(
+        sent.join() === "cancel,write_open,commit" &&
+          !pending.size &&
+          status().includes("传输完成"),
+        "recovery after missing commit failed",
+      );
+      await act(() => root.render(null));
+    }
+    // Load the desktop workspace without mounting the application entry point.
+    const media = window.matchMedia.bind(window);
+    window.matchMedia = (q) => media(q.includes("coarse") ? "not all" : q);
+    const { Workspace } = await import("../src/main");
+    window.matchMedia = media;
+    const texts = [];
+    const queries = [];
+    const session = {
+      stream: null,
+      grant: "control",
+      capabilities: Capability.Text | Capability.Display,
+      collaboration: {
+        onOpen: () => () => {},
+        request(message) {
+          return new Promise((resolve, reject) => {
+            const entry = { message, resolve, reject };
+            if (message.kind === "text") texts.push(entry);
+            else if (message.kind === "modes") queries.push(entry);
+            else reject(Error(message.kind));
+          });
+        },
+      },
+      network: async () => "",
+      send: () => true,
+      rememberedMode: () => null,
+    };
+    const render = (selected, connection = session) =>
+      act(() =>
+        root.render(
+          createElement(Workspace, {
+            state: {
+              selected,
+              generation: 1,
+              can_input: true,
+              width: 1920,
+              height: 1080,
+              notice: "",
+              displays: ["A", "B"].map((id) => ({ id, label: id })),
+            },
+            session: connection,
+            pendingCancels: new Set(),
+            cancel: () => {},
+          }),
+        ),
+      );
+    await render("A");
+    await act(() => document.querySelector(".session-trigger").click());
+    const input = document.querySelector(".input-method input");
+    const send = document.querySelector(".input-method button");
+    const write = (text) =>
+      act(() => {
+        Object.getOwnPropertyDescriptor(
+          HTMLInputElement.prototype,
+          "value",
+        ).set.call(input, text);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    await write("第一条");
+    await act(() => {
+      send.click();
+      input.form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+    check(
+      send.disabled && texts.length === 1 && texts[0].message.text === "第一条",
+      "duplicate send",
+    );
+    await write("新草稿");
+    await act(() => texts[0].resolve({ value: {} }));
+    check(!send.disabled && input.value === "新草稿", "draft was overwritten");
+    await act(() => send.click());
+    await act(() => texts[1].reject(Error("retry")));
+    check(!send.disabled && input.value === "新草稿", "failure lost text");
+    await act(() => send.click());
+    await act(() => texts[2].resolve({ value: {} }));
+    check(!send.disabled && !input.value, "acknowledged text not cleared");
+
+    const read = () => act(() => button("读取分辨率").click());
+    const reply = (index, display, width) =>
+      act(() =>
+        queries[index].resolve({
+          value: {
+            display,
+            choices: [{ width, height: 720, refresh_millihz: 60000 }],
+          },
+        }),
+      );
+    const visible = (width) =>
+      [...document.querySelectorAll("option")].some((o) =>
+        o.textContent.includes(width + " ×"),
+      );
+    await read();
+    await act(() => {
+      const select = document.querySelector("#session-menu select");
+      select.value = "B";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await render("B");
+    await read();
+    check(
+      queries.map((q) => q.message.display).join() === "A,B",
+      "incorrect display",
+    );
+    await reply(1, "B", 1920);
+    await reply(0, "A", 1280);
+    check(visible(1920) && !visible(1280), "late A modes replaced B");
+    await read();
+    await reply(2, "A", 1024);
+    check(visible(1920) && !visible(1024), "mismatched display accepted");
+    await read();
+    await render("B", { ...session });
+    await reply(3, "B", 1600);
+    check(!visible(1920) && !visible(1600), "stale modes after reconnect");
+    await act(() => root.unmount());
+    document.body.textContent =
+      "PASS resume, display ownership and text drafts";
+  } catch (error) {
+    document.body.textContent = "FAIL " + error;
+    throw error;
+  }
+</script>

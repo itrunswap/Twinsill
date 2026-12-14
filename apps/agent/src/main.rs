@@ -80,8 +80,10 @@ async fn run_cli() -> ExitCode {
         } else {
             eprintln!("Twinsill agent: {error}");
         }
+        desktop_host::events::drain().await;
         return ExitCode::FAILURE;
     }
+    desktop_host::events::drain().await;
     ExitCode::SUCCESS
 }
 

@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 
 import '../connection/directory_origin.dart';
 import '../ui/brand.dart';
+import '../ui/components/nd_icons.dart';
 
 class MobileHome extends StatefulWidget {
   const MobileHome({super.key});
@@ -121,7 +122,7 @@ class _MobileHomeState extends State<MobileHome> {
                         ? Center(
                             child: FilledButton.icon(
                               onPressed: _configure,
-                              icon: const Icon(Icons.dns_outlined),
+                              icon: const NdIcon(NdGlyph.lan),
                               label: const Text('配置连接服务'),
                             ),
                           )
@@ -139,7 +140,7 @@ class _MobileHomeState extends State<MobileHome> {
                   child: IconButton.filledTonal(
                     onPressed: _toggleFullscreen,
                     tooltip: '退出全屏',
-                    icon: const Icon(Icons.fullscreen_exit),
+                    icon: const NdIcon(NdGlyph.fullscreenExit),
                   ),
                 ),
             ],
@@ -172,18 +173,18 @@ class _MobileHomeState extends State<MobileHome> {
         IconButton(
           onPressed: _toggleFullscreen,
           tooltip: '全屏显示',
-          icon: const Icon(Icons.fullscreen),
+          icon: const NdIcon(NdGlyph.fullscreen),
         ),
         IconButton(
           onPressed: () => setState(() => _reload++),
           tooltip: '重新加载连接页面',
-          icon: const Icon(Icons.refresh),
+          icon: const NdIcon(NdGlyph.refresh),
         ),
       ],
       IconButton(
         onPressed: _loading ? null : _configure,
         tooltip: '连接服务设置',
-        icon: const Icon(Icons.settings_outlined),
+        icon: const NdIcon(NdGlyph.settings),
       ),
     ],
   );

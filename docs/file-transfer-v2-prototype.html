@@ -1,0 +1,1730 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NexDesk 文件传输 V2 — 全流程独立窗口交互原型</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+    .nd-scroll::-webkit-scrollbar { width: 6px; height: 6px; }
+    .nd-scroll::-webkit-scrollbar-track { background: transparent; }
+    .nd-scroll::-webkit-scrollbar-thumb { background: var(--border); border-radius: 999px; }
+    .win-shadow { box-shadow: 0 18px 48px rgba(0, 0, 0, 0.28), 0 2px 8px rgba(0, 0, 0, 0.14); }
+    .resize-handle {
+      position: absolute;
+      right: 0;
+      bottom: 0;
+      width: 16px;
+      height: 16px;
+      cursor: nwse-resize;
+      z-index: 40;
+    }
+    .resize-handle::after {
+      content: '';
+      position: absolute;
+      right: 4px;
+      bottom: 4px;
+      width: 7px;
+      height: 7px;
+      border-right: 2px solid var(--muted-foreground);
+      border-bottom: 2px solid var(--muted-foreground);
+      opacity: 0.55;
+    }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-0 text-xs overflow-x-hidden">
+
+  <!-- TOP SIMULATOR BAR: Shows Independent Slot Telemetry & Window Dock -->
+  <header class="sticky top-0 z-50 bg-[var(--sidebar)] border-b border-[var(--border)] px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+    <div class="flex items-center gap-2 min-w-0">
+      <span class="w-6 h-6 rounded-md bg-[var(--primary)] text-[var(--primary-foreground)] flex items-center justify-center font-bold">N</span>
+      <div class="min-w-0">
+        <div class="font-semibold text-sm leading-tight truncate">NexDesk V2 全流程原型（3 窗口独立运行 · 可拖动 / 缩放 / 最大化 / 独立断开）</div>
+        <div class="text-xs text-[var(--muted-foreground)] truncate">试试：开远控 → 点悬浮球开文件窗 → 关掉远控窗，观察文件传输完全不受影响！</div>
+      </div>
+    </div>
+
+    <!-- Live Host Independent Connection Counters -->
+    <div class="flex flex-wrap items-center gap-2">
+      <div class="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-[var(--card)] border border-[var(--border)] tabular-nums">
+        <span class="flex items-center gap-1"><span id="dot-rd" class="w-2 h-2 rounded-full bg-[var(--success)]"></span><span>远控连接：<strong id="cnt-rd">1</strong></span></span>
+        <span class="opacity-30">|</span>
+        <span class="flex items-center gap-1"><span id="dot-ft" class="w-2 h-2 rounded-full bg-[var(--primary)]"></span><span>文件连接：<strong id="cnt-ft">1</strong></span></span>
+      </div>
+
+      <!-- Window Switcher / Restore Dock -->
+      <div class="flex items-center gap-1 bg-[var(--card)] border border-[var(--border)] rounded-lg p-1">
+        <button id="dock-main" onclick="focusOrOpenWindow('main')" class="px-2.5 py-1 rounded-md font-medium transition-colors">🏠 主窗口</button>
+        <button id="dock-remote" onclick="focusOrOpenWindow('remote')" class="px-2.5 py-1 rounded-md font-medium transition-colors">🖥 远控窗口</button>
+        <button id="dock-transfer" onclick="focusOrOpenWindow('transfer')" class="px-2.5 py-1 rounded-md font-medium transition-colors">⇄ 文件传输窗口</button>
+      </div>
+
+      <!-- Host-Side Notification Demo Triggers -->
+      <div class="flex items-center gap-1 bg-[var(--card)] border border-[var(--border)] rounded-lg p-1">
+        <span class="px-1.5 text-[var(--muted-foreground)]">被控端通知：</span>
+        <button onclick="demoHostNotify('incoming')" class="px-2 py-1 rounded hover:bg-[var(--sidebar)] font-medium">⬇ 传入中</button>
+        <button onclick="demoHostNotify('outgoing')" class="px-2 py-1 rounded hover:bg-[var(--sidebar)] font-medium">⬆ 传出中</button>
+        <button onclick="demoHostNotify('received')" class="px-2 py-1 rounded hover:bg-[var(--sidebar)] font-medium text-[var(--success)]">✓ 接收完成</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- SIMULATED DESKTOP STAGE -->
+  <main id="desktop-stage" class="relative w-full h-[760px] overflow-hidden bg-[var(--background)] select-none" style="background-image: radial-gradient(var(--border) 1px, transparent 1px); background-size: 20px 20px;">
+
+    <!-- ========================================================= -->
+    <!-- WINDOW 1: NEXDESK MAIN WINDOW (远程协助 / 设备 / 文件中心)  -->
+    <!-- ========================================================= -->
+    <div id="win-main" onmousedown="bringToFront('main')" class="absolute bg-[var(--card)] border border-[var(--border)] rounded-xl win-shadow flex flex-col overflow-hidden" style="left: 20px; top: 18px; width: 960px; height: 620px; z-index: 10;">
+      <!-- Titlebar (Draggable) -->
+      <div onmousedown="startDrag(event, 'main')" ondblclick="toggleMaximize('main')" class="h-9 bg-[var(--sidebar)] border-b border-[var(--border)] px-3 flex items-center justify-between cursor-move shrink-0">
+        <div class="flex items-center gap-2 font-semibold">
+          <span class="w-5 h-5 rounded bg-[var(--primary)] text-[var(--primary-foreground)] flex items-center justify-center text-xs">N</span>
+          <span>NexDesk 主窗口</span>
+          <span class="px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--border)] text-[var(--muted-foreground)] font-normal">v0.2.0</span>
+        </div>
+        <div class="flex items-center gap-1" onmousedown="event.stopPropagation()">
+          <button onclick="minimizeWindow('main')" title="最小化" class="w-7 h-6 rounded hover:bg-[var(--card)] flex items-center justify-center">─</button>
+          <button onclick="toggleMaximize('main')" title="最大化/还原" class="w-7 h-6 rounded hover:bg-[var(--card)] flex items-center justify-center">□</button>
+          <button onclick="minimizeWindow('main')" title="隐藏到托盘" class="w-7 h-6 rounded hover:bg-[var(--error)] hover:text-white flex items-center justify-center">✕</button>
+        </div>
+      </div>
+
+      <!-- Main Shell Body -->
+      <div class="flex-1 flex min-h-0">
+        <!-- App Sidebar -->
+        <aside class="w-44 bg-[var(--sidebar)] border-r border-[var(--border)] p-2.5 flex flex-col justify-between shrink-0">
+          <div class="space-y-1">
+            <button id="nav-assist" onclick="switchMainNav('assist')" class="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-left transition-colors">
+              <span>🔗</span><span>远程协助</span>
+            </button>
+            <button id="nav-devices" onclick="switchMainNav('devices')" class="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-left transition-colors">
+              <span>💻</span><span>设备列表</span>
+              <span class="ml-auto px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--border)] tabular-nums">3</span>
+            </button>
+            <button id="nav-filecenter" onclick="switchMainNav('filecenter')" class="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-left transition-colors">
+              <span>⇄</span><span>文件中心</span>
+              <span id="fc-badge" class="ml-auto px-1.5 py-0.5 rounded-full bg-[var(--primary)] text-[var(--primary-foreground)] tabular-nums">1</span>
+            </button>
+          </div>
+          <div class="pt-2.5 border-t border-[var(--border)] px-1.5 space-y-1 text-[var(--muted-foreground)]">
+            <div class="flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-[var(--success)]"></span><span>本机可被控</span></div>
+            <div class="font-mono text-[var(--foreground)] font-medium">262 065 167</div>
+          </div>
+        </aside>
+
+        <!-- Main Content Area -->
+        <div class="flex-1 flex flex-col min-w-0 min-h-0 bg-[var(--card)]">
+
+          <!-- PAGE A: 远程协助 (双入口：远程控制 vs 独立文件传输) -->
+          <div id="main-page-assist" class="hidden flex-1 p-6 overflow-y-auto nd-scroll space-y-5">
+            <div>
+              <h2 class="text-base font-semibold">远程协助</h2>
+              <p class="text-[var(--muted-foreground)] mt-0.5">远程控制与文件传输为两条独立连接，互不干扰生命周期。</p>
+            </div>
+            <div class="max-w-xl bg-[var(--sidebar)] border border-[var(--border)] rounded-xl p-5 space-y-4">
+              <div class="space-y-1.5">
+                <label class="font-medium block">输入伙伴设备代码或局域网地址</label>
+                <div class="flex gap-2">
+                  <input id="assist-code-input" value="516 029 521" placeholder="例如 516 029 521 或 192.168.1.48" class="flex-1 bg-[var(--card)] border border-[var(--border)] rounded-lg px-3 py-2 text-sm font-mono focus:outline-none" />
+                  <select onchange="if(this.value) document.getElementById('assist-code-input').value = this.value" class="bg-[var(--card)] border border-[var(--border)] rounded-lg px-2 py-2 text-xs">
+                    <option value="">快速填入…</option>
+                    <option value="516 029 521">DESKTOP-8N6J1D2</option>
+                    <option value="482 910 334">Mac Studio 研发机</option>
+                    <option value="192.168.1.48">Ubuntu 测试机</option>
+                  </select>
+                </div>
+              </div>
+              <div class="flex flex-wrap gap-2.5">
+                <button onclick="connectFromAssist('remote')" class="px-4 py-2 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] font-medium">
+                  🖥 发起远程控制
+                </button>
+                <button onclick="connectFromAssist('file')" class="px-4 py-2 rounded-lg border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--background)] font-medium">
+                  ⇄ 仅文件传输（独立窗口）
+                </button>
+              </div>
+              <div class="text-[var(--muted-foreground)]">
+                提示：选择「仅文件传输」不触发被控端屏幕采集，直接打开独立多标签文件传输窗口。
+              </div>
+            </div>
+          </div>
+
+          <!-- PAGE B: 设备列表 (每台设备并行显示 远程控制 / 文件传输 状态与按钮) -->
+          <div id="main-page-devices" class="hidden flex-1 p-5 overflow-y-auto nd-scroll space-y-4">
+            <div class="flex items-center justify-between">
+              <div>
+                <h2 class="text-base font-semibold">设备列表</h2>
+                <p class="text-[var(--muted-foreground)] mt-0.5">同一台设备可同时建立「远程控制」与「文件传输」两条独立连接。</p>
+              </div>
+            </div>
+            <div id="devices-cards" class="space-y-2.5"></div>
+          </div>
+
+          <!-- PAGE C: 文件中心 (严格对齐图 3 ToDesk 文件中心) -->
+          <div id="main-page-filecenter" class="flex-1 flex min-h-0">
+            <!-- Sub-Sidebar (图 3 左侧) -->
+            <div class="w-52 border-r border-[var(--border)] bg-[var(--sidebar)]/50 p-3 flex flex-col gap-2.5 shrink-0 min-h-0">
+              <input id="fc-dev-search" oninput="renderFileCenter()" placeholder="🔍 搜索设备" class="w-full bg-[var(--card)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 focus:outline-none" />
+              <div class="space-y-0.5">
+                <button id="fc-tab-send" onclick="switchFcTab('send')" class="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left font-medium">
+                  <span>📤</span><span>发送文件</span>
+                </button>
+                <button id="fc-tab-history" onclick="switchFcTab('history')" class="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left font-medium">
+                  <span>🕒</span><span>传输记录</span>
+                  <span id="fc-history-cnt" class="ml-auto text-[var(--muted-foreground)] tabular-nums">3</span>
+                </button>
+              </div>
+              <div class="border-t border-[var(--border)] pt-2 flex-1 overflow-y-auto nd-scroll space-y-1.5">
+                <div class="text-[var(--muted-foreground)] px-1 flex items-center justify-between">
+                  <span>我的设备 (3)</span>
+                  <span>点击开双栏窗</span>
+                </div>
+                <div id="fc-sidebar-devices" class="space-y-1"></div>
+              </div>
+            </div>
+
+            <!-- Right Content: 发送文件 (图 3 右侧) -->
+            <div id="fc-view-send" class="flex-1 p-5 overflow-y-auto nd-scroll flex flex-col gap-4">
+              <div class="flex items-center justify-between">
+                <div class="font-semibold text-sm">发送本机文件给其他设备</div>
+                <button onclick="switchFcTab('history')" class="text-[var(--muted-foreground)] hover:text-[var(--foreground)]">🕒 查看发送记录 →</button>
+              </div>
+
+              <!-- Dashed Drop Zone -->
+              <div class="rounded-xl border-2 border-dashed border-[var(--border)] bg-[var(--sidebar)]/50 p-5 text-center space-y-2.5">
+                <div class="text-2xl opacity-70">☁️</div>
+                <div class="text-[var(--muted-foreground)]">拖放文件或文件夹到此区域，或点击下方按钮添加</div>
+                <div class="flex flex-wrap items-center justify-center gap-2">
+                  <button onclick="fcAddMockFiles('file')" class="px-4 py-1.5 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] font-medium">+ 添加文件</button>
+                  <button onclick="fcAddMockFiles('folder')" class="px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--background)]">+ 添加文件夹</button>
+                </div>
+                <div id="fc-staged-files" class="flex flex-wrap justify-center gap-1.5 pt-1"></div>
+              </div>
+
+              <!-- Mode Switch Pills -->
+              <div class="flex items-center justify-center gap-2">
+                <button id="fc-mode-list" onclick="switchFcSendMode('list')" class="px-3.5 py-1.5 rounded-full border font-medium transition-colors">通过设备列表发送</button>
+                <button id="fc-mode-code" onclick="switchFcSendMode('code')" class="px-3.5 py-1.5 rounded-full border font-medium transition-colors"># 通过设备代码/别名发送</button>
+              </div>
+
+              <!-- Target Picker: List Mode -->
+              <div id="fc-target-list-box" class="grid grid-cols-1 md:grid-cols-2 border border-[var(--border)] rounded-xl overflow-hidden min-h-[150px]">
+                <div class="p-3 border-b md:border-b-0 md:border-r border-[var(--border)] space-y-2">
+                  <div class="text-[var(--muted-foreground)] font-medium">选择在线设备（支持多选群发）</div>
+                  <div id="fc-check-devices" class="space-y-1.5"></div>
+                </div>
+                <div class="p-3 bg-[var(--sidebar)]/30 space-y-2">
+                  <div id="fc-selected-count" class="text-[var(--muted-foreground)] font-medium">已选中 0 项</div>
+                  <div id="fc-selected-chips" class="space-y-1"></div>
+                </div>
+              </div>
+
+              <!-- Target Picker: Code Mode -->
+              <div id="fc-target-code-box" class="hidden border border-[var(--border)] rounded-xl p-4 space-y-2.5">
+                <label class="block text-[var(--muted-foreground)]">输入目标设备代码（无需先连接远程协助，自动建立独立文件通道投递）</label>
+                <input id="fc-code-input" value="516 029 521" placeholder="输入 9 位设备代码或 LAN 地址" class="w-full bg-[var(--background)] border border-[var(--border)] rounded-lg px-3 py-2 font-mono focus:outline-none" />
+              </div>
+
+              <!-- Confirm Send Button -->
+              <div class="flex justify-center pt-1">
+                <button id="fc-btn-send" onclick="fcConfirmSend()" class="px-10 py-2 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] font-medium disabled:opacity-40 transition-opacity">
+                  确认发送
+                </button>
+              </div>
+            </div>
+
+            <!-- Right Content: 传输记录 (全局持久化历史) -->
+            <div id="fc-view-history" class="hidden flex-1 p-5 overflow-y-auto nd-scroll space-y-3">
+              <div class="flex items-center justify-between">
+                <div class="font-semibold text-sm">全局传输记录（跨会话持久化）</div>
+                <button onclick="openDownloadDirToast()" class="px-2.5 py-1 rounded-lg border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--sidebar)]">📂 打开本地下载目录</button>
+              </div>
+              <div class="border border-[var(--border)] rounded-xl overflow-hidden">
+                <div class="grid grid-cols-12 px-3 py-2 bg-[var(--sidebar)] border-b border-[var(--border)] text-[var(--muted-foreground)] font-medium">
+                  <span class="col-span-4">文件名</span>
+                  <span class="col-span-3">设备</span>
+                  <span class="col-span-2 text-right">大小</span>
+                  <span class="col-span-2 text-center">状态</span>
+                  <span class="col-span-1 text-right">操作</span>
+                </div>
+                <div id="fc-history-rows" class="divide-y divide-[var(--border)]/60"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="resize-handle" onmousedown="startResize(event, 'main')"></div>
+    </div>
+
+    <!-- ========================================================= -->
+    <!-- WINDOW 2: INDEPENDENT MULTI-TAB REMOTE CONTROL WINDOW     -->
+    <!-- ========================================================= -->
+    <div id="win-remote" onmousedown="bringToFront('remote')" class="absolute bg-[var(--card)] border border-[var(--border)] rounded-xl win-shadow flex flex-col overflow-hidden" style="left: 110px; top: 75px; width: 760px; height: 480px; z-index: 20;">
+      <!-- 38px Browser Multi-Tab Bar -->
+      <div onmousedown="startDrag(event, 'remote')" ondblclick="toggleMaximize('remote')" class="h-10 bg-[var(--sidebar)] border-b border-[var(--border)] px-2 flex items-center justify-between cursor-move shrink-0">
+        <div id="rd-tabs" class="flex items-center gap-1 overflow-x-auto" onmousedown="event.stopPropagation()"></div>
+        <div class="flex items-center gap-1.5 shrink-0" onmousedown="event.stopPropagation()">
+          <span class="px-2 py-0.5 rounded bg-[var(--card)] border border-[var(--border)] tabular-nums text-[var(--muted-foreground)]">14 ms · 60 FPS</span>
+          <button onclick="minimizeWindow('remote')" title="最小化" class="w-7 h-6 rounded hover:bg-[var(--card)] flex items-center justify-center">─</button>
+          <button onclick="toggleMaximize('remote')" title="最大化/还原" class="w-7 h-6 rounded hover:bg-[var(--card)] flex items-center justify-center">□</button>
+          <button onclick="closeRemoteWindow()" title="关闭远程协助窗口（不影响文件传输窗）" class="w-7 h-6 rounded hover:bg-[var(--error)] hover:text-white flex items-center justify-center">✕</button>
+        </div>
+      </div>
+
+      <!-- Simulated Remote Screen -->
+      <div class="relative flex-1 bg-[var(--sidebar)] p-5 flex flex-col justify-between overflow-hidden">
+        <div class="flex items-center justify-between px-3 py-1.5 rounded-lg bg-[var(--card)]/80 border border-[var(--border)]">
+          <span id="rd-screen-title" class="font-medium">正在远程控制：DESKTOP-8N6J1D2 (516 029 521)</span>
+          <span class="text-[var(--muted-foreground)]">独立远控连接 (desktop_slot)</span>
+        </div>
+
+        <div class="max-w-md mx-auto w-full bg-[var(--card)]/90 border border-[var(--border)] rounded-xl p-4 space-y-2 text-center">
+          <div class="text-sm font-semibold">实时远控画面模拟区</div>
+          <p class="text-[var(--muted-foreground)] leading-relaxed">
+            点击右侧 <strong>⚡ 悬浮球 → 文件传输</strong>，将拉起<strong>独立的文件传输连接与窗口</strong>。<br/>
+            你可以随时点右上角 <strong>✕ 关闭本远控窗口</strong>，验证文件传输窗口完全不受影响！
+          </p>
+          <div class="flex justify-center gap-2 pt-1">
+            <button onclick="openFileTransferFromRemote()" class="px-3.5 py-1.5 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] font-medium">
+              ⇄ 打开独立文件传输窗口
+            </button>
+            <button onclick="closeRemoteWindow()" class="px-3 py-1.5 rounded-lg border border-[var(--error)]/50 text-[var(--error)] hover:bg-[var(--error)]/10 font-medium">
+              ✕ 关闭远控（测试文件不断）
+            </button>
+          </div>
+        </div>
+
+        <div class="text-center text-[var(--muted-foreground)]">按住顶部标题栏可拖动窗口，右下角可自由拉伸缩放</div>
+
+        <!-- Floating Ball -->
+        <div class="absolute right-4 top-14 z-20 flex flex-col items-end gap-1.5">
+          <button onclick="toggleRdBall()" class="w-10 h-10 rounded-full bg-[var(--primary)] text-[var(--primary-foreground)] shadow-lg flex items-center justify-center text-sm font-bold hover:scale-105 transition-transform" title="悬浮球">⚡</button>
+          <div id="rd-ball-menu" class="hidden w-44 bg-[var(--card)] border border-[var(--border)] rounded-xl shadow-lg p-1.5 space-y-0.5">
+            <div class="px-2.5 py-1.5 rounded text-[var(--muted-foreground)]">🛡 安全与隐私</div>
+            <div class="px-2.5 py-1.5 rounded text-[var(--muted-foreground)]">🎮 控制与电源</div>
+            <div class="px-2.5 py-1.5 rounded text-[var(--muted-foreground)]">🖥 显示与画质</div>
+            <button onclick="toggleRdBall(false); openFileTransferFromRemote()" class="w-full text-left px-2.5 py-1.5 rounded bg-[var(--primary)]/15 text-[var(--primary)] font-medium">⇄ 文件传输（独立窗）</button>
+            <div class="border-t border-[var(--border)] my-1"></div>
+            <button onclick="toggleRdBall(false); closeActiveRemoteTab()" class="w-full text-left px-2.5 py-1.5 rounded text-[var(--error)] hover:bg-[var(--error)]/10">⏻ 结束当前远控</button>
+          </div>
+        </div>
+      </div>
+      <div class="resize-handle" onmousedown="startResize(event, 'remote')"></div>
+    </div>
+
+    <!-- ========================================================= -->
+    <!-- WINDOW 3: INDEPENDENT MULTI-TAB FILE TRANSFER WINDOW      -->
+    <!-- (严格对齐图 4 ToDesk 双栏多Tab独立窗：可移动/缩放/最大化)    -->
+    <!-- ========================================================= -->
+    <div id="win-transfer" onmousedown="bringToFront('transfer')" class="absolute bg-[var(--card)] border border-[var(--border)] rounded-xl win-shadow flex flex-col overflow-hidden" style="left: 220px; top: 52px; width: 960px; height: 640px; z-index: 30;">
+      <!-- Top 38px Multi-Tab Strip + Native Window Controls (对齐图 4 顶部) -->
+      <div onmousedown="startDrag(event, 'transfer')" ondblclick="toggleMaximize('transfer')" class="h-10 bg-[var(--sidebar)] border-b border-[var(--border)] px-2 flex items-center justify-between cursor-move shrink-0">
+        <div class="flex items-center gap-1 overflow-x-auto min-w-0" onmousedown="event.stopPropagation()">
+          <div id="ft-tabs" class="flex items-center gap-1"></div>
+          <button onclick="openNewFileTabModal()" title="新建文件传输标签页" class="w-6 h-6 rounded-md hover:bg-[var(--card)] text-[var(--muted-foreground)] flex items-center justify-center font-bold">+</button>
+        </div>
+        <div class="flex items-center gap-1 shrink-0" onmousedown="event.stopPropagation()">
+          <button onclick="minimizeWindow('transfer')" title="最小化" class="w-7 h-6 rounded hover:bg-[var(--card)] flex items-center justify-center">─</button>
+          <button onclick="toggleMaximize('transfer')" title="最大化/还原" class="w-7 h-6 rounded hover:bg-[var(--card)] flex items-center justify-center">□</button>
+          <button onclick="closeTransferWindow()" title="关闭文件传输窗口（不影响远控窗口）" class="w-7 h-6 rounded hover:bg-[var(--error)] hover:text-white flex items-center justify-center">✕</button>
+        </div>
+      </div>
+
+      <!-- Dual-Pane Interior -->
+      <div class="flex-1 grid grid-cols-2 divide-x divide-[var(--border)] min-h-0">
+        <!-- LEFT: LOCAL COMPUTER -->
+        <section class="flex flex-col min-w-0 min-h-0">
+          <!-- Identity Bar (图 4 顶部头像/名称) -->
+          <div class="px-3.5 py-2.5 border-b border-[var(--border)] flex items-center justify-between gap-2 bg-[var(--card)] shrink-0">
+            <div class="flex items-center gap-2.5 min-w-0">
+              <div class="w-8 h-8 rounded-full bg-[var(--primary)]/15 text-[var(--primary)] flex items-center justify-center font-bold shrink-0">本</div>
+              <div class="min-w-0">
+                <div class="font-semibold truncate">Workstation-Local (262 065 167)</div>
+                <div class="text-[var(--muted-foreground)]">✓ 本地计算机</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Path Nav Row (图 4 主页/后退/上级/路径下拉/刷新) -->
+          <div class="px-3 py-2 border-b border-[var(--border)] flex items-center gap-1.5 bg-[var(--sidebar)]/40 shrink-0">
+            <button onclick="ftNavHome('local')" title="主目录" class="w-7 h-7 rounded border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--sidebar)] flex items-center justify-center">⌂</button>
+            <button onclick="ftNavBack('local')" title="后退" class="w-7 h-7 rounded border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--sidebar)] flex items-center justify-center">←</button>
+            <button onclick="ftNavUp('local')" title="上一级" class="w-7 h-7 rounded border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--sidebar)] flex items-center justify-center">↑</button>
+            <select id="ft-local-path-select" onchange="ftJumpQuick('local', this.value)" class="flex-1 min-w-0 h-7 bg-[var(--card)] border border-[var(--border)] rounded px-2 font-mono text-xs focus:outline-none"></select>
+            <button onclick="showToast('已刷新本地目录'); renderTransferWindow()" title="刷新" class="w-7 h-7 rounded border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--sidebar)] flex items-center justify-center">↻</button>
+          </div>
+
+          <!-- Toolbar Row (新建/搜索 + 醒目 发送→ 按钮) -->
+          <div class="px-3 py-1.5 border-b border-[var(--border)] flex items-center justify-between gap-2 shrink-0">
+            <div class="flex items-center gap-1.5 flex-1 min-w-0">
+              <button onclick="openMkdirModal('local')" title="新建文件夹" class="px-2 h-7 rounded border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--sidebar)]">+ 文件夹</button>
+              <input id="ft-local-search" oninput="renderTransferWindow()" placeholder="🔍 搜索本机文件" class="flex-1 min-w-0 h-7 bg-[var(--background)] border border-[var(--border)] rounded px-2 focus:outline-none" />
+            </div>
+            <button id="ft-btn-send-right" onclick="ftStartTransfer('upload')" class="px-3.5 h-7 rounded-md bg-[var(--primary)] text-[var(--primary-foreground)] font-medium disabled:opacity-40 shrink-0">
+              发送 →
+            </button>
+          </div>
+
+          <!-- 4-Column Header (名称 | 大小 | 类型 | 修改时间) -->
+          <div class="grid grid-cols-12 px-3 py-1.5 bg-[var(--sidebar)]/60 border-b border-[var(--border)] text-[var(--muted-foreground)] font-medium shrink-0">
+            <button onclick="ftSort('local','name')" class="col-span-5 text-left hover:text-[var(--foreground)] flex items-center gap-1"><span>名称</span><span id="sort-local-name"></span></button>
+            <button onclick="ftSort('local','size')" class="col-span-2 text-right hover:text-[var(--foreground)]">大小</button>
+            <span class="col-span-2 pl-2">类型</span>
+            <button onclick="ftSort('local','mtime')" class="col-span-3 text-right hover:text-[var(--foreground)]">修改时间</button>
+          </div>
+
+          <!-- File Rows -->
+          <div id="ft-local-list" class="flex-1 overflow-y-auto nd-scroll divide-y divide-[var(--border)]/40"></div>
+
+          <!-- Table Footer (已选计数 + 显示隐藏文件) -->
+          <div class="px-3 py-1.5 border-t border-[var(--border)] bg-[var(--sidebar)]/30 flex items-center justify-between text-[var(--muted-foreground)] shrink-0">
+            <span id="ft-local-status">0 个对象被选定（可按 Shift 多选）</span>
+            <label class="flex items-center gap-1.5 cursor-pointer">
+              <input type="checkbox" id="ft-local-hidden" onchange="ftToggleHidden('local', this.checked)" class="accent-[var(--primary)]" />
+              <span>显示隐藏文件</span>
+            </label>
+          </div>
+        </section>
+
+        <!-- RIGHT: REMOTE COMPUTER -->
+        <section class="flex flex-col min-w-0 min-h-0">
+          <!-- Identity Bar -->
+          <div class="px-3.5 py-2.5 border-b border-[var(--border)] flex items-center justify-between gap-2 bg-[var(--card)] shrink-0">
+            <div class="flex items-center gap-2.5 min-w-0">
+              <div class="w-8 h-8 rounded-full bg-[var(--primary)] text-[var(--primary-foreground)] flex items-center justify-center font-bold shrink-0">远</div>
+              <div class="min-w-0">
+                <div id="ft-remote-identity" class="font-semibold truncate">DESKTOP-8N6J1D2 (516 029 521)</div>
+                <div class="text-[var(--muted-foreground)]">远端计算机 · 独立文件连接 (file_slot)</div>
+              </div>
+            </div>
+            <span id="ft-remote-scope" class="px-2 py-0.5 rounded-md bg-[var(--sidebar)] border border-[var(--border)] text-[var(--muted-foreground)] shrink-0">全盘访问 · 读写</span>
+          </div>
+
+          <!-- Path Nav Row -->
+          <div class="px-3 py-2 border-b border-[var(--border)] flex items-center gap-1.5 bg-[var(--sidebar)]/40 shrink-0">
+            <button onclick="ftNavHome('remote')" title="主目录" class="w-7 h-7 rounded border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--sidebar)] flex items-center justify-center">⌂</button>
+            <button onclick="ftNavBack('remote')" title="后退" class="w-7 h-7 rounded border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--sidebar)] flex items-center justify-center">←</button>
+            <button onclick="ftNavUp('remote')" title="上一级" class="w-7 h-7 rounded border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--sidebar)] flex items-center justify-center">↑</button>
+            <select id="ft-remote-path-select" onchange="ftJumpQuick('remote', this.value)" class="flex-1 min-w-0 h-7 bg-[var(--card)] border border-[var(--border)] rounded px-2 font-mono text-xs focus:outline-none"></select>
+            <button onclick="showToast('已刷新远端目录'); renderTransferWindow()" title="刷新" class="w-7 h-7 rounded border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--sidebar)] flex items-center justify-center">↻</button>
+          </div>
+
+          <!-- Toolbar Row -->
+          <div class="px-3 py-1.5 border-b border-[var(--border)] flex items-center justify-between gap-2 shrink-0">
+            <button id="ft-btn-send-left" onclick="ftStartTransfer('download')" class="px-3.5 h-7 rounded-md bg-[var(--primary)] text-[var(--primary-foreground)] font-medium disabled:opacity-40 shrink-0">
+              ← 发送
+            </button>
+            <div class="flex items-center gap-1.5 flex-1 min-w-0 justify-end">
+              <input id="ft-remote-search" oninput="renderTransferWindow()" placeholder="🔍 搜索远端文件" class="flex-1 min-w-0 h-7 bg-[var(--background)] border border-[var(--border)] rounded px-2 focus:outline-none" />
+              <button id="ft-remote-mkdir-btn" onclick="openMkdirModal('remote')" title="在远端新建文件夹" class="px-2 h-7 rounded border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--sidebar)]">+ 文件夹</button>
+            </div>
+          </div>
+
+          <!-- 4-Column Header -->
+          <div class="grid grid-cols-12 px-3 py-1.5 bg-[var(--sidebar)]/60 border-b border-[var(--border)] text-[var(--muted-foreground)] font-medium shrink-0">
+            <button onclick="ftSort('remote','name')" class="col-span-5 text-left hover:text-[var(--foreground)]">名称</button>
+            <button onclick="ftSort('remote','size')" class="col-span-2 text-right hover:text-[var(--foreground)]">大小</button>
+            <span class="col-span-2 pl-2">类型</span>
+            <button onclick="ftSort('remote','mtime')" class="col-span-3 text-right hover:text-[var(--foreground)]">修改时间</button>
+          </div>
+
+          <!-- File Rows -->
+          <div id="ft-remote-list" class="flex-1 overflow-y-auto nd-scroll divide-y divide-[var(--border)]/40"></div>
+
+          <!-- Table Footer -->
+          <div class="px-3 py-1.5 border-t border-[var(--border)] bg-[var(--sidebar)]/30 flex items-center justify-between text-[var(--muted-foreground)] shrink-0">
+            <span id="ft-remote-status">0 个对象被选定</span>
+            <label class="flex items-center gap-1.5 cursor-pointer">
+              <input type="checkbox" id="ft-remote-hidden" onchange="ftToggleHidden('remote', this.checked)" class="accent-[var(--primary)]" />
+              <span>显示隐藏文件</span>
+            </label>
+          </div>
+        </section>
+      </div>
+
+      <!-- BOTTOM DUAL-TAB TRANSFER PANEL (对齐图 4 底部：传输列表 | 传输日志) -->
+      <div class="h-44 border-t border-[var(--border)] bg-[var(--card)] flex flex-col shrink-0">
+        <div class="px-3 py-1.5 bg-[var(--sidebar)] border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-3">
+            <button id="bt-tab-list" onclick="switchBottomTab('list')" class="pb-0.5 font-semibold border-b-2">传输列表</button>
+            <button id="bt-tab-log" onclick="switchBottomTab('log')" class="pb-0.5 font-medium border-b-2 border-transparent text-[var(--muted-foreground)]">传输日志</button>
+          </div>
+          <div class="flex items-center gap-3 text-[var(--muted-foreground)] tabular-nums">
+            <span id="bt-summary">当前: 1/2 · 速度: 28.4 MB/s · 剩余时间: 00:00:05</span>
+            <button onclick="clearFinishedTasks()" class="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--background)] text-[var(--foreground)]">清除已完成</button>
+          </div>
+        </div>
+
+        <!-- Tab 1: 传输列表 -->
+        <div id="bt-view-list" class="flex-1 flex flex-col min-h-0">
+          <div class="grid grid-cols-12 px-3 py-1 bg-[var(--sidebar)]/40 border-b border-[var(--border)] text-[var(--muted-foreground)] shrink-0">
+            <span class="col-span-3">名称</span>
+            <span class="col-span-1 text-right">大小</span>
+            <span class="col-span-2 text-right">已传输</span>
+            <span class="col-span-1 text-right">耗时</span>
+            <span class="col-span-1 text-right">速度</span>
+            <span class="col-span-2 pl-3">进度</span>
+            <span class="col-span-2 text-right">操作</span>
+          </div>
+          <div id="bt-task-rows" class="flex-1 overflow-y-auto nd-scroll divide-y divide-[var(--border)]/50"></div>
+        </div>
+
+        <!-- Tab 2: 传输日志 -->
+        <div id="bt-view-log" class="hidden flex-1 overflow-y-auto nd-scroll p-2.5 font-mono text-xs space-y-1 text-[var(--muted-foreground)]"></div>
+      </div>
+
+      <div class="resize-handle" onmousedown="startResize(event, 'transfer')"></div>
+    </div>
+
+    <!-- ========================================================= -->
+    <!-- HOST-SIDE FLOATING TRANSFER NOTIFICATIONS (右下角被控端提示) -->
+    <!-- ========================================================= -->
+    <div id="host-notify-stack" class="absolute right-4 bottom-4 z-40 w-[356px] max-w-[calc(100%-32px)] flex flex-col gap-2.5 pointer-events-auto"></div>
+  </main>
+
+  <!-- MODAL -->
+  <div id="modal-backdrop" class="hidden fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4" onclick="closeModal()">
+    <div id="modal-box" class="w-full max-w-md bg-[var(--card)] border border-[var(--border)] rounded-xl shadow-2xl overflow-hidden" onclick="event.stopPropagation()"></div>
+  </div>
+
+  <!-- TOAST -->
+  <div id="toast" class="hidden fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-lg bg-[var(--foreground)] text-[var(--background)] font-medium shadow-lg"></div>
+
+  <script>
+    // ---------- Devices Catalog ----------
+    const devices = {
+      '516 029 521': {
+        id: '516 029 521',
+        name: 'DESKTOP-8N6J1D2',
+        os: 'Windows',
+        scope: '全盘访问 · 读写',
+        writable: true,
+        roots: ['E:\\desk', 'C:\\Users\\Admin\\Downloads', 'C:\\', 'D:\\', 'E:\\'],
+        defaultPath: 'E:\\desk',
+        files: {
+          'E:\\desk': [
+            { name: 'Twinsill-0.1.15-Win.zip', kind: 'file', size: 72309760, type: '压缩(zipped)文件', mtime: '2026/12/07 20:15' },
+            { name: 'builds', kind: 'dir', size: 0, type: '文件夹', mtime: '2026/12/07 19:40' },
+            { name: '.env.local', kind: 'file', size: 412, type: 'ENV 文件', mtime: '2026/12/06 11:20', hidden: true },
+          ],
+          'E:\\desk\\builds': [
+            { name: 'nexdesk-agent.exe', kind: 'file', size: 18432000, type: '应用程序', mtime: '2026/12/07 19:38' },
+          ],
+          'C:\\Users\\Admin\\Downloads': [
+            { name: '设计评审纪要.pdf', kind: 'file', size: 4823040, type: 'PDF 文档', mtime: '2026/12/07 14:12' },
+          ],
+          'C:\\': [{ name: 'Users', kind: 'dir', size: 0, type: '文件夹', mtime: '2026/10/01 08:00' }],
+          'D:\\': [{ name: 'Projects', kind: 'dir', size: 0, type: '文件夹', mtime: '2026/12/01 09:30' }],
+          'E:\\': [{ name: 'desk', kind: 'dir', size: 0, type: '文件夹', mtime: '2026/12/07 20:15' }],
+        }
+      },
+      '482 910 334': {
+        id: '482 910 334',
+        name: 'Mac Studio 研发机',
+        os: 'macOS',
+        scope: '共享目录 · 读写',
+        writable: true,
+        roots: ['/Users/dev/NexDeskShare'],
+        defaultPath: '/Users/dev/NexDeskShare',
+        files: {
+          '/Users/dev/NexDeskShare': [
+            { name: 'release-v2.4.dmg', kind: 'file', size: 155189248, type: '磁盘映像', mtime: '2026/12/07 18:22' },
+            { name: 'crash.log', kind: 'file', size: 2936012, type: '文本文档', mtime: '2026/12/07 17:05' },
+            { name: '.DS_Store', kind: 'file', size: 6148, type: '系统文件', mtime: '2026/12/07 18:22', hidden: true },
+          ]
+        }
+      },
+      '192.168.1.48': {
+        id: '192.168.1.48',
+        name: 'Ubuntu 测试机',
+        os: 'Linux',
+        scope: '共享目录 · 仅只读',
+        writable: false,
+        roots: ['/srv/share'],
+        defaultPath: '/srv/share',
+        files: {
+          '/srv/share': [
+            { name: 'systemd-journal.log', kind: 'file', size: 9437184, type: '日志文件', mtime: '2026/12/07 16:40' },
+            { name: 'perf-report.html', kind: 'file', size: 614400, type: 'HTML 文件', mtime: '2026/12/07 16:10' },
+          ]
+        }
+      }
+    };
+
+    const localFs = {
+      roots: ['E:\\workspace\\myself\\NexDesk\\target', 'C:\\Users\\Admin\\Downloads', 'C:\\Users\\Admin\\Desktop', '此电脑'],
+      files: {
+        'E:\\workspace\\myself\\NexDesk\\target': [
+          { name: 'Twinsill-0.1.15-Win.zip', kind: 'file', size: 72309760, type: 'WinRAR ZIP 压缩文件', mtime: '2026/12/07 19:52' },
+          { name: 'Twinsill-0.1.15.sha256', kind: 'file', size: 131, type: 'SHA256 文件', mtime: '2026/12/07 19:52' },
+          { name: '.rustc_info.json', kind: 'file', size: 2714, type: 'JSON 源文件', mtime: '2026/12/07 19:10', hidden: true },
+          { name: 'release', kind: 'dir', size: 0, type: '文件夹', mtime: '2026/12/07 19:50' },
+          { name: 'cursor-revoke.log', kind: 'file', size: 28364, type: '文本文档', mtime: '2026/12/07 13:18' },
+        ],
+        'E:\\workspace\\myself\\NexDesk\\target\\release': [
+          { name: 'nexdesk.exe', kind: 'file', size: 24117248, type: '应用程序', mtime: '2026/12/07 19:49' },
+        ],
+        'C:\\Users\\Admin\\Downloads': [
+          { name: '产品原型方案.pdf', kind: 'file', size: 14889779, type: 'PDF 文档', mtime: '2026/12/07 15:20' },
+          { name: '客户测试素材', kind: 'dir', size: 0, type: '文件夹', mtime: '2026/12/06 11:02' },
+        ],
+        'C:\\Users\\Admin\\Desktop': [
+          { name: '发版清单.xlsx', kind: 'file', size: 524288, type: 'Excel 工作表', mtime: '2026/12/07 10:05' },
+        ],
+        '此电脑': [
+          { name: 'C:', kind: 'dir', size: 0, type: '本地磁盘', mtime: '—' },
+          { name: 'D:', kind: 'dir', size: 0, type: '本地磁盘', mtime: '—' },
+          { name: 'E:', kind: 'dir', size: 0, type: '本地磁盘', mtime: '—' },
+        ]
+      }
+    };
+
+    // ---------- Global App State ----------
+    let zTop = 30;
+    const winState = {
+      main: { open: true, minimized: false, maximized: false, prev: null },
+      remote: { open: true, minimized: false, maximized: false, prev: null },
+      transfer: { open: true, minimized: false, maximized: false, prev: null },
+    };
+
+    const app = {
+      mainNav: 'filecenter',
+      fcTab: 'send',
+      fcSendMode: 'list',
+      fcStaged: ['Twinsill-0.1.15-Win.zip'],
+      fcCheckedDevices: new Set(['516 029 521']),
+      remoteTabs: ['516 029 521'],
+      activeRemoteTab: '516 029 521',
+      transferTabs: [
+        createTransferTab('516 029 521'),
+      ],
+      activeTransferTabId: '516 029 521',
+      bottomTab: 'list',
+      nextTaskId: 204,
+      tasks: [
+        { id: 201, deviceId: '516 029 521', deviceName: 'DESKTOP-8N6J1D2', dir: 'upload', name: 'Twinsill-0.1.15-Win.zip', total: 72309760, done: 46500000, elapsed: 9, speed: 28.4 * 1024 * 1024, status: 'running' },
+        { id: 202, deviceId: '516 029 521', deviceName: 'DESKTOP-8N6J1D2', dir: 'download', name: '设计评审纪要.pdf', total: 4823040, done: 4823040, elapsed: 2, speed: 0, status: 'done' },
+      ],
+      history: [
+        { time: '21:18:10', dir: 'download', name: '设计评审纪要.pdf', device: 'DESKTOP-8N6J1D2', size: 4823040, status: 'done' },
+        { time: '20:44:02', dir: 'upload', name: 'release-v2.4.dmg', device: 'Mac Studio 研发机', size: 155189248, status: 'done' },
+        { time: '19:15:33', dir: 'download', name: 'systemd-journal.log', device: 'Ubuntu 测试机', size: 9437184, status: 'done' },
+      ],
+      logs: [
+        '[21:18:05] [连接] 已建立独立文件连接 → DESKTOP-8N6J1D2 (516 029 521) [file_slot #1]',
+        '[21:18:08] [下载] 开始下载 设计评审纪要.pdf (4.6 MB)',
+        '[21:18:10] [完成] 设计评审纪要.pdf SHA-256 校验通过，耗时 2s',
+        '[21:19:01] [上传] 开始上传 Twinsill-0.1.15-Win.zip (69.0 MB) [滑动窗口 window=16]',
+      ]
+    };
+
+    function createTransferTab(devId) {
+      const dev = devices[devId] || devices['516 029 521'];
+      return {
+        deviceId: dev.id,
+        localPath: 'E:\\workspace\\myself\\NexDesk\\target',
+        localHistory: ['E:\\workspace\\myself\\NexDesk\\target'],
+        localSelected: new Set(),
+        localHidden: false,
+        localSort: { key: 'name', asc: true },
+        remotePath: dev.defaultPath,
+        remoteHistory: [dev.defaultPath],
+        remoteSelected: new Set(),
+        remoteHidden: false,
+        remoteSort: { key: 'name', asc: true },
+      };
+    }
+
+    function addLog(line) {
+      const now = new Date();
+      const ts = now.toTimeString().slice(0, 8);
+      app.logs.unshift(`[${ts}] ${line}`);
+      renderTransferPanel();
+    }
+
+    // ---------- Formatting ----------
+    function fmtBytes(b) {
+      if (b < 1024) return b + ' B';
+      const kb = b / 1024;
+      if (kb < 1024) return kb.toFixed(kb >= 100 ? 0 : 1) + ' KB';
+      const mb = kb / 1024;
+      if (mb < 1024) return mb.toFixed(mb >= 100 ? 0 : 1) + ' MB';
+      return (mb / 1024).toFixed(2) + ' GB';
+    }
+    function fmtTime(sec) {
+      const h = String(Math.floor(sec / 3600)).padStart(2, '0');
+      const m = String(Math.floor((sec % 3600) / 60)).padStart(2, '0');
+      const s = String(sec % 60).padStart(2, '0');
+      return `${h}:${m}:${s}`;
+    }
+
+    // ---------- Window Management (Drag / Resize / Max / Min / Focus) ----------
+    function bringToFront(key) {
+      const el = document.getElementById('win-' + key);
+      if (!el) return;
+      zTop += 1;
+      el.style.zIndex = zTop;
+      renderDock();
+    }
+
+    function focusOrOpenWindow(key) {
+      if (key === 'remote' && app.remoteTabs.length === 0) {
+        openRemoteTab('516 029 521');
+        return;
+      }
+      if (key === 'transfer' && app.transferTabs.length === 0) {
+        openTransferTab('516 029 521');
+        return;
+      }
+      winState[key].open = true;
+      winState[key].minimized = false;
+      document.getElementById('win-' + key).classList.remove('hidden');
+      bringToFront(key);
+    }
+
+    function minimizeWindow(key) {
+      winState[key].minimized = true;
+      document.getElementById('win-' + key).classList.add('hidden');
+      renderDock();
+    }
+
+    function toggleMaximize(key) {
+      const el = document.getElementById('win-' + key);
+      const st = winState[key];
+      if (!st.maximized) {
+        st.prev = { left: el.style.left, top: el.style.top, width: el.style.width, height: el.style.height };
+        el.style.left = '8px';
+        el.style.top = '8px';
+        el.style.width = 'calc(100% - 16px)';
+        el.style.height = 'calc(100% - 16px)';
+        st.maximized = true;
+      } else {
+        Object.assign(el.style, st.prev);
+        st.maximized = false;
+      }
+      bringToFront(key);
+    }
+
+    let dragCtx = null;
+    function startDrag(e, key) {
+      if (winState[key].maximized) return;
+      bringToFront(key);
+      const el = document.getElementById('win-' + key);
+      dragCtx = { key, el, startX: e.clientX, startY: e.clientY, origL: el.offsetLeft, origT: el.offsetTop };
+      window.addEventListener('mousemove', onDragMove);
+      window.addEventListener('mouseup', stopDragResize);
+    }
+    function onDragMove(e) {
+      if (!dragCtx) return;
+      const dx = e.clientX - dragCtx.startX;
+      const dy = e.clientY - dragCtx.startY;
+      dragCtx.el.style.left = Math.max(0, dragCtx.origL + dx) + 'px';
+      dragCtx.el.style.top = Math.max(0, dragCtx.origT + dy) + 'px';
+    }
+
+    let resizeCtx = null;
+    function startResize(e, key) {
+      e.stopPropagation();
+      if (winState[key].maximized) return;
+      bringToFront(key);
+      const el = document.getElementById('win-' + key);
+      resizeCtx = { key, el, startX: e.clientX, startY: e.clientY, origW: el.offsetWidth, origH: el.offsetHeight };
+      window.addEventListener('mousemove', onResizeMove);
+      window.addEventListener('mouseup', stopDragResize);
+    }
+    function onResizeMove(e) {
+      if (!resizeCtx) return;
+      const w = Math.max(580, resizeCtx.origW + (e.clientX - resizeCtx.startX));
+      const h = Math.max(400, resizeCtx.origH + (e.clientY - resizeCtx.startY));
+      resizeCtx.el.style.width = w + 'px';
+      resizeCtx.el.style.height = h + 'px';
+    }
+    function stopDragResize() {
+      dragCtx = null;
+      resizeCtx = null;
+      window.removeEventListener('mousemove', onDragMove);
+      window.removeEventListener('mousemove', onResizeMove);
+      window.removeEventListener('mouseup', stopDragResize);
+    }
+
+    function renderDock() {
+      document.getElementById('cnt-rd').textContent = app.remoteTabs.length;
+      document.getElementById('cnt-ft').textContent = app.transferTabs.length;
+      ['main', 'remote', 'transfer'].forEach(k => {
+        const btn = document.getElementById('dock-' + k);
+        const visible = winState[k].open && !winState[k].minimized;
+        btn.className = 'px-2.5 py-1 rounded-md font-medium transition-colors ' +
+          (visible ? 'bg-[var(--primary)] text-[var(--primary-foreground)]' : 'text-[var(--muted-foreground)] hover:bg-[var(--sidebar)]');
+      });
+    }
+
+    // ---------- Independent Remote & File Connection Lifecycle ----------
+    function openRemoteTab(devId) {
+      if (!devices[devId]) devId = '516 029 521';
+      if (!app.remoteTabs.includes(devId)) {
+        app.remoteTabs.push(devId);
+        addLog(`[远控] 建立远程协助连接 → ${devices[devId].name} (${devId}) [desktop_slot]`);
+      }
+      app.activeRemoteTab = devId;
+      winState.remote.open = true;
+      winState.remote.minimized = false;
+      document.getElementById('win-remote').classList.remove('hidden');
+      bringToFront('remote');
+      renderRemoteWindow();
+      renderDevicesPage();
+      renderDock();
+    }
+
+    function closeRemoteTab(devId) {
+      app.remoteTabs = app.remoteTabs.filter(id => id !== devId);
+      addLog(`[远控] 已断开远程协助 ${devices[devId].name}（文件传输连接不受影响）`);
+      if (app.remoteTabs.length === 0) {
+        winState.remote.open = false;
+        document.getElementById('win-remote').classList.add('hidden');
+      } else if (app.activeRemoteTab === devId) {
+        app.activeRemoteTab = app.remoteTabs[0];
+      }
+      renderRemoteWindow();
+      renderDevicesPage();
+      renderDock();
+      if (app.transferTabs.length > 0) {
+        showToast('远控已断开 — 文件传输窗口与正在传输的任务完全不受影响！');
+      }
+    }
+
+    function closeActiveRemoteTab() {
+      if (app.activeRemoteTab) closeRemoteTab(app.activeRemoteTab);
+    }
+
+    function closeRemoteWindow() {
+      app.remoteTabs = [];
+      winState.remote.open = false;
+      document.getElementById('win-remote').classList.add('hidden');
+      addLog('[远控] 已关闭远程协助窗口（独立文件传输连接保持运行）');
+      renderDevicesPage();
+      renderDock();
+      showToast(app.transferTabs.length > 0 ? '远程协助窗口已关闭 — 文件传输连接不受影响，继续高速传输！' : '远程协助窗口已关闭');
+    }
+
+    function openTransferTab(devId, fromRemote = false) {
+      if (!devices[devId]) devId = '516 029 521';
+      let tab = app.transferTabs.find(t => t.deviceId === devId);
+      if (!tab) {
+        tab = createTransferTab(devId);
+        app.transferTabs.push(tab);
+        addLog(`[文件连接] 已建立独立文件连接 → ${devices[devId].name} (${devId})${fromRemote ? ' [免密继承远控凭据]' : ''} [file_slot]`);
+      }
+      app.activeTransferTabId = devId;
+      winState.transfer.open = true;
+      winState.transfer.minimized = false;
+      document.getElementById('win-transfer').classList.remove('hidden');
+      bringToFront('transfer');
+      renderTransferWindow();
+      renderDevicesPage();
+      renderDock();
+      if (fromRemote) showToast(`已打开「${devices[devId].name}」独立文件传输窗口（可拖动/缩放，关远控不断开）`);
+    }
+
+    function closeTransferTab(devId) {
+      app.transferTabs = app.transferTabs.filter(t => t.deviceId !== devId);
+      addLog(`[文件连接] 已断开文件连接 ${devices[devId].name}（远程协助不受影响）`);
+      if (app.transferTabs.length === 0) {
+        winState.transfer.open = false;
+        document.getElementById('win-transfer').classList.add('hidden');
+      } else if (app.activeTransferTabId === devId) {
+        app.activeTransferTabId = app.transferTabs[0].deviceId;
+      }
+      renderTransferWindow();
+      renderDevicesPage();
+      renderDock();
+      if (app.remoteTabs.length > 0) {
+        showToast('文件连接已断开 — 远程协助窗口与画面完全不受影响！');
+      }
+    }
+
+    function closeTransferWindow() {
+      const running = app.tasks.filter(t => t.status === 'running').length;
+      if (running > 0) {
+        openModal(`
+          <div class="px-4 py-3 border-b border-[var(--border)] font-semibold text-sm">关闭文件传输窗口？</div>
+          <div class="p-4 text-xs text-[var(--muted-foreground)]">当前还有 <strong>${running}</strong> 项文件正在传输。关闭窗口将断开所有文件连接（不会影响已打开的远程协助窗口）。</div>
+          <div class="px-4 py-3 border-t border-[var(--border)] bg-[var(--sidebar)] flex justify-end gap-2">
+            <button onclick="closeModal()" class="px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)]">取消</button>
+            <button onclick="closeModal(); forceCloseTransferWindow()" class="px-3 py-1.5 rounded-lg bg-[var(--error)] text-white font-medium">确认关闭</button>
+          </div>
+        `);
+      } else {
+        forceCloseTransferWindow();
+      }
+    }
+
+    function forceCloseTransferWindow() {
+      app.transferTabs = [];
+      app.tasks.forEach(t => { if (t.status === 'running') t.status = 'paused'; });
+      winState.transfer.open = false;
+      document.getElementById('win-transfer').classList.add('hidden');
+      addLog('[文件连接] 已关闭文件传输窗口（远程协助保持运行）');
+      renderDevicesPage();
+      renderDock();
+      showToast(app.remoteTabs.length > 0 ? '文件传输窗口已关闭 — 远程协助完全不受影响！' : '文件传输窗口已关闭');
+    }
+
+    function openFileTransferFromRemote() {
+      openTransferTab(app.activeRemoteTab || '516 029 521', true);
+    }
+
+    function connectFromAssist(mode) {
+      const raw = (document.getElementById('assist-code-input').value || '').trim();
+      const matched = Object.keys(devices).find(k => k.replace(/\s+/g,'') === raw.replace(/\s+/g,'')) || '516 029 521';
+      if (mode === 'remote') openRemoteTab(matched);
+      else openTransferTab(matched);
+    }
+
+    // ---------- Main Window Navigation & File Center (图 3) ----------
+    function switchMainNav(nav) {
+      app.mainNav = nav;
+      ['assist', 'devices', 'filecenter'].forEach(n => {
+        document.getElementById('main-page-' + n).classList.toggle('hidden', n !== nav);
+        const btn = document.getElementById('nav-' + n);
+        btn.className = 'w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-left transition-colors ' +
+          (n === nav ? 'bg-[var(--primary)] text-[var(--primary-foreground)] font-medium' : 'text-[var(--muted-foreground)] hover:bg-[var(--card)]');
+      });
+      renderDevicesPage();
+      renderFileCenter();
+    }
+
+    function renderDevicesPage() {
+      const box = document.getElementById('devices-cards');
+      if (!box) return;
+      box.innerHTML = Object.values(devices).map(d => {
+        const rdOn = app.remoteTabs.includes(d.id);
+        const ftOn = app.transferTabs.some(t => t.deviceId === d.id);
+        return `
+          <div class="p-3.5 rounded-xl border border-[var(--border)] bg-[var(--sidebar)]/40 flex flex-wrap items-center justify-between gap-3">
+            <div class="space-y-0.5">
+              <div class="flex items-center gap-2">
+                <span class="w-2 h-2 rounded-full bg-[var(--success)]"></span>
+                <span class="font-semibold text-sm">${d.name}</span>
+                <span class="font-mono text-[var(--muted-foreground)]">${d.id}</span>
+                ${rdOn ? '<span class="px-1.5 py-0.5 rounded bg-[var(--success)]/15 text-[var(--success)] font-medium">远控中</span>' : ''}
+                ${ftOn ? '<span class="px-1.5 py-0.5 rounded bg-[var(--primary)]/15 text-[var(--primary)] font-medium">文件已连</span>' : ''}
+              </div>
+              <div class="text-[var(--muted-foreground)]">${d.os} · ${d.scope}</div>
+            </div>
+            <div class="flex items-center gap-2">
+              <button onclick="openRemoteTab('${d.id}')" class="px-3 py-1.5 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] font-medium">🖥 ${rdOn ? '聚焦远控' : '远程控制'}</button>
+              <button onclick="openTransferTab('${d.id}')" class="px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--background)] font-medium">⇄ ${ftOn ? '聚焦文件窗' : '文件传输'}</button>
+            </div>
+          </div>`;
+      }).join('');
+    }
+
+    function switchFcTab(tab) {
+      app.fcTab = tab;
+      document.getElementById('fc-view-send').classList.toggle('hidden', tab !== 'send');
+      document.getElementById('fc-view-history').classList.toggle('hidden', tab !== 'history');
+      ['send', 'history'].forEach(t => {
+        const el = document.getElementById('fc-tab-' + t);
+        el.className = 'w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left font-medium ' +
+          (t === tab ? 'bg-[var(--primary)]/15 text-[var(--primary)]' : 'text-[var(--muted-foreground)] hover:bg-[var(--card)]');
+      });
+      renderFileCenter();
+    }
+
+    function switchFcSendMode(mode) {
+      app.fcSendMode = mode;
+      document.getElementById('fc-target-list-box').classList.toggle('hidden', mode !== 'list');
+      document.getElementById('fc-target-code-box').classList.toggle('hidden', mode !== 'code');
+      ['list', 'code'].forEach(m => {
+        const el = document.getElementById('fc-mode-' + m);
+        el.className = 'px-3.5 py-1.5 rounded-full border font-medium transition-colors ' +
+          (m === mode ? 'border-[var(--primary)] text-[var(--primary)] bg-[var(--primary)]/10' : 'border-[var(--border)] text-[var(--muted-foreground)]');
+      });
+    }
+
+    function fcAddMockFiles(kind) {
+      const sample = kind === 'folder' ? '发布包-20261207/' : `演示文档-${Math.floor(10 + Math.random() * 89)}.pdf`;
+      if (!app.fcStaged.includes(sample)) app.fcStaged.push(sample);
+      renderFileCenter();
+    }
+
+    function fcRemoveStaged(name) {
+      app.fcStaged = app.fcStaged.filter(x => x !== name);
+      renderFileCenter();
+    }
+
+    function fcToggleTarget(id) {
+      if (app.fcCheckedDevices.has(id)) app.fcCheckedDevices.delete(id);
+      else app.fcCheckedDevices.add(id);
+      renderFileCenter();
+    }
+
+    function fcConfirmSend() {
+      if (app.fcStaged.length === 0) { showToast('请先添加要发送的文件或文件夹'); return; }
+      let targetIds = [];
+      if (app.fcSendMode === 'list') {
+        targetIds = Array.from(app.fcCheckedDevices);
+      } else {
+        const raw = (document.getElementById('fc-code-input').value || '').trim();
+        const found = Object.keys(devices).find(k => k.replace(/\s+/g,'') === raw.replace(/\s+/g,'')) || '516 029 521';
+        targetIds = [found];
+      }
+      if (targetIds.length === 0) { showToast('请至少选择一台接收设备'); return; }
+
+      targetIds.forEach(devId => {
+        const dev = devices[devId];
+        if (!dev.writable) { showToast(`${dev.name} 仅只读，已跳过`); return; }
+        openTransferTab(devId);
+        app.fcStaged.forEach(name => {
+          app.tasks.unshift({
+            id: app.nextTaskId++,
+            deviceId: devId,
+            deviceName: dev.name,
+            dir: 'upload',
+            name,
+            total: 36 * 1024 * 1024,
+            done: 0,
+            elapsed: 0,
+            speed: (24 + Math.random() * 18) * 1024 * 1024,
+            status: 'running'
+          });
+          addLog(`[文件中心] 通过独立连接向 ${dev.name} 发送 ${name}`);
+        });
+      });
+      renderTransferPanel();
+      showToast(`已通过独立文件连接向 ${targetIds.length} 台设备发起发送`);
+    }
+
+    function renderFileCenter() {
+      const q = (document.getElementById('fc-dev-search')?.value || '').trim().toLowerCase();
+      const devList = Object.values(devices).filter(d => !q || d.name.toLowerCase().includes(q) || d.id.includes(q));
+
+      document.getElementById('fc-sidebar-devices').innerHTML = devList.map(d => `
+        <button onclick="openTransferTab('${d.id}')" class="w-full px-2 py-1.5 rounded-lg hover:bg-[var(--card)] flex items-center justify-between gap-1.5 text-left">
+          <div class="flex items-center gap-1.5 min-w-0">
+            <span class="w-2 h-2 rounded-full bg-[var(--success)] shrink-0"></span>
+            <span class="truncate font-medium">${d.name}</span>
+          </div>
+          <span class="text-[var(--primary)] shrink-0">双栏</span>
+        </button>`).join('');
+
+      document.getElementById('fc-staged-files').innerHTML = app.fcStaged.map(f => `
+        <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--card)] border border-[var(--border)]">
+          <span>${f.endsWith('/') ? '📁' : '📄'} ${f}</span>
+          <button onclick="fcRemoveStaged('${f}')" class="text-[var(--muted-foreground)] hover:text-[var(--error)]">×</button>
+        </span>`).join('');
+
+      document.getElementById('fc-check-devices').innerHTML = Object.values(devices).map(d => `
+        <label class="flex items-center justify-between gap-2 p-2 rounded-lg border border-[var(--border)] ${d.writable ? 'cursor-pointer hover:bg-[var(--sidebar)]' : 'opacity-50'}">
+          <div class="flex items-center gap-2 min-w-0">
+            <input type="checkbox" ${app.fcCheckedDevices.has(d.id) ? 'checked' : ''} ${d.writable ? '' : 'disabled'} onchange="fcToggleTarget('${d.id}')" class="accent-[var(--primary)]" />
+            <span class="font-medium truncate">${d.name}</span>
+          </div>
+          <span class="font-mono text-[var(--muted-foreground)] shrink-0">${d.writable ? d.id : '仅只读'}</span>
+        </label>`).join('');
+
+      const picked = Array.from(app.fcCheckedDevices).map(id => devices[id]).filter(Boolean);
+      document.getElementById('fc-selected-count').textContent = `已选中 ${picked.length} 项`;
+      document.getElementById('fc-selected-chips').innerHTML = picked.map(d => `
+        <div class="px-2.5 py-1.5 rounded-lg bg-[var(--card)] border border-[var(--border)] flex items-center justify-between">
+          <span class="font-medium">${d.name}</span>
+          <button onclick="fcToggleTarget('${d.id}')" class="text-[var(--muted-foreground)] hover:text-[var(--error)]">移除</button>
+        </div>`).join('');
+
+      document.getElementById('fc-history-cnt').textContent = app.history.length;
+      document.getElementById('fc-history-rows').innerHTML = app.history.map(h => `
+        <div class="grid grid-cols-12 px-3 py-2 items-center">
+          <span class="col-span-4 truncate font-medium">${h.dir === 'upload' ? '↑' : '↓'} ${h.name}</span>
+          <span class="col-span-3 truncate text-[var(--muted-foreground)]">${h.device}</span>
+          <span class="col-span-2 text-right tabular-nums text-[var(--muted-foreground)]">${fmtBytes(h.size)}</span>
+          <span class="col-span-2 text-center text-[var(--success)]">传输成功</span>
+          <button onclick="openDownloadDirToast('${h.name}')" class="col-span-1 text-right text-[var(--primary)] hover:underline">目录</button>
+        </div>`).join('');
+
+      const activeCnt = app.tasks.filter(t => t.status === 'running').length;
+      const badge = document.getElementById('fc-badge');
+      badge.textContent = activeCnt;
+      badge.classList.toggle('hidden', activeCnt === 0);
+    }
+
+    // ---------- Remote Control Window Rendering ----------
+    function toggleRdBall(force) {
+      const m = document.getElementById('rd-ball-menu');
+      if (typeof force === 'boolean') m.classList.toggle('hidden', !force);
+      else m.classList.toggle('hidden');
+    }
+
+    function renderRemoteWindow() {
+      const box = document.getElementById('rd-tabs');
+      box.innerHTML = app.remoteTabs.map(id => {
+        const d = devices[id];
+        const active = id === app.activeRemoteTab;
+        return `
+          <div onclick="app.activeRemoteTab='${id}'; renderRemoteWindow()" class="flex items-center gap-2 px-2.5 py-1 rounded-t-lg border cursor-pointer ${active ? 'bg-[var(--card)] border-[var(--border)] border-b-0 font-medium' : 'border-transparent text-[var(--muted-foreground)] hover:bg-[var(--card)]/50'}">
+            <span class="w-2 h-2 rounded-full bg-[var(--success)]"></span>
+            <span class="truncate max-w-[150px]">${d.name}</span>
+            <button onclick="event.stopPropagation(); closeRemoteTab('${id}')" class="hover:text-[var(--error)] ml-0.5">×</button>
+          </div>`;
+      }).join('');
+      const cur = devices[app.activeRemoteTab];
+      if (cur) {
+        document.getElementById('rd-screen-title').textContent = `正在远程控制：${cur.name} (${cur.id})`;
+      }
+    }
+
+    // ---------- Independent File Transfer Window Rendering (图 4) ----------
+    function activeFtTab() {
+      return app.transferTabs.find(t => t.deviceId === app.activeTransferTabId) || app.transferTabs[0];
+    }
+
+    function openNewFileTabModal() {
+      openModal(`
+        <div class="px-4 py-3 border-b border-[var(--border)] flex justify-between items-center font-semibold text-sm">
+          <span>新建文件传输标签页</span>
+          <button onclick="closeModal()" class="text-[var(--muted-foreground)]">✕</button>
+        </div>
+        <div class="p-4 space-y-2">
+          ${Object.values(devices).map(d => `
+            <button onclick="closeModal(); openTransferTab('${d.id}')" class="w-full p-2.5 rounded-lg border border-[var(--border)] hover:bg-[var(--sidebar)] flex items-center justify-between text-left">
+              <div><div class="font-medium">${d.name}</div><div class="text-[var(--muted-foreground)] font-mono">${d.id} · ${d.scope}</div></div>
+              <span class="text-[var(--primary)] font-medium">打开 Tab →</span>
+            </button>`).join('')}
+        </div>
+      `);
+    }
+
+    function renderTransferWindow() {
+      const tab = activeFtTab();
+      if (!tab) return;
+      const dev = devices[tab.deviceId];
+
+      // Top Multi-Tab Strip
+      document.getElementById('ft-tabs').innerHTML = app.transferTabs.map(t => {
+        const d = devices[t.deviceId];
+        const active = t.deviceId === tab.deviceId;
+        return `
+          <div onclick="app.activeTransferTabId='${t.deviceId}'; renderTransferWindow()" class="flex items-center gap-2 px-3 py-1 rounded-t-lg border cursor-pointer ${active ? 'bg-[var(--card)] border-[var(--border)] border-b-0 font-medium' : 'border-transparent text-[var(--muted-foreground)] hover:bg-[var(--card)]/50'}">
+            <span>⇄</span>
+            <span class="truncate max-w-[160px]">${d.name}</span>
+            <button onclick="event.stopPropagation(); closeTransferTab('${t.deviceId}')" title="断开该设备文件连接" class="hover:text-[var(--error)] ml-0.5">×</button>
+          </div>`;
+      }).join('');
+
+      document.getElementById('ft-remote-identity').textContent = `${dev.name} (${dev.id})`;
+      document.getElementById('ft-remote-scope').textContent = dev.scope;
+      document.getElementById('ft-remote-mkdir-btn').disabled = !dev.writable;
+      document.getElementById('ft-remote-mkdir-btn').classList.toggle('opacity-40', !dev.writable);
+
+      // Path Dropdowns
+      const localOpts = Array.from(new Set([tab.localPath, ...localFs.roots]));
+      document.getElementById('ft-local-path-select').innerHTML = localOpts.map(p => `<option value="${p}" ${p === tab.localPath ? 'selected' : ''}>${p}</option>`).join('');
+
+      const remoteOpts = Array.from(new Set([tab.remotePath, ...dev.roots]));
+      document.getElementById('ft-remote-path-select').innerHTML = remoteOpts.map(p => `<option value="${p}" ${p === tab.remotePath ? 'selected' : ''}>${p}</option>`).join('');
+
+      document.getElementById('ft-local-hidden').checked = tab.localHidden;
+      document.getElementById('ft-remote-hidden').checked = tab.remoteHidden;
+
+      renderFtPane('local', tab, dev);
+      renderFtPane('remote', tab, dev);
+      renderTransferPanel();
+    }
+
+    function getFtEntries(side, tab, dev) {
+      const raw = side === 'local' ? (localFs.files[tab.localPath] || []) : (dev.files[tab.remotePath] || []);
+      const showHidden = side === 'local' ? tab.localHidden : tab.remoteHidden;
+      const q = (document.getElementById(`ft-${side}-search`)?.value || '').trim().toLowerCase();
+      const sort = side === 'local' ? tab.localSort : tab.remoteSort;
+
+      return raw
+        .filter(e => (showHidden || !e.hidden) && (!q || e.name.toLowerCase().includes(q)))
+        .slice()
+        .sort((a, b) => {
+          if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1;
+          let cmp = 0;
+          if (sort.key === 'size') cmp = a.size - b.size;
+          else if (sort.key === 'mtime') cmp = a.mtime.localeCompare(b.mtime);
+          else cmp = a.name.localeCompare(b.name);
+          return sort.asc ? cmp : -cmp;
+        });
+    }
+
+    function renderFtPane(side, tab, dev) {
+      const items = getFtEntries(side, tab, dev);
+      const selected = side === 'local' ? tab.localSelected : tab.remoteSelected;
+      const el = document.getElementById(`ft-${side}-list`);
+
+      if (items.length === 0) {
+        el.innerHTML = `<div class="py-14 text-center text-[var(--muted-foreground)]">📂 当前目录为空</div>`;
+      } else {
+        el.innerHTML = items.map((e, idx) => {
+          const isSel = selected.has(e.name);
+          const icon = e.kind === 'dir' ? '📁' : (e.name.endsWith('.zip') || e.name.endsWith('.dmg') ? '📦' : '📄');
+          const manageBtns = (side === 'remote' && dev.writable)
+            ? `<span class="opacity-0 group-hover:opacity-100 inline-flex items-center gap-1 ml-1">
+                 <button onclick="event.stopPropagation(); openRenameModal('${e.name}')" title="重命名" class="hover:text-[var(--primary)]">✎</button>
+                 <button onclick="event.stopPropagation(); openDeleteModal('${e.name}')" title="删除" class="hover:text-[var(--error)]">🗑</button>
+               </span>`
+            : '';
+          return `
+            <div onclick="ftRowClick(event, '${side}', '${e.name}', ${idx})" ondblclick="${e.kind === 'dir' ? `ftEnterDir('${side}', '${e.name}')` : ''}"
+                 class="group grid grid-cols-12 px-3 py-1.5 items-center cursor-pointer transition-colors ${isSel ? 'bg-[var(--primary)]/15' : 'hover:bg-[var(--sidebar)]/60'}">
+              <div class="col-span-5 flex items-center gap-1.5 min-w-0">
+                <span>${icon}</span>
+                <span class="truncate ${e.hidden ? 'opacity-60' : ''}">${e.name}</span>
+                ${manageBtns}
+              </div>
+              <span class="col-span-2 text-right tabular-nums text-[var(--muted-foreground)]">${e.kind === 'dir' ? '—' : fmtBytes(e.size)}</span>
+              <span class="col-span-2 pl-2 truncate text-[var(--muted-foreground)]">${e.type}</span>
+              <span class="col-span-3 text-right tabular-nums text-[var(--muted-foreground)]">${e.mtime}</span>
+            </div>`;
+        }).join('');
+      }
+
+      if (side === 'local') {
+        document.getElementById('ft-local-status').textContent = `${selected.size} 个对象被选定（可按 Shift 多选）`;
+        document.getElementById('ft-btn-send-right').disabled = selected.size === 0 || !dev.writable;
+      } else {
+        document.getElementById('ft-remote-status').textContent = `${selected.size} 个对象被选定${!dev.writable ? '（只读）' : ''}`;
+        document.getElementById('ft-btn-send-left').disabled = selected.size === 0;
+      }
+    }
+
+    function ftRowClick(e, side, name, idx) {
+      const tab = activeFtTab();
+      const set = side === 'local' ? tab.localSelected : tab.remoteSelected;
+      if (e.shiftKey || e.ctrlKey || e.metaKey) {
+        if (set.has(name)) set.delete(name); else set.add(name);
+      } else {
+        if (set.has(name) && set.size === 1) set.clear();
+        else { set.clear(); set.add(name); }
+      }
+      renderTransferWindow();
+    }
+
+    function ftEnterDir(side, name) {
+      const tab = activeFtTab();
+      const dev = devices[tab.deviceId];
+      if (side === 'local') {
+        const sep = tab.localPath.includes('\\') ? '\\' : '/';
+        const next = tab.localPath === '此电脑' ? `${name}\\` : `${tab.localPath}${sep}${name}`;
+        localFs.files[next] = localFs.files[next] || [];
+        tab.localPath = next;
+        tab.localHistory.push(next);
+        tab.localSelected.clear();
+      } else {
+        const sep = tab.remotePath.includes('\\') ? '\\' : '/';
+        const next = tab.remotePath.endsWith(sep) ? `${tab.remotePath}${name}` : `${tab.remotePath}${sep}${name}`;
+        dev.files[next] = dev.files[next] || [];
+        tab.remotePath = next;
+        tab.remoteHistory.push(next);
+        tab.remoteSelected.clear();
+      }
+      renderTransferWindow();
+    }
+
+    function ftJumpQuick(side, path) {
+      const tab = activeFtTab();
+      if (side === 'local') { tab.localPath = path; tab.localHistory.push(path); tab.localSelected.clear(); }
+      else { tab.remotePath = path; tab.remoteHistory.push(path); tab.remoteSelected.clear(); }
+      renderTransferWindow();
+    }
+
+    function ftNavHome(side) {
+      const tab = activeFtTab();
+      const dev = devices[tab.deviceId];
+      ftJumpQuick(side, side === 'local' ? localFs.roots[0] : dev.defaultPath);
+    }
+
+    function ftNavBack(side) {
+      const tab = activeFtTab();
+      const hist = side === 'local' ? tab.localHistory : tab.remoteHistory;
+      if (hist.length > 1) {
+        hist.pop();
+        if (side === 'local') { tab.localPath = hist[hist.length - 1]; tab.localSelected.clear(); }
+        else { tab.remotePath = hist[hist.length - 1]; tab.remoteSelected.clear(); }
+        renderTransferWindow();
+      }
+    }
+
+    function ftNavUp(side) {
+      const tab = activeFtTab();
+      const cur = side === 'local' ? tab.localPath : tab.remotePath;
+      const sep = cur.includes('\\') ? '\\' : '/';
+      const parts = cur.split(sep).filter(Boolean);
+      if (parts.length > 1) {
+        parts.pop();
+        const next = (cur.startsWith('/') ? '/' : '') + parts.join(sep) + (parts.length === 1 && sep === '\\' ? '\\' : '');
+        ftJumpQuick(side, next);
+      }
+    }
+
+    function ftSort(side, key) {
+      const tab = activeFtTab();
+      const s = side === 'local' ? tab.localSort : tab.remoteSort;
+      if (s.key === key) s.asc = !s.asc; else { s.key = key; s.asc = true; }
+      renderTransferWindow();
+    }
+
+    function ftToggleHidden(side, val) {
+      const tab = activeFtTab();
+      if (side === 'local') tab.localHidden = val; else tab.remoteHidden = val;
+      renderTransferWindow();
+    }
+
+    function ftStartTransfer(dir) {
+      const tab = activeFtTab();
+      const dev = devices[tab.deviceId];
+      const names = Array.from(dir === 'upload' ? tab.localSelected : tab.remoteSelected);
+      if (!names.length) return;
+      const targetNames = (dir === 'upload' ? (dev.files[tab.remotePath] || []) : (localFs.files[tab.localPath] || [])).map(e => e.name);
+      const conflict = names.some(n => targetNames.includes(n));
+
+      if (conflict) {
+        openModal(`
+          <div class="px-4 py-3 border-b border-[var(--border)] font-semibold text-sm">检测到同名文件冲突</div>
+          <div class="p-4 space-y-2 text-xs">
+            <div class="text-[var(--muted-foreground)]">目标目录已存在同名文件（${names.find(n => targetNames.includes(n))}），请选择处理方式：</div>
+            <label class="flex items-center gap-2 p-2 rounded border border-[var(--border)]"><input type="radio" name="cf" checked class="accent-[var(--primary)]" /> 保留两份（自动重命名）</label>
+            <label class="flex items-center gap-2 p-2 rounded border border-[var(--border)]"><input type="radio" name="cf" class="accent-[var(--primary)]" /> 覆盖替换已有文件</label>
+            <label class="flex items-center gap-2 p-2 rounded border border-[var(--border)]"><input type="radio" name="cf" class="accent-[var(--primary)]" /> 跳过同名文件</label>
+          </div>
+          <div class="px-4 py-3 border-t border-[var(--border)] bg-[var(--sidebar)] flex justify-end gap-2">
+            <button onclick="closeModal()" class="px-3 py-1.5 rounded border border-[var(--border)] bg-[var(--card)]">取消</button>
+            <button onclick="closeModal(); enqueueFt('${dir}')" class="px-3 py-1.5 rounded bg-[var(--primary)] text-[var(--primary-foreground)] font-medium">开始传输</button>
+          </div>
+        `);
+      } else {
+        enqueueFt(dir);
+      }
+    }
+
+    function enqueueFt(dir) {
+      const tab = activeFtTab();
+      const dev = devices[tab.deviceId];
+      const sourceItems = getFtEntries(dir === 'upload' ? 'local' : 'remote', tab, dev);
+      const names = Array.from(dir === 'upload' ? tab.localSelected : tab.remoteSelected);
+      names.forEach(name => {
+        const entry = sourceItems.find(i => i.name === name);
+        app.tasks.unshift({
+          id: app.nextTaskId++,
+          deviceId: dev.id,
+          deviceName: dev.name,
+          dir,
+          name,
+          total: (entry && entry.size > 0) ? entry.size : 28 * 1024 * 1024,
+          done: 0,
+          elapsed: 0,
+          speed: (22 + Math.random() * 24) * 1024 * 1024,
+          status: 'running'
+        });
+        addLog(`[${dir === 'upload' ? '上传' : '下载'}] 开始${dir === 'upload' ? '上传' : '下载'} ${name} (${dev.name})`);
+      });
+      tab.localSelected.clear();
+      tab.remoteSelected.clear();
+      renderTransferWindow();
+    }
+
+    // ---------- Mkdir / Rename / Delete ----------
+    function openMkdirModal(side) {
+      openModal(`
+        <div class="px-4 py-3 border-b border-[var(--border)] font-semibold text-sm">${side === 'local' ? '在本机新建文件夹' : '在远端新建文件夹'}</div>
+        <div class="p-4"><input id="mk-name" value="新建文件夹" class="w-full bg-[var(--background)] border border-[var(--border)] rounded-lg px-3 py-2 focus:outline-none" /></div>
+        <div class="px-4 py-3 border-t border-[var(--border)] bg-[var(--sidebar)] flex justify-end gap-2">
+          <button onclick="closeModal()" class="px-3 py-1.5 rounded border border-[var(--border)] bg-[var(--card)]">取消</button>
+          <button onclick="confirmMkdir('${side}')" class="px-3 py-1.5 rounded bg-[var(--primary)] text-[var(--primary-foreground)] font-medium">创建</button>
+        </div>
+      `);
+    }
+    function confirmMkdir(side) {
+      const name = (document.getElementById('mk-name')?.value || '').trim();
+      if (!name) return;
+      const tab = activeFtTab();
+      const dev = devices[tab.deviceId];
+      const list = side === 'local' ? (localFs.files[tab.localPath] ||= []) : (dev.files[tab.remotePath] ||= []);
+      list.unshift({ name, kind: 'dir', size: 0, type: '文件夹', mtime: '2026/12/07 21:55' });
+      addLog(`[目录] 已在${side === 'local' ? '本机' : dev.name}新建文件夹「${name}」`);
+      closeModal();
+      renderTransferWindow();
+    }
+
+    function openRenameModal(oldName) {
+      openModal(`
+        <div class="px-4 py-3 border-b border-[var(--border)] font-semibold text-sm">重命名远端项目</div>
+        <div class="p-4"><input id="rn-name" value="${oldName}" class="w-full bg-[var(--background)] border border-[var(--border)] rounded-lg px-3 py-2 focus:outline-none" /></div>
+        <div class="px-4 py-3 border-t border-[var(--border)] bg-[var(--sidebar)] flex justify-end gap-2">
+          <button onclick="closeModal()" class="px-3 py-1.5 rounded border border-[var(--border)] bg-[var(--card)]">取消</button>
+          <button onclick="confirmRename('${oldName}')" class="px-3 py-1.5 rounded bg-[var(--primary)] text-[var(--primary-foreground)] font-medium">确认重命名</button>
+        </div>
+      `);
+    }
+    function confirmRename(oldName) {
+      const next = (document.getElementById('rn-name')?.value || '').trim();
+      if (!next) return;
+      const tab = activeFtTab();
+      const dev = devices[tab.deviceId];
+      const item = (dev.files[tab.remotePath] || []).find(i => i.name === oldName);
+      if (item) item.name = next;
+      addLog(`[重命名] ${dev.name}: ${oldName} → ${next}`);
+      closeModal();
+      renderTransferWindow();
+    }
+
+    function openDeleteModal(name) {
+      openModal(`
+        <div class="px-4 py-3 border-b border-[var(--border)] font-semibold text-sm text-[var(--error)]">确认删除远端项目？</div>
+        <div class="p-4 text-[var(--muted-foreground)]">将永久删除远端「<strong class="text-[var(--foreground)]">${name}</strong>」，此操作不可撤销。</div>
+        <div class="px-4 py-3 border-t border-[var(--border)] bg-[var(--sidebar)] flex justify-end gap-2">
+          <button onclick="closeModal()" class="px-3 py-1.5 rounded border border-[var(--border)] bg-[var(--card)]">取消</button>
+          <button onclick="confirmDelete('${name}')" class="px-3 py-1.5 rounded bg-[var(--error)] text-white font-medium">删除</button>
+        </div>
+      `);
+    }
+    function confirmDelete(name) {
+      const tab = activeFtTab();
+      const dev = devices[tab.deviceId];
+      dev.files[tab.remotePath] = (dev.files[tab.remotePath] || []).filter(i => i.name !== name);
+      addLog(`[删除] 已删除 ${dev.name} 的「${name}」`);
+      closeModal();
+      renderTransferWindow();
+    }
+
+    // ---------- Bottom Dual-Tab Transfer Panel ----------
+    function switchBottomTab(t) {
+      app.bottomTab = t;
+      document.getElementById('bt-view-list').classList.toggle('hidden', t !== 'list');
+      document.getElementById('bt-view-log').classList.toggle('hidden', t !== 'log');
+      document.getElementById('bt-tab-list').className = 'pb-0.5 font-semibold border-b-2 ' + (t === 'list' ? 'border-[var(--primary)] text-[var(--foreground)]' : 'border-transparent text-[var(--muted-foreground)]');
+      document.getElementById('bt-tab-log').className = 'pb-0.5 font-semibold border-b-2 ' + (t === 'log' ? 'border-[var(--primary)] text-[var(--foreground)]' : 'border-transparent text-[var(--muted-foreground)]');
+    }
+
+    function togglePause(id) {
+      const t = app.tasks.find(x => x.id === id);
+      if (!t) return;
+      if (t.status === 'running') { t.status = 'paused'; t.speed = 0; }
+      else if (t.status === 'paused') { t.status = 'running'; t.speed = 26 * 1024 * 1024; }
+      renderTransferPanel();
+    }
+    function removeTask(id) {
+      app.tasks = app.tasks.filter(x => x.id !== id);
+      renderTransferPanel();
+    }
+    function clearFinishedTasks() {
+      app.tasks = app.tasks.filter(x => x.status !== 'done');
+      renderTransferPanel();
+    }
+
+    function renderTransferPanel() {
+      const running = app.tasks.filter(t => t.status === 'running');
+      const totalSpeed = running.reduce((a, b) => a + b.speed, 0);
+      const remain = running.reduce((a, b) => a + Math.max(0, b.total - b.done), 0);
+      const eta = totalSpeed > 0 ? fmtTime(Math.ceil(remain / totalSpeed)) : '--:--:--';
+      document.getElementById('bt-summary').textContent = `当前: ${running.length}/${app.tasks.length} · 传输速度: ${totalSpeed > 0 ? fmtBytes(totalSpeed) + '/s' : '--'} · 剩余时间: ${eta}`;
+
+      const rows = document.getElementById('bt-task-rows');
+      rows.innerHTML = app.tasks.length === 0
+        ? `<div class="py-8 text-center text-[var(--muted-foreground)]">暂无传输任务</div>`
+        : app.tasks.map(t => {
+            const pct = Math.min(100, Math.round((t.done / t.total) * 100));
+            const prog = t.status === 'done'
+              ? `<span class="text-[var(--success)] font-medium">✓ 传输成功</span>`
+              : `<div class="flex items-center gap-1.5"><div class="flex-1 h-1.5 rounded-full bg-[var(--sidebar)] overflow-hidden"><div class="h-full bg-[var(--primary)]" style="width:${pct}%"></div></div><span class="tabular-nums">${pct}%</span></div>`;
+            const ops = t.status === 'done'
+              ? `<button onclick="openDownloadDirToast('${t.name}')" class="text-[var(--primary)] hover:underline">打开目录</button>`
+              : `<button onclick="togglePause(${t.id})" class="px-1.5 py-0.5 rounded border border-[var(--border)]">${t.status === 'running' ? '暂停' : '继续'}</button>
+                 <button onclick="removeTask(${t.id})" class="px-1.5 py-0.5 rounded border border-[var(--border)] text-[var(--error)]">取消</button>`;
+            return `
+              <div class="grid grid-cols-12 px-3 py-1.5 items-center tabular-nums">
+                <span class="col-span-3 truncate font-medium">${t.dir === 'upload' ? '↑' : '↓'} ${t.name}</span>
+                <span class="col-span-1 text-right text-[var(--muted-foreground)]">${fmtBytes(t.total)}</span>
+                <span class="col-span-2 text-right text-[var(--muted-foreground)]">${fmtBytes(t.done)}</span>
+                <span class="col-span-1 text-right text-[var(--muted-foreground)]">${fmtTime(t.elapsed)}</span>
+                <span class="col-span-1 text-right text-[var(--muted-foreground)]">${t.speed > 0 ? fmtBytes(t.speed) + '/s' : '--'}</span>
+                <div class="col-span-2 pl-3">${prog}</div>
+                <div class="col-span-2 text-right flex justify-end gap-1">${ops}</div>
+              </div>`;
+          }).join('');
+
+      document.getElementById('bt-view-log').innerHTML = app.logs.map(l => `<div>${l}</div>`).join('');
+      renderFileCenter();
+    }
+
+    // ---------- Modal & Toast ----------
+    function openModal(html) {
+      document.getElementById('modal-box').innerHTML = html;
+      document.getElementById('modal-backdrop').classList.remove('hidden');
+    }
+    function closeModal() {
+      document.getElementById('modal-backdrop').classList.add('hidden');
+    }
+    let toastTimer;
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.remove('hidden');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.add('hidden'), 3000);
+    }
+    function openDownloadDirToast(name) {
+      showToast(name ? `已在系统文件管理器中定位：${name}` : '已打开本地下载目录：C:\\Users\\Admin\\Downloads');
+    }
+
+    // ---------- Ticker ----------
+    setInterval(() => {
+      let dirty = false;
+      app.tasks.forEach(t => {
+        if (t.status === 'running') {
+          t.done += t.speed * 0.5;
+          t.elapsed += 1;
+          if (t.done >= t.total) {
+            t.done = t.total;
+            t.speed = 0;
+            t.status = 'done';
+            app.history.unshift({
+              time: new Date().toTimeString().slice(0, 8),
+              dir: t.dir,
+              name: t.name,
+              device: t.deviceName,
+              size: t.total,
+              status: 'done'
+            });
+            addLog(`[完成] ${t.name} SHA-256 校验通过，耗时 ${fmtTime(t.elapsed)}`);
+            showToast(`「${t.name}」传输完成`);
+            onHostTransferFinished(t);
+          }
+          dirty = true;
+        }
+      });
+      if (dirty) {
+        renderTransferPanel();
+        renderHostNotifications();
+      }
+    }, 500);
+
+    // ---------- Host-Side Transfer Notification State & Renderer ----------
+    const hostNotify = {
+      hiddenProgress: false,
+      receivedCard: null, // { count, sourceName, sourceCode, dirPath }
+      outgoingDoneText: null,
+      outgoingTimer: null,
+      demoTask: null, // { dir: 'incoming'|'outgoing', name, path, pct, sourceName }
+    };
+
+    function demoHostNotify(kind) {
+      if (kind === 'incoming') {
+        hostNotify.hiddenProgress = false;
+        hostNotify.receivedCard = null;
+        hostNotify.outgoingDoneText = null;
+        hostNotify.demoTask = { dir: 'incoming', name: '21Life.zip', path: 'E:\\desk\\21Life.zip', pct: 37, sourceName: 'Workstation-Local' };
+        renderHostNotifications();
+        showToast('已模拟被控端右下角「正在传入」提示（可点中止或等待完成）');
+      } else if (kind === 'outgoing') {
+        hostNotify.hiddenProgress = false;
+        hostNotify.receivedCard = null;
+        hostNotify.outgoingDoneText = null;
+        hostNotify.demoTask = { dir: 'outgoing', name: 'Twinsill-0.1.15-Win.zip', path: 'E:\\desk\\Twinsill-0.1.15-Win.zip', pct: 52, sourceName: 'Workstation-Local' };
+        renderHostNotifications();
+        showToast('已模拟被控端右下角「正在传出」安全提示');
+      } else if (kind === 'received') {
+        hostNotify.demoTask = null;
+        hostNotify.outgoingDoneText = null;
+        hostNotify.receivedCard = {
+          count: (hostNotify.receivedCard?.count || 0) + 1,
+          sourceName: 'Workstation-Local',
+          sourceCode: '262 065 167',
+          dirPath: 'E:\\desk',
+        };
+        renderHostNotifications();
+      }
+    }
+
+    function onHostTransferFinished(task) {
+      if (task.dir === 'upload') {
+        // Master uploaded -> Host received! Aggregate count cleanly.
+        hostNotify.receivedCard = {
+          count: (hostNotify.receivedCard?.count || 0) + 1,
+          sourceName: 'Workstation-Local',
+          sourceCode: '262 065 167',
+          dirPath: 'E:\\desk',
+        };
+      } else {
+        // Master downloaded -> Host sent out! Brief non-intrusive notice then auto-fade.
+        hostNotify.outgoingDoneText = `已向 Workstation-Local 传出「${task.name}」`;
+        clearTimeout(hostNotify.outgoingTimer);
+        hostNotify.outgoingTimer = setTimeout(() => {
+          hostNotify.outgoingDoneText = null;
+          renderHostNotifications();
+        }, 3500);
+      }
+      renderHostNotifications();
+    }
+
+    function hostAbortTransfer() {
+      if (hostNotify.demoTask) {
+        const name = hostNotify.demoTask.name;
+        hostNotify.demoTask = null;
+        addLog(`[被控端中止] 被控端主动中止了「${name}」的传输`);
+        showToast(`被控端已中止「${name}」的传输`);
+        renderHostNotifications();
+        return;
+      }
+      const active = app.tasks.find(t => t.status === 'running');
+      if (active) {
+        active.status = 'paused';
+        active.speed = 0;
+        addLog(`[被控端中止] 被控端主动中止了「${active.name}」的传输`);
+        showToast(`被控端已中止「${active.name}」`);
+        renderTransferPanel();
+        renderHostNotifications();
+      }
+    }
+
+    function hostHideProgress() {
+      hostNotify.demoTask = null;
+      hostNotify.hiddenProgress = true;
+      renderHostNotifications();
+    }
+
+    function hostDismissReceived() {
+      hostNotify.receivedCard = null;
+      renderHostNotifications();
+    }
+
+    // Advance demo progress smoothly if active
+    setInterval(() => {
+      if (!hostNotify.demoTask) return;
+      hostNotify.demoTask.pct += 9;
+      if (hostNotify.demoTask.pct >= 100) {
+        const finished = hostNotify.demoTask;
+        hostNotify.demoTask = null;
+        if (finished.dir === 'incoming') {
+          hostNotify.receivedCard = {
+            count: (hostNotify.receivedCard?.count || 0) + 1,
+            sourceName: finished.sourceName,
+            sourceCode: '262 065 167',
+            dirPath: 'E:\\desk',
+          };
+        } else {
+          hostNotify.outgoingDoneText = `已向 ${finished.sourceName} 传出「${finished.name}」（3 秒后自动收起）`;
+          clearTimeout(hostNotify.outgoingTimer);
+          hostNotify.outgoingTimer = setTimeout(() => {
+            hostNotify.outgoingDoneText = null;
+            renderHostNotifications();
+          }, 3500);
+        }
+      }
+      renderHostNotifications();
+    }, 700);
+
+    function renderHostNotifications() {
+      const stack = document.getElementById('host-notify-stack');
+      if (!stack) return;
+      const cards = [];
+
+      // 1. Live Progress Card (demo or active real task)
+      const running = app.tasks.find(t => t.status === 'running');
+      if (running && hostNotify.hiddenProgress === false) {
+        // Real task sync
+      }
+      const prog = hostNotify.demoTask || (!hostNotify.hiddenProgress && running ? {
+        dir: running.dir === 'upload' ? 'incoming' : 'outgoing',
+        name: running.name,
+        path: `E:\\desk\\${running.name}`,
+        pct: Math.min(99, Math.round((running.done / running.total) * 100)),
+        sourceName: 'Workstation-Local',
+      } : null);
+
+      if (prog) {
+        const isIncoming = prog.dir === 'incoming';
+        const verb = isIncoming ? '正在传入' : '正在传出';
+        const icon = prog.name.endsWith('.zip') ? '📦' : '📄';
+        const barColor = isIncoming ? 'bg-[var(--primary)]' : 'bg-[var(--warning)]';
+        cards.push(`
+          <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl win-shadow p-3 space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-1.5">
+                <span class="w-4 h-4 rounded bg-[var(--primary)] text-[var(--primary-foreground)] flex items-center justify-center text-[10px] font-bold">N</span>
+                <span class="font-semibold text-[var(--primary)]">邻窗 NexDesk</span>
+                <span class="px-1.5 py-0.5 rounded bg-[var(--sidebar)] border border-[var(--border)] text-[var(--muted-foreground)]">被控端实时提示</span>
+              </div>
+              <div class="flex items-center gap-1">
+                <button onclick="hostAbortTransfer()" title="立即中止该文件传输" class="px-1.5 py-0.5 rounded border border-[var(--border)] text-[var(--error)] hover:bg-[var(--error)]/10">中止</button>
+                <button onclick="hostHideProgress()" title="隐藏提示（不中断传输）" class="w-5 h-5 rounded hover:bg-[var(--sidebar)] text-[var(--muted-foreground)] flex items-center justify-center">✕</button>
+              </div>
+            </div>
+            <div class="flex items-center gap-2.5">
+              <div class="w-10 h-10 rounded-lg bg-[var(--sidebar)] border border-[var(--border)] flex items-center justify-center text-xl shrink-0">${icon}</div>
+              <div class="flex-1 min-w-0 space-y-1">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="truncate font-medium">${prog.sourceName} ${verb}：${prog.name}</span>
+                  <span class="tabular-nums font-semibold shrink-0">${prog.pct}%</span>
+                </div>
+                <div class="h-1.5 rounded-full bg-[var(--sidebar)] overflow-hidden">
+                  <div class="h-full ${barColor} rounded-full transition-all" style="width:${prog.pct}%"></div>
+                </div>
+                <div class="truncate text-[var(--muted-foreground)] font-mono">路径：${prog.path}</div>
+              </div>
+            </div>
+          </div>
+        `);
+      }
+
+      // 2. Outgoing Complete Brief Banner
+      if (hostNotify.outgoingDoneText) {
+        cards.push(`
+          <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl win-shadow px-3.5 py-2.5 flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="text-[var(--success)]">✓</span>
+              <span class="truncate">${hostNotify.outgoingDoneText}</span>
+            </div>
+            <button onclick="hostNotify.outgoingDoneText=null; renderHostNotifications()" class="text-[var(--muted-foreground)] hover:text-[var(--foreground)]">✕</button>
+          </div>
+        `);
+      }
+
+      // 3. Incoming Receive Complete Summary Card (Aggregated)
+      if (hostNotify.receivedCard) {
+        const c = hostNotify.receivedCard;
+        cards.push(`
+          <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl win-shadow p-3.5 space-y-3">
+            <div class="flex items-center justify-between">
+              <div class="flex items-center gap-1.5">
+                <span class="w-4 h-4 rounded bg-[var(--primary)] text-[var(--primary-foreground)] flex items-center justify-center text-[10px] font-bold">N</span>
+                <span class="font-semibold text-[var(--primary)]">邻窗 NexDesk</span>
+              </div>
+              <button onclick="hostDismissReceived()" class="w-5 h-5 rounded hover:bg-[var(--sidebar)] text-[var(--muted-foreground)] flex items-center justify-center">✕</button>
+            </div>
+            <div class="flex items-start gap-3">
+              <div class="w-12 h-12 rounded-xl bg-[var(--success)]/15 text-[var(--success)] flex items-center justify-center text-2xl shrink-0">📥</div>
+              <div class="flex-1 min-w-0 space-y-1">
+                <div class="text-sm font-semibold">已接收 ${c.count} 个文件</div>
+                <div class="text-[var(--muted-foreground)] truncate">文件来源：${c.sourceName}</div>
+                <div class="text-[var(--muted-foreground)] font-mono">设备代码：${c.sourceCode}</div>
+                <div class="text-[var(--muted-foreground)] font-mono truncate">存放路径：${c.dirPath}</div>
+              </div>
+            </div>
+            <div class="grid grid-cols-2 gap-2 pt-0.5">
+              <button onclick="openDownloadDirToast('${c.dirPath}'); hostDismissReceived()" class="py-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--sidebar)] font-medium">打开文件夹</button>
+              <button onclick="hostDismissReceived()" class="py-1.5 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] font-medium">好的</button>
+            </div>
+          </div>
+        `);
+      }
+
+      stack.innerHTML = cards.join('');
+    }
+
+    // Init
+    switchMainNav('filecenter');
+    switchFcTab('send');
+    switchFcSendMode('list');
+    switchBottomTab('list');
+    renderRemoteWindow();
+    renderTransferWindow();
+    renderDock();
+    renderHostNotifications();
+  </script>
+</body>
+</html>

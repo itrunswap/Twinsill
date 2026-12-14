@@ -322,16 +322,18 @@ pub(crate) async fn finish_session(
         transfer_peer.label = ip.to_string();
     }
     let resume = desktop.begin(id, ip, access, epoch)?;
-    let answer = serde_json::to_string(&DesktopAnswer {
+    let mut answer = DesktopAnswer {
         sdp,
         grant,
         resume: resume.to_string(),
         capabilities: extended.then_some(capabilities),
         remote: remote.cloned(),
         video_enabled,
-    })
-    .ok()
-    .and_then(|answer| key.seal(&Zeroizing::new(answer)).ok());
+    };
+    answer.advertise_file_ops();
+    let answer = serde_json::to_string(&answer)
+        .ok()
+        .and_then(|answer| key.seal(&Zeroizing::new(answer)).ok());
     let directory = remote.is_some();
     let Some(answer) = answer else {
         desktop

@@ -650,7 +650,7 @@ void main() {
         closeTo(4, .01),
       );
       expect(
-        find.descendant(of: quality, matching: find.byIcon(Icons.arrow_right)),
+        find.descendant(of: quality, matching: find.byType(Icon)),
         findsNothing,
       );
       await tester.pumpWidget(const SizedBox.shrink());

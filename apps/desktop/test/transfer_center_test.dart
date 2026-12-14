@@ -5,7 +5,336 @@ import 'package:twinsill_desktop/lan/native_collaboration.dart';
 import 'package:twinsill_desktop/transfer/transfer_center.dart';
 
 void main() {
+  testWidgets(
+    'late submissions from three retired viewers leave a slot for the fourth',
+    (tester) async {
+      final delayed = Completer<Map<String, Object?>>();
+      final calls = <int>[];
+      final center = TransferCenter.withTransport((viewer, _) {
+        calls.add(viewer);
+        return delayed.future;
+      }, (_) => {'tasks': []});
+      addTearDown(center.dispose);
+      final retired = [for (var i = 1; i <= 3; i++) (viewer: i, label: '设备$i')];
+      const next = (viewer: 4, label: '设备4');
+      center.setSessions(center, [...retired, next]);
+      center.uploadPaths(['a'], retired);
+      expect(calls, [1, 2, 3]);
+      center.setSessions(center, [next]);
+      center.setSessions(center, [...retired, next]);
+      delayed.complete({
+        'ok': {'task': 7},
+      });
+      await tester.pump();
+      expect(center.tasks.map((task) => task.phase), everyElement('failed'));
+      expect(center.activeCount, 0);
+      center.uploadPaths(['b'], [next]);
+      await tester.pump();
+      expect(calls, [1, 2, 3, 4]);
+      expect(center.activeCount, 1);
+      center.setSessions(center, const []);
+    },
+  );
+
+  testWidgets(
+    'panel selection and retry cannot register on a replacement session',
+    (tester) async {
+      final delayed = Completer<Map<String, Object?>>();
+      final rows = [
+        {'id': 1, 'phase': 'failed'},
+      ];
+      final center = TransferCenter.withTransport(
+        (_, _) => delayed.future,
+        (_) => {'tasks': rows},
+      );
+      addTearDown(center.dispose);
+      const target = (viewer: 1, label: 'old');
+      center.setSessions(center, [target]);
+      final pending = [
+        center.retryTask(center.tasks.single),
+        center.downloadSelection(
+          target,
+          source: [],
+          destination: [],
+          items: ['item'],
+          conflict: 'skip',
+        ),
+      ];
+      rows.clear();
+      center.setSessions(center, const [(viewer: 1, label: 'new')]);
+      delayed.complete({
+        'ok': {'task': 3},
+      });
+      await Future.wait(pending);
+      expect(center.activeCount, 0);
+      expect(center.tasks.single.phase, 'failed');
+      center.setSessions(center, const []);
+    },
+  );
+
+  testWidgets(
+    'selection retry hides the old ID and missing snapshots keep unresolved results',
+    (tester) async {
+      final rows = <Map<String, Object?>>[
+        {'id': 1, 'phase': 'failed'},
+      ];
+      final center = TransferCenter.withTransport(
+        (_, _) async => {
+          'ok': {'task': 2},
+        },
+        (_) => {'tasks': rows},
+      );
+      addTearDown(center.dispose);
+      center.setSessions(center, const [(viewer: 1, label: '设备')]);
+      await center.retryTask(center.tasks.single);
+      expect(center.tasks.single.phase, 'queued');
+      rows.add({'id': 2, 'phase': 'transferring', 'commit_unconfirmed': true});
+      await tester.pump(TransferCenter.pollInterval);
+      expect(center.tasks.single.phase, 'transferring');
+      rows.clear();
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(TransferCenter.pollInterval);
+      }
+      expect(center.tasks.single.needsReview, isTrue);
+      expect(center.tasks.single.retryLabel, '核对后重试');
+      center.setSessions(center, const []);
+    },
+  );
+
+  testWidgets(
+    'canceling a queued drag retry keeps review and native retry ID',
+    (tester) async {
+      final rows = <Map<String, Object?>>[];
+      final calls = <Map<String, Object?>>[];
+      final center = TransferCenter.withTransport((_, request) async {
+        calls.add(request);
+        return {
+          'ok': {'task': calls.length},
+        };
+      }, (_) => {'tasks': rows});
+      addTearDown(center.dispose);
+      const target = (viewer: 1, label: '设备');
+      center.setSessions(center, [target]);
+      center.uploadPaths(['x', 'y'], [target]);
+      await tester.pump();
+      rows.addAll([
+        {'id': 1, 'phase': 'failed', 'commit_unconfirmed': true},
+        {'id': 3, 'phase': 'complete'},
+        {'id': 4, 'phase': 'canceled'},
+      ]);
+      await tester.pump(TransferCenter.pollInterval);
+      rows.add({'id': 2, 'phase': 'transferring'});
+      final task = center.tasks.first;
+      await center.retryTask(task);
+      expect(task.phase, 'queued');
+      await center.cancelTask(task);
+      expect(task.needsReview, isTrue);
+      expect(task.retryLabel, '核对后重试');
+      await center.retryTask(task);
+      center.clearFinished();
+      expect(calls.last, {
+        'operation': 'clear_finished',
+        'complete_only': true,
+      });
+      rows.last['phase'] = 'complete';
+      await tester.pump(TransferCenter.pollInterval);
+      expect(calls.last, {'operation': 'retry', 'task': 1});
+      expect(task.commitUnconfirmed, isTrue);
+      center.setSessions(center, const []);
+    },
+  );
+
+  testWidgets('disconnect never confirms cancellation of a pending commit', (
+    tester,
+  ) async {
+    for (final direction in ['upload', 'download']) {
+      final center = TransferCenter.withTransport(
+        (_, _) async => const {'ok': null},
+        (_) => {
+          'tasks': [
+            for (final id in [1, 2])
+              {
+                'id': id,
+                'phase': 'transferring',
+                'direction': direction,
+                'commit_unconfirmed': id == 1,
+                'bytes': 3,
+                'size': 3,
+              },
+          ],
+        },
+      );
+      addTearDown(center.dispose);
+      center.setSessions(center, const [(viewer: 1, label: '设备')]);
+      final pending = center.tasks.first;
+      final ordinary = center.tasks.last;
+      await center.cancelTask(pending);
+      await center.cancelTask(ordinary);
+      expect(pending.canceling, isTrue);
+      center.setSessions(center, const []);
+      expect(pending.phase, 'failed');
+      expect(pending.commitUnconfirmed, isTrue);
+      expect(pending.error, 'disconnected');
+      expect(pending.canceling, isFalse);
+      expect(pending.retryLabel, '核对后重试');
+      expect(ordinary.phase, 'canceled');
+    }
+  });
+
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  testWidgets('parked transfers fill only their own native queue', (
+    tester,
+  ) async {
+    final started = <int, int>{};
+    final canceled = <int>{};
+    final center = TransferCenter.withTransport(
+      (viewer, request) async {
+        if (request['control'] == 'cancel') {
+          canceled.add(request['task'] as int);
+          return const {'ok': null};
+        }
+        final count = (started[viewer] ?? 0) + 1;
+        started[viewer] = count;
+        if (viewer == 1 && count - canceled.length > 12) {
+          throw const CollaborationIssue('limit');
+        }
+        return {
+          'ok': {'task': count},
+        };
+      },
+      (viewer) => {
+        'tasks': [
+          for (var id = 1; id <= (started[viewer] ?? 0); id++)
+            if (viewer == 2)
+              {'id': id, 'phase': 'complete', 'label': 'data (2).txt'}
+            else
+              {
+                'id': id,
+                'phase': canceled.contains(id) ? 'canceled' : 'paused',
+              },
+        ],
+      },
+    );
+    addTearDown(center.dispose);
+    const first = (viewer: 1, label: 'A');
+    const other = (viewer: 2, label: 'B');
+    center.setSessions(center, [first, other]);
+    center.uploadPaths(List.generate(20, (i) => 'file$i'), [first]);
+    await tester.pump();
+    for (var i = 0; i < 13; i++) {
+      await tester.pump(TransferCenter.pollInterval);
+    }
+    int count(String phase) =>
+        center.tasksFor(1).where((t) => t.phase == phase).length;
+    expect(started[1], 12);
+    expect(count('paused'), 12);
+    expect(count('queued'), 8);
+    expect(count('failed'), 0);
+    center.uploadPaths(['data.txt'], [other]);
+    await tester.pump(TransferCenter.pollInterval);
+    expect(started[2], 1);
+    expect(center.tasksFor(2).single.name, 'data (2).txt');
+    await center.cancelTask(center.tasksFor(1).first);
+    await tester.pump(TransferCenter.pollInterval);
+    await tester.pump(TransferCenter.pollInterval);
+    expect(started[1], 13);
+    expect(count('queued'), 7);
+    expect(count('paused'), 12);
+    expect(count('failed'), 0);
+    center.setSessions(center, const []);
+  });
+
+  test(
+    'skips are terminal, partial results never claim full verification',
+    () async {
+      final requests = <String>[];
+      final center = TransferCenter.withTransport(
+        (_, request) async {
+          requests.add(request['operation'] as String);
+          return const {'ok': null};
+        },
+        (_) => const {
+          'tasks': [
+            {'id': 1, 'phase': 'skipped', 'size': 10, 'skipped': 1},
+            {
+              'id': 2,
+              'phase': 'complete',
+              'bytes': 2,
+              'skipped': 2,
+              'verified_files': 1,
+            },
+            {
+              'id': 3,
+              'phase': 'complete',
+              'bytes': 0,
+              'skipped': 0,
+              'verified_files': 1,
+            },
+            {'id': 4, 'phase': 'complete', 'verified_files': 0},
+            {'id': 5, 'phase': 'complete'},
+            {'id': 6, 'phase': 'failed'},
+            {'id': 7, 'phase': 'complete', 'omitted': 1, 'verified_files': 1},
+            {
+              'id': 8,
+              'phase': 'complete',
+              'skipped': 2,
+              'omitted': 3,
+              'verified_files': 1,
+            },
+          ],
+        },
+      );
+      addTearDown(center.dispose);
+      center.setSessions(center, [(viewer: 1, label: '设备')]);
+      final tasks = center.tasks.toList();
+      expect(center.activeCount, 0);
+      expect(tasks.first.terminal, isTrue);
+      expect(tasks.first.retryable, isFalse);
+      await center.retryTask(tasks.first);
+      expect(requests, isEmpty);
+      expect(tasks.first.completionLabel(showChecksum: true), '已跳过');
+      expect(tasks[1].completionLabel(showChecksum: true), '已完成（跳过 2 项）');
+      expect(tasks[1].verified, isFalse);
+      expect(tasks[2].completionLabel(showChecksum: true), '已完成 · SHA-256 已校验');
+      expect(tasks[3].completionLabel(showChecksum: true), '已完成');
+      expect(tasks[4].completionLabel(showChecksum: true), '已完成');
+      expect(tasks[6].completionLabel(showChecksum: true), '已完成（遗漏 1 项）');
+      expect(tasks[6].verified, isFalse);
+      expect(tasks[7].completionLabel(), '已完成（跳过 2 项，遗漏 3 项）');
+      center.clearFinished(completeOnly: true);
+      expect(center.tasks.single.phase, 'failed');
+      expect(requests, ['clear_finished']);
+    },
+  );
+
+  testWidgets('a paused native upload yields the viewer to the next path', (
+    tester,
+  ) async {
+    final started = <String>[];
+    final center = TransferCenter.withTransport(
+      (_, request) async {
+        started.add(request['path'] as String);
+        return {
+          'ok': {'task': started.length},
+        };
+      },
+      (_) => {
+        'tasks': [
+          if (started.isNotEmpty) {'id': 1, 'phase': 'paused'},
+        ],
+      },
+    );
+    addTearDown(center.dispose);
+    const target = (viewer: 1, label: '设备');
+    center.setSessions(center, [target]);
+    center.uploadPaths(['first', 'second'], [target]);
+    await tester.pump();
+    expect(started, ['first']);
+    await tester.pump(TransferCenter.pollInterval);
+    expect(started, ['first', 'second']);
+    center.setSessions(center, const []);
+  });
 
   test('byte sizes, speed and ETA use consistent units', () {
     expect(formatByteSize(0), '0 B');

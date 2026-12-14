@@ -196,6 +196,7 @@ async fn file_only_session(engine: TransportPreference) {
     fixture.set_transport(engine);
     let mut session = fixture.attempt_session(engine, true, false).await.unwrap();
     assert!(!session.connection.video_enabled);
+    assert!(session.file_ops_v2);
     let view = &mut session.connection.view;
     assert!(view.next_frame().await.unwrap().is_none());
     let mut pipes = view.take_pipes().unwrap();
@@ -222,6 +223,9 @@ async fn file_only_session(engine: TransportPreference) {
             from: RelativePath(vec!["sample.txt".into()]),
             to: RelativePath(vec!["renamed.txt".into()]),
         },
+        FileRequest::Stat {
+            path: RelativePath(vec!["renamed.txt".into()]),
+        },
         FileRequest::Delete {
             path: RelativePath(vec!["renamed.txt".into()]),
         },
@@ -245,7 +249,11 @@ async fn file_only_session(engine: TransportPreference) {
                 assert!(!from.exists());
                 assert_eq!(std::fs::read(&to).unwrap(), b"files without capture");
             }
-            (2, FileReply::Deleted) => assert!(!to.exists()),
+            (2, FileReply::Stat { entry }) => {
+                assert_eq!(entry.name, "renamed.txt");
+                assert_eq!(entry.size, b"files without capture".len() as u64);
+            }
+            (3, FileReply::Deleted) => assert!(!to.exists()),
             _ => panic!("unexpected file response"),
         }
     }

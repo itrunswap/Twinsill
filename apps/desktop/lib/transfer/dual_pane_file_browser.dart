@@ -558,7 +558,26 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
         await _open(side, path);
       }
     } on CollaborationIssue catch (error) {
+      await _managementError(error, side, revision, path);
+    }
+  }
+
+  Future<void> _managementError(
+    CollaborationIssue error,
+    _Browser side,
+    int revision,
+    List<String> path,
+  ) async {
+    if (error.code != 'timeout') {
       _notice(error.message);
+      return;
+    }
+    _notice('等待超时，操作结果尚未确认。请核对目录内容后再重试。');
+    if (mounted &&
+        side.revision == revision &&
+        !side.loading &&
+        listEquals(side.path, path)) {
+      await _open(side, path);
     }
   }
 
@@ -649,7 +668,7 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
       }
       if (mounted && revision == side.revision) await _open(side, parent);
     } on CollaborationIssue catch (error) {
-      _notice(error.message);
+      await _managementError(error, side, revision, parent);
     } finally {
       _confirming = false;
     }

@@ -103,6 +103,7 @@ void main() {
           CollaborationCapability.fileRead.bit |
           CollaborationCapability.fileWrite.bit;
       var phase = 'transferring';
+      var commitUnconfirmed = false;
       var taskId = 0;
       final center = TransferCenter.withTransport(
         (_, _) async => {
@@ -115,8 +116,10 @@ void main() {
                 'id': taskId,
                 'phase': phase,
                 'size': 100,
-                'bytes': 25,
+                'bytes': phase == 'complete' ? 100 : 25,
+                'verified_files': phase == 'complete' ? 1 : 0,
                 'error': 'disconnected',
+                if (commitUnconfirmed) 'commit_unconfirmed': true,
                 'local_directory': r'C:\fixture',
               },
           ],
@@ -184,6 +187,9 @@ void main() {
           tester.widget<Text>(failure).style?.color,
           tester.element(failure).nd.dangerText,
         );
+        commitUnconfirmed = true;
+        await tester.pump(TransferCenter.pollInterval);
+        expect(find.text('提交结果未确认，请核对远端目录后再重试。'), findsOneWidget);
 
         await tester.binding.setSurfaceSize(const Size(420, 730));
         await tester.pumpAndSettle();
@@ -214,7 +220,11 @@ void main() {
             phases[viewer] = 'canceled';
             return const {'ok': null};
           }
-          expectSync(request, {'operation': 'upload_path', 'path': file});
+          if (nativeIds[viewer] case final previous?) {
+            expectSync(request, {'operation': 'retry', 'task': previous});
+          } else {
+            expectSync(request, {'operation': 'upload_path', 'path': file});
+          }
           starts.add(viewer);
           nativeIds[viewer] = starts.length;
           return {
@@ -229,6 +239,7 @@ void main() {
                 'phase': phases[viewer] ?? 'transferring',
                 'bytes': 12,
                 'size': 42,
+                'elapsed_secs': 17,
               },
           ],
         },
@@ -253,8 +264,10 @@ void main() {
       expect(canceled, [1]);
       expect(center.tasks.first.phase, 'canceled');
       expect(starts, [1, 2, 3, 4, 5]);
+      expect(center.tasks.first.elapsedSeconds, 17);
       await center.retryTask(center.tasks.first);
       expect(center.tasks.first.phase, 'queued');
+      expect(center.tasks.first.elapsedSeconds, 0);
       phases[3] = phases[4] = phases[5] = 'complete';
       await tester.pump(TransferCenter.pollInterval);
       expect(starts, [1, 2, 3, 4, 5, 1]);

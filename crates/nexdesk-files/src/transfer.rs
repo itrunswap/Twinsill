@@ -20,8 +20,8 @@ use sha2::{Digest, Sha256};
 #[cfg(windows)]
 use crate::root::require_listed_name;
 use crate::{
-    BLOCK, Conflict, FileError, FileReply, FileRequest, MAX_FILE_SIZE, MAX_ITEMS, RelativePath,
-    Root,
+    BLOCK, Conflict, FileError, FileReply, FileRequest, MAX_FILE_SIZE, MAX_ITEMS,
+    MAX_TRANSFER_TASKS, RelativePath, Root,
     root::{collision_name, regular},
 };
 
@@ -324,6 +324,7 @@ struct CreatedDirectory {
 pub struct TransferStore {
     reader: Option<Outgoing>,
     writer: Option<(Destination, Incoming)>,
+    suspended: BTreeMap<u64, (Destination, Incoming)>,
     committing: Option<(u64, Weak<AtomicBool>)>,
     committed: Option<(Destination, Option<String>)>,
     canceled_writer: Option<u64>,
@@ -408,12 +409,16 @@ impl TransferStore {
         }
         if let FileRequest::WriteOpen { id, .. }
         | FileRequest::WriteBlock { id, .. }
-        | FileRequest::Commit { id } = &request
+        | FileRequest::Commit { id }
+        | FileRequest::Suspend { id: id @ 1.. } = &request
             && self.canceled_writer == Some(*id)
         {
             return Err(FileError::Canceled);
         }
         let reply = match request {
+            FileRequest::Stat { path } => FileReply::Stat {
+                entry: root.stat(&path)?,
+            },
             FileRequest::List { path, after } => FileReply::Page {
                 page: root.page(&path, after.as_deref())?,
             },
@@ -422,6 +427,7 @@ impl TransferStore {
             },
             FileRequest::Rename { from, to } => {
                 let writing = self.writer.is_some()
+                    || !self.suspended.is_empty()
                     || self
                         .committing
                         .as_ref()
@@ -472,7 +478,26 @@ impl TransferStore {
                 }
             }
             FileRequest::Commit { id } => self.commit(id, canceled)?,
+            FileRequest::Suspend { id } => {
+                if id == 0 {
+                    self.reader = None;
+                } else if !self.suspended.contains_key(&id) {
+                    // Keep one active writer. Only a drained, explicitly
+                    // suspended transfer can yield its slot to a new ID.
+                    let writer = self.take_writer(id)?;
+                    self.suspended.insert(id, writer);
+                }
+                FileReply::Suspended
+            }
             FileRequest::Cancel { id } => {
+                // Publication and cancellation share the store lock. A late
+                // cancel cannot undo a publish, even if its reply was lost.
+                if id != 0
+                    && let Some(reply) = self.completed(id)
+                {
+                    return Ok((reply, Vec::new()));
+                }
+                self.suspended.remove(&id);
                 if self
                     .writer
                     .as_ref()
@@ -547,6 +572,17 @@ impl TransferStore {
                 offset: writer.offset(),
             });
         }
+        if let Some((target, writer)) = self.suspended.get(&request.id) {
+            if target != &request {
+                return Err(FileError::Changed);
+            }
+            let offset = writer.offset();
+            self.writer = self.suspended.remove(&request.id);
+            return Ok(Opened::Writing { offset });
+        }
+        if self.suspended.len() >= MAX_TRANSFER_TASKS {
+            return Err(FileError::Limit);
+        }
         match Incoming::open(root, &request.path, request.stamp.clone(), request.conflict)? {
             Some(writer) => {
                 self.writer = Some((request, writer));
@@ -590,10 +626,106 @@ impl TransferStore {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    fn open(id: u64, name: &str) -> FileRequest {
+        FileRequest::WriteOpen {
+            id,
+            path: RelativePath(vec![name.to_owned()]),
+            stamp: Stamp {
+                size: 0,
+                sha256: Sha256::digest([]).into(),
+            },
+            conflict: Conflict::Skip,
+        }
+    }
+
+    #[test]
+    fn late_cancel_replays_published_name_without_disturbing_new_writer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = Root::open(directory.path())?;
+        let mut store = TransferStore::default();
+        store.execute(&root, open(1, "first"), &[], || false)?;
+        store.execute(&root, FileRequest::Commit { id: 1 }, &[], || false)?;
+        store.execute(&root, open(2, "next"), &[], || false)?;
+        for _ in 0..2 {
+            assert!(matches!(
+                store.execute(&root, FileRequest::Cancel { id: 1 }, &[], || false)?,
+                (FileReply::Complete { name: Some(name) }, data) if name == "first" && data.is_empty()
+            ));
+        }
+        for id in [0, 2] {
+            assert!(matches!(
+                store.execute(&root, FileRequest::Cancel { id }, &[], || false)?,
+                (FileReply::Canceled, _)
+            ));
+        }
+        assert!(directory.path().join("first").exists());
+        assert_eq!(std::fs::read_dir(directory.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn suspend_after_host_abort_reports_canceled_only_for_that_writer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = Root::open(directory.path())?;
+        let mut store = TransferStore::default();
+        store.execute(&root, open(1, "one"), &[], || false)?;
+        assert_eq!(store.abort_active(None), Some(1));
+        assert!(matches!(
+            store.execute(&root, FileRequest::Suspend { id: 1 }, &[], || false),
+            Err(FileError::Canceled)
+        ));
+        assert!(matches!(
+            store.execute(&root, FileRequest::Suspend { id: 0 }, &[], || false)?,
+            (FileReply::Suspended, _)
+        ));
+        assert_eq!(std::fs::read_dir(directory.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn suspended_writers_are_bounded_and_released_by_id() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = tempfile::tempdir()?;
+        let root = Root::open(directory.path())?;
+        let mut store = TransferStore::default();
+        let mut request = |operation| {
+            store
+                .execute(&root, operation, &[], || false)
+                .map(|(reply, _)| reply)
+        };
+        for id in 1..=MAX_TRANSFER_TASKS as u64 {
+            request(open(id, &format!("file{id}")))?;
+            for _ in 0..2 {
+                assert!(matches!(
+                    request(FileRequest::Suspend { id })?,
+                    FileReply::Suspended
+                ));
+            }
+        }
+        assert!(matches!(request(open(1, "wrong")), Err(FileError::Changed)));
+        let extra = MAX_TRANSFER_TASKS as u64 + 1;
+        assert!(matches!(request(open(extra, "new")), Err(FileError::Limit)));
+        request(FileRequest::Cancel { id: 1 })?;
+        request(open(extra, "new"))?;
+        for id in 2..=MAX_TRANSFER_TASKS as u64 {
+            request(FileRequest::Cancel { id })?;
+        }
+        assert!(matches!(
+            request(FileRequest::Commit { id: extra })?,
+            FileReply::Complete { name: Some(_) }
+        ));
+        assert!(directory.path().join("new").is_file());
+        assert_eq!(std::fs::read_dir(directory.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[cfg(windows)]
     #[test]
     fn protected_staging_file_rejects_short_alias_for_read_and_replace()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -632,6 +764,7 @@ mod tests {
             return Ok(());
         };
         let path = RelativePath(vec![alias.into()]);
+        assert!(matches!(root.stat(&path), Err(FileError::Denied)));
         assert!(matches!(
             Outgoing::open(&root, &path, None, || false),
             Err(FileError::Denied)

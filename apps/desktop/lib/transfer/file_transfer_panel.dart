@@ -7,6 +7,7 @@ import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
 import 'local_directories.dart';
 import 'transfer_center.dart';
+import 'transfer_result_badge.dart';
 
 final class FileTransferEvent {
   const FileTransferEvent(this.time, this.device, this.action);
@@ -137,7 +138,7 @@ class _FileTransferPanelState extends State<FileTransferPanel> {
             ),
           ),
           NdButton(
-            onPressed: tasks.any((task) => task.phase == 'complete')
+            onPressed: tasks.any((task) => task.finished)
                 ? () => widget.transfers.clearFinished(completeOnly: true)
                 : null,
             size: NdButtonSize.sm,
@@ -231,7 +232,8 @@ class _FileTransferPanelState extends State<FileTransferPanel> {
         ? 0.0
         : (task.bytes / task.size).clamp(0.0, 1.0);
     final status = switch (task.phase) {
-      'complete' => '传输成功',
+      'failed' when task.needsReview => '结果待核对',
+      'failed' when task.omitted > 0 => '失败（遗漏 ${task.omitted} 项）',
       'failed' => '失败',
       'canceled' => '已取消',
       'paused' => '已暂停',
@@ -265,26 +267,23 @@ class _FileTransferPanelState extends State<FileTransferPanel> {
             ),
           ],
         ),
-        value(
-          task.size > 0 || task.phase == 'complete'
-              ? formatByteSize(task.size)
-              : '—',
-        ),
+        value(task.size > 0 || task.finished ? formatByteSize(task.size) : '—'),
         value(formatByteSize(task.bytes)),
         value(formatTransferEta(task.elapsedSeconds)),
         value(formatTransferSpeed(task.bytesPerSecond)),
-        if (task.phase == 'complete')
-          const Align(
-            alignment: Alignment.centerLeft,
-            child: NdBadge('传输成功', tone: NdBadgeTone.green),
-          )
+        if (task.finished)
+          TransferResultBadge(task: task)
         else
           Row(
             spacing: NdSpace.xs,
             children: [
               if (!task.terminal && task.size > 0)
                 Expanded(child: NdProgress(value: progress)),
-              Flexible(child: value(status)),
+              Flexible(
+                child: task.needsReview
+                    ? Tooltip(message: task.reviewHint, child: value(status))
+                    : value(status),
+              ),
             ],
           ),
         _actions(task),
@@ -316,11 +315,11 @@ class _FileTransferPanelState extends State<FileTransferPanel> {
             ),
             child: const Text('打开目录'),
           )
-        else if (task.terminal && task.phase != 'complete')
+        else if (task.retryable)
           NdIconButton(
             size: NdButtonSize.sm,
             glyph: NdGlyph.refresh,
-            tooltip: '断点重试',
+            tooltip: task.retryLabel,
             onPressed: transfers.tracks(task.target.viewer)
                 ? () => run(transfers.retryTask)
                 : null,

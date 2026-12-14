@@ -24,14 +24,17 @@ String fileName(String path) =>
 final class TransferTask {
   TransferTask._(
     this.target,
-    this.name, {
+    this._epoch,
+    this._name, {
     this.uploadPath,
     this.destination = const [],
     this.conflict = 'keep_both',
   });
 
   final TransferTarget target;
-  final String name;
+  final int _epoch;
+  String _name;
+  String get name => _name;
   final String? uploadPath;
   final List<String> destination;
   final String conflict;
@@ -39,16 +42,41 @@ final class TransferTask {
   String? error;
   String? localDirectory;
   int bytes = 0, size = 0;
+  int skipped = 0, omitted = 0, verifiedFiles = 0;
   int elapsedSeconds = 0;
   String direction = 'upload';
   bool canceling = false;
+  bool commitUnconfirmed = false;
   int? _nativeId;
+  int? _retryFrom;
   int _missing = 0;
   Duration? _sampledAt;
   double bytesPerSecond = 0;
 
-  bool get terminal => const {'complete', 'failed', 'canceled'}.contains(phase);
+  bool get finished => phase == 'complete' || phase == 'skipped';
+  bool get retryable => phase == 'failed' || phase == 'canceled';
+  bool get terminal => finished || retryable;
+  bool get verified =>
+      phase == 'complete' && skipped == 0 && omitted == 0 && verifiedFiles > 0;
+  static String exclusions(int skipped, int omitted) => [
+    if (skipped > 0) '跳过 $skipped 项',
+    if (omitted > 0) '遗漏 $omitted 项',
+  ].join('，');
+
+  String completionLabel({bool showChecksum = false}) {
+    if (phase == 'skipped') return '已跳过';
+    if (skipped > 0 || omitted > 0) {
+      return '已完成（${exclusions(skipped, omitted)}）';
+    }
+    if (!verified) return '已完成';
+    return showChecksum ? '已完成 · SHA-256 已校验' : '传输成功';
+  }
+
   bool get downloading => direction == 'download';
+  bool get needsReview => phase == 'failed' && commitUnconfirmed;
+  String get reviewHint =>
+      downloading ? '落盘结果未确认，请核对本地目录后再重试。' : '提交结果未确认，请核对远端目录后再重试。';
+  String get retryLabel => needsReview ? '核对后重试' : '断点重试';
   int? get etaSeconds => phase == 'transferring' && bytesPerSecond >= 1
       ? ((size - bytes).clamp(0, size) / bytesPerSecond).ceil()
       : null;
@@ -118,6 +146,8 @@ final class TransferCenter extends ChangeNotifier {
   static const maxFiles = 32;
   static const maxJobs = 128;
   static const parallelSends = 3;
+  // Mirrors nexdesk_files::MAX_TRANSFER_TASKS, including parked transfers.
+  static const _maxNativeTasks = 12;
   static const pollInterval = Duration(milliseconds: 350);
   static const _windowPortName = 'dev.nexdesk.transfer_center';
   final TransferRequest? _request;
@@ -130,6 +160,7 @@ final class TransferCenter extends ChangeNotifier {
   int _rootRevision = 0;
   final _owners = <Object, Map<int, TransferTarget>>{};
   final _sessions = <int, TransferTarget>{};
+  final _sessionEpoch = <int, int>{};
   final _localRoots = <int, String>{};
   final _tasks = <TransferTask>[];
   final _hidden = <(int, int)>{};
@@ -145,6 +176,9 @@ final class TransferCenter extends ChangeNotifier {
       _tasks.where((task) => task.target.viewer == viewer);
   String? localRoot(int viewer) => _localRoots[viewer];
   bool tracks(int viewer) => _sessions.containsKey(viewer);
+  int _epoch(int viewer) => _sessionEpoch[viewer] ?? 0;
+  bool _current(int viewer, int epoch) =>
+      !_disposed && tracks(viewer) && _epoch(viewer) == epoch;
   int get activeCount => _activeCount.value;
   int get _activeUploads =>
       _tasks.where((task) => !task.terminal && task.uploadPath != null).length;
@@ -213,13 +247,18 @@ final class TransferCenter extends ChangeNotifier {
     } else {
       _owners[owner] = next;
     }
+    final previous = Map.of(_sessions);
     _sessions
       ..clear()
       ..addEntries(_owners.values.expand((targets) => targets.entries));
-    _localRoots.removeWhere((viewer, _) => !tracks(viewer));
-    _hidden.removeWhere((key) => !tracks(key.$1));
+    for (final viewer in previous.keys) {
+      if (_sessions[viewer] == previous[viewer]) continue;
+      _sessionEpoch[viewer] = _epoch(viewer) + 1;
+      _localRoots.remove(viewer);
+      _hidden.removeWhere((key) => key.$1 == viewer);
+    }
     for (final task in _tasks) {
-      if (!tracks(task.target.viewer) && !task.terminal) {
+      if (!_current(task.target.viewer, task._epoch) && !task.terminal) {
         _fail(task, 'disconnected');
       }
     }
@@ -281,11 +320,18 @@ final class TransferCenter extends ChangeNotifier {
           final task =
               _find(target.viewer, id) ??
               _insert(target, id, row['label'] as String? ?? '');
+          if (row['label'] case final String label when label.isNotEmpty) {
+            task._name = label;
+          }
           task
             ..direction = row['direction'] as String? ?? task.direction
             ..localDirectory = row['local_directory'] as String?
             ..error = row['error'] as String?
+            ..commitUnconfirmed = row['commit_unconfirmed'] == true
             ..size = row['size'] as int? ?? 0
+            ..skipped = row['skipped'] as int? ?? 0
+            ..omitted = row['omitted'] as int? ?? 0
+            ..verifiedFiles = row['verified_files'] as int? ?? 0
             ..elapsedSeconds = row['elapsed_secs'] as int? ?? 0
             .._missing = 0
             .._sample(
@@ -295,19 +341,22 @@ final class TransferCenter extends ChangeNotifier {
             );
           if (task.terminal) task.canceling = false;
         }
+        _tasks.removeWhere(
+          (task) =>
+              task.target.viewer == target.viewer &&
+              task._epoch == _epoch(target.viewer) &&
+              task.terminal &&
+              !task.needsReview &&
+              task._missing < 2 &&
+              task._nativeId != null &&
+              !seen.contains(task._nativeId),
+        );
         for (final task in tasksFor(target.viewer)) {
           if (task._nativeId case final id?
               when !task.terminal && !seen.contains(id)) {
             if (++task._missing >= 2) _fail(task, 'disconnected');
           }
         }
-        _tasks.removeWhere(
-          (task) =>
-              task.target.viewer == target.viewer &&
-              task.terminal &&
-              task._nativeId != null &&
-              !seen.contains(task._nativeId),
-        );
         _hidden.removeWhere(
           (key) => key.$1 == target.viewer && !seen.contains(key.$2),
         );
@@ -316,11 +365,13 @@ final class TransferCenter extends ChangeNotifier {
     _advance();
   }
 
-  TransferTask? _find(int viewer, int id) =>
-      tasksFor(viewer).where((task) => task._nativeId == id).firstOrNull;
+  TransferTask? _find(int viewer, int id) => tasksFor(viewer)
+      .where((task) => task._epoch == _epoch(viewer) && task._nativeId == id)
+      .firstOrNull;
 
   TransferTask _insert(TransferTarget target, int id, String name) {
-    final task = TransferTask._(target, name).._nativeId = id;
+    final task = TransferTask._(target, _epoch(target.viewer), name)
+      .._nativeId = id;
     _tasks.add(task);
     return task;
   }
@@ -350,6 +401,7 @@ final class TransferCenter extends ChangeNotifier {
           ))
             TransferTask._(
               target,
+              _epoch(target.viewer),
               fileName(file),
               uploadPath: file,
               destination: folder,
@@ -387,6 +439,7 @@ final class TransferCenter extends ChangeNotifier {
     List<String> items,
     String conflict,
   ) async {
+    final epoch = _epoch(target.viewer);
     final id = await _submit(target.viewer, {
       'operation': 'transfer',
       'transfer': {
@@ -397,7 +450,11 @@ final class TransferCenter extends ChangeNotifier {
         'conflict': conflict,
       },
     });
-    if (_disposed || _find(target.viewer, id) != null) return;
+    if (!_current(target.viewer, epoch) ||
+        _hidden.contains((target.viewer, id)) ||
+        _find(target.viewer, id) != null) {
+      return;
+    }
     _insert(target, id, items.first).direction = direction;
     _advance();
   }
@@ -465,19 +522,25 @@ final class TransferCenter extends ChangeNotifier {
 
   void _advance() {
     if (_disposed) return;
-    final busy = {
-      for (final task in _tasks)
-        if (!task.terminal &&
-            task.uploadPath != null &&
-            (task._nativeId != null || task.phase == 'starting'))
-          task.target.viewer,
-    };
+    final busy = <int>{};
+    final submitted = <int, int>{};
+    for (final task in _tasks) {
+      if (task.terminal ||
+          !_current(task.target.viewer, task._epoch) ||
+          (task._nativeId == null && task.phase != 'starting')) {
+        continue;
+      }
+      final viewer = task.target.viewer;
+      submitted[viewer] = (submitted[viewer] ?? 0) + 1;
+      if (task.phase != 'paused' && task.uploadPath != null) busy.add(viewer);
+    }
     for (final task in _tasks) {
       if (busy.length >= parallelSends) break;
       if (task.uploadPath != null &&
           task.phase == 'queued' &&
           task._nativeId == null &&
-          tracks(task.target.viewer) &&
+          _current(task.target.viewer, task._epoch) &&
+          (submitted[task.target.viewer] ?? 0) < _maxNativeTasks &&
           busy.add(task.target.viewer)) {
         task.phase = 'starting';
         unawaited(_startPath(task));
@@ -488,22 +551,44 @@ final class TransferCenter extends ChangeNotifier {
   }
 
   Future<void> _startPath(TransferTask task) async {
+    final viewer = task.target.viewer;
+    final epoch = _epoch(viewer);
     try {
-      final viewer = task.target.viewer;
-      final id = await _submit(viewer, {
-        'operation': 'upload_path',
-        'path': task.uploadPath,
-        if (task.destination.isNotEmpty) 'destination': task.destination,
-        if (task.conflict != 'keep_both') 'conflict': task.conflict,
-      });
-      if (_disposed) return;
-      if (_find(viewer, id) case final other?) _tasks.remove(other);
+      // Reuse the native selection and its confirmed files, even for drag and drop.
+      final previous = task._retryFrom;
+      final id = await _submit(
+        viewer,
+        previous == null
+            ? {
+                'operation': 'upload_path',
+                'path': task.uploadPath,
+                if (task.destination.isNotEmpty)
+                  'destination': task.destination,
+                if (task.conflict != 'keep_both') 'conflict': task.conflict,
+              }
+            : {'operation': 'retry', 'task': previous},
+      );
+      if (!_current(viewer, epoch) || task.terminal) return;
+      if (_find(viewer, id) case final other?) {
+        if (other.terminal) {
+          // The native snapshot finished before the submission reply arrived.
+          _tasks.remove(task);
+          _advance();
+          return;
+        }
+        _tasks.remove(other);
+      }
       task
         .._nativeId = id
+        .._retryFrom = null
         ..phase = 'scanning';
       if (task.canceling) await _control(task, 'cancel');
     } on CollaborationIssue catch (error) {
+      if (!_current(viewer, epoch) || task.terminal) return;
       if (task._nativeId == null) {
+        if (error.code == 'missing' && !task.commitUnconfirmed) {
+          task._retryFrom = null;
+        }
         _fail(task, error.code);
       } else {
         task
@@ -516,7 +601,9 @@ final class TransferCenter extends ChangeNotifier {
 
   static void _fail(TransferTask task, String code) {
     task
-      ..phase = task.canceling ? 'canceled' : 'failed'
+      ..phase = task.canceling && !task.commitUnconfirmed
+          ? 'canceled'
+          : 'failed'
       ..bytesPerSecond = 0
       ..error = code
       ..canceling = false;
@@ -556,7 +643,7 @@ final class TransferCenter extends ChangeNotifier {
   Future<void> cancelTask(TransferTask task) async {
     if (task.terminal || task.canceling) return;
     if (task._nativeId == null && task.phase != 'starting') {
-      task.phase = 'canceled';
+      task.phase = task.commitUnconfirmed ? 'failed' : 'canceled';
       _advance();
       return;
     }
@@ -573,28 +660,49 @@ final class TransferCenter extends ChangeNotifier {
   }
 
   Future<void> retryTask(TransferTask task) async {
-    if (!task.terminal || task.phase == 'complete') return;
-    if (!tracks(task.target.viewer)) {
+    if (!task.retryable || !_tasks.contains(task)) return;
+    final viewer = task.target.viewer;
+    if (!_current(viewer, task._epoch)) {
       throw const CollaborationIssue('disconnected');
     }
     if (task.uploadPath != null) {
       if (_activeUploads >= maxJobs) throw const CollaborationIssue('limit');
-      if (task._nativeId case final id?) _hidden.add((task.target.viewer, id));
+      if (!task.needsReview) task.commitUnconfirmed = false;
+      if (task._nativeId case final id?) {
+        _hidden.add((task.target.viewer, id));
+        task._retryFrom = id;
+      }
       task
         ..phase = 'queued'
         ..error = null
         ..bytes = 0
         ..size = 0
+        ..elapsedSeconds = 0
+        ..skipped = 0
+        ..omitted = 0
+        ..verifiedFiles = 0
+        .._missing = 0
         .._nativeId = null;
       _advance();
     } else if (task._nativeId case final id?) {
-      final retry = await _submit(task.target.viewer, {
-        'operation': 'retry',
-        'task': id,
-      });
-      if (_disposed) return;
-      if (_find(task.target.viewer, retry) == null) {
-        _insert(task.target, retry, task.name).direction = task.direction;
+      if (task._retryFrom != null) return;
+      final epoch = _epoch(viewer);
+      task._retryFrom = id;
+      final int retry;
+      try {
+        retry = await _submit(viewer, {'operation': 'retry', 'task': id});
+      } finally {
+        task._retryFrom = null;
+      }
+      if (!_current(viewer, epoch) || !task.retryable) return;
+      if (retry != id) {
+        _hidden.add((viewer, id));
+        _tasks.remove(task);
+      }
+      if (_find(viewer, retry) == null) {
+        _insert(task.target, retry, task.name)
+          ..direction = task.direction
+          ..commitUnconfirmed = task.needsReview;
       }
       _advance();
     }
@@ -602,11 +710,19 @@ final class TransferCenter extends ChangeNotifier {
 
   void clearFinished({int? viewer, bool completeOnly = false}) {
     final viewers = <int>{};
+    final protected = {
+      for (final task in _tasks)
+        if (task._retryFrom case final id?
+            when _current(task.target.viewer, task._epoch))
+          (task.target.viewer, id),
+    };
     bool belongs(TransferTask task) =>
-        (completeOnly ? task.phase == 'complete' : task.terminal) &&
+        (completeOnly ? task.finished : task.terminal) &&
+        !protected.contains((task.target.viewer, task._nativeId)) &&
         (viewer == null || task.target.viewer == viewer);
     for (final task in _tasks.where(belongs)) {
-      if (task._nativeId case final id? when tracks(task.target.viewer)) {
+      if (task._nativeId case final id?
+          when _current(task.target.viewer, task._epoch)) {
         _hidden.add((task.target.viewer, id));
         viewers.add(task.target.viewer);
       }
@@ -614,7 +730,14 @@ final class TransferCenter extends ChangeNotifier {
     _tasks.removeWhere(belongs);
     _advance();
     for (final viewer in viewers) {
-      unawaited(_clearNative(viewer, completeOnly));
+      // Native bulk deletion cannot exclude one failed ID. Keep all retry
+      // sources for this viewer while a submission still depends on them.
+      unawaited(
+        _clearNative(
+          viewer,
+          completeOnly || protected.any((key) => key.$1 == viewer),
+        ),
+      );
     }
   }
 

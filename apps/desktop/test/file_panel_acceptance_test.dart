@@ -160,7 +160,7 @@ void main() {
 
       int? viewer, desktopViewer;
       Process? host;
-      StreamIterator<String>? hostEvents;
+      Future<void>? hostEvents;
       try {
         await tester.runAsync(() async {
           final process = await Process.start(
@@ -178,23 +178,37 @@ void main() {
           );
           host = process;
           unawaited(process.stderr.drain<void>());
-          final events = StreamIterator<String>(
-            process.stdout
-                .transform(utf8.decoder)
-                .transform(const LineSplitter())
-                .where((line) => line.startsWith('{')),
-          );
-          hostEvents = events;
-          Future<Map<String, Object?>> event(String kind) async {
-            while (await events.moveNext().timeout(
-              const Duration(seconds: 8),
-            )) {
-              final current = (jsonDecode(events.current) as Map)
-                  .cast<String, Object?>();
-              if (current['event'] == kind) return current;
-            }
-            throw StateError('Missing host event $kind');
-          }
+          final stages = {
+            for (final kind in ['ready', 'request', 'active'])
+              kind: Completer<Map<String, Object?>?>(),
+          };
+          // Keep draining stdout after admission. Otherwise progress events
+          // can fill the process pipe and block the transfer under test.
+          hostEvents = process.stdout
+              .transform(utf8.decoder)
+              .transform(const LineSplitter())
+              .forEach((line) {
+                if (!line.startsWith('{') || stages['active']!.isCompleted) {
+                  return;
+                }
+                final current = (jsonDecode(line) as Map)
+                    .cast<String, Object?>();
+                final stage = stages[current['event']];
+                if (stage != null && !stage.isCompleted) {
+                  stage.complete(current);
+                }
+              })
+              .whenComplete(() {
+                for (final stage in stages.values) {
+                  if (!stage.isCompleted) stage.complete(null);
+                }
+              });
+          Future<Map<String, Object?>> event(String kind) async =>
+              await stages[kind]!.future.timeout(
+                const Duration(seconds: 8),
+                onTimeout: () => throw StateError('Missing host event $kind'),
+              ) ??
+              (throw StateError('Host exited before $kind'));
 
           final ready = await event('ready');
           final id = desktop.connect(
@@ -366,7 +380,7 @@ void main() {
             final destination = Directory('${local.path}/批量接收')..createSync();
             const emptyFile = '空文件.txt';
             File('${remote.path}/$emptyFile').createSync();
-            Future<void> download(String conflict) async {
+            Future<void> download(String conflict, {int skipped = 0}) async {
               final response = await collaboration.request(viewer!, {
                 'operation': 'transfer',
                 'transfer': {
@@ -378,13 +392,20 @@ void main() {
                 },
               });
               final downloadTask = (response['ok'] as Map)['task'];
+              final phase = skipped == 2 ? 'skipped' : 'complete';
               await _waitFor(() {
                 final tasks = collaboration.inspect(viewer!)['tasks'] as List;
                 return tasks.cast<Map>().any(
                   (item) =>
-                      item['id'] == downloadTask && item['phase'] == 'complete',
+                      item['id'] == downloadTask && item['phase'] == phase,
                 );
               });
+              final tasks = collaboration.inspect(viewer!)['tasks'] as List;
+              final info = tasks.cast<Map>().singleWhere(
+                (item) => item['id'] == downloadTask,
+              );
+              expect(info['skipped'], skipped);
+              expect(info['verified_files'], 2 - skipped);
             }
 
             await download('keep_both');
@@ -400,7 +421,7 @@ void main() {
             );
             expect(File('${destination.path}/$emptyFile').lengthSync(), 0);
 
-            await download('skip');
+            await download('skip', skipped: 2);
             await Future<void>.delayed(const Duration(milliseconds: 200));
             expect(opened, hasLength(1));
 
@@ -413,6 +434,10 @@ void main() {
             await download('replace');
             await Future<void>.delayed(const Duration(milliseconds: 200));
             expect(mainOpened, hasLength(1));
+
+            File('${destination.path}/$emptyFile').deleteSync();
+            await download('skip', skipped: 1);
+            expect(File('${destination.path}/$emptyFile').lengthSync(), 0);
 
             bool sameDirectory(String path) =>
                 path.replaceAll('\\', '/') ==
@@ -455,6 +480,8 @@ void main() {
               history,
               containsAll([
                 containsPair('file_name', 'bulk-selected.txt'),
+                containsPair('status', 'skipped'),
+                containsPair('status', 'partial'),
                 allOf(
                   containsPair('file_name', filename),
                   containsPair('direction', 'download'),
@@ -514,7 +541,7 @@ void main() {
               await process.exitCode;
             }
           }
-          await hostEvents?.cancel();
+          await hostEvents;
           // The controller can still hold the directory while the native task exits.
           for (var attempt = 0; ; attempt++) {
             try {

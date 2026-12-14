@@ -91,6 +91,11 @@ interface class NativeDesktop {
       collaboration = NativeCollaboration.tryLoad(library),
       _directory = _loadDirectory(library),
       _connectFiles = _loadConnectFiles(library),
+      _viewersFull = library.providesSymbol('nexdesk_m2_viewers_full')
+          ? library.lookupFunction<ffi.Bool Function(), bool Function()>(
+              'nexdesk_m2_viewers_full',
+            )
+          : null,
       _connect = library
           .lookupFunction<
             ffi.Uint64 Function(
@@ -134,6 +139,9 @@ interface class NativeDesktop {
   final NativeCollaboration? collaboration;
   final _DirectoryConnect? _directory;
   final int Function(int)? _connectFiles;
+  final bool Function()? _viewersFull;
+  bool get viewerPoolFull => _viewersFull?.call() ?? false;
+  static const viewerLimitMessage = '远控和文件连接总数已达上限，请先断开一项。';
   final _CursorPort? _cursorPort;
   final _DownloadPort? _downloadDirectoryPort;
   final _DownloadPort? _downloadRootPort;

@@ -1,0 +1,279 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>Cancel transfers before and after saving files</title>
+<!-- Run with the Vite dev server at /tests/files-cancel.html. -->
+<div id="root"></div>
+<script type="module">
+  import { act, createElement } from "react";
+  import { createRoot } from "react-dom/client";
+  import { Files } from "../src/files";
+  import { browserCore, Capability } from "../src/protocol";
+
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  window.showDirectoryPicker = async () => ({
+    name: "empty",
+    async *values() {},
+    async getDirectoryHandle() {
+      return {};
+    },
+  });
+  let uploaded = false;
+  let refresh;
+  const session = {
+    capabilities: Capability.FileWrite,
+    files: {
+      async request(message, _, signal) {
+        if (message.kind === "directory") {
+          if (!signal || signal.aborted)
+            throw Error("missing directory signal");
+          uploaded = true;
+          return { value: { name: "empty" } };
+        }
+        if (message.kind !== "list") throw Error(message.kind);
+        if (!uploaded) return { value: { page: { entries: [], next: null } } };
+        refresh = signal;
+        return new Promise((_, reject) =>
+          signal?.addEventListener("abort", () => reject(signal.reason)),
+        );
+      },
+    },
+  };
+
+  const root = createRoot(document.querySelector("#root"));
+  const button = (label) =>
+    [...document.querySelectorAll("button")].find(
+      (b) => b.textContent === label,
+    );
+  try {
+    await act(() =>
+      root.render(createElement(Files, { session, pendingCancels: new Set() })),
+    );
+    await act(() => button("选本机目录").click());
+    await act(() => button("上传此目录").click());
+    if (!refresh || refresh.aborted) throw Error("missing refresh signal");
+    await act(() => button("取消传输").click());
+    if (!refresh.aborted || button("上传此目录").disabled)
+      throw Error("refresh is still pending");
+    if (
+      document.querySelector("output").textContent !==
+      "目录已创建，已停止刷新目录。"
+    )
+      throw Error("refresh cancellation hid the created directory");
+    await act(() => root.render(null));
+
+    await browserCore();
+    const status = () => document.querySelector("output").textContent;
+    const upload = (...names) =>
+      act(async () => {
+        const dataTransfer = new DataTransfer();
+        for (const name of names) dataTransfer.items.add(new File([], name));
+        document.querySelector(".files").dispatchEvent(
+          new DragEvent("drop", {
+            bubbles: true,
+            cancelable: true,
+            dataTransfer,
+          }),
+        );
+      });
+    const wait = (signal) =>
+      new Promise((_, reject) =>
+        signal.addEventListener("abort", () => reject(signal.reason), {
+          once: true,
+        }),
+      );
+    for (const batch of [false, true]) {
+      let commits = 0;
+      let blocked;
+      const files = {
+        async request(message, _, signal) {
+          if (message.kind === "list") {
+            if (!batch && commits === 1) {
+              blocked = signal;
+              return wait(signal);
+            }
+            return { value: { page: { entries: [], next: null } } };
+          }
+          if (message.kind === "write_open") {
+            if (batch && message.path.at(-1) === "second.txt") {
+              blocked = signal;
+              return wait(signal);
+            }
+            return { value: { status: { state: "writing", offset: 0 } } };
+          }
+          if (message.kind === "commit") {
+            commits++;
+            return { value: { kind: "complete", name: "file.txt" } };
+          }
+          if (message.kind === "cancel") return { value: { kind: "canceled" } };
+          throw Error(message.kind);
+        },
+      };
+      await act(() =>
+        root.render(
+          createElement(Files, {
+            session: { capabilities: Capability.FileWrite, files },
+            pendingCancels: new Set(),
+          }),
+        ),
+      );
+      await upload(...(batch ? ["first.txt", "second.txt"] : ["first.txt"]));
+      if (!blocked || commits !== 1)
+        throw Error("incorrect cancellation point");
+      await act(() => button("取消传输").click());
+      const expected = batch
+        ? "已保存 1 个文件，其余已取消。"
+        : "已保存 1 个文件，已停止刷新目录。";
+      if (
+        !blocked.aborted ||
+        status() !== expected ||
+        document.querySelector("input").disabled
+      )
+        throw Error(status());
+      await upload("again.txt");
+      if (commits !== 2 || !status().includes("传输完成"))
+        throw Error("retry was blocked");
+      await act(() => root.render(null));
+    }
+
+    let listing;
+    const reader = {
+      capabilities: Capability.FileRead,
+      files: {
+        async request(message, _, signal) {
+          if (message.kind !== "list") throw Error(message.kind);
+          if (message.path.length === 0) {
+            const entries = [{ name: "folder", kind: "directory", size: 0 }];
+            return { value: { page: { entries, next: null } } };
+          }
+          listing = signal;
+          return new Promise((_, reject) =>
+            signal?.addEventListener("abort", () => reject(signal.reason)),
+          );
+        },
+      },
+    };
+    await act(() =>
+      root.render(
+        createElement(Files, { session: reader, pendingCancels: new Set() }),
+      ),
+    );
+    await act(() => button("下载文件夹").click());
+    if (!listing || listing.aborted) throw Error("missing folder list signal");
+    await act(() => button("取消传输").click());
+    if (!listing.aborted || button("下载文件夹").disabled)
+      throw Error("folder listing is still pending");
+    await act(() => root.render(null));
+
+    const digest = Array.from(
+      new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array())),
+    );
+    for (const [scenario, expected] of [
+      ["close", "文件已保存，SHA-256 已校验。"],
+      ["blob", "文件已校验，可点击保存。"],
+      ["empty", "目录已创建。"],
+      ["enumerate", "已取消。"],
+      ["partial", "已保存 1 个文件，其余已取消。"],
+      ["omitted", "已保存 0 个文件，遗漏 1 项。"],
+    ]) {
+      let resume, second;
+      let closed = 0;
+      const created = [];
+      const pause = () =>
+        new Promise((resolve) => {
+          resume = resolve;
+        });
+      const handle = {
+        async createWritable() {
+          return {
+            async close() {
+              if (scenario === "close") await pause();
+              closed++;
+            },
+            async abort() {},
+          };
+        },
+      };
+      const folder = {
+        async *values() {
+          if (scenario === "enumerate") await pause();
+        },
+        async getDirectoryHandle(name) {
+          created.push(name);
+          return folder;
+        },
+        async getFileHandle(name) {
+          created.push(name);
+          return handle;
+        },
+      };
+      window.showSaveFilePicker =
+        scenario === "blob" ? undefined : async () => handle;
+      window.showDirectoryPicker = async () => folder;
+      const single = scenario === "close" || scenario === "blob";
+      const files = {
+        async request(message, _, signal) {
+          if (message.kind === "list") {
+            const entries =
+              message.path.length === 0
+                ? [
+                    {
+                      name: "save",
+                      kind: single ? "file" : "directory",
+                      size: 0,
+                    },
+                  ]
+                : scenario === "partial"
+                  ? ["a", "b"].map((name) => ({ name, kind: "file", size: 0 }))
+                  : [];
+            return {
+              value: {
+                page: {
+                  entries,
+                  next: null,
+                  omitted: scenario === "omitted" ? 1 : 0,
+                },
+              },
+            };
+          }
+          if (message.kind === "read_open") {
+            if (scenario === "partial" && closed) {
+              second = signal;
+              return wait(signal);
+            }
+            return { value: { stamp: { size: 0, sha256: digest } } };
+          }
+          if (message.kind === "cancel") return { value: { kind: "canceled" } };
+          throw Error(message.kind);
+        },
+      };
+      await act(() =>
+        root.render(
+          createElement(Files, {
+            session: { capabilities: Capability.FileRead, files },
+            pendingCancels: new Set(),
+          }),
+        ),
+      );
+      await act(() => button(single ? "下载" : "下载文件夹").click());
+      if (["close", "enumerate", "partial"].includes(scenario)) {
+        if (!resume && !second) throw Error("did not reach " + scenario);
+        await act(() => button("取消传输").click());
+        if (resume) await act(async () => resume());
+      }
+      if (status() !== expected) throw Error(scenario + " " + status());
+      if (scenario === "close" && closed !== 1) throw Error("saved file lost");
+      if (scenario === "blob" && !document.querySelector('a[download="save"]'))
+        throw Error("missing blob");
+      if (scenario === "enumerate" && created.length)
+        throw Error("created a canceled directory");
+      if (scenario === "partial" && (!second?.aborted || closed !== 1))
+        throw Error("incorrect saved count");
+      await act(() => root.render(null));
+    }
+    await act(() => root.unmount());
+    document.body.textContent = "PASS upload refresh and download cancellation";
+  } catch (error) {
+    document.body.textContent = "FAIL " + error;
+    throw error;
+  }
+</script>

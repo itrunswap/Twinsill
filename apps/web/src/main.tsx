@@ -1,4 +1,10 @@
-import { StrictMode, useEffect, useRef, useState } from "react";
+import {
+  StrictMode,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import type { FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -41,13 +47,21 @@ function errorText(error: unknown) {
   return typeof error === "string" ? error : "操作失败。";
 }
 
+type ConnectionAttempt = {
+  controller: AbortController;
+  pendingCancels: Set<number>;
+};
+
 function Screen() {
   const [device, setDevice] = useState("");
   const [permissions, setPermissions] = useState(loadConnectionPermissions);
   const [editingPermissions, setEditingPermissions] = useState(false);
   const [status, setStatus] = useState("");
   const [connecting, setConnecting] = useState(false);
-  const [session, setSession] = useState<RemoteSession>();
+  const [session, setSession] = useState<{
+    remote: RemoteSession;
+    pendingCancels: Set<number>;
+  }>();
   const [desktop, setDesktop] = useState<DesktopState>();
   const [fingerprint, setFingerprint] = useState("");
   const secret = useRef<HTMLInputElement>(null);
@@ -55,7 +69,7 @@ function Screen() {
   const connectionButton = useRef<HTMLButtonElement>(null);
   const trustFocus = useRef<HTMLElement | null>(null);
   const active = useRef<RemoteSession | undefined>(undefined);
-  const attempt = useRef<AbortController | undefined>(undefined);
+  const attempt = useRef<ConnectionAttempt | undefined>(undefined);
   const trust = useRef<((confirmed: boolean) => void) | undefined>(undefined);
   const savedCode = useRef<Uint8Array | undefined>(undefined);
   const foreground = useRef(!document.hidden);
@@ -79,7 +93,7 @@ function Screen() {
     return () => {
       const current = attempt.current;
       attempt.current = undefined;
-      current?.abort();
+      current?.controller.abort();
       clearCode(savedCode);
       trust.current?.(false);
       active.current?.close();
@@ -110,7 +124,7 @@ function Screen() {
   const cancel = () => {
     const previous = attempt.current;
     attempt.current = undefined;
-    previous?.abort();
+    previous?.controller.abort();
     clearCode(savedCode);
     decide(false);
     active.current?.close();
@@ -121,7 +135,7 @@ function Screen() {
     setStatus("会话已结束。");
   };
 
-  function finish(owner: AbortController, reason: string) {
+  function finish(owner: ConnectionAttempt, reason: string) {
     if (attempt.current !== owner) return;
     attempt.current = undefined;
     active.current = undefined;
@@ -132,23 +146,23 @@ function Screen() {
     setStatus(reason);
   }
 
-  function install(owner: AbortController, connected: RemoteSession) {
+  function install(owner: ConnectionAttempt, connected: RemoteSession) {
     if (attempt.current !== owner) {
       connected.close();
       return;
     }
     active.current = connected;
     connected.setForeground(foreground.current);
-    setSession(connected);
+    setSession({ remote: connected, pendingCancels: owner.pendingCancels });
     setConnecting(false);
     setStatus("");
   }
 
   function open(
-    owner: AbortController,
+    owner: ConnectionAttempt,
     target: Target,
     code: Uint8Array,
-    signal = owner.signal,
+    signal = owner.controller.signal,
     resume?: ResumeGrant,
   ) {
     return RemoteSession.connect({
@@ -186,7 +200,7 @@ function Screen() {
   }
 
   async function restore(
-    owner: AbortController,
+    owner: ConnectionAttempt,
     device: string,
     resume: ResumeGrant,
   ) {
@@ -194,7 +208,7 @@ function Screen() {
     setStatus("网络中断，正在恢复原会话。");
     const bounded = new AbortController();
     const cancel = () => bounded.abort();
-    owner.signal.addEventListener("abort", cancel, { once: true });
+    owner.controller.signal.addEventListener("abort", cancel, { once: true });
     const timer = window.setTimeout(cancel, 15_000);
     try {
       let attempts = 0;
@@ -230,7 +244,7 @@ function Screen() {
       finish(owner, "原会话无法恢复，请重新输入密码连接。");
     } finally {
       clearTimeout(timer);
-      owner.signal.removeEventListener("abort", cancel);
+      owner.controller.signal.removeEventListener("abort", cancel);
     }
   }
 
@@ -243,23 +257,27 @@ function Screen() {
     }
     const code = new TextEncoder().encode(secret.current.value);
     secret.current.value = "";
-    const controller = new AbortController();
+    // Only restore() reuses the same attempt and its unfinished writer IDs.
+    const owner = {
+      controller: new AbortController(),
+      pendingCancels: new Set<number>(),
+    };
     savedCode.current = code.slice();
-    attempt.current = controller;
+    attempt.current = owner;
     setConnecting(true);
     setStatus("验证被控设备");
     try {
       const connected = await open(
-        controller,
+        owner,
         {
           device,
           ...permissions,
         },
         code,
       );
-      install(controller, connected);
+      install(owner, connected);
     } catch (error) {
-      finish(controller, errorText(error));
+      finish(owner, errorText(error));
     }
   }
 
@@ -288,7 +306,12 @@ function Screen() {
         </header>
       )}
       {session ? (
-        <Workspace session={session} state={desktop} cancel={cancel} />
+        <Workspace
+          session={session.remote}
+          pendingCancels={session.pendingCancels}
+          state={desktop}
+          cancel={cancel}
+        />
       ) : (
         <div
           className="connection-grid"
@@ -432,12 +455,14 @@ function Screen() {
   );
 }
 
-function Workspace({
+export function Workspace({
   session,
+  pendingCancels,
   state,
   cancel,
 }: {
   session: RemoteSession;
+  pendingCancels: Set<number>;
   state: DesktopState | undefined;
   cancel: () => void;
 }) {
@@ -456,7 +481,12 @@ function Workspace({
   const [status, setStatus] = useState("");
   const [network, setNetwork] = useState("");
   const [text, setText] = useState("");
+  const [sendingText, setSendingText] = useState(false);
+  const draftVersion = useRef(0);
+  const textInFlight = useRef(false);
   const [modes, setModes] = useState<DisplayMode[]>([]);
+  const modesRequest = useRef(0);
+  const selectedDisplay = useRef(state?.selected);
   const [rememberMode, setRememberMode] = useState(true);
   const [preview, setPreview] = useState<{
     token: number;
@@ -475,6 +505,36 @@ function Workspace({
   function closeMenu() {
     setMenuOpen(false);
     menuButton.current?.focus({ preventScroll: true });
+  }
+
+  useLayoutEffect(() => {
+    selectedDisplay.current = state?.selected;
+    setModes([]);
+    return () => {
+      modesRequest.current++;
+    };
+  }, [session, state?.selected]);
+
+  async function readModes(targetDisplay: string) {
+    selectedDisplay.current = targetDisplay;
+    const req = ++modesRequest.current;
+    const current = () =>
+      req === modesRequest.current && targetDisplay === selectedDisplay.current;
+    try {
+      const { value } = await session.collaboration.request<{
+        display?: string;
+        choices: DisplayMode[];
+      }>({ kind: "modes", display: targetDisplay });
+      if (
+        !current() ||
+        (value.display !== undefined && value.display !== targetDisplay)
+      )
+        return;
+      setModes(value.choices);
+      setStatus("");
+    } catch (error) {
+      if (current()) setStatus(errorText(error));
+    }
   }
 
   function toggleMenu() {
@@ -529,18 +589,26 @@ function Workspace({
   };
   const sendText = (event: FormEvent) => {
     event.preventDefault();
-    if (!state?.can_input || !text.length) return;
+    if (!state?.can_input || !text.length || textInFlight.current) return;
+    const sentVersion = draftVersion.current;
     const direct = grant(Capability.Text);
     run(
       async () => {
         if (new TextEncoder().encode(text).length > 4096)
           throw new Error("输入文本超过 4 KiB。");
-        await session.collaboration.request(
-          direct
-            ? { kind: "text", generation: state.generation, text }
-            : { kind: "clipboard_write", text },
-        );
-        setText("");
+        textInFlight.current = true;
+        setSendingText(true);
+        try {
+          await session.collaboration.request(
+            direct
+              ? { kind: "text", generation: state.generation, text }
+              : { kind: "clipboard_write", text },
+          );
+          if (draftVersion.current === sentVersion) setText("");
+        } finally {
+          textInFlight.current = false;
+          setSendingText(false);
+        }
       },
       direct ? "" : "文本已写入远端剪贴板，可在远端粘贴。",
     );
@@ -551,13 +619,16 @@ function Workspace({
         输入法文本{" "}
         <input
           value={text}
-          onChange={(event) => setText(event.target.value)}
+          onChange={(event) => {
+            draftVersion.current++;
+            setText(event.target.value);
+          }}
           autoComplete="off"
           autoCapitalize="off"
           spellCheck={false}
         />
       </label>
-      <button type="submit">
+      <button type="submit" disabled={sendingText}>
         {grant(Capability.Text) ? "发送" : "写入远端剪贴板"}
       </button>
     </form>
@@ -667,11 +738,15 @@ function Workspace({
                 value={state?.selected ?? ""}
                 disabled={!state || Boolean(preview)}
                 onChange={(event) => {
+                  const nextDisplay = event.target.value;
+                  modesRequest.current++;
                   setModes([]);
                   session.send(ActionKind.Release);
-                  session.send(ActionKind.Select, {
-                    display: event.target.value,
-                  });
+                  if (
+                    session.send(ActionKind.Select, { display: nextDisplay })
+                  ) {
+                    selectedDisplay.current = nextDisplay;
+                  }
                 }}
               >
                 {state?.displays.map(({ id, label }) => (
@@ -796,17 +871,7 @@ function Workspace({
               {grant(Capability.Display) && state?.selected && (
                 <button
                   disabled={Boolean(preview)}
-                  onClick={() =>
-                    run(async () => {
-                      const { value } = await session.collaboration.request<{
-                        choices: DisplayMode[];
-                      }>({
-                        kind: "modes",
-                        display: state.selected,
-                      });
-                      setModes(value.choices);
-                    })
-                  }
+                  onClick={() => void readModes(state.selected)}
                 >
                   读取分辨率
                 </button>
@@ -819,7 +884,12 @@ function Workspace({
                     disabled={Boolean(preview)}
                     onChange={(event) => {
                       const mode = modes[Number(event.target.value)];
-                      if (!event.target.value || !mode) return;
+                      if (
+                        !event.target.value ||
+                        !mode ||
+                        selectedDisplay.current !== state.selected
+                      )
+                        return;
                       run(async () => {
                         const { value } = await session.collaboration.request<{
                           token: number;
@@ -935,7 +1005,7 @@ function Workspace({
           )}
           {filePanel && (
             <div hidden={!filesVisible}>
-              <Files session={session} />
+              <Files session={session} pendingCancels={pendingCancels} />
             </div>
           )}
         </div>

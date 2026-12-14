@@ -26,6 +26,8 @@ class RemoteFileTransferScope extends InheritedWidget {
       oldWidget.request != request;
 }
 
+const fileConnectionFailure = '未能建立独立文件连接，请检查被控权限或尝试从文件中心连接。';
+
 Future<int?> requestSessionFiles(
   BuildContext context,
   SessionDisplayController session, {
@@ -45,7 +47,7 @@ Future<int?> requestSessionFiles(
             paths,
           ));
     if (result == null && context.mounted) {
-      NdToastOverlay.show(context, '未能建立独立文件连接，请检查被控权限或尝试从文件中心连接。');
+      NdToastOverlay.show(context, fileConnectionFailure);
     }
     return result;
   } on PlatformException catch (error) {

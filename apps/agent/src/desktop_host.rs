@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    io::{self, BufRead, Write},
+    io::{self, BufRead},
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{
@@ -27,7 +27,7 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     time::{Instant, sleep_until},
@@ -38,6 +38,9 @@ use crate::{
     receivers::{ManagedReceivers, ReceiverSettings},
     server::Host,
 };
+
+pub(crate) mod events;
+pub(crate) use events::report;
 
 const CONSENT_TIME: Duration = Duration::from_secs(24);
 const RESUME_TIME: Duration = Duration::from_secs(20);
@@ -342,6 +345,7 @@ impl DesktopHost {
         incoming: Incoming,
         token: Option<&str>,
     ) -> Result<(u64, Access), StatusCode> {
+        events::ready().await;
         self.authorize_with_store(incoming, token, Store::open)
             .await
     }
@@ -920,7 +924,7 @@ impl DesktopHost {
             loop {
                 let command = tokio::select! {
                     _ = shutdown_in.changed() => None,
-                    command = receive.recv() => command,
+                    command = async { events::ready().await; receive.recv().await } => command,
                 };
                 match command {
                     Some(LocalCommand::Decide {
@@ -1186,10 +1190,6 @@ pub(crate) fn capture_target(source: &str) -> Option<CaptureTarget> {
 
 fn code_text(code: &AccessCode) -> &str {
     std::str::from_utf8(code.as_bytes()).unwrap_or_default()
-}
-
-pub(crate) fn report(event: Value) {
-    let _ = writeln!(io::stdout().lock(), "{event}");
 }
 
 #[cfg(test)]

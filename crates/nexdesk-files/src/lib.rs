@@ -4,7 +4,7 @@
 mod root;
 mod transfer;
 
-pub use root::{Entry, EntryKind, Page, RelativePath, Root};
+pub use root::{Entry, EntryKind, MAX_DIRECTORY_ENTRIES, Page, RelativePath, Root};
 pub use transfer::{Incoming, Opened, Outgoing, Stamp, TransferStore};
 
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,7 @@ use std::io;
 
 pub const BLOCK: usize = 12 * 1024;
 pub const MAX_ITEMS: usize = 4096;
+pub const MAX_TRANSFER_TASKS: usize = 12;
 pub const MAX_FILE_SIZE: u64 = 512 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -88,6 +89,9 @@ impl From<io::Error> for FileError {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FileRequest {
+    Stat {
+        path: RelativePath,
+    },
     List {
         path: RelativePath,
         after: Option<String>,
@@ -124,6 +128,9 @@ pub enum FileRequest {
     Commit {
         id: u64,
     },
+    Suspend {
+        id: u64,
+    },
     Cancel {
         id: u64,
     },
@@ -132,6 +139,7 @@ pub enum FileRequest {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FileReply {
+    Stat { entry: Entry },
     Page { page: Page },
     Directory { name: Option<String> },
     Source { stamp: Stamp },
@@ -141,5 +149,6 @@ pub enum FileReply {
     Complete { name: Option<String> },
     Renamed,
     Deleted,
+    Suspended,
     Canceled,
 }

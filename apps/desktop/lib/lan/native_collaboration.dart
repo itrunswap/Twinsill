@@ -173,7 +173,9 @@ interface class NativeCollaboration {
         );
       });
       if (marker == 0) throw const CollaborationIssue('disconnected');
-      const deadline = Duration(seconds: 10);
+      // The native file command budget includes queueing (15 s). Allow
+      // another 3 s for the reply port or the legacy polling path.
+      const deadline = Duration(seconds: 18);
       var notified = false;
       var capacity = _sizedReply ? 4 * 1024 : 32 * 1024;
       var buffer = arena<ffi.Uint8>(capacity);

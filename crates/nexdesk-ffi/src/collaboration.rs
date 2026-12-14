@@ -26,7 +26,7 @@ use tokio::{
 use crate::{
     cursor::{Post, post_integer},
     desktop::{DesktopContext, Target, viewer_context, write_json},
-    file_transfer::{Control, Files, PIPELINE_DEPTH, TransferSpec},
+    file_transfer::{Control, Files, METADATA_REQUEST, PIPELINE_DEPTH, TransferSpec},
     json_snapshot::JsonSnapshot,
     rpc::{CallError, Rpc},
 };
@@ -50,10 +50,17 @@ pub(crate) struct Context {
     pub upgrade: AtomicBool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct FileFeatures {
+    pub stat_and_suspend: bool,
+    pub cancel_reports_commit: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct Link {
     pub capabilities: Capabilities,
     pub files: Option<Rpc>,
+    pub file_features: FileFeatures,
     pub remote_upload: Arc<Mutex<Option<RelativePath>>>,
     remote: Rpc,
     identity: HostIdentity,
@@ -198,6 +205,7 @@ pub(crate) struct Command {
     id: u64,
     operation: Operation,
     notify: Option<(i64, Post)>,
+    deadline: tokio::time::Instant,
 }
 
 impl Context {
@@ -279,19 +287,38 @@ impl Context {
         self.transport.subscribe()
     }
 
+    fn install_link(self: &Arc<Self>, link: Link) {
+        self.transport.send_replace(Some(link));
+        self.files.schedule_pending_cancel_flush(self);
+    }
+
     #[cfg(test)]
-    pub(crate) fn set_test_files(&self, files: Rpc, capabilities: Capabilities) {
-        self.transport.send_replace(Some(Link {
+    pub(crate) fn set_test_files(self: &Arc<Self>, files: Rpc, capabilities: Capabilities) {
+        self.set_test_file_profile(files, capabilities, true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_file_profile(
+        self: &Arc<Self>,
+        files: Rpc,
+        capabilities: Capabilities,
+        file_ops_v2: bool,
+    ) {
+        self.install_link(Link {
             capabilities,
+            file_features: FileFeatures {
+                stat_and_suspend: file_ops_v2,
+                cancel_reports_commit: file_ops_v2,
+            },
             files: Some(files.clone()),
             remote_upload: Arc::default(),
             remote: files,
             identity: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
                 .parse()
-                .unwrap(),
+                .expect("valid test host identity"),
             session_security: Arc::new(AtomicBool::new(false)),
             power_actions: Arc::new(AtomicBool::new(false)),
-        }));
+        });
     }
 
     pub fn note_session_security(&self, security: Option<SessionSecurity>) {
@@ -314,9 +341,19 @@ impl Context {
                     id,
                     operation,
                     notify,
+                    deadline,
                 }) = queued.recv().await
                 {
-                    context.complete(id, notify, context.operation(operation).await);
+                    // Queueing consumes the same budget as dispatch. Never poll an
+                    // expired future, even when its first poll could issue a write.
+                    let reply = if tokio::time::Instant::now() >= deadline {
+                        json!({"error": FileError::Timeout})
+                    } else {
+                        tokio::time::timeout_at(deadline, context.operation(operation))
+                            .await
+                            .unwrap_or_else(|_| json!({"error": FileError::Timeout}))
+                    };
+                    context.complete(id, notify, reply);
                 }
             };
             tokio::pin!(files);
@@ -325,7 +362,7 @@ impl Context {
                     _ = &mut files => break,
                     _ = remote.join_next(), if !remote.is_empty() => {}
                     command = commands.recv() => {
-                        let Some(Command { id, operation, notify }) = command else { break };
+                        let Some(Command { id, operation, notify, deadline }) = command else { break };
                         match operation {
                             Operation::Remote { request, remember } => {
                                 if remote.len() >= 12 {
@@ -350,7 +387,7 @@ impl Context {
                                 context.complete(id, notify, context.operation(operation).await);
                             }
                             _ => {
-                                if local.try_send(Command { id, operation, notify }).is_err() {
+                                if local.try_send(Command { id, operation, notify, deadline }).is_err() {
                                     context.complete(id, notify, json!({"error":"busy"}));
                                 }
                             }
@@ -386,6 +423,7 @@ impl Context {
         mut pipes: DesktopPipes,
         capabilities: Option<Capabilities>,
         identity: HostIdentity,
+        file_features: FileFeatures,
     ) -> (nexdesk_media::ControlPipe, Option<Attachment>) {
         let attachment =
             capabilities
@@ -422,15 +460,16 @@ impl Context {
                             }
                         }));
                     }
-                    self.transport.send_replace(Some(Link {
+                    self.install_link(Link {
                         capabilities,
                         files,
+                        file_features,
                         remote_upload: Arc::default(),
                         remote,
                         identity,
                         session_security: Arc::new(AtomicBool::new(false)),
                         power_actions: Arc::new(AtomicBool::new(false)),
-                    }));
+                    });
                     if let Ok(mut info) = self.info.lock() {
                         info.capabilities = Some(capabilities);
                     }
@@ -763,6 +802,7 @@ unsafe fn submit(id: u64, input: *const u8, length: usize, notify: Option<(i64, 
                 id: serial,
                 operation,
                 notify,
+                deadline: tokio::time::Instant::now() + METADATA_REQUEST,
             })
             .is_err()
         {
@@ -893,6 +933,66 @@ pub extern "C" fn nexdesk_m3_toolbar_state(id: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn metadata_deadline_covers_queue_time_and_ignores_late_replies() -> Result<(), FileError>
+    {
+        use nexdesk_files::{FileReply, FileRequest};
+        use tokio::time::{Instant, advance};
+
+        let (context, commands) = Context::new(None);
+        let (rpc, mut peer) = crate::rpc::test_pipe::pair(1);
+        context.set_test_files(rpc, Capabilities::FILE_WRITE);
+        let _worker = context.start(commands);
+        let enqueue = |name: &str| -> Result<u64, FileError> {
+            let id = context.next();
+            context
+                .submit
+                .try_send(Command {
+                    id,
+                    operation: Operation::Directory {
+                        remote: Some(true),
+                        path: RelativePath(vec![name.into()]),
+                        conflict: Conflict::KeepBoth,
+                    },
+                    notify: None,
+                    deadline: Instant::now() + METADATA_REQUEST,
+                })
+                .map_err(|_| FileError::Busy)?;
+            Ok(id)
+        };
+        let result = |id: u64| {
+            context
+                .results
+                .lock()
+                .ok()
+                .and_then(|results| serde_json::from_slice::<Value>(results.get(&id)?).ok())
+        };
+        let first = enqueue("first")?;
+        let queued = enqueue("expired")?;
+        let (late, _, _) = peer.request::<FileRequest>().await;
+        advance(Duration::from_secs(11)).await;
+        assert!(result(first).is_none());
+        advance(Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+        for id in [first, queued] {
+            assert_eq!(result(id), Some(json!({"error":"timeout"})));
+        }
+        let reply = |name: &str| {
+            Ok::<_, FileError>(FileReply::Directory {
+                name: Some(name.into()),
+            })
+        };
+        peer.respond(late, &reply("first"), Vec::new()).await;
+        let third = enqueue("fresh")?;
+        let (id, request, _) = peer.request::<FileRequest>().await;
+        assert!(matches!(request, FileRequest::Directory { path, .. } if path.0 == ["fresh"]));
+        peer.respond(id, &reply("fresh"), Vec::new()).await;
+        tokio::task::yield_now().await;
+        assert_eq!(result(third), Some(json!({"ok":{"name":"fresh"}})));
+        assert_eq!(result(first), Some(json!({"error":"timeout"})));
+        Ok(())
+    }
 
     #[test]
     fn recovery_events_are_bounded_and_new_transports_require_a_fresh_quality_ack() {

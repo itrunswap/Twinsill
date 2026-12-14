@@ -4,35 +4,39 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, Ordering::Relaxed},
+        atomic::{
+            AtomicU8,
+            Ordering::{AcqRel, Acquire, Relaxed},
+        },
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use futures_util::{StreamExt, stream::FuturesOrdered};
 use nexdesk_files::{
-    BLOCK, Conflict, Entry, EntryKind, FileError, FileReply, FileRequest, Incoming, MAX_ITEMS,
-    Opened, Outgoing, Page, RelativePath, Root, Stamp,
+    BLOCK, Conflict, Entry, EntryKind, FileError, FileReply, FileRequest, Incoming,
+    MAX_DIRECTORY_ENTRIES, MAX_ITEMS, MAX_TRANSFER_TASKS, Opened, Outgoing, Page, RelativePath,
+    Root, Stamp,
 };
 use nexdesk_session::collaboration::Capabilities;
 use nexdesk_store::{Store, TransferHistoryRecord};
 use serde::{Deserialize, Serialize};
 use tokio::{
     runtime::Handle,
-    sync::{Notify, Semaphore},
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
     time::Instant,
 };
 
 use crate::{
-    collaboration::Context,
+    collaboration::{Context, FileFeatures},
     cursor::{Post, post_integer, post_string},
     desktop::Target,
     rpc::{CallError, PendingReply, Rpc},
 };
 
 const RECONNECT: Duration = Duration::from_secs(22);
-const REQUEST: Duration = Duration::from_secs(120);
-const MAX_TASKS: usize = 12;
+pub(crate) const METADATA_REQUEST: Duration = Duration::from_secs(15);
+const TRANSFER_REQUEST: Duration = Duration::from_secs(120);
 const MAX_PORTS: usize = 16;
 pub(crate) const PIPELINE_DEPTH: usize = 16;
 
@@ -120,8 +124,31 @@ async fn notify_download_completed(directory: PathBuf) {
 pub(crate) struct Files {
     local: Mutex<Option<(String, Arc<Root>)>>,
     jobs: Mutex<BTreeMap<u64, Arc<Job>>>,
+    pending_cancels: Mutex<BTreeSet<u64>>,
+    confirmed_uploads: Mutex<BTreeMap<u64, Option<String>>>,
+    flush_state: AtomicU8,
+    #[cfg(test)]
+    cancel_after_publish: std::sync::atomic::AtomicBool,
     gate: Arc<Semaphore>,
     target: Option<Target>,
+}
+
+// One cleanup worker per session, independent of the lifetime of any one link.
+const IDLE: u8 = 0;
+const RUNNING: u8 = 1;
+const RERUN: u8 = 2;
+
+struct FlushGuard(Arc<Context>);
+
+impl Drop for FlushGuard {
+    fn drop(&mut self) {
+        let files = &self.0.files;
+        // Only retry on a new registration or link, never just because a peer
+        // failed to acknowledge the previous request.
+        if files.flush_state.swap(IDLE, AcqRel) == RERUN {
+            files.schedule_pending_cancel_flush(&self.0);
+        }
+    }
 }
 
 impl Files {
@@ -129,6 +156,11 @@ impl Files {
         Self {
             local: Mutex::new(None),
             jobs: Mutex::new(BTreeMap::new()),
+            pending_cancels: Mutex::new(BTreeSet::new()),
+            confirmed_uploads: Mutex::default(),
+            flush_state: AtomicU8::new(IDLE),
+            #[cfg(test)]
+            cancel_after_publish: Default::default(),
             gate: Arc::new(Semaphore::new(1)),
             target,
         }
@@ -172,7 +204,7 @@ pub(crate) struct TransferSpec {
     conflict: Conflict,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Control {
     Pause,
@@ -180,7 +212,7 @@ pub(crate) enum Control {
     Cancel,
 }
 
-#[derive(Clone, Copy, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Phase {
     Queued,
@@ -189,13 +221,17 @@ enum Phase {
     Paused,
     Reconnecting,
     Complete,
+    Skipped,
     Failed,
     Canceled,
 }
 
 impl Phase {
     fn terminal(self) -> bool {
-        matches!(self, Self::Complete | Self::Failed | Self::Canceled)
+        matches!(
+            self,
+            Self::Complete | Self::Skipped | Self::Failed | Self::Canceled
+        )
     }
 }
 
@@ -209,17 +245,104 @@ pub(crate) struct Progress {
     bytes: u64,
     size: u64,
     completed: usize,
+    skipped: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    omitted: u64,
+    verified_files: u64,
     items: usize,
     local_directory: String,
     elapsed_secs: u64,
     #[serde(skip)]
     started: Option<Instant>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    commit_unconfirmed: bool,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+impl Progress {
+    fn set_plan(&mut self, plan: &FrozenPlan) {
+        self.items = plan.items.len();
+        self.size = plan.size;
+        self.omitted = plan.omitted;
+    }
+
+    fn record(&mut self, outcome: &ItemOutcome, bytes: u64) {
+        let skipped = matches!(outcome, ItemOutcome::Skipped);
+        self.completed += usize::from(!skipped);
+        self.skipped += u64::from(skipped);
+        self.bytes = bytes;
+        if let ItemOutcome::Written { size, name } = outcome {
+            self.bytes = bytes.saturating_add(*size);
+            self.verified_files += 1;
+            if self.items == 1 {
+                self.label.clone_from(name);
+            }
+        }
+    }
+
+    fn outcome(&self, error: Option<FileError>) -> (Phase, &'static str) {
+        match error {
+            None if self.omitted > 0 && self.verified_files == 0 => (Phase::Failed, "failed"),
+            None if self.omitted > 0 => (Phase::Complete, "partial"),
+            None if self.skipped > 0
+                && self.skipped >= self.items as u64
+                && self.verified_files == 0 =>
+            {
+                (Phase::Skipped, "skipped")
+            }
+            None if self.skipped > 0 => (Phase::Complete, "partial"),
+            None => (Phase::Complete, "complete"),
+            Some(FileError::Canceled) => (Phase::Canceled, "canceled"),
+            Some(_) => (Phase::Failed, "failed"),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum ItemOutcome {
+    Directory(RelativePath),
+    Written { size: u64, name: String },
+    Skipped,
+}
+
+#[derive(Clone)]
+struct PendingUpload {
+    source: RelativePath,
+    id: u64,
+    size: u64,
+}
+
+// One ledger per original selection, shared by its retry attempts. Directory
+// outcomes store the actual destination, including any KeepBoth suffix.
+#[derive(Default)]
+struct ResumeState {
+    plan: Option<Arc<FrozenPlan>>,
+    confirmed: BTreeMap<Vec<String>, ItemOutcome>,
+    unconfirmed: Option<PendingUpload>,
+}
+
+impl ResumeState {
+    fn confirm(&mut self, id: u64, name: Option<&str>) {
+        if let Some(previous) = self.unconfirmed.take_if(|pending| pending.id == id) {
+            let outcome = match name {
+                Some(name) => ItemOutcome::Written {
+                    size: previous.size,
+                    name: name.to_owned(),
+                },
+                None => ItemOutcome::Skipped,
+            };
+            self.confirmed.insert(previous.source.0, outcome);
+        }
+    }
 }
 
 struct Job {
+    resume: Arc<Mutex<ResumeState>>,
     progress: Mutex<Progress>,
-    action: AtomicU8,
-    canceled_notice: Notify,
+    action: watch::Sender<Control>,
     spec: TransferSpec,
     root: Arc<Root>,
     local_base: PathBuf,
@@ -245,27 +368,55 @@ impl Job {
         error: Option<FileError>,
         target: Option<&Target>,
     ) -> Option<TransferHistoryRecord> {
+        let resume = self.resume.lock().ok()?;
         let mut progress = self.progress.lock().ok()?;
         if progress.phase.terminal() {
             return None;
         }
-        let (phase, status) = match error {
-            None => (Phase::Complete, "complete"),
-            Some(FileError::Canceled) => (Phase::Canceled, "canceled"),
-            Some(_) => (Phase::Failed, "failed"),
-        };
+        let mut error = error;
+        // A queued retry can be canceled before it gets a slot to reconcile
+        // the previous attempt. Preserve every known publication in that case.
+        if progress.items == 0
+            && let Some(plan) = &resume.plan
+        {
+            progress.set_plan(plan);
+            for outcome in resume.confirmed.values() {
+                let bytes = progress.bytes;
+                progress.record(outcome, bytes);
+            }
+            progress.commit_unconfirmed = resume.unconfirmed.is_some();
+            if progress.commit_unconfirmed && error == Some(FileError::Canceled) {
+                error = Some(FileError::Disconnected);
+            } else if resume.confirmed.len() == plan.items.len() {
+                error = None;
+            }
+        }
+        let (phase, status) = progress.outcome(error);
         progress.phase = phase;
-        progress.error = error;
+        progress.error = error.or_else(|| (phase == Phase::Failed).then_some(FileError::Invalid));
+        progress.commit_unconfirmed &= matches!(
+            error,
+            Some(FileError::Disconnected | FileError::Timeout | FileError::Invalid)
+        );
         progress.elapsed_secs = progress
             .started
             .map_or(0, |started| started.elapsed().as_secs());
-        let device_id = target?.history_device_id();
+        Some(self.history_record(&progress, target?, status))
+    }
+
+    fn history_record(
+        &self,
+        progress: &Progress,
+        target: &Target,
+        status: &str,
+    ) -> TransferHistoryRecord {
+        let device_id = target.history_device_id();
         let remote = if progress.direction.is_download() {
             &self.spec.source
         } else {
             &self.spec.destination
         };
-        Some(TransferHistoryRecord {
+        TransferHistoryRecord {
             timestamp_secs: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -274,42 +425,64 @@ impl Job {
             file_name: progress.label.clone(),
             device_label: device_id.clone(),
             device_id,
-            size_bytes: progress.size,
+            size_bytes: if progress.error.is_none() {
+                progress.bytes
+            } else {
+                progress.size
+            },
             elapsed_secs: progress.elapsed_secs,
             status: status.into(),
             local_path: progress.local_directory.clone(),
             remote_path: remote.0.join("/"),
-        })
+        }
     }
 
     fn canceled(&self, context: &Context) -> bool {
-        self.action.load(Relaxed) == 2 || context.ended.load(Relaxed)
+        *self.action.borrow() == Control::Cancel || context.ended.load(Relaxed)
+    }
+
+    fn committing(&self) -> bool {
+        self.progress
+            .lock()
+            .is_ok_and(|status| status.commit_unconfirmed)
     }
 
     fn dispatching(&self, context: &Context) -> bool {
-        self.action.load(Relaxed) == 0 && !context.ended.load(Relaxed)
+        *self.action.borrow() == Control::Resume && !context.ended.load(Relaxed)
     }
 
     fn cancel(&self) {
-        self.action.store(2, Relaxed);
-        self.canceled_notice.notify_one();
+        self.action.send_replace(Control::Cancel);
     }
 
     async fn wait_canceled(&self, context: &Context) {
-        while !self.canceled(context) {
-            self.canceled_notice.notified().await;
+        let mut action = self.action.subscribe();
+        let _ = action
+            .wait_for(|action| *action == Control::Cancel || context.ended.load(Relaxed))
+            .await;
+    }
+
+    // Only for work that can be dropped before publication.
+    async fn interruptible<T, E: From<FileError>>(
+        &self,
+        context: &Context,
+        work: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
+        tokio::select! {
+            biased;
+            _ = self.wait_canceled(context) => Err(FileError::Canceled.into()),
+            result = work => result,
         }
     }
 
-    async fn ready(&self, context: &Context, phase: Phase) -> Result<(), FileError> {
-        while self.action.load(Relaxed) == 1 && !self.canceled(context) {
-            self.phase(Phase::Paused);
-            tokio::time::sleep(Duration::from_millis(80)).await;
-        }
+    // Pausing a file stream is safe only after all in-flight replies are drained.
+    fn check_stream(&self, context: &Context) -> Result<(), TransferError> {
         if self.canceled(context) {
-            return Err(FileError::Canceled);
+            return Err(FileError::Canceled.into());
         }
-        self.phase(phase);
+        if *self.action.borrow() == Control::Pause {
+            return Err(TransferError::Paused);
+        }
         Ok(())
     }
 }
@@ -332,6 +505,7 @@ impl Files {
             job.spec.clone(),
             job.root.clone(),
             job.local_base.clone(),
+            job.resume.clone(),
         )
     }
 
@@ -401,14 +575,19 @@ impl Files {
             let root = self.root()?;
             return disk(move || root.create_directory(&path, conflict)).await;
         }
-        let link = context
-            .link()
-            .filter(|link| link.capabilities.includes(Capabilities::FILE_WRITE))
-            .ok_or(FileError::Denied)?;
-        let pipe = link.files.ok_or(FileError::Disconnected)?;
-        mkdir(context, &pipe, path, conflict)
-            .await
-            .map_err(TransferError::file)
+        match Self::modify_remote(
+            context,
+            FileRequest::Directory {
+                id: context.next(),
+                path,
+                conflict,
+            },
+        )
+        .await?
+        {
+            FileReply::Directory { name } => Ok(name),
+            _ => Err(FileError::Invalid),
+        }
     }
 
     pub async fn rename_remote(
@@ -441,6 +620,7 @@ impl Files {
         context: &Context,
         request: FileRequest,
     ) -> Result<FileReply, FileError> {
+        context.files.flush_pending_cancels_on_link(context).await?;
         let link = context
             .link()
             .filter(|link| link.capabilities.includes(Capabilities::FILE_WRITE))
@@ -463,11 +643,15 @@ impl Files {
             .clone()
             .try_acquire_owned()
             .map_err(|_| FileError::Busy)?;
+        // Paused jobs release the gate but still depend on their planned paths.
+        let directory_allowed = !self.busy();
         disk(move || {
             let _permit = permit;
             let canceled = || context.ended.load(Relaxed);
             match request {
-                FileRequest::Rename { from, to } => root.rename(&from, &to, true, canceled),
+                FileRequest::Rename { from, to } => {
+                    root.rename(&from, &to, directory_allowed, canceled)
+                }
                 FileRequest::Delete { path } => root.delete(&path, canceled),
                 _ => Err(FileError::Invalid),
             }
@@ -499,7 +683,7 @@ impl Files {
         jobs.retain(|_, job| {
             !job.progress.lock().is_ok_and(|task| {
                 if complete_only {
-                    task.phase == Phase::Complete
+                    matches!(task.phase, Phase::Complete | Phase::Skipped)
                 } else {
                     task.phase.terminal()
                 }
@@ -508,15 +692,142 @@ impl Files {
         Ok(())
     }
 
+    pub fn has_pending_cancels(&self) -> bool {
+        !self
+            .pending_cancels
+            .lock()
+            .is_ok_and(|pending| pending.is_empty())
+    }
+
+    pub fn schedule_pending_cancel_flush(&self, context: &Arc<Context>) {
+        if context.ended.load(Relaxed)
+            || !self.has_pending_cancels()
+            || context
+                .link()
+                .and_then(|link| link.files)
+                .is_none_or(|pipe| pipe.closed())
+        {
+            return;
+        }
+        let Ok(runtime) = Handle::try_current() else {
+            return;
+        };
+        // Claim the worker or request its next pass in one modification order.
+        if self.flush_state.fetch_update(AcqRel, Acquire, |state| {
+            Some(if state == IDLE { RUNNING } else { RERUN })
+        }) != Ok(IDLE)
+        {
+            return;
+        }
+        let guard = FlushGuard(context.clone());
+        runtime.spawn(async move {
+            let context = &guard.0;
+            let _ = context.files.flush_pending_cancels_on_link(context).await;
+            drop(guard);
+        });
+    }
+
+    pub async fn flush_pending_cancels_on_link(&self, context: &Context) -> Result<(), FileError> {
+        if context.ended.load(Relaxed) {
+            return Err(FileError::Disconnected);
+        }
+        if !self.has_pending_cancels() {
+            return Ok(());
+        }
+        let _permit = self
+            .gate
+            .acquire()
+            .await
+            .map_err(|_| FileError::Disconnected)?;
+        if context.ended.load(Relaxed) {
+            return Err(FileError::Disconnected);
+        }
+        if !self.has_pending_cancels() {
+            return Ok(());
+        }
+        let pipe = context
+            .link()
+            .and_then(|link| link.files)
+            .filter(|pipe| !pipe.closed())
+            .ok_or(FileError::Disconnected)?;
+        self.flush_pending_cancels(context, &pipe)
+            .await
+            .map_err(TransferError::file)
+    }
+
+    async fn send_cancel(
+        &self,
+        context: &Context,
+        pipe: &Rpc,
+        id: u64,
+    ) -> Result<(), TransferError> {
+        match request_cancel(context, pipe, id).await? {
+            FileReply::Complete { name } if id != 0 => {
+                // A cleanup may learn the result before the user chooses Retry.
+                let mut confirmed = self.confirmed_uploads.lock().map_err(|_| FileError::Io)?;
+                if confirmed.len() >= MAX_TRANSFER_TASKS * 4 && !confirmed.contains_key(&id) {
+                    confirmed.pop_first();
+                }
+                confirmed.insert(id, name.clone());
+                drop(confirmed);
+                let jobs = self.jobs.lock().map_err(|_| FileError::Io)?;
+                for job in jobs.values() {
+                    job.resume
+                        .lock()
+                        .map_err(|_| FileError::Io)?
+                        .confirm(id, name.as_deref());
+                }
+            }
+            FileReply::Canceled => {}
+            _ => return Err(FileError::Invalid.into()),
+        }
+        if id != 0 {
+            self.pending_cancels
+                .lock()
+                .map_err(|_| FileError::Io)?
+                .remove(&id);
+        }
+        Ok(())
+    }
+
+    async fn flush_pending_cancels(
+        &self,
+        context: &Context,
+        pipe: &Rpc,
+    ) -> Result<(), TransferError> {
+        let ids = self
+            .pending_cancels
+            .lock()
+            .map_err(|_| FileError::Io)?
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
+        // One invalid acknowledgement must not strand other parked writers.
+        let mut result = Ok(());
+        for id in ids {
+            match self.send_cancel(context, pipe, id).await {
+                Err(TransferError::Lost) => return Err(TransferError::Lost),
+                Err(error) if result.is_ok() => result = Err(error),
+                _ => {}
+            }
+        }
+        result
+    }
+
     pub fn busy(&self) -> bool {
-        self.snapshot().into_iter().any(|job| !job.phase.terminal())
+        !self.jobs.lock().is_ok_and(|jobs| {
+            jobs.values()
+                .all(|job| job.progress.lock().is_ok_and(|task| task.phase.terminal()))
+        })
     }
 
     pub fn cancel_all(&self) {
         let mut records = Vec::new();
         if let Ok(jobs) = self.jobs.lock() {
             records.extend(jobs.values().filter_map(|job| {
-                let error = if job.action.load(Relaxed) == 2 {
+                // When the session itself is torn down, no further reply is
+                // guaranteed. A pending publish cannot be reported as undone.
+                let error = if *job.action.borrow() == Control::Cancel && !job.committing() {
                     FileError::Canceled
                 } else {
                     FileError::Disconnected
@@ -533,13 +844,13 @@ impl Files {
     pub fn control(&self, id: u64, control: Control) -> Result<(), FileError> {
         let jobs = self.jobs.lock().map_err(|_| FileError::Io)?;
         let job = jobs.get(&id).ok_or(FileError::Missing)?;
-        if job.action.load(Relaxed) != 2 {
-            match control {
-                Control::Cancel => job.cancel(),
-                Control::Pause => job.action.store(1, Relaxed),
-                Control::Resume => job.action.store(0, Relaxed),
+        job.action.send_if_modified(|action| {
+            if *action == Control::Cancel || *action == control {
+                return false;
             }
-        }
+            *action = control;
+            true
+        });
         Ok(())
     }
 
@@ -550,7 +861,7 @@ impl Files {
             .map_err(|_| FileError::Io)?
             .clone()
             .ok_or(FileError::Denied)?;
-        self.start_at(context, spec, root, PathBuf::from(label))
+        self.start_at(context, spec, root, PathBuf::from(label), Arc::default())
     }
 
     pub async fn upload_path(
@@ -600,7 +911,7 @@ impl Files {
             items: vec![name],
             conflict,
         };
-        self.start_at(context, spec, root, parent)
+        self.start_at(context, spec, root, parent, Arc::default())
     }
 
     fn start_at(
@@ -609,6 +920,7 @@ impl Files {
         spec: TransferSpec,
         root: Arc<Root>,
         local_base: PathBuf,
+        resume: Arc<Mutex<ResumeState>>,
     ) -> Result<u64, FileError> {
         spec.source.validate()?;
         spec.destination.validate()?;
@@ -638,7 +950,13 @@ impl Files {
         if context.ended.load(Relaxed) {
             return Err(FileError::Disconnected);
         }
-        if jobs.len() >= MAX_TASKS {
+        if jobs.values().any(|job| {
+            Arc::ptr_eq(&job.resume, &resume)
+                && !job.progress.lock().is_ok_and(|p| p.phase.terminal())
+        }) {
+            return Err(FileError::Busy);
+        }
+        if jobs.len() >= MAX_TRANSFER_TASKS {
             let oldest = jobs
                 .iter()
                 .find(|(_, job)| {
@@ -651,7 +969,13 @@ impl Files {
             jobs.remove(&oldest);
         }
         let id = context.next();
+        let commit_unconfirmed = resume
+            .lock()
+            .map_err(|_| FileError::Io)?
+            .unconfirmed
+            .is_some();
         let job = Arc::new(Job {
+            resume,
             progress: Mutex::new(Progress {
                 id,
                 direction: spec.direction,
@@ -661,41 +985,44 @@ impl Files {
                 bytes: 0,
                 size: 0,
                 completed: 0,
+                skipped: 0,
+                omitted: 0,
+                verified_files: 0,
                 items: 0,
                 local_directory: directory.to_string_lossy().into_owned(),
                 elapsed_secs: 0,
                 started: None,
+                commit_unconfirmed,
             }),
-            action: AtomicU8::new(0),
-            canceled_notice: Notify::new(),
+            action: watch::Sender::new(Control::Resume),
             spec: spec.clone(),
             root: root.clone(),
             local_base,
         });
         jobs.insert(id, job.clone());
-        let gate = self.gate.clone();
         let target = self.target.clone();
         tokio::spawn(async move {
-            let queued = gate.acquire_owned().await;
-            let result = if let Ok(_slot) = queued {
-                job.update(|progress| progress.started = Some(Instant::now()));
-                Work {
-                    context,
-                    job: job.clone(),
-                    root,
-                    spec,
-                }
-                .run()
-                .await
-            } else {
-                Err(FileError::Canceled)
-            };
+            let result = Work {
+                context,
+                job: job.clone(),
+                root,
+                spec,
+                slot: None,
+            }
+            .run()
+            .await;
+            // finish is the sole terminal transition, also for a queued cancellation.
             if let Some(record) = job.finish(result.err(), target.as_ref())
                 && let Some(target) = target
             {
                 persist_history(target, vec![record]);
             }
-            if let (Ok(true), Some(directory)) = (result, download_directory) {
+            if let (Ok(true), Some(directory)) = (result, download_directory)
+                && job
+                    .progress
+                    .lock()
+                    .is_ok_and(|p| p.phase == Phase::Complete)
+            {
                 notify_download_completed(directory).await;
             }
         });
@@ -757,11 +1084,23 @@ fn picked_path(path: String) -> Result<(PathBuf, String), FileError> {
     Ok((parent.to_owned(), name.to_owned()))
 }
 
+enum UploadStep<'a> {
+    Complete(Option<String>),
+    Committing(PendingReply<'a>),
+}
+
 struct Work {
     context: Arc<Context>,
     job: Arc<Job>,
     root: Arc<Root>,
     spec: TransferSpec,
+    slot: Option<OwnedSemaphorePermit>,
+}
+
+struct FrozenPlan {
+    items: Vec<Item>,
+    omitted: u64,
+    size: u64,
 }
 
 struct Item {
@@ -771,79 +1110,246 @@ struct Item {
 }
 
 impl Work {
-    async fn run(&self) -> Result<bool, FileError> {
-        self.job.ready(&self.context, Phase::Scanning).await?;
-        let plan = self.plan().await?;
-        self.job.update(|status| {
-            status.items = plan.len();
-            status.size = plan
-                .iter()
-                .filter(|item| item.entry.kind == EntryKind::File)
-                .map(|item| item.entry.size)
-                .fold(0u64, u64::saturating_add);
-        });
-        let mut destinations: Vec<Option<RelativePath>> = Vec::with_capacity(plan.len());
-        let mut completed_bytes = 0u64;
-        let mut saved_download = false;
-        for item in plan {
-            self.job.ready(&self.context, Phase::Transferring).await?;
-            let directory = match item.parent {
-                Some(parent) => destinations.get(parent).and_then(Option::as_ref),
-                None => Some(&self.spec.destination),
-            };
-            let destination = if let Some(directory) = directory {
-                let path = directory.child(item.entry.name)?;
-                if item.entry.kind == EntryKind::Directory {
-                    let chosen = self.directory(path).await?;
-                    saved_download |= self.spec.direction.is_download() && chosen.is_some();
-                    chosen.map(|name| directory.child(name)).transpose()?
-                } else {
-                    let bytes = match self.spec.direction {
-                        Direction::Upload => {
-                            self.upload(item.source, path, completed_bytes).await?
-                        }
-                        Direction::Download => {
-                            let bytes = self.download(item.source, path, completed_bytes).await?;
-                            saved_download |= bytes.is_some();
-                            bytes.unwrap_or(0)
-                        }
-                    };
-                    completed_bytes = completed_bytes.saturating_add(bytes);
-                    None
+    async fn ready(&mut self, phase: Phase) -> Result<(), FileError> {
+        if self.slot.is_some() && self.job.dispatching(&self.context) {
+            self.job.phase(phase);
+            return Ok(());
+        }
+        let mut action = self.job.action.subscribe();
+        loop {
+            let current = *action.borrow_and_update();
+            if current == Control::Cancel || self.context.ended.load(Relaxed) {
+                return Err(FileError::Canceled);
+            }
+            if current == Control::Pause {
+                self.slot = None;
+                self.job.phase(Phase::Paused);
+                action.changed().await.map_err(|_| FileError::Canceled)?;
+            } else if self.slot.is_none() {
+                self.job.phase(Phase::Queued);
+                // A single watch wakes on both cancellation and a queued pause.
+                // Recheck the state after acquisition before touching either side.
+                tokio::select! {
+                    biased;
+                    changed = action.changed() => changed.map_err(|_| FileError::Canceled)?,
+                    permit = self.context.files.gate.clone().acquire_owned() => {
+                        self.slot = Some(permit.map_err(|_| FileError::Canceled)?);
+                    }
                 }
             } else {
-                None
+                self.job.update(|status| {
+                    status.started.get_or_insert_with(Instant::now);
+                });
+                self.job.phase(phase);
+                return Ok(());
+            }
+        }
+    }
+
+    async fn run(mut self) -> Result<bool, FileError> {
+        self.ready(Phase::Scanning).await?;
+        self.resolve_previous_upload().await?;
+        let job = self.job.clone();
+        let frozen = job.resume.lock().map_err(|_| FileError::Io)?.plan.clone();
+        let plan = if let Some(frozen) = frozen {
+            frozen
+        } else {
+            // Never publish a truncated scan. Every retry shares this exact
+            // selection and parent ordering, even if the source has changed.
+            let context = self.context.clone();
+            let plan = Arc::new(job.interruptible(&context, self.plan()).await?);
+            job.resume.lock().map_err(|_| FileError::Io)?.plan = Some(plan.clone());
+            plan
+        };
+        self.job.update(|status| status.set_plan(&plan));
+        let root_destination = self.spec.destination.clone();
+        let mut destinations: Vec<Option<RelativePath>> = Vec::with_capacity(plan.items.len());
+        let mut completed_bytes = 0u64;
+        let mut saved_download = false;
+        for item in &plan.items {
+            let directory = match item.parent {
+                Some(parent) => destinations.get(parent).and_then(Option::as_ref),
+                None => Some(&root_destination),
             };
-            destinations.push(destination);
+            let previous = self
+                .job
+                .resume
+                .lock()
+                .map_err(|_| FileError::Io)?
+                .confirmed
+                .get(&item.source.0)
+                .cloned();
+            let outcome = if let Some(previous) = previous {
+                previous
+            } else {
+                self.ready(Phase::Transferring).await?;
+                let outcome = self.transfer_item(item, directory, completed_bytes).await?;
+                saved_download |=
+                    self.spec.direction.is_download() && !matches!(outcome, ItemOutcome::Skipped);
+                self.job
+                    .resume
+                    .lock()
+                    .map_err(|_| FileError::Io)?
+                    .confirmed
+                    .insert(item.source.0.clone(), outcome.clone());
+                outcome
+            };
+            destinations.push(match &outcome {
+                ItemOutcome::Directory(path) => Some(path.clone()),
+                _ => None,
+            });
             self.job.update(|status| {
-                status.completed += 1;
-                status.bytes = completed_bytes;
+                status.commit_unconfirmed = false;
+                status.record(&outcome, completed_bytes);
+                completed_bytes = status.bytes;
             });
         }
         Ok(saved_download)
     }
 
-    async fn plan(&self) -> Result<Vec<Item>, FileError> {
-        let root = self.children(&self.spec.source).await?;
-        let selected: BTreeSet<_> = self.spec.items.iter().collect();
-        let mut stack: Vec<_> = root
+    async fn transfer_item(
+        &mut self,
+        item: &Item,
+        parent: Option<&RelativePath>,
+        base: u64,
+    ) -> Result<ItemOutcome, FileError> {
+        let Some(parent) = parent else {
+            // The entire parent directory was skipped.
+            return Ok(ItemOutcome::Skipped);
+        };
+        let path = parent.child(item.entry.name.clone())?;
+        if item.entry.kind == EntryKind::Directory {
+            return match self.directory(path).await? {
+                Some(name) => Ok(ItemOutcome::Directory(parent.child(name)?)),
+                None => Ok(ItemOutcome::Skipped),
+            };
+        }
+        let written = match self.spec.direction {
+            Direction::Upload => self.upload(item, path, base).await?,
+            Direction::Download => self.download(item, path, base).await?,
+        };
+        Ok(match written {
+            Some((size, name)) => ItemOutcome::Written { size, name },
+            None => ItemOutcome::Skipped,
+        })
+    }
+
+    // Resolve before scanning or opening another writer. The gate serializes
+    // this probe with automatic cleanup and ordinary file operations.
+    async fn resolve_previous_upload(&self) -> Result<(), FileError> {
+        let Some(previous) = self
+            .job
+            .resume
+            .lock()
+            .map_err(|_| FileError::Io)?
+            .unconfirmed
+            .clone()
+        else {
+            return Ok(());
+        };
+        self.job.update(|status| status.commit_unconfirmed = true);
+        let files = &self.context.files;
+        let id = previous.id;
+        let cached = files
+            .confirmed_uploads
+            .lock()
+            .map_err(|_| FileError::Io)?
+            .remove(&id);
+        let published = if cached.is_some() {
+            cached
+        } else {
+            let link = self.context.link().ok_or(FileError::Disconnected)?;
+            if !link.file_features.cancel_reports_commit {
+                // Legacy Canceled cannot distinguish an aborted writer from
+                // an already published file. Never blindly overwrite it.
+                return Err(FileError::Invalid);
+            }
+            let pipe = link.files.ok_or(FileError::Disconnected)?;
+            files
+                .pending_cancels
+                .lock()
+                .map_err(|_| FileError::Io)?
+                .remove(&id);
+            match request_cancel(&self.context, &pipe, id).await {
+                Ok(FileReply::Complete { name }) => Some(name),
+                Ok(FileReply::Canceled) => None,
+                error => {
+                    self.remember_cancel(id);
+                    return Err(match error {
+                        Err(TransferError::Lost) => FileError::Disconnected,
+                        Err(TransferError::File(FileError::Timeout)) => FileError::Timeout,
+                        _ => FileError::Invalid,
+                    });
+                }
+            }
+        };
+        let mut resume = self.job.resume.lock().map_err(|_| FileError::Io)?;
+        if let Some(name) = published {
+            resume.confirm(id, name.as_deref());
+        } else {
+            resume.unconfirmed = None;
+        }
+        drop(resume);
+        self.job.update(|status| status.commit_unconfirmed = false);
+        Ok(())
+    }
+
+    async fn selected(&mut self) -> Result<Vec<Entry>, FileError> {
+        let path = self.spec.source.clone();
+        let mut entries = Vec::with_capacity(self.spec.items.len());
+        for name in self.spec.items.clone() {
+            self.ready(Phase::Scanning).await?;
+            let child = path.child(name.clone())?;
+            let entry = if self.spec.direction.is_download() {
+                loop {
+                    let (pipe, features) = self.pipe().await?;
+                    if !features.stat_and_suspend {
+                        // Never send an unknown variant to a v1 decoder.
+                        let selected = self.spec.items.iter().cloned().collect();
+                        return self
+                            .children(&path, Some(selected))
+                            .await
+                            .map(|(entries, _)| entries);
+                    }
+                    let request = FileRequest::Stat {
+                        path: child.clone(),
+                    };
+                    match call(&self.context, &pipe, &request, Vec::new()).await {
+                        Ok((FileReply::Stat { entry }, _)) if entry.name == name => break entry,
+                        Ok(_) => return Err(FileError::Invalid),
+                        Err(TransferError::Lost) => self.job.phase(Phase::Reconnecting),
+                        Err(error) => return Err(error.file()),
+                    }
+                }
+            } else {
+                let root = self.root.clone();
+                disk(move || root.stat(&child)).await?
+            };
+            entries.push(entry);
+        }
+        Ok(entries)
+    }
+
+    async fn plan(&mut self) -> Result<FrozenPlan, FileError> {
+        let mut stack: Vec<_> = self
+            .selected()
+            .await?
             .into_iter()
-            .filter(|entry| selected.contains(&entry.name))
             .rev()
             .map(|entry| (self.spec.source.clone(), entry, None))
             .collect();
-        if stack.len() != selected.len() {
-            return Err(FileError::Changed);
-        }
         let mut plan = Vec::new();
+        let mut omitted = 0u64;
+        let mut size = 0u64;
         while let Some((path, entry, parent)) = stack.pop() {
-            self.job.ready(&self.context, Phase::Scanning).await?;
+            self.ready(Phase::Scanning).await?;
             if plan.len() + stack.len() >= MAX_ITEMS {
                 return Err(FileError::Limit);
             }
             let source = path.child(entry.name.clone())?;
             if entry.kind == EntryKind::Directory {
-                let children = self.children(&source).await?;
+                let (children, missing) = self.children(&source, None).await?;
+                omitted = omitted.saturating_add(missing);
                 if children.len() + stack.len() + plan.len() >= MAX_ITEMS {
                     return Err(FileError::Limit);
                 }
@@ -853,6 +1359,8 @@ impl Work {
                         .rev()
                         .map(|entry| (source.clone(), entry, Some(plan.len()))),
                 );
+            } else {
+                size = size.saturating_add(entry.size);
             }
             plan.push(Item {
                 source,
@@ -860,21 +1368,31 @@ impl Work {
                 parent,
             });
         }
-        Ok(plan)
+        Ok(FrozenPlan {
+            items: plan,
+            omitted,
+            size,
+        })
     }
 
-    async fn children(&self, path: &RelativePath) -> Result<Vec<Entry>, FileError> {
+    async fn children(
+        &mut self,
+        path: &RelativePath,
+        mut selected: Option<BTreeSet<String>>,
+    ) -> Result<(Vec<Entry>, u64), FileError> {
         let mut after = None;
+        let mut omitted = 0;
         let mut entries = Vec::new();
+        let mut scanned = 0;
         loop {
-            self.job.ready(&self.context, Phase::Scanning).await?;
+            self.ready(Phase::Scanning).await?;
             let next = if self.spec.direction.is_download() {
                 let request = FileRequest::List {
                     path: path.clone(),
                     after: after.clone(),
                 };
                 let (FileReply::Page { page }, _) = self.retry_call(&request).await? else {
-                    return Err(FileError::Io);
+                    return Err(FileError::Invalid);
                 };
                 page
             } else {
@@ -883,12 +1401,43 @@ impl Work {
                 let cursor = after.clone();
                 disk(move || root.page(&path, cursor.as_deref())).await?
             };
-            entries.extend(next.entries);
-            if entries.len() > MAX_ITEMS {
+            // A legacy host can page through many siblings. Bound that work by
+            // the listing limit independently of the selected tree's budget.
+            scanned += next.entries.len();
+            if scanned > MAX_DIRECTORY_ENTRIES {
                 return Err(FileError::Limit);
             }
+            if let Some(cursor) = &next.next
+                && next
+                    .entries
+                    .last()
+                    .is_none_or(|entry| entry.name != *cursor)
+            {
+                return Err(FileError::Invalid);
+            }
+            if let Some(names) = &mut selected {
+                entries.extend(
+                    next.entries
+                        .into_iter()
+                        .filter(|entry| names.remove(&entry.name)),
+                );
+                if names.is_empty() {
+                    return Ok((entries, 0));
+                }
+                if next.next.is_none() {
+                    return Err(FileError::Changed);
+                }
+            } else {
+                if after.is_none() {
+                    omitted = next.omitted;
+                }
+                entries.extend(next.entries);
+                if entries.len() > MAX_ITEMS {
+                    return Err(FileError::Limit);
+                }
+            }
             match next.next {
-                None => return Ok(entries),
+                None => return Ok((entries, omitted)),
                 Some(cursor) if after.as_ref().is_none_or(|prior| &cursor > prior) => {
                     after = Some(cursor)
                 }
@@ -918,18 +1467,22 @@ impl Work {
     }
 
     async fn upload(
-        &self,
-        path: RelativePath,
+        &mut self,
+        item: &Item,
         destination: RelativePath,
         base: u64,
-    ) -> Result<u64, FileError> {
+    ) -> Result<Option<(u64, String)>, FileError> {
         let root = self.root.clone();
         let context = self.context.clone();
         let job = self.job.clone();
+        let path = item.source.clone();
         let mut source = Some(
             disk(move || Outgoing::open(&root, &path, None, || job.canceled(&context))).await?,
         );
         let stamp = source.as_ref().ok_or(FileError::Io)?.stamp().clone();
+        if stamp.size != item.entry.size {
+            return Err(FileError::Changed);
+        }
         let id = self.context.next();
         let request = FileRequest::WriteOpen {
             id,
@@ -937,68 +1490,175 @@ impl Work {
             stamp: stamp.clone(),
             conflict: self.spec.conflict,
         };
-        let mut result = tokio::select! {
-            biased;
-            result = self.upload_segments(id, &request, &stamp, &mut source, base) => result,
-            _ = self.job.wait_canceled(&self.context) => Err(FileError::Canceled),
-        };
-        if result.is_err() {
-            self.cancel_remote(id).await;
-            if self.job.canceled(&self.context) {
-                result = Err(FileError::Canceled);
-            }
-        }
-        result
-    }
-
-    async fn upload_segments(
-        &self,
-        id: u64,
-        request: &FileRequest,
-        stamp: &Stamp,
-        source: &mut Option<Outgoing>,
-        base: u64,
-    ) -> Result<u64, FileError> {
-        loop {
-            let pipe = self.pipe().await?;
-            let result = self
-                .upload_on(&pipe, id, request, stamp, source, base)
+        self.ready(Phase::Transferring).await?;
+        let job = self.job.clone();
+        let context = self.context.clone();
+        let mut attempted = false;
+        let error = loop {
+            let (pipe, features) = match job.interruptible(&context, self.pipe()).await {
+                Ok(link) => link,
+                Err(error) => break error,
+            };
+            attempted = true;
+            // Once Commit is submitted its reply stays live even if the user cancels.
+            let step = job
+                .interruptible(
+                    &context,
+                    self.upload_on(&pipe, id, &request, &stamp, &mut source, base),
+                )
                 .await;
-            match result {
-                Err(TransferError::Lost) => self.job.phase(Phase::Reconnecting),
-                reply => return reply.map_err(TransferError::file),
-            }
+            let name = match step {
+                Ok(UploadStep::Complete(name)) => name,
+                Ok(UploadStep::Committing(pending)) => {
+                    match self.commit_result(&pipe, id, features, pending).await {
+                        Ok(name) => name,
+                        Err(TransferError::Lost) if !self.job.canceled(&self.context) => {
+                            // Reopen with the same ID to recover a lost acknowledgement.
+                            self.job.phase(Phase::Reconnecting);
+                            continue;
+                        }
+                        Err(error) => {
+                            let error = error.file();
+                            if error != FileError::Canceled {
+                                if matches!(
+                                    error,
+                                    FileError::Timeout
+                                        | FileError::Disconnected
+                                        | FileError::Invalid
+                                ) {
+                                    self.unconfirmed_upload(item.source.clone(), id, stamp.size)?;
+                                } else {
+                                    self.job.update(|status| status.commit_unconfirmed = false);
+                                }
+                                self.cancel_remote(id).await;
+                            }
+                            return Err(error);
+                        }
+                    }
+                }
+                Err(TransferError::Lost) => {
+                    self.job.phase(Phase::Reconnecting);
+                    continue;
+                }
+                Err(TransferError::Paused) => {
+                    if let Err(error) = job.interruptible(&context, self.suspend(id)).await {
+                        break error;
+                    }
+                    continue;
+                }
+                Err(error) => break error.file(),
+            };
+            return Ok(name.map(|name| (stamp.size, name)));
+        };
+        if self.job.committing() {
+            self.unconfirmed_upload(item.source.clone(), id, stamp.size)?;
+            self.remember_cancel(id);
+            return Err(FileError::Disconnected);
         }
+        if attempted {
+            self.cancel_remote(id).await;
+        }
+        Err(if self.job.canceled(&self.context) {
+            FileError::Canceled
+        } else {
+            error
+        })
     }
 
-    async fn upload_on(
+    fn unconfirmed_upload(
         &self,
-        pipe: &Rpc,
+        source: RelativePath,
+        id: u64,
+        size: u64,
+    ) -> Result<(), FileError> {
+        self.job
+            .resume
+            .lock()
+            .map_err(|_| FileError::Io)?
+            .unconfirmed = Some(PendingUpload { source, id, size });
+        Ok(())
+    }
+
+    async fn upload_on<'a>(
+        &self,
+        pipe: &'a Rpc,
         id: u64,
         request: &FileRequest,
         stamp: &Stamp,
         source: &mut Option<Outgoing>,
         base: u64,
-    ) -> Result<u64, TransferError> {
+    ) -> Result<UploadStep<'a>, TransferError> {
         let (FileReply::Destination { status }, _) =
             call(&self.context, pipe, request, Vec::new()).await?
         else {
             return Err(FileError::Invalid.into());
         };
         let offset = match status {
-            Opened::Complete { name } => return Ok(if name.is_some() { stamp.size } else { 0 }),
+            Opened::Complete { name } => return Ok(UploadStep::Complete(name)),
             Opened::Writing { offset } if offset <= stamp.size => offset,
             _ => return Err(FileError::Changed.into()),
         };
+        self.job.update(|status| status.commit_unconfirmed = false);
         self.upload_file(pipe, id, offset, stamp.size, source, base)
             .await?;
-        self.job.ready(&self.context, Phase::Transferring).await?;
-        let (FileReply::Complete { name }, _) =
-            call(&self.context, pipe, &FileRequest::Commit { id }, Vec::new()).await?
-        else {
-            return Err(FileError::Invalid.into());
+        self.job.check_stream(&self.context)?;
+        let pending = submit(&self.context, pipe, &FileRequest::Commit { id }, Vec::new()).await?;
+        self.job.update(|status| status.commit_unconfirmed = true);
+        Ok(UploadStep::Committing(pending))
+    }
+
+    async fn commit_result(
+        &self,
+        pipe: &Rpc,
+        id: u64,
+        features: FileFeatures,
+        pending: PendingReply<'_>,
+    ) -> Result<Option<String>, TransferError> {
+        let commit = async {
+            match reply(pending).await? {
+                (FileReply::Complete { name }, _) => Ok(name),
+                _ => Err(FileError::Invalid.into()),
+            }
         };
-        Ok(if name.is_some() { stamp.size } else { 0 })
+        tokio::pin!(commit);
+        tokio::select! {
+            biased;
+            result = &mut commit => return result,
+            _ = self.job.wait_canceled(&self.context) => {}
+        }
+        // Either acknowledgement can prove publication. Older hosts always
+        // say Canceled, so only their original commit reply is authoritative.
+        let cancel = request_cancel(&self.context, pipe, id);
+        tokio::pin!(cancel);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut waiting_commit = true;
+        let mut waiting_cancel = true;
+        let mut unknown = FileError::Disconnected;
+        while waiting_commit || waiting_cancel {
+            tokio::select! {
+                biased;
+                result = &mut commit, if waiting_commit => {
+                    match result {
+                        Ok(name) => return Ok(name),
+                        Err(TransferError::File(FileError::Timeout)) => unknown = FileError::Timeout,
+                        Err(TransferError::Lost) => {}
+                        Err(error) => return Err(error),
+                    }
+                    waiting_commit = false;
+                }
+                result = &mut cancel, if waiting_cancel => {
+                    match result {
+                        Ok(FileReply::Complete { name }) => return Ok(name),
+                        Ok(FileReply::Canceled) if features.cancel_reports_commit => return Err(FileError::Canceled.into()),
+                        Err(TransferError::File(FileError::Timeout)) => unknown = FileError::Timeout,
+                        _ => {}
+                    }
+                    waiting_cancel = false;
+                }
+                _ = tokio::time::sleep_until(deadline) => return Err(FileError::Timeout.into()),
+            }
+        }
+        Err(unknown.into())
     }
 
     async fn upload_file(
@@ -1014,7 +1674,7 @@ impl Work {
         let mut pending = FuturesOrdered::new();
         while next < size || !pending.is_empty() {
             if pending.is_empty() {
-                self.job.ready(&self.context, Phase::Transferring).await?;
+                self.job.check_stream(&self.context)?;
             }
             while next < size
                 && pending.len() < PIPELINE_DEPTH
@@ -1056,37 +1716,62 @@ impl Work {
     }
 
     async fn download(
-        &self,
-        path: RelativePath,
+        &mut self,
+        item: &Item,
         destination: RelativePath,
         base: u64,
-    ) -> Result<Option<u64>, FileError> {
+    ) -> Result<Option<(u64, String)>, FileError> {
+        let job = self.job.clone();
+        let context = self.context.clone();
         let result = tokio::select! {
             biased;
-            result = self.download_segments(&path, &destination, base) => result,
-            _ = self.job.wait_canceled(&self.context) => Err(FileError::Canceled),
+            result = self.download_segments(item, &destination, base) => result,
+            _ = job.wait_canceled(&context) => Err(FileError::Canceled),
         };
+        // A paused download owns no remote reader. Cancel(0) would close
+        // the reader of the next task if it has already acquired the slot.
         if result.is_err() {
-            self.cancel_remote(0).await;
+            if self.slot.is_some() {
+                self.cancel_remote(0).await;
+            }
+            if self.job.canceled(&self.context) {
+                return Err(FileError::Canceled);
+            }
         }
-        result
+        let Some((size, writer)) = result? else {
+            return Ok(None);
+        };
+        // Never drop a running blocking publish. Its cancellation check can
+        // still stop verification, but the filesystem decides the final result.
+        job.update(|status| status.commit_unconfirmed = true);
+        let name = disk(move || {
+            let name = writer.commit(|| job.canceled(&context))?;
+            #[cfg(test)]
+            if context.files.cancel_after_publish.swap(false, Relaxed) {
+                job.cancel();
+            }
+            Ok(name)
+        })
+        .await?;
+        Ok(name.map(|name| (size, name)))
     }
 
     async fn download_segments(
-        &self,
-        path: &RelativePath,
+        &mut self,
+        item: &Item,
         destination: &RelativePath,
         base: u64,
-    ) -> Result<Option<u64>, FileError> {
+    ) -> Result<Option<(u64, Incoming)>, FileError> {
         let mut expected = None;
         let mut incoming: Option<Incoming> = None;
         loop {
-            let pipe = self.pipe().await?;
+            let (pipe, _) = self.pipe().await?;
             let result = self
-                .download_on(&pipe, path, destination, base, &mut expected, &mut incoming)
+                .download_on(&pipe, item, destination, base, &mut expected, &mut incoming)
                 .await;
             match result {
                 Err(TransferError::Lost) => self.job.phase(Phase::Reconnecting),
+                Err(TransferError::Paused) => self.suspend(0).await?,
                 Err(error) => return Err(error.file()),
                 Ok(size) => return Ok(size),
             }
@@ -1096,14 +1781,14 @@ impl Work {
     async fn download_on(
         &self,
         pipe: &Rpc,
-        path: &RelativePath,
+        item: &Item,
         destination: &RelativePath,
         base: u64,
         expected: &mut Option<Stamp>,
         incoming: &mut Option<Incoming>,
-    ) -> Result<Option<u64>, TransferError> {
+    ) -> Result<Option<(u64, Incoming)>, TransferError> {
         let request = FileRequest::ReadOpen {
-            path: path.clone(),
+            path: item.source.clone(),
             expected: expected.clone(),
         };
         let (FileReply::Source { stamp }, _) =
@@ -1111,7 +1796,7 @@ impl Work {
         else {
             return Err(FileError::Invalid.into());
         };
-        if expected.as_ref().is_some_and(|old| old != &stamp) {
+        if stamp.size != item.entry.size || expected.as_ref().is_some_and(|old| old != &stamp) {
             return Err(FileError::Changed.into());
         }
         *expected = Some(stamp.clone());
@@ -1123,15 +1808,12 @@ impl Work {
             *incoming = disk(move || Incoming::open(&root, &path, spec, conflict)).await?;
         }
         if incoming.is_none() {
+            self.cancel_remote(0).await;
             return Ok(None);
         }
         self.download_file(pipe, stamp.size, incoming, base).await?;
-        self.job.ready(&self.context, Phase::Transferring).await?;
-        let context = self.context.clone();
-        let job = self.job.clone();
-        let writer = incoming.take().ok_or(FileError::Io)?;
-        let name = disk(move || writer.commit(|| job.canceled(&context))).await?;
-        Ok(name.map(|_| stamp.size))
+        self.job.check_stream(&self.context)?;
+        Ok(Some((stamp.size, incoming.take().ok_or(FileError::Io)?)))
     }
 
     async fn download_file(
@@ -1146,7 +1828,7 @@ impl Work {
         let mut pending = FuturesOrdered::new();
         while next < size || !pending.is_empty() {
             if pending.is_empty() {
-                self.job.ready(&self.context, Phase::Transferring).await?;
+                self.job.check_stream(&self.context)?;
             }
             while next < size
                 && pending.len() < PIPELINE_DEPTH
@@ -1183,18 +1865,61 @@ impl Work {
         Ok(())
     }
 
+    async fn suspend(&mut self, id: u64) -> Result<(), FileError> {
+        loop {
+            let (pipe, features) = self.pipe().await?;
+            let file_ops_v2 = features.stat_and_suspend;
+            let request = if file_ops_v2 {
+                FileRequest::Suspend { id }
+            } else {
+                // A v1 host has just one writer and cannot park staging files.
+                // Release it before yielding. WriteOpen will report offset zero.
+                FileRequest::Cancel { id }
+            };
+            match call(&self.context, &pipe, &request, Vec::new()).await {
+                Ok((FileReply::Suspended, _)) if file_ops_v2 => break,
+                Ok((FileReply::Canceled, _)) if !file_ops_v2 => break,
+                Ok(_) => return Err(FileError::Invalid),
+                Err(TransferError::Lost) => self.job.phase(Phase::Reconnecting),
+                Err(error) => return Err(error.file()),
+            }
+        }
+        self.slot = None;
+        self.ready(Phase::Transferring).await
+    }
+
+    fn remember_cancel(&self, id: u64) {
+        // Only writers that attempted WriteOpen need cleanup. New opens drain
+        // these IDs first, so at most the active and parked jobs can accumulate.
+        // The reader ID is shared and must never be replayed on a new pipe.
+        if id != 0 {
+            if let Ok(mut pending) = self.context.files.pending_cancels.lock() {
+                pending.insert(id);
+            }
+            self.context
+                .files
+                .schedule_pending_cancel_flush(&self.context);
+        }
+    }
+
     async fn cancel_remote(&self, id: u64) {
-        if let Some(pipe) = self.context.link().and_then(|link| link.files) {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(2),
-                call(
-                    &self.context,
-                    &pipe,
-                    &FileRequest::Cancel { id },
-                    Vec::new(),
-                ),
-            )
-            .await;
+        self.remember_cancel(id);
+        // A parked writer has already released its permit. Let the scheduled
+        // flush own cleanup instead of racing it on a second RPC.
+        if self.slot.is_none() {
+            return;
+        }
+        if let Some(pipe) = self
+            .context
+            .link()
+            .and_then(|link| link.files)
+            .filter(|pipe| !pipe.closed())
+        {
+            let _ = self
+                .context
+                .files
+                .send_cancel(&self.context, &pipe, id)
+                .await;
         }
     }
 
@@ -1204,7 +1929,7 @@ impl Work {
 
     async fn retry_call(&self, request: &FileRequest) -> Result<(FileReply, Vec<u8>), FileError> {
         loop {
-            let pipe = self.pipe().await?;
+            let (pipe, _) = self.pipe().await?;
             match call(&self.context, &pipe, request, Vec::new()).await {
                 Err(TransferError::Lost) => self.job.phase(Phase::Reconnecting),
                 result => return result.map_err(TransferError::file),
@@ -1212,7 +1937,7 @@ impl Work {
         }
     }
 
-    async fn pipe(&self) -> Result<Rpc, FileError> {
+    async fn pipe(&self) -> Result<(Rpc, FileFeatures), FileError> {
         let mut link = self.context.watch_link();
         tokio::time::timeout(RECONNECT, async {
             loop {
@@ -1228,7 +1953,19 @@ impl Work {
                         return Err(FileError::Denied);
                     }
                     if let Some(files) = link.files.filter(|pipe| !pipe.closed()) {
-                        return Ok(files);
+                        debug_assert!(self.slot.is_some());
+                        match self
+                            .context
+                            .files
+                            .flush_pending_cancels(&self.context, &files)
+                            .await
+                        {
+                            Err(TransferError::Lost) => {}
+                            Err(error) if !self.spec.direction.is_download() => {
+                                return Err(error.file());
+                            }
+                            _ => return Ok((files, link.file_features)),
+                        }
                     }
                 }
                 self.job.phase(Phase::Reconnecting);
@@ -1246,6 +1983,7 @@ impl Work {
 #[derive(Debug)]
 enum TransferError {
     Lost,
+    Paused,
     File(FileError),
 }
 
@@ -1253,6 +1991,7 @@ impl TransferError {
     fn file(self) -> FileError {
         match self {
             Self::Lost => FileError::Disconnected,
+            Self::Paused => FileError::Busy,
             Self::File(error) => error,
         }
     }
@@ -1293,27 +2032,18 @@ async fn page(
     Ok(page)
 }
 
-async fn mkdir(
+async fn request_cancel(
     context: &Context,
     pipe: &Rpc,
-    path: RelativePath,
-    conflict: Conflict,
-) -> Result<Option<String>, TransferError> {
-    let (FileReply::Directory { name }, _) = call(
-        context,
-        pipe,
-        &FileRequest::Directory {
-            id: context.next(),
-            path,
-            conflict,
-        },
-        Vec::new(),
+    id: u64,
+) -> Result<FileReply, TransferError> {
+    let (reply, _) = tokio::time::timeout(
+        Duration::from_secs(2),
+        call(context, pipe, &FileRequest::Cancel { id }, Vec::new()),
     )
-    .await?
-    else {
-        return Err(FileError::Invalid.into());
-    };
-    Ok(name)
+    .await
+    .map_err(|_| FileError::Timeout)??;
+    Ok(reply)
 }
 
 async fn call(
@@ -1331,7 +2061,16 @@ async fn submit<'a>(
     request: &FileRequest,
     data: Vec<u8>,
 ) -> Result<PendingReply<'a>, TransferError> {
-    pipe.submit(context.next(), data, request, REQUEST)
+    let budget = match request {
+        FileRequest::Stat { .. }
+        | FileRequest::List { .. }
+        | FileRequest::Directory { .. }
+        | FileRequest::Rename { .. }
+        | FileRequest::Delete { .. } => METADATA_REQUEST,
+        // Opening a reader can hash the entire source before the first block.
+        _ => TRANSFER_REQUEST,
+    };
+    pipe.submit(context.next(), data, request, budget)
         .await
         .map_err(TransferError::from)
 }
@@ -1445,6 +2184,9 @@ mod history_tests {
 }
 
 #[cfg(test)]
+mod reliability_tests;
+
+#[cfg(test)]
 mod pipeline_tests {
     use std::fs;
 
@@ -1493,7 +2235,7 @@ mod pipeline_tests {
         (Ok(reply), bytes)
     }
 
-    async fn wait_phase(context: &Context, job: u64, phase: Phase) -> Progress {
+    pub(super) async fn wait_phase(context: &Context, job: u64, phase: Phase) -> Progress {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Some(status) = context
@@ -1529,7 +2271,7 @@ mod pipeline_tests {
             tokio::time::timeout(Duration::from_secs(5), peer.request::<FileRequest>())
                 .await
                 .unwrap();
-        assert!(matches!(request, FileRequest::List { .. }));
+        assert!(matches!(request, FileRequest::Stat { .. }));
         tokio::time::advance(Duration::from_secs(2)).await;
         let target = Target::Lan("127.0.0.1:53980".parse().unwrap());
         let record = job
@@ -1631,6 +2373,10 @@ mod pipeline_tests {
         for (id, (response, body)) in replies.into_iter().rev() {
             peer.respond(id, &response, body).await;
         }
+        let (id, request, bytes) = peer.request::<FileRequest>().await;
+        assert!(matches!(request, FileRequest::Suspend { id: 0 }));
+        let (response, body) = answer(&root, &mut store, request, &bytes);
+        peer.respond(id, &response, body).await;
         assert_eq!(
             wait_phase(&context, job, Phase::Paused).await.bytes,
             (PIPELINE_DEPTH * BLOCK) as u64
@@ -1643,6 +2389,16 @@ mod pipeline_tests {
             .await
             .unwrap();
         context.files.control(job, Control::Resume).unwrap();
+        let (id, request, bytes) = peer.request::<FileRequest>().await;
+        assert!(matches!(
+            request,
+            FileRequest::ReadOpen {
+                expected: Some(_),
+                ..
+            }
+        ));
+        let (response, body) = answer(&root, &mut store, request, &bytes);
+        peer.respond(id, &response, body).await;
         for offset in ((PIPELINE_DEPTH * BLOCK)..data.len()).step_by(BLOCK) {
             let (id, request, bytes) = peer.request::<FileRequest>().await;
             assert!(

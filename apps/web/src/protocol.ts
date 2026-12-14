@@ -4,7 +4,9 @@ let runtime: Promise<BrowserCore> | undefined;
 
 export function browserCore(): Promise<BrowserCore> {
   runtime ??= (async () => {
-    const entry = "/core/nexdesk_core.js";
+    // Use the same public asset in development and production. Vite appends
+    // ?import to relative module URLs, which public assets reject.
+    const entry = new URL("/core/nexdesk_core.js", location.href).href;
     const core = (await import(/* @vite-ignore */ entry)) as BrowserCore;
     await core.default();
     return core;
@@ -360,6 +362,16 @@ export function forgetIdentity(device: string) {
   localStorage.removeItem(pin(device));
 }
 
+// Only session-level attributes apply to the file channel. Early v2 peers
+// still acknowledged late cancellations without reporting a published file.
+export function advertisesCancelResult(sdp: string): boolean {
+  for (const line of sdp.split(/\r?\n/u)) {
+    if (line.startsWith("m=")) break;
+    if (/^a=x-nexdesk-cancel-result:0*[1-9][0-9]*$/u.test(line)) return true;
+  }
+  return false;
+}
+
 export class RemoteSession {
   readonly stream = new MediaStream();
   readonly collaboration: Channel;
@@ -378,6 +390,7 @@ export class RemoteSession {
     private readonly core: BrowserCore,
     private readonly options: ConnectionOptions,
     readonly capabilities: number,
+    readonly cancelReportsCommit: boolean,
     readonly grant: "view" | "control",
     private readonly identity: string,
     private readonly resumeToken: string,
@@ -604,6 +617,7 @@ export class RemoteSession {
         core,
         options,
         answer.capabilities,
+        advertisesCancelResult(answer.sdp),
         answer.grant,
         proof.identity,
         answer.resume,

@@ -168,6 +168,39 @@ void main() {
     },
   );
 
+  testWidgets('history distinguishes skipped and partial transfers', (
+    tester,
+  ) async {
+    final desktop = _HistoryDesktop();
+    final center = TransferCenter(desktop);
+    final files = _files(desktop, center);
+    addTearDown(() async {
+      files.dispose();
+      center.dispose();
+      await desktop.changes.close();
+    });
+    desktop.entries.addAll([
+      _entry(2, 'skipped.txt', status: 'skipped'),
+      _entry(1, 'partial.txt', status: 'partial'),
+    ]);
+    await tester.binding.setSurfaceSize(const Size(1160, 720));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(_app(files, center));
+    await tester.tap(find.byKey(const ValueKey('file-center-history')));
+    await tester.pumpAndSettle();
+    expect(find.text('传输成功'), findsNothing);
+    final badges = tester.widgetList<NdBadge>(find.byType(NdBadge));
+    expect(
+      badges.singleWhere((b) => b.label == '已跳过').tone,
+      NdBadgeTone.neutral,
+    );
+    expect(
+      badges.singleWhere((b) => b.label == '部分完成').tone,
+      NdBadgeTone.amber,
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets(
     'offline and read-only recipients are unchecked before clearing a sent draft',
     (tester) async {

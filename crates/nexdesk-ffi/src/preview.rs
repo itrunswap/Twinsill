@@ -22,7 +22,8 @@ use tokio::sync::oneshot;
 use crate::desktop::DesktopContext;
 use crate::input_text;
 
-const MAX_VIEWERS: usize = 16;
+// The wall and independent file sessions each admit 16 viewers.
+const MAX_VIEWERS: usize = 32;
 pub(crate) const CONNECTING: u32 = 1;
 pub(crate) const STREAMING: u32 = 2;
 pub(crate) const STOPPED: u32 = 3;
@@ -162,8 +163,26 @@ pub(crate) fn lookup(id: u64) -> Option<Arc<Viewer>> {
     viewers().lock().ok()?.get(&id).cloned()
 }
 
+/// A failed allocation can also mean invalid options or missing file grants.
+#[unsafe(no_mangle)]
+pub extern "C" fn nexdesk_m2_viewers_full() -> bool {
+    crate::ffi_guard(false, || {
+        viewers()
+            .lock()
+            .is_ok_and(|registry| registry.len() >= MAX_VIEWERS)
+    })
+}
+
 impl Viewer {
     pub(crate) fn create(
+        desktop: Option<DesktopContext>,
+        cancel: oneshot::Sender<()>,
+    ) -> Option<(u64, Arc<Self>)> {
+        Self::create_in(viewers(), desktop, cancel)
+    }
+
+    fn create_in(
+        registry: &Mutex<HashMap<u64, Arc<Self>>>,
         desktop: Option<DesktopContext>,
         cancel: oneshot::Sender<()>,
     ) -> Option<(u64, Arc<Self>)> {
@@ -182,7 +201,7 @@ impl Viewer {
             render: AtomicU64::new(0),
             desktop,
         });
-        let mut registry = viewers().lock().ok()?;
+        let mut registry = registry.lock().ok()?;
         if registry.len() >= MAX_VIEWERS || id == 0 || registry.contains_key(&id) {
             return None;
         }
@@ -891,6 +910,22 @@ pub unsafe extern "C" fn nexdesk_m1_release_frame(frame: *const c_void) {
 mod tests {
     use super::*;
     use std::sync::{Barrier, atomic::AtomicUsize, mpsc};
+
+    #[test]
+    fn registry_accepts_both_session_quotas_and_reuses_released_capacity() {
+        let registry = Mutex::new(HashMap::new());
+        let allocate = || Viewer::create_in(&registry, None, oneshot::channel().0);
+        for _ in 0..(16 + 16) {
+            assert!(allocate().is_some());
+        }
+        assert!(allocate().is_none());
+        if let Ok(mut entries) = registry.lock() {
+            let id = entries.keys().next().copied().expect("allocated viewers");
+            entries.remove(&id);
+        }
+        assert!(allocate().is_some());
+        assert!(allocate().is_none());
+    }
 
     #[cfg(target_os = "windows")]
     #[test]

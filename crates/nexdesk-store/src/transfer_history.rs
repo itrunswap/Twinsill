@@ -33,7 +33,10 @@ impl Store {
         record: &TransferHistoryRecord,
     ) -> Result<i64, StoreError> {
         if !matches!(record.direction.as_str(), "upload" | "download")
-            || !matches!(record.status.as_str(), "complete" | "failed" | "canceled")
+            || !matches!(
+                record.status.as_str(),
+                "complete" | "skipped" | "partial" | "failed" | "canceled"
+            )
             || record.file_name.is_empty()
             || record.device_id.is_empty()
             || [
@@ -141,6 +144,22 @@ mod tests {
             local_path: "C:/Downloads".into(),
             remote_path: "documents/reports".into(),
         }
+    }
+
+    #[test]
+    fn history_distinguishes_conflict_outcomes() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open_in(directory.path())?;
+        let mut entry = record();
+        for (status, bytes) in [("skipped", 0), ("partial", 2)] {
+            entry.status = status.into();
+            entry.size_bytes = bytes;
+            store.append_transfer_history(&entry)?;
+            assert_eq!(store.list_transfer_history(None, 1)?[0].record, entry);
+        }
+        entry.status = "transferring".into();
+        assert!(store.append_transfer_history(&entry).is_err());
+        Ok(())
     }
 
     #[test]

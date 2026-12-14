@@ -29,6 +29,9 @@ const menuRemoteSystem = {
 };
 
 class MenuDesktopFixture extends Fake implements NativeDesktop {
+  @override
+  bool get viewerPoolFull => false;
+
   MenuDesktopFixture({
     bool control = false,
     bool sessionSecuritySupported = false,

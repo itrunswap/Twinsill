@@ -393,6 +393,10 @@ class _AppShellState extends State<AppShell> {
       _notice(fileOnly ? '文件连接数已达上限，请先断开一项。' : '已打开 16 路会话，请先断开一项。');
       return null;
     }
+    if (desktop.viewerPoolFull) {
+      _notice(NativeDesktop.viewerLimitMessage);
+      return null;
+    }
     final label =
         recent?.label ??
         (byIp ? LanTarget(address, portText).endpoint : address);
@@ -449,6 +453,7 @@ class _AppShellState extends State<AppShell> {
         permissions: permissions,
         videoEnabled: !fileOnly,
         joinWall: mode == DeviceConnectionMode.wall,
+        onAllocationFailed: _notice,
       ),
     );
     if (launch == null) return null;
@@ -460,7 +465,7 @@ class _AppShellState extends State<AppShell> {
       final file = await _files.add(launch);
       if (!mounted) return null;
       if (file == null) {
-        _notice('被控端尚未授权文件传输。');
+        _notice(_files.isFull ? '文件连接数已达上限，请先断开一项。' : '被控端尚未授权文件传输。');
         return null;
       }
       unawaited(_history.load());
@@ -469,6 +474,8 @@ class _AppShellState extends State<AppShell> {
     if (_wall.add(launch, activate: mode == DeviceConnectionMode.wall)
         case final session?) {
       await _openDeviceSession(session, mode, joined: true);
+    } else if (_wall.isFull) {
+      _notice('已打开 16 路会话，请先断开一项。');
     }
     await _history.load();
     return null;
@@ -479,11 +486,20 @@ class _AppShellState extends State<AppShell> {
     bool tryCompanion = true,
   }) async {
     var session = _files.sessionFor(target);
-    if (session == null && tryCompanion) {
+    // Reuse a pending companion even at capacity. Otherwise report the
+    // limit once in _connectTarget, before prompting for a password.
+    if (session == null &&
+        tryCompanion &&
+        (_files.isConnecting(target) ||
+            !_files.isFull && widget.desktop?.viewerPoolFull != true)) {
       final remote = _wall.sessionFor(target);
       if (remote != null &&
           widget.desktop?.preview.inspect(remote.viewer).status == 2) {
-        session = await _files.companion(remote.launch, remote.viewer);
+        session = await _files.companion(
+          remote.launch,
+          remote.viewer,
+          notify: false,
+        );
       }
     }
     return mounted ? session : null;
@@ -1148,8 +1164,19 @@ class _AppShellState extends State<AppShell> {
         .where((item) => item.viewer == tab)
         .firstOrNull;
     if (remote == null) return null;
-    final file = await _files.companion(remote.launch, viewer);
-    if (!mounted || file == null) return null;
+    final result = await _files.companionResult(
+      remote.launch,
+      viewer,
+      notify: false,
+    );
+    if (!mounted) return null;
+    final file = result.session;
+    if (file == null) {
+      throw PlatformException(
+        code: 'file_connect',
+        message: result.issue ?? fileConnectionFailure,
+      );
+    }
     if (paths.isEmpty) {
       await _showFileSession(file);
     } else {

@@ -25,6 +25,8 @@ final class FileSession {
   TransferTarget get transferTarget => (viewer: viewer, label: label);
 }
 
+typedef CompanionConnectResult = ({FileSession? session, String? issue});
+
 final class FileSessionManager extends ChangeNotifier {
   FileSessionManager(
     this.native,
@@ -39,13 +41,14 @@ final class FileSessionManager extends ChangeNotifier {
   final ValueChanged<String?> onEnded;
   final ({String? name, String? code}) Function() localIdentity;
   final _sessions = <SessionTarget, FileSession>{};
-  final _pending = <SessionTarget, Future<FileSession?>>{};
+  final _pending = <SessionTarget, Future<CompanionConnectResult>>{};
   final _connectingViewers = <int>{};
   Timer? _poller;
   bool _disposed = false;
 
   Iterable<FileSession> get sessions => _sessions.values;
   bool get isFull => _sessions.length + _pending.length >= maxSessions;
+  bool isConnecting(SessionTarget target) => _pending.containsKey(target);
   FileSession? sessionFor(SessionTarget target) => _sessions[target];
 
   Future<FileSession?> add(SessionWindowLaunch launch) async {
@@ -75,35 +78,66 @@ final class FileSessionManager extends ChangeNotifier {
     return session;
   }
 
-  Future<FileSession?> companion(SessionWindowLaunch source, int viewer) async {
+  Future<FileSession?> companion(
+    SessionWindowLaunch source,
+    int viewer, {
+    bool notify = true,
+  }) async => (await companionResult(source, viewer, notify: notify)).session;
+
+  Future<CompanionConnectResult> companionResult(
+    SessionWindowLaunch source,
+    int viewer, {
+    bool notify = true,
+  }) async {
     final target = sessionTarget(source.origin, source.address, source.port);
-    if (_sessions[target] case final existing?) return existing;
-    if (_pending[target] case final pending?) return pending;
-    if (_disposed || isFull || !source.videoEnabled) return null;
-    final pending = _connectCompanion(source, viewer);
-    _pending[target] = pending;
+    if (_sessions[target] case final existing?) {
+      return (session: existing, issue: null);
+    }
+    final pending = _pending[target];
+    if (pending != null) return pending;
+    if (_disposed || !source.videoEnabled) {
+      return (session: null, issue: null);
+    }
+    if (isFull) {
+      const issue = '文件连接数已达上限，请先断开一项。';
+      if (notify) onEnded(issue);
+      return (session: null, issue: issue);
+    }
+    final connection = _connectCompanion(source, viewer);
+    _pending[target] = connection;
     try {
-      return await pending;
+      final result = await connection;
+      if (notify && !_disposed && result.issue != null) onEnded(result.issue);
+      return result;
     } finally {
       _pending.remove(target);
     }
   }
 
-  Future<FileSession?> _connectCompanion(
+  Future<CompanionConnectResult> _connectCompanion(
     SessionWindowLaunch source,
     int sourceViewer,
   ) async {
     final desktop = native;
-    if (desktop == null || desktop.collaboration == null) return null;
+    if (desktop == null || desktop.collaboration == null) {
+      return (session: null, issue: null);
+    }
     final viewer = desktop.connectCompanionFiles(sourceViewer);
-    if (viewer == 0) return null;
+    if (viewer == 0) {
+      return (
+        session: null,
+        issue: desktop.viewerPoolFull
+            ? NativeDesktop.viewerLimitMessage
+            : '无法建立独立文件连接，请检查文件权限或重新连接设备。',
+      );
+    }
     _connectingViewers.add(viewer);
     try {
       // Native handles authentication, consent and connection deadlines.
       while (!_disposed) {
         final status = desktop.preview.inspect(viewer).status;
         if (status == 2) {
-          return await add(
+          final session = await add(
             SessionWindowLaunch(
               viewer: viewer,
               address: source.address,
@@ -117,16 +151,16 @@ final class FileSessionManager extends ChangeNotifier {
               videoEnabled: false,
             ),
           );
+          return (session: session, issue: null);
         }
         final issue = sessionError(status, byId: source.origin != null);
         if (issue != null || status == 12) {
-          onEnded(issue ?? '文件连接无法验证被控设备。');
-          break;
+          await desktop.preview.stop(viewer);
+          return (session: null, issue: issue ?? '文件连接无法验证被控设备。');
         }
         await Future<void>.delayed(const Duration(milliseconds: 150));
       }
-      if (!_disposed) await desktop.preview.stop(viewer);
-      return null;
+      return (session: null, issue: null);
     } finally {
       _connectingViewers.remove(viewer);
     }

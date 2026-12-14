@@ -115,6 +115,32 @@ pub struct DesktopAnswer {
     pub video_enabled: bool,
 }
 
+impl DesktopAnswer {
+    // Legacy hosts close the file pipe on unknown request kinds. Advertise
+    // extensions inside the authenticated SDP, keeping the strict JSON stable.
+    const FILE_OPS_V2: &str = "a=x-nexdesk-file-ops:2";
+    // Early V2 hosts also acknowledged cancellation of already published files.
+    const CANCEL_RESULT: &str = "a=x-nexdesk-cancel-result:1";
+
+    pub fn advertise_file_ops(&mut self) {
+        if self.capabilities.is_some_and(|caps| caps.any_files())
+            && let Some(at) = self.sdp.find("\nm=")
+        {
+            self.sdp.insert_str(
+                at + 1,
+                &format!("{}\r\n{}\r\n", Self::FILE_OPS_V2, Self::CANCEL_RESULT),
+            );
+        }
+    }
+
+    fn advertises(&self, attribute: &str) -> bool {
+        self.sdp
+            .lines()
+            .take_while(|line| !line.starts_with("m="))
+            .any(|line| line == attribute)
+    }
+}
+
 /// Display metadata carried inside the protected offer. Older hosts ignore
 /// the SDP extension, and the label and code are never used for authorization.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -178,6 +204,32 @@ mod file_profile_tests {
     use super::*;
 
     #[test]
+    fn file_operations_are_opt_in_and_do_not_change_the_answer_schema()
+    -> Result<(), serde_json::Error> {
+        let mut answer = DesktopAnswer {
+            sdp: "v=0\r\nm=application\r\n".into(),
+            grant: Grant::View,
+            resume: String::new(),
+            capabilities: None,
+            remote: None,
+            video_enabled: true,
+        };
+        answer.advertise_file_ops();
+        assert!(!answer.advertises(DesktopAnswer::FILE_OPS_V2));
+        assert!(!answer.advertises(DesktopAnswer::CANCEL_RESULT));
+        answer.capabilities = Some(Capabilities::FILE_READ);
+        assert!(!answer.advertises(DesktopAnswer::FILE_OPS_V2));
+        answer.advertise_file_ops();
+        let parsed: DesktopAnswer = serde_json::from_slice(&serde_json::to_vec(&answer)?)?;
+        assert!(parsed.advertises(DesktopAnswer::FILE_OPS_V2));
+        assert!(parsed.advertises(DesktopAnswer::CANCEL_RESULT));
+        answer.sdp = "v=0\r\na=x-nexdesk-file-ops:2\r\nm=application\r\n".into();
+        assert!(answer.advertises(DesktopAnswer::FILE_OPS_V2));
+        assert!(!answer.advertises(DesktopAnswer::CANCEL_RESULT));
+        Ok(())
+    }
+
+    #[test]
     fn legacy_offers_and_answers_enable_video_and_only_file_mode_emits_the_flag() {
         let offer_json = r#"{"sdp":"fixture","request_input":false,"resume":null}"#;
         let mut offer: DesktopOffer = serde_json::from_str(offer_json).unwrap();
@@ -207,6 +259,8 @@ pub struct ConnectedDesktop {
     pub grant: Grant,
     pub resume: Zeroizing<String>,
     pub capabilities: Option<Capabilities>,
+    pub file_ops_v2: bool,
+    pub cancel_reports_commit: bool,
 }
 
 pub struct DesktopConnection {
@@ -675,6 +729,8 @@ async fn finish_desktop(
         }
     };
     Ok(ConnectedDesktop {
+        file_ops_v2: answer.advertises(DesktopAnswer::FILE_OPS_V2),
+        cancel_reports_commit: answer.advertises(DesktopAnswer::CANCEL_RESULT),
         connection: DesktopConnection {
             identity,
             view,

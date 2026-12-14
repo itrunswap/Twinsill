@@ -299,7 +299,11 @@ class _LanSessionScreenState extends State<LanSessionScreen>
       transportEngine: widget.launch.transportEngine,
     );
     if (id == 0) {
-      setState(() => _issue = '请输入有效的连接密码。');
+      setState(() {
+        _issue = widget.native.viewerPoolFull
+            ? NativeDesktop.viewerLimitMessage
+            : '请输入有效的连接密码。';
+      });
       return;
     }
     _ownsViewer = true;

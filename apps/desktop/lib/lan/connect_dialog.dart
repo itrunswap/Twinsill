@@ -28,6 +28,7 @@ class ConnectDialog extends StatefulWidget {
     this.permissions,
     this.videoEnabled = true,
     this.joinWall = false,
+    this.onAllocationFailed,
   });
 
   final NativeDesktop native;
@@ -40,6 +41,7 @@ class ConnectDialog extends StatefulWidget {
   final DesktopPermissions? permissions;
   final bool videoEnabled;
   final bool joinWall;
+  final ValueChanged<String>? onAllocationFailed;
 
   @override
   State<ConnectDialog> createState() => _ConnectDialogState();
@@ -77,9 +79,15 @@ class _ConnectDialogState extends State<ConnectDialog> {
       videoEnabled: widget.videoEnabled,
     );
     if (id == 0) {
-      _fail(
-        widget.videoEnabled ? '无法发起连接，请核对连接信息。' : '无法发起纯文件连接，请确认当前版本支持该模式。',
-      );
+      final issue = widget.native.viewerPoolFull
+          ? NativeDesktop.viewerLimitMessage
+          : widget.videoEnabled
+          ? '无法发起连接，请核对连接信息。'
+          : '无法发起纯文件连接，请确认当前版本支持该模式。';
+      _fail(issue);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) widget.onAllocationFailed?.call(issue);
+      });
       return;
     }
     setState(() {

@@ -57,7 +57,10 @@ pub(crate) async fn run(
                 delay = Duration::from_secs(1);
                 continue;
             },
-            result = connect(&host, &origin, generation) => result,
+            result = async {
+                crate::desktop_host::events::ready().await;
+                connect(&host, &origin, generation).await
+            } => result,
         };
         match outcome {
             Ok(LinkExit::Revoked) => {

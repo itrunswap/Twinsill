@@ -1083,7 +1083,7 @@ void main() {
     final command = NdCommand(
       id: 'action',
       label: '执行命令',
-      icon: Icons.play_arrow,
+      glyph: NdGlyph.play,
       run: () {},
     );
     final result = NdModal.show<NdCommand>(

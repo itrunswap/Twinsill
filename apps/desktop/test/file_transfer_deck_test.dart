@@ -240,6 +240,52 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('设备 A · 上传开始 · 待传输.txt'), findsOneWidget);
     expect(find.text('设备 B · 断开文件连接'), findsOneWidget);
+    backend.jobs[7]!.addAll([
+      {
+        'id': 21,
+        'label': '重复.txt',
+        'direction': 'upload',
+        'phase': 'skipped',
+        'skipped': 1,
+      },
+      {
+        'id': 22,
+        'label': '批量',
+        'direction': 'download',
+        'phase': 'complete',
+        'skipped': 2,
+      },
+      {
+        'id': 25,
+        'label': '目录',
+        'direction': 'upload',
+        'phase': 'complete',
+        'skipped': 1,
+        'omitted': 2,
+        'verified_files': 3,
+      },
+    ]);
+    await tester.pump(TransferCenter.pollInterval);
+    expect(find.text('设备 A · 上传已跳过 · 重复.txt'), findsOneWidget);
+    expect(find.textContaining('开始 · 重复.txt'), findsNothing);
+    expect(find.text('设备 A · 下载完成（跳过 2 项） · 批量'), findsOneWidget);
+    expect(find.text('设备 A · 上传完成（跳过 1 项，遗漏 2 项） · 目录'), findsOneWidget);
+    backend.jobs[7]!.addAll([
+      for (final direction in ['upload', 'download'])
+        {
+          'id': direction == 'upload' ? 23 : 24,
+          'label': '$direction.txt',
+          'direction': direction,
+          'phase': 'failed',
+          'error': 'disconnected',
+          'commit_unconfirmed': true,
+        },
+    ]);
+    await tester.pump(TransferCenter.pollInterval);
+    expect(find.text('设备 A · 上传结果待核对 · upload.txt'), findsOneWidget);
+    expect(find.text('设备 A · 下载结果待核对 · download.txt'), findsOneWidget);
+    expect(find.textContaining('失败 · upload.txt'), findsNothing);
+    expect(find.textContaining('已取消 · download.txt'), findsNothing);
     await tester.tap(find.text('传输列表'));
     await tester.pumpAndSettle();
     final resize = find.byKey(const ValueKey('file-transfer-panel-resize'));
@@ -336,6 +382,86 @@ void main() {
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
       center.dispose();
+    },
+  );
+
+  test('a full viewer pool reports a connection issue and releases the pending slot', () async {
+    final backend = _Files();
+    final native = _Desktop(backend)..full = true;
+    final center = TransferCenter.withTransport(
+      backend.request,
+      backend.inspect,
+    );
+    final notices = <String?>[];
+    final manager = FileSessionManager(
+      native,
+      center,
+      onEnded: notices.add,
+      localIdentity: () => (name: null, code: null),
+    );
+    addTearDown(center.dispose);
+    addTearDown(manager.dispose);
+    for (var i = 0; i < 2; i++) {
+      expect(await manager.companion(_launch(77, video: true), 77), isNull);
+    }
+    expect(notices, [
+      NativeDesktop.viewerLimitMessage,
+      NativeDesktop.viewerLimitMessage,
+    ]);
+    expect(native.companionRequests, [77, 77]);
+    expect(manager.sessions, isEmpty);
+    notices.clear();
+    final remote = _launch(77, video: true);
+    final failed = await manager.companionResult(remote, 77, notify: false);
+    expect(failed.session, isNull);
+    expect(failed.issue, NativeDesktop.viewerLimitMessage);
+    expect(notices, isEmpty);
+    native.full = false;
+    final connected = await manager.companionResult(remote, 77);
+    expect(connected.session, isNotNull);
+    expect(connected.issue, isNull);
+    expect(notices, isEmpty);
+  });
+
+  test(
+    'a concurrent reuse cannot clear another file connection failure',
+    () async {
+      final backend = _Files();
+      final center = TransferCenter.withTransport(
+        backend.request,
+        backend.inspect,
+      );
+      final notices = <String?>[];
+      final manager = FileSessionManager(
+        _Desktop(backend),
+        center,
+        onEnded: notices.add,
+        localIdentity: () => (name: null, code: null),
+      );
+      addTearDown(center.dispose);
+      addTearDown(manager.dispose);
+      SessionWindowLaunch launch(int id, {bool video = false}) =>
+          SessionWindowLaunch(
+            viewer: id,
+            address: '192.0.2.$id',
+            port: 53980,
+            origin: null,
+            settings: const DesktopSettings(),
+            saved: false,
+            videoEnabled: video,
+          );
+      for (var id = 1; id <= 16; id++) {
+        expect(await manager.add(launch(id)), isNotNull);
+      }
+      final results = await Future.wait([
+        manager.companionResult(launch(17, video: true), 17, notify: false),
+        manager.companionResult(launch(1, video: true), 1, notify: false),
+      ]);
+      expect(results.first.session, isNull);
+      expect(results.first.issue, '文件连接数已达上限，请先断开一项。');
+      expect(results.last.session?.viewer, 1);
+      expect(results.last.issue, isNull);
+      expect(notices, isEmpty);
     },
   );
 
@@ -527,6 +653,9 @@ class _Desktop extends MenuDesktopFixture {
   _Desktop(_Files backend, {super.preview}) : super(collaboration: backend);
 
   final companionRequests = <int>[];
+  bool full = false;
+  @override
+  bool get viewerPoolFull => full;
 
   @override
   bool get supportsDirectory => false;
@@ -547,7 +676,7 @@ class _Desktop extends MenuDesktopFixture {
   @override
   int connectCompanionFiles(int viewer) {
     companionRequests.add(viewer);
-    return 7;
+    return full ? 0 : 7;
   }
 }
 

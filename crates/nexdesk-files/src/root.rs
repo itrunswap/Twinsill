@@ -21,7 +21,7 @@ const PAGE_SIZE: usize = 64;
 const PAGE_JSON_LIMIT: usize = 12 * 1024;
 const MAX_DEPTH: usize = 32;
 const MAX_PATH_BYTES: usize = 960;
-const MAX_DIRECTORY_ENTRIES: usize = 200_000;
+pub const MAX_DIRECTORY_ENTRIES: usize = 200_000;
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(transparent)]
@@ -91,10 +91,34 @@ pub struct Entry {
     pub label: Option<String>,
 }
 
+impl Entry {
+    fn from_metadata(name: String, meta: &Metadata) -> Self {
+        Self {
+            name,
+            kind: if meta.is_dir() {
+                EntryKind::Directory
+            } else {
+                EntryKind::File
+            },
+            size: meta.len(),
+            modified_secs: meta.modified().ok().and_then(|time| {
+                time.into_std()
+                    .duration_since(UNIX_EPOCH)
+                    .ok()
+                    .map(|elapsed| elapsed.as_secs())
+            }),
+            label: None,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Page {
     pub entries: Vec<Entry>,
     pub next: Option<String>,
+    /// The first page accounts for the whole directory, without disclosing names.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub omitted: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<FileAccessScope>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -103,15 +127,21 @@ pub struct Page {
     pub default_upload: Option<RelativePath>,
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 impl Page {
     fn bounded(
         candidates: impl Iterator<Item = Entry>,
         scope: Option<FileAccessScope>,
         default_upload: Option<RelativePath>,
+        omitted: u64,
     ) -> Result<Self, FileError> {
         let mut page = Self {
             entries: Vec::with_capacity(PAGE_SIZE),
             next: None,
+            omitted,
             scope,
             management: true,
             default_upload,
@@ -152,6 +182,18 @@ struct Mount {
     label: String,
     path: PathBuf,
     directory: Dir,
+}
+
+impl Mount {
+    fn entry(&self, name: &str) -> Entry {
+        Entry {
+            name: name.to_owned(),
+            kind: EntryKind::Directory,
+            size: 0,
+            modified_secs: None,
+            label: Some(self.label.clone()),
+        }
+    }
 }
 
 enum Scope {
@@ -286,6 +328,20 @@ impl Root {
         path.into_owned()
     }
 
+    /// Look up one selected entry without scanning its siblings. Mount IDs
+    /// use the same host-provided names as the virtual root listing.
+    pub fn stat(&self, path: &RelativePath) -> Result<Entry, FileError> {
+        if let (Scope::System(mounts), [id]) = (&self.0, path.0.as_slice()) {
+            path.validate()?;
+            return Ok(mounts.get(id).ok_or(FileError::Missing)?.entry(id));
+        }
+        let (parent, name) = self.parent(path)?;
+        let meta = item_metadata(&parent, name)?;
+        #[cfg(windows)]
+        require_listed_name(&parent, name, &|| false)?;
+        Ok(Entry::from_metadata(name.to_owned(), &meta))
+    }
+
     pub fn page(&self, path: &RelativePath, after: Option<&str>) -> Result<Page, FileError> {
         if after.is_some_and(|name| !valid_name(name)) {
             return Err(FileError::Invalid);
@@ -298,13 +354,7 @@ impl Root {
                     .iter()
                     .filter(|(name, _)| after.is_none_or(|cursor| name.as_str() > cursor))
                     .take(PAGE_SIZE + 1)
-                    .map(|(name, mount)| Entry {
-                        name: name.clone(),
-                        kind: EntryKind::Directory,
-                        size: 0,
-                        modified_secs: None,
-                        label: Some(mount.label.clone()),
-                    });
+                    .map(|(name, mount)| mount.entry(name));
                 return Page::bounded(
                     entries,
                     Some(FileAccessScope::FullSystem),
@@ -312,62 +362,54 @@ impl Root {
                         .into_iter()
                         .find(|id| mounts.contains_key(*id))
                         .map(|id| RelativePath(vec![id.into()])),
+                    0,
                 );
             }
             Scope::System(_) => Some(FileAccessScope::FullSystem),
         };
         let directory = self.directory(&path.0)?;
         let mut candidates = BTreeMap::new();
+        let count = u64::from(after.is_none());
+        let mut omitted = 0;
         for (index, item) in directory.entries()?.enumerate() {
             if index >= MAX_DIRECTORY_ENTRIES {
                 return Err(FileError::Limit);
             }
             let item = item?;
             let Ok(name) = item.file_name().into_string() else {
+                omitted += count;
                 continue;
             };
-            if !valid_name(&name)
-                || after.is_some_and(|cursor| name.as_str() <= cursor)
-                || (candidates.len() > PAGE_SIZE
+            if !valid_name(&name) {
+                if !name.to_ascii_lowercase().starts_with(".nexdesk-") {
+                    omitted += count;
+                }
+                continue;
+            }
+            // On page one even entries beyond the cursor can be inaccessible.
+            if after.is_some_and(|cursor| name.as_str() <= cursor)
+                || (after.is_some()
+                    && candidates.len() > PAGE_SIZE
                     && candidates
                         .last_key_value()
                         .is_some_and(|(last, _)| &name > last))
             {
                 continue;
             }
-            let Ok(meta) = directory.symlink_metadata(&name) else {
-                continue;
+            let meta = match item_metadata(&directory, &name) {
+                Ok(meta) => meta,
+                Err(FileError::Missing) => continue,
+                Err(_) => {
+                    omitted += count;
+                    continue;
+                }
             };
-            if redirected(&meta) {
-                continue;
-            }
-            let kind = if meta.is_dir() {
-                EntryKind::Directory
-            } else if regular(&meta) {
-                EntryKind::File
-            } else {
-                continue;
-            };
-            candidates.insert(
-                name.clone(),
-                Entry {
-                    name,
-                    kind,
-                    size: meta.len(),
-                    modified_secs: meta.modified().ok().and_then(|time| {
-                        time.into_std()
-                            .duration_since(UNIX_EPOCH)
-                            .ok()
-                            .map(|elapsed| elapsed.as_secs())
-                    }),
-                    label: None,
-                },
-            );
+            candidates.insert(name.clone(), Entry::from_metadata(name, &meta));
             if candidates.len() > PAGE_SIZE + 1 {
                 candidates.pop_last();
             }
         }
-        Page::bounded(candidates.into_values(), scope, None)
+        Page::bounded(candidates.into_values(), scope, None, omitted)
     }
 
     pub fn create_directory(
@@ -546,25 +588,28 @@ pub(crate) fn require_listed_name(
     name: &str,
     canceled: &impl Fn() -> bool,
 ) -> Result<(), FileError> {
-    // An NTFS short alias can resolve to a protected .nexdesk-*.part file.
-    for (index, item) in parent.entries()?.enumerate() {
-        if canceled() {
-            return Err(FileError::Canceled);
-        }
-        if index >= MAX_DIRECTORY_ENTRIES {
-            return Err(FileError::Limit);
-        }
-        if item?
-            .file_name()
-            .to_str()
-            .is_some_and(|listed| listed.eq_ignore_ascii_case(name))
-        {
-            return Ok(());
-        }
+    use cap_fs_ext::{OpenOptionsExt, OpenOptionsMaybeDirExt};
+
+    if canceled() {
+        return Err(FileError::Canceled);
     }
-    // An existing path with no matching long name is an alias.
-    parent.symlink_metadata(name)?;
-    Err(FileError::Denied)
+    // Compare the normalized long name of this handle, never an ambient
+    // path. A short alias must not resolve to a protected staging file.
+    let mut options = OpenOptions::new();
+    options
+        .access_mode(0)
+        .maybe_dir(true)
+        .follow(FollowSymlinks::No);
+    let file = parent.open_with(name, &options)?.into_std();
+    let resolved = winx::file::get_file_path(&file)?;
+    if !resolved
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|listed| listed.eq_ignore_ascii_case(name))
+    {
+        return Err(FileError::Denied);
+    }
+    Ok(())
 }
 
 fn item_metadata(parent: &Dir, name: &str) -> Result<Metadata, FileError> {
@@ -637,6 +682,35 @@ mod tests {
     }
 
     #[test]
+    fn stat_only_resolves_a_valid_selected_entry() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let root = Root::open(dir.path())?;
+        std::fs::create_dir(dir.path().join("folder"))?;
+        let selected = path(&["folder", "item.txt"]);
+        let file = dir.path().join("folder").join("item.txt");
+        std::fs::write(&file, b"ok")?;
+        assert_eq!(root.stat(&path(&["folder"]))?.kind, EntryKind::Directory);
+        let entry = root.stat(&selected)?;
+        assert_eq!(entry.kind, EntryKind::File);
+        assert_eq!(entry.size, 2);
+        assert_eq!(entry.name, "item.txt");
+        assert!(matches!(
+            root.stat(&path(&["missing"])),
+            Err(FileError::Missing)
+        ));
+        for bad in [
+            path(&[]),
+            path(&["..", "item.txt"]),
+            path(&[".nexdesk-temp.part"]),
+        ] {
+            assert!(matches!(root.stat(&bad), Err(FileError::Invalid)));
+        }
+        std::fs::hard_link(file, dir.path().join("alias"))?;
+        assert!(matches!(root.stat(&selected), Err(FileError::Denied)));
+        Ok(())
+    }
+
+    #[test]
     fn directory_pages_fit_sixty_four_short_entries() -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         for index in 0..130 {
@@ -669,12 +743,32 @@ mod tests {
             assert_eq!(name.len(), 255);
             std::fs::write(directory.path().join(name), [])?;
         }
+        let too_long = format!("{}.txt", "界".repeat(86));
+        assert!(!valid_name(&too_long));
+        assert!(!valid_name(&format!("{}x", "界".repeat(85))));
+        #[cfg(windows)]
+        std::fs::write(directory.path().join(too_long), [])?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            std::fs::write(
+                directory
+                    .path()
+                    .join(std::ffi::OsString::from_vec(vec![0xff])),
+                [],
+            )?;
+        }
+        std::fs::write(directory.path().join(".NexDesk-temp.part"), [])?;
+        let denied = directory.path().join("zz-denied");
+        std::fs::write(&denied, [])?;
+        std::fs::hard_link(&denied, directory.path().join("zz-link"))?;
         let root = Root::open(directory.path())?;
         let base = RelativePath::default();
         let mut after = None;
         let mut seen = 0;
         loop {
             let page = root.page(&base, after.as_deref())?;
+            assert_eq!(page.omitted, if after.is_none() { 3 } else { 0 });
             assert!(!page.entries.is_empty());
             assert!(page.entries.len() < PAGE_SIZE);
             assert!(serde_json::to_vec(&page)?.len() <= PAGE_JSON_LIMIT);
@@ -714,6 +808,14 @@ mod tests {
         assert_eq!(page.default_upload, Some(path(&["downloads"])));
         assert_eq!(page.entries.len(), 1);
         assert_eq!(page.entries[0].name, "downloads");
+        assert_eq!(
+            root.stat(&path(&["downloads"]))?.label,
+            page.entries[0].label
+        );
+        assert!(matches!(
+            root.stat(&path(&["forged"])),
+            Err(FileError::Missing)
+        ));
         assert_eq!(page.entries[0].label.as_deref(), Some("下载"));
         assert_eq!(page.entries[0].modified_secs, None);
         assert_eq!(
@@ -954,6 +1056,8 @@ mod tests {
     fn legacy_directory_pages_decode_as_shared_without_management() -> Result<(), serde_json::Error>
     {
         let page: Page = serde_json::from_str(r#"{"entries":[],"next":null}"#)?;
+        assert_eq!(page.omitted, 0);
+        assert!(serde_json::to_value(&page)?.get("omitted").is_none());
         assert_eq!(page.scope, None);
         assert!(!page.management);
         assert_eq!(page.default_upload, None);
@@ -1005,8 +1109,12 @@ mod tests {
             }
             return Err(error.into());
         }
-        assert!(root.page(&path(&[]), None)?.entries.is_empty());
+        let page = root.page(&path(&[]), None)?;
+        assert!(page.entries.is_empty());
+        assert_eq!(page.omitted, 1);
         assert!(root.page(&path(&["link"]), None).is_err());
+        assert!(root.stat(&path(&["link"])).is_err());
+        assert!(root.stat(&path(&["link", "outside.txt"])).is_err());
         assert!(
             root.delete(&path(&["link", "outside.txt"]), || false)
                 .is_err()

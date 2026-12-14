@@ -19,10 +19,15 @@ pub use workspace::{
 };
 
 use std::{
+    collections::HashMap,
     fs::{self, OpenOptions, TryLockError},
     io,
     net::SocketAddr,
     path::{Path, PathBuf},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -40,9 +45,272 @@ const HOST_ACCOUNT: &str = "local-host-v2";
 const DIRECTORY_HOST_ACCOUNT: &str = "local-id-host-v1";
 const PROFILE_VERSION: u8 = 1;
 
+// Keep successive connections to a profile ordered even when no Store is open
+// between callbacks. In-memory databases each get their own order book.
+#[derive(Default)]
+struct CredentialOrder {
+    forgotten: u64,
+    saved: u64,
+}
+type CredentialOrders = Arc<Mutex<HashMap<(String, String), CredentialOrder>>>;
+static PROFILE_ORDERS: LazyLock<Mutex<HashMap<PathBuf, CredentialOrders>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static CREDENTIAL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Reserve a distinct position at connection start, before reading a saved secret.
+pub fn credential_write_token() -> u64 {
+    CREDENTIAL_SEQ.fetch_add(1, Ordering::AcqRel)
+}
+
 #[cfg(test)]
 mod recent_tests {
     use super::*;
+
+    #[test]
+    fn forget_supersedes_only_older_writes_for_the_same_device()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let addr = "127.0.0.1:54001".parse()?;
+        let origin = "https://team.test".parse()?;
+        let other = "https://other.test".parse()?;
+        let device = "123456781".parse()?;
+        let pin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".parse()?;
+        let code = ConnectionSecret::parse(
+            b"test00",
+            nexdesk_session::pairing::CredentialKind::Temporary,
+        )?;
+        for directory in [false, true] {
+            let store = Store::open_in_memory()?;
+            let save = |token, remember| {
+                if directory {
+                    store.directory_connected_secret_if_current(
+                        &origin, &device, pin, remember, token,
+                    )
+                } else {
+                    store.connected_secret_if_current(addr, pin, remember, token)
+                }
+            };
+            let forget = |remove| {
+                if directory {
+                    store.directory_forget(&origin, &device, remove)
+                } else {
+                    store.forget(addr, remove)
+                }
+            };
+            assert_eq!(save(credential_write_token(), Some(&code))?, Some(true));
+            let old = credential_write_token();
+            store.db.execute_batch(
+                "CREATE TEMP TRIGGER fail_forget AFTER DELETE ON encrypted_secrets
+                BEGIN SELECT RAISE(ABORT,'rollback'); END;",
+            )?;
+            assert!(matches!(forget(false), Err(StoreError::Database(_))));
+            store.db.execute_batch("DROP TRIGGER fail_forget")?;
+            assert_eq!(save(old, None)?, Some(true));
+            for remove in [false, true] {
+                let stale = credential_write_token();
+                forget(remove)?;
+                assert_eq!(save(stale, Some(&code))?, None);
+                assert_eq!(save(stale, None)?, None);
+                let row = if directory {
+                    assert!(store.directory_secret(&origin, &device)?.is_none());
+                    store.directory_recent()?.first().map(|r| r.remembered)
+                } else {
+                    assert!(store.remembered_secret(addr)?.is_none());
+                    store.recent()?.first().map(|r| r.remembered)
+                };
+                assert_eq!(row, (!remove).then_some(false));
+                assert_eq!(
+                    store
+                        .db
+                        .query_row("SELECT count(*) FROM encrypted_secrets", [], |r| r
+                            .get::<_, u32>(0))?,
+                    0
+                );
+                assert_eq!(save(credential_write_token(), Some(&code))?, Some(true));
+                assert_eq!(save(stale, None)?, None);
+            }
+            // The same device ID on another server has an independent order.
+            assert_eq!(
+                store.directory_connected_secret_if_current(
+                    &other,
+                    &device,
+                    pin,
+                    Some(&code),
+                    old
+                )?,
+                Some(true)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn saves_follow_intent_order_even_when_callbacks_or_transactions_finish_late()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let addr = "127.0.0.1:54011".parse()?;
+        let origin = "https://ordered.test".parse()?;
+        let other = "https://other.test".parse()?;
+        let device = "123456781".parse()?;
+        let pin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".parse()?;
+        let secret = |bytes: &[u8]| {
+            ConnectionSecret::parse(bytes, nexdesk_session::pairing::CredentialKind::Temporary)
+        };
+        let old = secret(b"test01")?;
+        let new = secret(b"test02")?;
+        for directory in [false, true] {
+            let store = Store::open_in_memory()?;
+            let save = |token, code| {
+                if directory {
+                    store.directory_connected_secret_if_current(
+                        &origin,
+                        &device,
+                        pin,
+                        Some(code),
+                        token,
+                    )
+                } else {
+                    store.connected_secret_if_current(addr, pin, Some(code), token)
+                }
+            };
+            let current = || {
+                if directory {
+                    store.directory_secret(&origin, &device)
+                } else {
+                    store.remembered_secret(addr)
+                }
+            };
+            for reverse in [true, false] {
+                let first = credential_write_token();
+                let second = credential_write_token();
+                if reverse {
+                    assert_eq!(save(second, &new)?, Some(true));
+                    assert_eq!(save(first, &old)?, None);
+                } else {
+                    assert_eq!(save(first, &old)?, Some(true));
+                    assert_eq!(save(second, &new)?, Some(true));
+                }
+                assert!(
+                    current()?
+                        .is_some_and(|(_, value)| value.keyring_bytes() == new.keyring_bytes())
+                );
+                assert_eq!(
+                    store.directory_connected_secret_if_current(
+                        &other,
+                        &device,
+                        pin,
+                        Some(&old),
+                        first
+                    )?,
+                    Some(true)
+                );
+            }
+            let earlier = credential_write_token();
+            store.db.execute_batch(
+                "CREATE TEMP TRIGGER reject_save AFTER UPDATE ON encrypted_secrets
+                BEGIN SELECT RAISE(ABORT,'rollback'); END;",
+            )?;
+            assert!(save(credential_write_token(), &new).is_err());
+            store.db.execute_batch("DROP TRIGGER reject_save")?;
+            assert_eq!(save(earlier, &old)?, Some(true));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recent_and_encrypted_secret_roll_back_together() -> Result<(), Box<dyn std::error::Error>> {
+        let addr = "127.0.0.1:53980".parse()?;
+        let origin = "https://office.test".parse()?;
+        let device = "123456789".parse()?;
+        let original = AccessCode::parse(b"Z5Ta9p")?;
+        let replacement = AccessCode::parse(b"X4La8s")?;
+        let pin = HostPairing::enroll(&original)?.identity();
+        for (table, directory) in [("lan_recent", false), ("id_recent", true)] {
+            let store = Store::open_at(Path::new(":memory:"))?;
+            let save = |code: &AccessCode| {
+                if directory {
+                    store.directory_connected(&origin, &device, pin, Some(code))
+                } else {
+                    store.connected(addr, pin, Some(code))
+                }
+            };
+            let forget = |remove| {
+                if directory {
+                    store.directory_forget(&origin, &device, remove)
+                } else {
+                    store.forget(addr, remove)
+                }
+            };
+            let count = |table: &str| {
+                store
+                    .db
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                        row.get::<_, usize>(0)
+                    })
+            };
+            let fail = |table: &str, action: &str| {
+                store.db.execute_batch(&format!(
+                    "CREATE TEMP TRIGGER reject_change AFTER {action} ON {table}
+                 BEGIN SELECT RAISE(ABORT,'injected failure'); END;"
+                ))
+            };
+            for name in [table, "encrypted_secrets"] {
+                fail(name, "INSERT")?;
+                assert!(matches!(save(&original), Err(StoreError::Database(_))));
+                assert_eq!((count(table)?, count("encrypted_secrets")?), (0, 0));
+                store.db.execute_batch("DROP TRIGGER reject_change")?;
+            }
+            assert!(save(&original)?);
+            if directory {
+                store.set_recent_group(origin.as_str(), &device.to_string(), "group")?;
+            } else {
+                store.set_recent_group("", &addr.to_string(), "group")?;
+            }
+            let encrypted = || {
+                store.db.query_row(
+                    "SELECT nonce, ciphertext FROM encrypted_secrets",
+                    [],
+                    |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+                )
+            };
+            let before = encrypted()?;
+            for (name, action, remove) in [
+                (table, "UPDATE", None),
+                (table, "UPDATE", Some(false)),
+                (table, "DELETE", Some(true)),
+                ("recent_group", "DELETE", Some(true)),
+                ("encrypted_secrets", "DELETE", Some(false)),
+            ] {
+                fail(name, action)?;
+                let result = match remove {
+                    Some(remove) => forget(remove),
+                    None => save(&replacement).map(|_| ()),
+                };
+                assert!(matches!(result, Err(StoreError::Database(_))));
+                store.db.execute_batch("DROP TRIGGER reject_change")?;
+                assert!(store.db.is_autocommit());
+                assert_eq!(encrypted()?, before);
+                assert_eq!(count("recent_group")?, 1);
+                let saved = if directory {
+                    store.directory_code(&origin, &device)?
+                } else {
+                    store.remembered(addr)?
+                };
+                assert!(saved.is_some_and(|(_, code)| code.as_bytes() == original.as_bytes()));
+            }
+            forget(false)?;
+            assert_eq!((count(table)?, count("encrypted_secrets")?), (1, 0));
+            assert!(save(&replacement)?);
+            forget(true)?;
+            assert_eq!(
+                (
+                    count(table)?,
+                    count("encrypted_secrets")?,
+                    count("recent_group")?
+                ),
+                (0, 0, 0)
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn desktop_database_uses_wal_and_allows_reads_during_writes()
@@ -178,10 +446,45 @@ pub struct HostPreferences {
 pub struct Store {
     db: Connection,
     credential_lock_path: Option<PathBuf>,
+    credential_orders: CredentialOrders,
     vault: Vault,
 }
 
 impl Store {
+    /// An isolated, ephemeral database and vault with no system keyring access.
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        Self::open_at(Path::new(":memory:"))
+    }
+
+    // The profile's credential lock spans the check, transaction and publication.
+    fn write_is_current(&self, key: &(String, String), token: u64, saving: bool) -> bool {
+        self.credential_orders
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(key)
+            .is_none_or(|order| order.forgotten <= token && (!saving || order.saved <= token))
+    }
+
+    fn note_save(&self, key: (String, String), token: u64) {
+        // Publish the successful *intent*, not the callback's completion time.
+        // A later intent must still win if both were queued before this commit.
+        self.credential_orders
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry(key)
+            .or_default()
+            .saved = token;
+    }
+
+    fn note_forget(&self, origin: &str, target: String) {
+        self.credential_orders
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry((origin.to_owned(), target))
+            .or_default()
+            .forgotten = credential_write_token();
+    }
+
     pub fn open() -> Result<Self, StoreError> {
         if let Some(path) = std::env::var_os("NEXDESK_DATA_DIR") {
             return Self::open_in(Path::new(&path));
@@ -320,9 +623,19 @@ impl Store {
         )?;
         let credential_lock_path =
             (path != Path::new(":memory:")).then(|| path.with_file_name("credentials.lock"));
+        let credential_orders = match &credential_lock_path {
+            Some(path) => PROFILE_ORDERS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .entry(path.clone())
+                .or_default()
+                .clone(),
+            None => CredentialOrders::default(),
+        };
         Ok(Self {
             db,
             credential_lock_path,
+            credential_orders,
             vault,
         })
     }
@@ -435,7 +748,13 @@ impl Store {
         pin: HostIdentity,
         remember: Option<&AccessCode>,
     ) -> Result<bool, StoreError> {
-        self.record_connection(addr, pin, remember.map(AccessCode::as_bytes))
+        self.record_connection(
+            addr,
+            pin,
+            remember.map(AccessCode::as_bytes),
+            credential_write_token(),
+        )
+        .map(Option::unwrap_or_default)
     }
 
     pub fn connected_secret(
@@ -444,8 +763,25 @@ impl Store {
         pin: HostIdentity,
         remember: Option<&ConnectionSecret>,
     ) -> Result<bool, StoreError> {
+        self.connected_secret_if_current(addr, pin, remember, credential_write_token())
+            .map(Option::unwrap_or_default)
+    }
+
+    /// None means a later forget or saved credential superseded this write.
+    pub fn connected_secret_if_current(
+        &self,
+        addr: SocketAddr,
+        pin: HostIdentity,
+        remember: Option<&ConnectionSecret>,
+        token: u64,
+    ) -> Result<Option<bool>, StoreError> {
         let encoded = remember.map(ConnectionSecret::keyring_bytes);
-        self.record_connection(addr, pin, encoded.as_ref().map(|bytes| bytes.as_slice()))
+        self.record_connection(
+            addr,
+            pin,
+            encoded.as_ref().map(|bytes| bytes.as_slice()),
+            token,
+        )
     }
 
     fn record_connection(
@@ -453,8 +789,14 @@ impl Store {
         addr: SocketAddr,
         pin: HostIdentity,
         remember: Option<&[u8]>,
-    ) -> Result<bool, StoreError> {
+        token: u64,
+    ) -> Result<Option<bool>, StoreError> {
         let vault = self.lock_credentials()?;
+        let key = (String::new(), addr.to_string());
+        if !self.write_is_current(&key, token, remember.is_some()) {
+            return Ok(None);
+        }
+        let transaction = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let previous = self.lan_row(addr)?;
         if let Some((identity, _)) = &previous
             && identity.parse::<HostIdentity>()? != pin
@@ -463,19 +805,22 @@ impl Store {
         }
         let had_password = previous.is_some_and(|(_, remembered)| remembered);
         let account = remote_account(addr, pin);
-        let credential_result = match remember {
-            Some(code) => vault.write_secret(&account, code),
-            None => Ok(()),
-        };
-        let remembered = had_password || remember.is_some() && credential_result.is_ok();
-        self.db.execute(
+        if let Some(code) = remember {
+            vault.write_secret(&account, code)?;
+        }
+        let remembered = had_password || remember.is_some();
+        transaction.execute(
             "INSERT INTO lan_recent (endpoint, label, identity, remembered, connected_at)
              VALUES (?1, ?1, ?2, ?3, unixepoch())
              ON CONFLICT(endpoint) DO UPDATE SET remembered=excluded.remembered,
              connected_at=excluded.connected_at",
             params![addr.to_string(), pin.to_string(), remembered],
         )?;
-        credential_result.map(|()| remembered)
+        transaction.commit()?;
+        if remember.is_some() {
+            self.note_save(key, token);
+        }
+        Ok(Some(remembered))
     }
 
     pub fn rename(&self, addr: SocketAddr, label: &str) -> Result<(), StoreError> {
@@ -520,10 +865,14 @@ impl Store {
 
     pub fn forget(&self, addr: SocketAddr, remove_recent: bool) -> Result<(), StoreError> {
         let vault = self.lock_credentials()?;
-        if let Some((pin, true)) = self.lan_row(addr)? {
-            vault.delete_secret(&remote_account(addr, pin.parse()?))?;
-        }
         let transaction = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let retired = if let Some((pin, true)) = self.lan_row(addr)? {
+            let account = remote_account(addr, pin.parse()?);
+            vault.delete_secret(&account)?;
+            Some(account)
+        } else {
+            None
+        };
         transaction.execute(
             if remove_recent {
                 "DELETE FROM lan_recent WHERE endpoint=?1"
@@ -536,6 +885,10 @@ impl Store {
             self.set_recent_group("", &addr.to_string(), "")?;
         }
         transaction.commit()?;
+        self.note_forget("", addr.to_string());
+        if let Some(account) = retired {
+            vault.retire_legacy_secret(&account);
+        }
         Ok(())
     }
 

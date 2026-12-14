@@ -10,6 +10,7 @@ import 'package:twinsill_desktop/lan/connect_dialog.dart';
 import 'package:twinsill_desktop/lan/connection_password.dart';
 import 'package:twinsill_desktop/lan/native_collaboration.dart';
 import 'package:twinsill_desktop/lan/native_desktop.dart';
+import 'package:twinsill_desktop/lan/session_screen.dart';
 import 'package:twinsill_desktop/lan/session_window.dart';
 import 'package:twinsill_desktop/preview/native_preview.dart';
 import 'package:twinsill_desktop/session/session_display_controller.dart';
@@ -253,6 +254,92 @@ void main() {
     },
   );
 
+  testWidgets('only the window requesting files shows the viewer limit', (
+    tester,
+  ) async {
+    final native = _FileOnlyDesktop(_FileBackend()..grant = _read | _write)
+      ..full = true;
+    await tester.binding.setSurfaceSize(const Size(1060, 720));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (_, child) => NdToastOverlay(child: child!),
+        home: AppShell(
+          validator: _LanValidator(),
+          desktop: native,
+          defaultDirectory: '',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('workspace-nav-wall')));
+    await tester.pumpAndSettle();
+    final page = find.byType(WallPage);
+    final wall = tester.widget<WallPage>(page).wall;
+    wall.add(_FileSession(native.collaboration).launch);
+    await tester.pumpAndSettle();
+
+    // A detached window receives the error through the platform channel.
+    const codec = StandardMethodCodec();
+    PlatformException? forwarded;
+    await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+      _fileWindow.name,
+      codec.encodeMethodCall(const MethodCall('fromRemote', [7, 7, []])),
+      (reply) {
+        try {
+          codec.decodeEnvelope(reply!);
+        } on PlatformException catch (error) {
+          forwarded = error;
+        }
+      },
+    );
+    await tester.pumpAndSettle();
+    expect(forwarded?.code, 'file_connect');
+    expect(forwarded?.message, NativeDesktop.viewerLimitMessage);
+    expect(find.text(NativeDesktop.viewerLimitMessage), findsNothing);
+
+    expect(
+      await requestSessionFiles(tester.element(page), wall.sessions.single),
+      isNull,
+    );
+    await tester.pumpAndSettle();
+    expect(native.companionRequests, [7, 7]);
+    expect(find.text(NativeDesktop.viewerLimitMessage), findsOneWidget);
+    expect(find.text(fileConnectionFailure), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('reconnect identifies a full viewer pool after password entry', (
+    tester,
+  ) async {
+    final native = _FileOnlyDesktop(_FileBackend())..full = true;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: LanSessionScreen(
+          native: native,
+          launch: _FileSession(native.collaboration).launch,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    native.preview.state = const PreviewState(status: 3);
+    await tester.pump(const Duration(milliseconds: 150));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('重新连接'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('connection-password')),
+      'A1b2C3',
+    );
+    await tester.pump();
+    await tester.tap(find.text('确认连接'));
+    await tester.pumpAndSettle();
+    expect(native.connections, 1);
+    expect(find.text(NativeDesktop.viewerLimitMessage), findsOneWidget);
+    expect(find.text('请输入有效的连接密码。'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('the device file button reuses the active desktop credentials', (
     tester,
   ) async {
@@ -336,6 +423,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(native.companionRequests, [7, 7]);
     expect(find.byKey(const ValueKey('connection-password')), findsOneWidget);
+    expect(find.textContaining('无法建立独立文件连接'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -1122,6 +1210,9 @@ class _FileOnlyDesktop extends MenuDesktopFixture {
   int? requestedCapabilities;
   int connections = 0;
   int companionViewer = 0;
+  bool full = false;
+  @override
+  bool get viewerPoolFull => full;
   List<Map<String, Object?>> recent = [];
   final companionRequests = <int>[];
 
@@ -1155,7 +1246,7 @@ class _FileOnlyDesktop extends MenuDesktopFixture {
     connections++;
     requestedVideo = videoEnabled;
     requestedCapabilities = password.capabilities;
-    return _target.viewer;
+    return full ? 0 : _target.viewer;
   }
 }
 

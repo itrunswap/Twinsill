@@ -64,6 +64,7 @@ enum ActivityRequest {
     WriteOpen(u64, RelativePath, u64),
     WriteBlock(u64),
     Commit(u64),
+    Suspend(u64),
     Cancel(u64),
     #[default]
     Other,
@@ -81,6 +82,7 @@ impl From<&FileRequest> for ActivityRequest {
             } => Self::WriteOpen(*id, path.clone(), stamp.size),
             FileRequest::WriteBlock { id, .. } => Self::WriteBlock(*id),
             FileRequest::Commit { id } => Self::Commit(*id),
+            FileRequest::Suspend { id } => Self::Suspend(*id),
             FileRequest::Cancel { id } => Self::Cancel(*id),
             _ => Self::Other,
         }
@@ -135,7 +137,8 @@ impl<'a> SessionFiles<'a> {
             ActivityRequest::ReadBlock => self.canceled_read,
             ActivityRequest::WriteOpen(id, ..)
             | ActivityRequest::WriteBlock(id)
-            | ActivityRequest::Commit(id) => self.canceled_write == Some(*id),
+            | ActivityRequest::Commit(id)
+            | ActivityRequest::Suspend(id @ 1..) => self.canceled_write == Some(*id),
             _ => false,
         }
     }
@@ -194,11 +197,34 @@ pub(crate) struct FileService {
     pub abort_file: watch::Receiver<u64>,
 }
 
+trait FilePipe {
+    async fn recv(&mut self) -> Option<Vec<u8>>;
+    async fn send_wait(&self, packet: &[u8]) -> bool;
+}
+
+impl FilePipe for ControlPipe {
+    async fn recv(&mut self) -> Option<Vec<u8>> {
+        ControlPipe::recv(self).await
+    }
+    async fn send_wait(&self, packet: &[u8]) -> bool {
+        ControlPipe::send_wait(self, packet).await
+    }
+}
+
 impl FileService {
-    pub async fn run(mut self, mut pipe: ControlPipe, mut stopped: watch::Receiver<bool>) {
+    pub async fn run(self, pipe: ControlPipe, stopped: watch::Receiver<bool>) {
+        self.serve(pipe, stopped, None).await;
+    }
+
+    async fn serve(
+        mut self,
+        mut pipe: impl FilePipe,
+        mut stopped: watch::Receiver<bool>,
+        mut committing: Option<(u64, FileJob)>,
+    ) {
         let mut opening: Option<FileJob> = None;
         let mut opening_size: Option<oneshot::Receiver<u64>> = None;
-        let mut committing: Option<(u64, FileJob)> = None;
+        let mut deferred = None;
         let root = self.scope.as_ref().map(|(root, _)| root.as_ref());
         let session_id = self.session_id;
         let peer_label = &self.peer_label;
@@ -240,7 +266,12 @@ impl FileService {
                 result = async {
                     committing.as_mut().expect("commit worker").1.reply().await
                 }, if committing.is_some() => Input::Committed(result),
-                packet = pipe.recv() => Input::Packet(packet),
+                packet = async {
+                    match deferred.take() {
+                        Some(packet) => Some(packet),
+                        None => pipe.recv().await,
+                    }
+                }, if deferred.is_none() || committing.is_none() => Input::Packet(packet),
             };
             let (id, activity, result) = match event {
                 Input::Abort => {
@@ -269,7 +300,9 @@ impl FileService {
                     (id, std::mem::take(&mut job.activity), result)
                 }
                 Input::Committed((id, result)) => {
-                    let (_, mut job) = committing.take().expect("commit worker");
+                    let Some((_, mut job)) = committing.take_if(|(_, job)| job.id == id) else {
+                        continue;
+                    };
                     (id, std::mem::take(&mut job.activity), result)
                 }
                 Input::Packet(packet) => {
@@ -281,6 +314,35 @@ impl FileService {
                     if bytes.len() > BLOCK || !self.allows(&request) {
                         (id, ActivityRequest::Other, Err(FileError::Denied))
                     } else if let Some(scope) = self.scope.clone() {
+                        // A canceled worker can outlive its store ticket. Park just this
+                        // packet until select! drains its reply (or the session ends).
+                        let needs_writer = matches!(
+                            request,
+                            FileRequest::WriteOpen { .. } | FileRequest::Commit { .. }
+                        );
+                        if needs_writer
+                            && committing
+                                .as_ref()
+                                .is_some_and(|(_, job)| job.canceled.load(Ordering::Acquire))
+                        {
+                            deferred = packet;
+                            continue;
+                        }
+                        // Only new streams need space for lifecycle notices.
+                        // Blocks, commits, cancellation and metadata never
+                        // wait for the consumer of the agent's event stream.
+                        if matches!(request, FileRequest::ReadOpen { .. })
+                            || (matches!(request, FileRequest::WriteOpen { .. })
+                                && committing.is_none())
+                        {
+                            tokio::select! {
+                                biased;
+                                _ = self.revoked.changed() => break,
+                                _ = self.shutdown.changed() => break,
+                                _ = stopped.changed() => break,
+                                _ = crate::desktop_host::events::ready() => {}
+                            }
+                        }
                         let read_pending = matches!(
                             request,
                             FileRequest::ReadOpen { .. } | FileRequest::ReadBlock { .. }
@@ -292,7 +354,7 @@ impl FileService {
                         let activity = ActivityRequest::from(&request);
                         if files.was_canceled(&activity) {
                             (id, ActivityRequest::Other, Err(FileError::Canceled))
-                        } else if read_pending || commit_id.is_some() && committing.is_some() {
+                        } else if read_pending || needs_writer && committing.is_some() {
                             (id, ActivityRequest::Other, Err(FileError::Limit))
                         } else {
                             let (size_send, size_receive) =
@@ -504,6 +566,7 @@ impl SessionFiles<'_> {
                 self.progress(true, *offset);
             }
             (ActivityRequest::Commit(id), reply)
+            | (ActivityRequest::Cancel(id), reply @ Some(FileReply::Complete { .. }))
                 if self.writing.as_ref().is_some_and(|file| file.id == *id) =>
             {
                 match reply {
@@ -511,6 +574,13 @@ impl SessionFiles<'_> {
                         self.finish_activity(true, "complete", Some(name));
                     }
                     _ => self.finish_activity(true, "canceled", None),
+                }
+            }
+            (ActivityRequest::Suspend(id), Some(FileReply::Suspended)) => {
+                if *id == 0 {
+                    self.finish_activity(false, "paused", None);
+                } else if self.writing.as_ref().is_some_and(|file| file.id == *id) {
+                    self.finish_activity(true, "paused", None);
                 }
             }
             (ActivityRequest::Cancel(id), Some(FileReply::Canceled)) => {
@@ -570,10 +640,12 @@ impl FileService {
 
     fn allows(&self, request: &FileRequest) -> bool {
         match request {
-            FileRequest::List { .. } | FileRequest::Cancel { .. } => self.capabilities.any_files(),
-            FileRequest::ReadOpen { .. } | FileRequest::ReadBlock { .. } => {
-                self.capabilities.includes(Capabilities::FILE_READ)
+            FileRequest::Stat { .. } | FileRequest::List { .. } | FileRequest::Cancel { .. } => {
+                self.capabilities.any_files()
             }
+            FileRequest::ReadOpen { .. }
+            | FileRequest::ReadBlock { .. }
+            | FileRequest::Suspend { id: 0 } => self.capabilities.includes(Capabilities::FILE_READ),
             _ => self.capabilities.includes(Capabilities::FILE_WRITE),
         }
     }
@@ -639,6 +711,42 @@ mod tests {
 
     use super::*;
     use nexdesk_files::{Conflict, Opened, RelativePath, Stamp};
+
+    #[test]
+    fn cancel_after_publish_finishes_the_matching_activity_exactly_once() {
+        let reports = std::sync::atomic::AtomicUsize::new(0);
+        let report = |file: &Activity, incoming: bool, phase: &str| {
+            assert!(incoming);
+            assert_eq!(phase, "complete");
+            assert_eq!(file.path.0, ["data (2).txt"]);
+            reports.fetch_add(1, Ordering::Relaxed);
+        };
+        let mut files = SessionFiles::new(&report);
+        files.writing = Some(Activity::new(
+            3,
+            RelativePath(vec!["data.txt".into()]),
+            1,
+            2,
+        ));
+        let reply = FileReply::Complete {
+            name: Some("data (2).txt".into()),
+        };
+        files.observe(1, &ActivityRequest::Cancel(2), Some(&reply), 0);
+        assert!(files.writing.is_some());
+        files.observe(2, &ActivityRequest::Cancel(3), Some(&reply), 0);
+        assert!(files.writing.is_none());
+        files.observe(3, &ActivityRequest::Commit(3), Some(&reply), 0);
+        assert_eq!(reports.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn suspend_observes_only_the_aborted_upload() {
+        let mut files = SessionFiles::new(&|_, _, _| {});
+        files.canceled_write = Some(7);
+        assert!(files.was_canceled(&ActivityRequest::Suspend(7)));
+        assert!(!files.was_canceled(&ActivityRequest::Suspend(8)));
+        assert!(!files.was_canceled(&ActivityRequest::Suspend(0)));
+    }
 
     #[tokio::test]
     async fn aborted_file_task_reports_only_still_active_transfers() {
@@ -710,12 +818,21 @@ mod tests {
             to: RelativePath(vec!["renamed".into()]),
         };
         let delete = FileRequest::Delete { path: path.clone() };
+        let stat = FileRequest::Stat { path: path.clone() };
+        assert!(service.allows(&stat));
+        assert!(service.allows(&FileRequest::Suspend { id: 0 }));
+        assert!(!service.allows(&FileRequest::Suspend { id: 1 }));
         assert!(service.allows(&FileRequest::List { path, after: None }));
         assert!(!service.allows(&rename));
         assert!(!service.allows(&delete));
         service.capabilities = Capabilities::FILE_WRITE;
+        assert!(service.allows(&stat));
+        assert!(!service.allows(&FileRequest::Suspend { id: 0 }));
+        assert!(service.allows(&FileRequest::Suspend { id: 1 }));
         assert!(service.allows(&rename));
         assert!(service.allows(&delete));
+        service.capabilities = Capabilities::default();
+        assert!(!service.allows(&stat));
     }
 
     #[test]
@@ -799,6 +916,127 @@ mod tests {
                 .unwrap();
         }
         stamp
+    }
+
+    struct TestPipe {
+        requests: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        replies: tokio::sync::mpsc::Sender<Vec<u8>>,
+    }
+
+    impl FilePipe for TestPipe {
+        async fn recv(&mut self) -> Option<Vec<u8>> {
+            self.requests.recv().await
+        }
+
+        async fn send_wait(&self, packet: &[u8]) -> bool {
+            self.replies.send(packet.to_vec()).await.is_ok()
+        }
+    }
+
+    #[tokio::test]
+    async fn canceled_commit_drains_before_another_writer_is_admitted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = Arc::new(Root::open(directory.path())?);
+        let mut store = TransferStore::default();
+        let stamp = stage_upload(&root, &mut store, 1, b"", Conflict::KeepBoth);
+        let (_revoke, revoked) = watch::channel(0);
+        let (_shutdown, shutdown) = watch::channel(false);
+        let (_abort, abort_file) = watch::channel(0);
+        let (stop, stopped) = watch::channel(false);
+        let service = FileService {
+            scope: Some((root, Arc::new(Mutex::new(store)))),
+            capabilities: Capabilities::FILE_WRITE,
+            revoked,
+            shutdown,
+            abort_file,
+            session_id: 1,
+            peer_label: "test".into(),
+            peer_code: String::new(),
+        };
+        let (release, delayed) = oneshot::channel();
+        let active = FileJob {
+            id: 10,
+            activity: ActivityRequest::Commit(1),
+            canceled: Arc::new(AtomicBool::new(false)),
+            worker: tokio::spawn(async move {
+                let _ = delayed.await;
+                Err(FileError::Canceled)
+            }),
+        };
+        let (send, requests) = tokio::sync::mpsc::channel(1);
+        let (replies, mut receive) = tokio::sync::mpsc::channel(4);
+        let server =
+            tokio::spawn(service.serve(TestPipe { requests, replies }, stopped, Some((1, active))));
+        let open = |id| FileRequest::WriteOpen {
+            id,
+            path: RelativePath(vec![format!("{id}.txt")]),
+            stamp: stamp.clone(),
+            conflict: Conflict::KeepBoth,
+        };
+        let packet =
+            |seq, request: FileRequest| encode(seq, &request, vec![]).ok_or(FileError::Invalid);
+        let reply = |bytes: Vec<u8>| {
+            decode::<Result<FileReply, FileError>>(&bytes).ok_or(FileError::Invalid)
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for (seq, request) in [(11, open(2)), (12, FileRequest::Commit { id: 2 })] {
+                send.send(packet(seq, request)?)
+                    .await
+                    .map_err(|_| FileError::Io)?;
+                assert!(matches!(
+                    reply(receive.recv().await.ok_or(FileError::Io)?)?.1,
+                    Err(FileError::Limit)
+                ));
+            }
+            send.send(packet(13, FileRequest::Cancel { id: 1 })?)
+                .await
+                .map_err(|_| FileError::Io)?;
+            assert!(matches!(
+                reply(receive.recv().await.ok_or(FileError::Io)?)?.1?,
+                FileReply::Canceled
+            ));
+            send.send(packet(20, open(2))?)
+                .await
+                .map_err(|_| FileError::Io)?;
+            // Capacity is one. Once reserved, the service has consumed B.
+            drop(send.reserve().await.map_err(|_| FileError::Io)?);
+            assert!(receive.try_recv().is_err());
+            release.send(()).map_err(|_| FileError::Io)?;
+            assert!(matches!(
+                reply(receive.recv().await.ok_or(FileError::Io)?)?,
+                (10, Err(FileError::Canceled), _)
+            ));
+            for id in 2..=4 {
+                if id != 2 {
+                    send.send(packet(id * 10, open(id))?)
+                        .await
+                        .map_err(|_| FileError::Io)?;
+                }
+                let (opened, result, _) = reply(receive.recv().await.ok_or(FileError::Io)?)?;
+                assert_eq!(opened, id * 10);
+                assert!(matches!(
+                    result?,
+                    FileReply::Destination {
+                        status: Opened::Writing { offset: 0 }
+                    }
+                ));
+                send.send(packet(id * 10 + 1, FileRequest::Commit { id })?)
+                    .await
+                    .map_err(|_| FileError::Io)?;
+                assert!(matches!(
+                    reply(receive.recv().await.ok_or(FileError::Io)?)?.1?,
+                    FileReply::Complete { name: Some(_) }
+                ));
+                assert!(directory.path().join(format!("{id}.txt")).is_file());
+            }
+            Ok::<_, FileError>(())
+        })
+        .await??;
+        stop.send(true)?;
+        server.await?;
+        assert_eq!(std::fs::read_dir(directory.path())?.count(), 3);
+        Ok(())
     }
 
     #[test]

@@ -35,7 +35,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --release --workspace --exclude nexdesk-browser-core --locked
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo build --release --locked -p nexdesk-ffi
+          cargo build --release --locked -p nexdesk-ffi -p nexdesk-agent
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Set up Flutter
         run: |
@@ -58,6 +58,11 @@ jobs:
           if (Test-Path -LiteralPath 'test' -PathType Container) {
             $core = (Resolve-Path '../../target/release/nexdesk_ffi.dll').Path
             flutter test --no-pub "--dart-define=NEXDESK_CORE_LIBRARY=$core"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            # Run the two real drag-and-drop profiles with a private data directory.
+            $env:NEXDESK_FILE_PANEL_TEST_AGENT = (Resolve-Path '../../target/release/twinsill-agent.exe').Path
+            $env:NEXDESK_DATA_DIR = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString()))).FullName
+            flutter test --no-pub "--dart-define=NEXDESK_CORE_LIBRARY=$core" test/file_panel_acceptance_test.dart
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
 

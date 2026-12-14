@@ -96,11 +96,17 @@ class _FileTransferDeckScreenState extends State<FileTransferDeckScreen> {
     _phases.removeWhere((task, _) => !tasks.contains(task));
     for (final task in tasks) {
       final previous = _phases[task];
-      if (previous == task.phase) continue;
-      _phases[task] = task.phase;
+      final state = task.needsReview ? 'unconfirmed' : task.phase;
+      if (previous == state) continue;
+      _phases[task] = state;
       final direction = task.downloading ? '下载' : '上传';
-      final result = switch (task.phase) {
+      final result = switch (state) {
+        'unconfirmed' => '结果待核对',
+        'skipped' => '已跳过',
+        'complete' when task.skipped > 0 || task.omitted > 0 =>
+          '完成（${TransferTask.exclusions(task.skipped, task.omitted)}）',
         'complete' => '完成',
+        'failed' when task.omitted > 0 => '失败（遗漏 ${task.omitted} 项）',
         'failed' => '失败',
         'canceled' => '已取消',
         _ when previous == null => '开始',

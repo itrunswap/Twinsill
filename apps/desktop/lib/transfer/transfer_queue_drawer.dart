@@ -5,6 +5,7 @@ import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
 import 'local_directories.dart';
 import 'transfer_center.dart';
+import 'transfer_result_badge.dart';
 
 enum _Filter { all, active, complete, failed }
 
@@ -47,10 +48,8 @@ class _TransferQueueDrawerState extends State<TransferQueueDrawer> {
       final filtered = switch (_filter) {
         _Filter.all => all,
         _Filter.active => active,
-        _Filter.complete => all.where((task) => task.phase == 'complete'),
-        _Filter.failed => all.where(
-          (task) => task.phase == 'failed' || task.phase == 'canceled',
-        ),
+        _Filter.complete => all.where((task) => task.finished),
+        _Filter.failed => all.where((task) => task.retryable),
       };
       return NdCollapsiblePanel(
         key: const ValueKey('transfer-queue-drawer'),
@@ -64,8 +63,11 @@ class _TransferQueueDrawerState extends State<TransferQueueDrawer> {
             : NdButton(
                 size: NdButtonSize.sm,
                 variant: NdButtonVariant.ghost,
-                onPressed: all.any((task) => task.terminal)
-                    ? () => center.clearFinished(viewer: widget.viewer)
+                onPressed: all.any((task) => task.finished)
+                    ? () => center.clearFinished(
+                        viewer: widget.viewer,
+                        completeOnly: true,
+                      )
                     : null,
                 child: const Text('清空已完成'),
               ),
@@ -119,6 +121,8 @@ class _TaskRow extends StatelessWidget {
     final phase = task.phase;
     final paused = phase == 'paused';
     final text = switch (phase) {
+      'failed' when task.needsReview => task.reviewHint,
+      'failed' when task.omitted > 0 => '传输失败（遗漏 ${task.omitted} 项）',
       'failed' => CollaborationIssue(task.error ?? 'io').message,
       'canceled' => '已取消',
       _ when task.canceling => '正在取消',
@@ -160,18 +164,15 @@ class _TaskRow extends StatelessWidget {
         ),
       ],
     );
-    final progress = phase == 'complete'
-        ? const Align(
-            alignment: Alignment.centerLeft,
-            child: NdBadge('已完成 · SHA-256 已校验', tone: NdBadgeTone.green),
-          )
+    final progress = task.finished
+        ? TransferResultBadge(task: task, showChecksum: true)
         : Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             spacing: NdSpace.xs,
             children: [
               Text(
                 text,
-                maxLines: 1,
+                maxLines: task.needsReview ? 2 : 1,
                 overflow: TextOverflow.ellipsis,
                 style: phase == 'failed'
                     ? NdTextStyle.caption.copyWith(color: palette.dangerText)
@@ -217,7 +218,7 @@ class _TaskRow extends StatelessWidget {
                 ? null
                 : () => _run(context, transfers.cancelTask),
           ),
-        ] else if (phase != 'complete')
+        ] else if (task.retryable)
           NdButton(
             size: NdButtonSize.sm,
             variant: NdButtonVariant.ghost,
@@ -225,9 +226,10 @@ class _TaskRow extends StatelessWidget {
             onPressed: transfers.tracks(task.target.viewer)
                 ? () => _run(context, transfers.retryTask)
                 : null,
-            child: const Text('重试'),
+            child: Text(task.retryLabel),
           )
-        else if (task.localDirectory != null || task.downloading)
+        else if (phase == 'complete' &&
+            (task.localDirectory != null || task.downloading))
           NdButton(
             size: NdButtonSize.sm,
             variant: NdButtonVariant.ghost,

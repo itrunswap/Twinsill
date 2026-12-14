@@ -16,6 +16,10 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# Same handle-based path lookup used by cap-std on Windows.
+winx = "=0.36.4"
+
 [dev-dependencies]
 tempfile.workspace = true
 

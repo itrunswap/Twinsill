@@ -183,6 +183,8 @@ class TransferHistoryView extends StatelessWidget {
     );
     final (status, tone) = switch (entry['status']) {
       'complete' => ('传输成功', NdBadgeTone.green),
+      'skipped' => ('已跳过', NdBadgeTone.neutral),
+      'partial' => ('部分完成', NdBadgeTone.amber),
       'failed' => ('传输失败', NdBadgeTone.danger),
       'canceled' => ('已取消', NdBadgeTone.neutral),
       _ => ('状态未知', NdBadgeTone.neutral),
@@ -213,7 +215,7 @@ class TransferHistoryView extends StatelessWidget {
           size: NdButtonSize.sm,
           variant: NdButtonVariant.ghost,
           glyph: NdGlyph.folder,
-          onPressed: directory.isEmpty
+          onPressed: directory.isEmpty || entry['status'] == 'skipped'
               ? null
               : () => _openRecordDirectory(
                   context,
