@@ -748,7 +748,10 @@ mod tests {
         assert!(!valid_name(&format!("{}x", "界".repeat(85))));
         #[cfg(windows)]
         std::fs::write(directory.path().join(too_long), [])?;
-        #[cfg(unix)]
+        // APFS rejects invalid UTF-8 at creation. Use a protocol-reserved name instead.
+        #[cfg(target_vendor = "apple")]
+        std::fs::write(directory.path().join("con.txt"), [])?;
+        #[cfg(all(unix, not(target_vendor = "apple")))]
         {
             use std::os::unix::ffi::OsStringExt;
             std::fs::write(

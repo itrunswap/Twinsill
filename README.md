@@ -6,7 +6,7 @@
 
 ## 下载
 
-**跨平台预发布版 [v1.0.1](https://github.com/itrunswap/Twinsill/releases/tag/v1.0.1)** 修复了 Windows 连接被控 Mac 时的 Native UDP 选屏问题。两端请使用同一版本。详见 [测试步骤与发行说明](docs/releases/1.0.1.md)。
+**跨平台预发布版 [v1.0.2](https://github.com/itrunswap/Twinsill/releases/tag/v1.0.2)** 修复了 Windows 连接被控 Mac 时的 Native UDP 选屏问题。两端请使用同一版本。详见 [测试步骤与发行说明](docs/releases/1.0.2.md)。
 
 下表为稳定版 **v1.0.0**。[发行页与 SHA-256 校验](https://github.com/itrunswap/Twinsill/releases/tag/v1.0.0)提供完整下载列表。变更、升级和平台签名说明见 [1.0.0 发行说明](docs/releases/1.0.0.md)。
 

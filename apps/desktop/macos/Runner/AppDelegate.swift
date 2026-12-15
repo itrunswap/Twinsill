@@ -68,7 +68,7 @@ class AppDelegate: FlutterAppDelegate {
        }) {
       return .terminateLater
     }
-    return super.applicationShouldTerminate?(sender) ?? .terminateNow
+    return super.applicationShouldTerminate(sender)
   }
 
   override func applicationWillTerminate(_ notification: Notification) {
