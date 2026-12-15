@@ -109,7 +109,8 @@ pub struct DesktopState {
     pub os: String,
     #[prost(string, tag = "9")]
     pub app_version: String,
-    /// Absent for a peer using an embedded cursor. Unknown shapes render as an arrow.
+    /// Cursor overlay for opted-in controllers. Hidden suppresses a duplicate
+    /// pointer when macOS falls back to embedding the cursor in video.
     #[prost(uint32, optional, tag = "10")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor_kind: Option<u32>,

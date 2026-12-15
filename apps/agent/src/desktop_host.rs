@@ -74,6 +74,35 @@ struct LocalState {
 pub(crate) struct SessionSlot {
     permit: OwnedSemaphorePermit,
     video_enabled: bool,
+    history: SessionHistory,
+}
+
+// The slot outlives revocation and cleanup of the active/resume maps. Keep
+// history separate from the live grant for companion file connections.
+enum SessionHistory {
+    Starting,
+    Revoked,
+    Connected(Option<tokio::task::JoinHandle<()>>),
+}
+
+impl SessionSlot {
+    pub(crate) fn connected(&self) -> bool {
+        matches!(self.history, SessionHistory::Connected(_))
+    }
+
+    pub(crate) fn activate(&mut self, owner: &DesktopHost, id: u64, directory: bool) -> bool {
+        if !matches!(self.history, SessionHistory::Starting) || !owner.control_ready(id, true) {
+            return false;
+        }
+        self.history = SessionHistory::Connected(owner.record(directory, "connected"));
+        true
+    }
+
+    pub(crate) fn revoke_startup(&mut self) {
+        if !self.connected() {
+            self.history = SessionHistory::Revoked;
+        }
+    }
 }
 
 struct Active {
@@ -85,6 +114,17 @@ struct Active {
 }
 
 impl Active {
+    fn report(&self, event: &'static str, id: u64) {
+        let access = &self.access;
+        report(json!({
+            "event": event, "request": id, "peer": self.ip.to_string(),
+            "grant": access.input, "capabilities": access.capabilities,
+            "mode": if access.remote.is_some() { "id" } else { "lan" },
+            "unattended": access.approval != ApprovalPolicy::Manual,
+            "video_enabled": access.video_enabled,
+        }));
+    }
+
     fn companion_for(
         &self,
         ip: IpAddr,
@@ -315,6 +355,7 @@ impl DesktopHost {
         Ok(SessionSlot {
             permit,
             video_enabled,
+            history: SessionHistory::Starting,
         })
     }
 
@@ -616,26 +657,16 @@ impl DesktopHost {
             .fill(&mut *token)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let token = Zeroizing::new(BASE64.encode(token.as_slice()));
-        let grant = access.input;
-        let capabilities = access.capabilities;
-        let mode = if access.remote.is_some() { "id" } else { "lan" };
-        let unattended = access.approval != ApprovalPolicy::Manual;
-        let video_enabled = access.video_enabled;
-        local.active.insert(
-            id,
-            Active {
-                digest: Some(token_digest(&token)),
-                ip,
-                access,
-                connected: false,
-                abort_file: watch::channel(0).0,
-            },
-        );
-        report(
-            json!({"event":"active", "request":id, "peer":ip.to_string(), "grant":grant,
-                "capabilities":capabilities, "mode":mode, "unattended":unattended, "video_enabled":video_enabled}),
-        );
-        self.record(mode, "connected");
+        let session = Active {
+            digest: Some(token_digest(&token)),
+            ip,
+            access,
+            connected: false,
+            abort_file: watch::channel(0).0,
+        };
+        // Make startup revocable in the UI without announcing a working link.
+        session.report("starting", id);
+        local.active.insert(id, session);
         Ok(token)
     }
 
@@ -655,16 +686,20 @@ impl DesktopHost {
         }
     }
 
-    pub(crate) fn control_ready(&self, id: u64, connected: bool) {
+    pub(crate) fn control_ready(&self, id: u64, connected: bool) -> bool {
         if let Ok(mut local) = self.local.lock()
             && let Some(session) = local.active.get_mut(&id)
-            && session.digest.is_some()
         {
-            session.connected = connected;
-            if connected && session.access.video_enabled {
+            if connected && !session.connected {
+                session.report("active", id);
+            }
+            session.connected = connected && session.digest.is_some();
+            if session.connected && session.access.video_enabled {
                 local.lock_after_resume = None;
             }
+            return true;
         }
+        false
     }
 
     pub(crate) async fn end(
@@ -734,7 +769,20 @@ impl DesktopHost {
             Some(slot.permit)
         };
         report(json!({"event":"ended", "request":id}));
-        self.record(if directory { "id" } else { "lan" }, "ended");
+        drop(_slot);
+        // Never hold a desktop permit, a lock, or a Tokio worker waiting for
+        // SQLite. A quick disconnect must not write "ended" before "connected".
+        let outcome = match slot.history {
+            SessionHistory::Starting => "transport",
+            SessionHistory::Revoked => "revoked",
+            SessionHistory::Connected(write) => {
+                if let Some(write) = write {
+                    let _ = write.await;
+                }
+                "ended"
+            }
+        };
+        self.record(directory, outcome);
     }
 
     async fn expire_resume(
@@ -769,13 +817,18 @@ impl DesktopHost {
         }
     }
 
-    fn record(&self, mode: &'static str, outcome: &'static str) {
-        if self.persistent {
+    pub(crate) fn record(
+        &self,
+        directory: bool,
+        outcome: &'static str,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        self.persistent.then(|| {
             tokio::task::spawn_blocking(move || {
+                let mode = if directory { "id" } else { "lan" };
                 let _ = nexdesk_store::Store::open()
                     .and_then(|store| store.record_session("incoming", mode, outcome));
-            });
-        }
+            })
+        })
     }
 
     pub(crate) fn configure_approval(&self, policy: ApprovalPolicy) {
@@ -1251,6 +1304,37 @@ mod tests {
             controller: None,
             video_enabled,
         }
+    }
+
+    #[tokio::test]
+    async fn approval_is_revocable_before_activation_and_connection_is_recorded_once()
+    -> Result<(), StatusCode> {
+        let host = DesktopHost::new(CaptureTarget::Pattern, false, None);
+        host.configure_approval(ApprovalPolicy::Password);
+        let ip = incoming(true, Capabilities::FILE_READ).ip;
+        for cancel in [true, false] {
+            let mut slot = host.reserve(true)?;
+            let (id, access) = host
+                .authorize(incoming(true, Capabilities::FILE_READ), None)
+                .await?;
+            host.begin(id, ip, access, *host.revocation(false).borrow())?;
+            assert!(!slot.connected());
+            assert!(!host.local.lock().unwrap().active[&id].companion_for(ip, None, None));
+            if cancel {
+                host.revoke();
+                assert!(!slot.activate(&host, id, false));
+                slot.revoke_startup();
+                assert!(matches!(slot.history, SessionHistory::Revoked));
+            } else {
+                assert!(slot.activate(&host, id, false));
+                assert!(!slot.activate(&host, id, false));
+                assert!(host.local.lock().unwrap().active[&id].companion_for(ip, None, None));
+                host.control_ready(id, false);
+                assert!(slot.connected());
+            }
+            host.end(id, false, false, None, slot, || false).await;
+        }
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]

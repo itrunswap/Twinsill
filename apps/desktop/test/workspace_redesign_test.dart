@@ -1212,6 +1212,36 @@ void main() {
     expect(json, isNot(contains('fixture')));
   });
 
+  test('Mac receiver diagnostics only include bounded numeric exit codes', () {
+    Object? exported(String status, {String platform = 'macos'}) =>
+        sanitizedDesktopDiagnostics(
+          platform: platform,
+          version: null,
+          receiverReady: false,
+          receiverExitStatus: status,
+          directoryStatus: null,
+          history: null,
+        )['receiver_exit_status'];
+
+    for (final status in ['signal 6', 'signal 31', 'exit 1', 'exit 255']) {
+      expect(exported(status), status);
+      expect(exported(status, platform: 'windows'), isNull);
+    }
+    for (final status in [
+      'signal 0',
+      'signal 32',
+      'signal 06',
+      'exit 0',
+      'exit 256',
+      'exit -6',
+      'exit 1\nprivate',
+      'signal 6 /Users/private',
+      '0xC0000005',
+    ]) {
+      expect(exported(status), isNull);
+    }
+  });
+
   testWidgets('exports only diagnostics to the selected local folder', (
     tester,
   ) async {

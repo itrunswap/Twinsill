@@ -118,6 +118,16 @@ jobs:
           codesign --verify --deep --strict "$work/$PRODUCT_NAME.app"
           python3 packaging/tools/release/check-macos-runtime.py "$work/$PRODUCT_NAME.app"
 
+      - name: Check headless cursor fallback before packaging
+        if: ${{ !inputs.verify_download && hashFiles('source/native/macos/system_cursor_test.m') != '' }}
+        working-directory: source
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        run: |
+          xcrun clang -O2 -fobjc-arc -fblocks native/macos/system_cursor_test.m \
+            -framework AppKit -framework ApplicationServices -framework Foundation -o "$RUNNER_TEMP/check-cursor"
+          "$RUNNER_TEMP/check-cursor"
+
       - name: Check session window geometry and Retina video presentation
         if: ${{ !inputs.verify_download && hashFiles('source/apps/desktop/macos/Runner/SessionPresentation.swift') != '' }}
         working-directory: source
@@ -181,6 +191,9 @@ jobs:
           ditto -x -k "$archives/$archive" "$unpacked"
           codesign --verify --deep --strict "$unpacked/$PRODUCT_NAME.app"
           python3 packaging/tools/release/check-macos-runtime.py "$unpacked/$PRODUCT_NAME.app"
+          if [[ -f source/tools/release/check-macos-agent.swift ]]; then
+            xcrun swift source/tools/release/check-macos-agent.swift "$unpacked/$PRODUCT_NAME.app/Contents/MacOS/twinsill-agent"
+          fi
 
       - name: Save verified archive
         if: ${{ !inputs.verify_download }}

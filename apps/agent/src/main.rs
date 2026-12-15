@@ -43,6 +43,24 @@ The probe reads one six-character code from stdin.
 
 #[cfg(target_os = "macos")]
 fn main() -> ExitCode {
+    // Establish the helper's AppKit identity on the process main thread before
+    // Tokio, capture discovery or the first cursor request can touch AppKit.
+    // Pure CLI commands (including --version) don't need a graphics session.
+    let mut args = env::args_os().skip(1);
+    let command = args.next();
+    let needs_appkit = match command.as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("permissions" | "sources") => true,
+        Some("host" | "serve") => args.any(|arg| {
+            matches!(
+                arg.to_str(),
+                Some("--managed" | "--screen" | "--window" | "--picker")
+            )
+        }),
+        _ => false,
+    };
+    if needs_appkit {
+        nexdesk_platform::prepare_agent_app();
+    }
     let worker = std::thread::spawn(|| {
         let result = std::panic::catch_unwind(run_cli).unwrap_or(ExitCode::FAILURE);
         nexdesk_platform::stop_agent_loop();

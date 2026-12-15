@@ -185,6 +185,27 @@ const REDACTED: &str = "unclassified ICE/TURN error; detail redacted";
 
 fn safe_display(error: &str) -> String {
     let error = error.trim_start_matches("io error: ");
+    // The patched TURN client identifies which of the two Allocate
+    // transactions failed. Never accept the remainder of the message verbatim.
+    if let Some((step, cause)) = error.split_once(": ")
+        && matches!(step, "Allocate challenge" | "Allocate authenticated")
+    {
+        if let Some((kind, field)) = cause.split_once(' ')
+            && matches!(kind, "missing" | "invalid")
+            && matches!(
+                field,
+                "ERROR-CODE" | "NONCE" | "REALM" | "XOR-RELAYED-ADDRESS" | "LIFETIME"
+            )
+        {
+            return format!("{step}: {kind} {field}");
+        }
+        let detail = safe_cause(cause.trim_start_matches("io error: "));
+        return format!("{step}: {}", detail.trim_start_matches("Allocate "));
+    }
+    safe_cause(error)
+}
+
+fn safe_cause(error: &str) -> String {
     if let Some((_, raw)) = error.rsplit_once(" (os error ")
         && let Some(number) = raw.strip_suffix(')').and_then(|number| number.parse().ok())
     {
@@ -268,6 +289,26 @@ mod tests {
         assert_eq!(safe_display("io error: buffer: closed"), "buffer: closed");
         assert_eq!(
             safe_display("bad credentials from turn://a:secret@host"),
+            REDACTED
+        );
+    }
+
+    #[test]
+    fn allocation_stage_is_not_a_way_to_inject_server_details() {
+        assert_eq!(
+            safe_display("Allocate challenge: all retransmissions failed"),
+            "Allocate challenge: all retransmissions failed"
+        );
+        assert_eq!(
+            safe_display("Allocate authenticated: invalid LIFETIME"),
+            "Allocate authenticated: invalid LIFETIME"
+        );
+        assert_eq!(
+            safe_display("Allocate challenge: missing NONCE user:password@192.0.2.10"),
+            format!("Allocate challenge: {REDACTED}")
+        );
+        assert_eq!(
+            safe_display("Allocate user@192.0.2.10: invalid REALM"),
             REDACTED
         );
     }

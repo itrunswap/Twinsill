@@ -60,6 +60,14 @@ class ConnectDialog extends StatefulWidget {
       ? '无法发起连接，请核对连接信息。'
       : '无法发起纯文件连接，请确认当前版本支持该模式。';
 
+  String? _issue(int viewer, int status) => sessionError(
+    status,
+    byId: origin != null,
+    nativeCode: status == 34 || status == 35
+        ? native.inspect(viewer).nativeDiagnosticCode
+        : null,
+  );
+
   Future<SessionWindowLaunch> _launch(int id, bool remembered) async {
     final info = native.inspect(id);
     final identity = info.identity;
@@ -137,7 +145,7 @@ class ConnectDialog extends StatefulWidget {
           return null;
         }
         final frame = native.preview.inspect(id);
-        final issue = sessionError(frame.status, byId: origin != null);
+        final issue = _issue(id, frame.status);
         if (issue != null) {
           if (credential.stored &&
               rejectedStored != null &&
@@ -160,8 +168,7 @@ class ConnectDialog extends StatefulWidget {
                         native.inspect(id).identity == fingerprint) {
                       return null;
                     }
-                    return sessionError(status, byId: origin != null) ??
-                        '设备身份已变化，请重新连接。';
+                    return _issue(id, status) ?? '设备身份已变化，请重新连接。';
                   },
                 ) ||
                 !source.active()) {
@@ -205,7 +212,7 @@ class _ConnectDialogState extends State<ConnectDialog> {
   Timer? _timer;
   int _viewer = 0;
   int _status = 1;
-  String? _fingerprint, _error;
+  String? _fingerprint, _error, _nativeStage;
   bool _opening = false;
   bool _retryPassword = false;
 
@@ -235,6 +242,7 @@ class _ConnectDialogState extends State<ConnectDialog> {
     setState(() {
       _viewer = id;
       _status = 1;
+      _nativeStage = null;
       _fingerprint = null;
       _error = null;
       _retryPassword = false;
@@ -245,14 +253,19 @@ class _ConnectDialogState extends State<ConnectDialog> {
   void _check() {
     final frame = widget.native.preview.inspect(_viewer);
     final status = frame.status;
-    final issue = sessionError(status, byId: widget.origin != null);
+    final issue = widget._issue(_viewer, status);
     if (issue != null) {
       _fail(issue, retryPassword: _passwordIssue(status));
       return;
     }
-    if (_status != status) {
+    // Status 9 covers both consent and Native UDP startup in the existing ABI.
+    final stage = status == 9
+        ? widget.native.inspect(_viewer).nativeStartupStage
+        : null;
+    if (_status != status || _nativeStage != stage) {
       setState(() {
         _status = status;
+        _nativeStage = stage;
         _fingerprint = status == 12
             ? widget.native.inspect(_viewer).identity
             : null;
@@ -372,7 +385,11 @@ class _ConnectDialogState extends State<ConnectDialog> {
                     switch (_status) {
                       2 when !_opening => '正在等待首帧画面…',
                       1 || 2 => _destinationProgress,
-                      _ => sessionProgress(_status),
+                      _ => sessionProgress(
+                        _status,
+                        nativeStage: _nativeStage,
+                        videoEnabled: widget.videoEnabled,
+                      ),
                     },
               ),
             ),

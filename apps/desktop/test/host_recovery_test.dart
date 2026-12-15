@@ -1,0 +1,554 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:twinsill_desktop/connection/desktop_settings.dart';
+import 'package:twinsill_desktop/lan/host_controller.dart';
+import 'package:twinsill_desktop/lan/native_desktop.dart';
+import 'package:twinsill_desktop/lan/receiver_diagnostics.dart';
+import 'package:twinsill_desktop/settings/feedback_page.dart';
+
+class _Desktop extends Fake implements NativeDesktop {
+  Map<String, Object?> settings = const DesktopSettings().toJson();
+
+  @override
+  bool get supportsDirectory => true;
+
+  @override
+  Future<Object?> local(Map<String, Object?> request) async {
+    if (request['operation'] == 'save_desktop_preferences') {
+      settings = request['settings'] as Map<String, Object?>;
+    }
+    return settings;
+  }
+}
+
+class _Input extends Fake implements IOSink {
+  _Input(this.command);
+  final void Function(Map<String, Object?>) command;
+
+  @override
+  Future<void> get done => Future.value();
+
+  @override
+  Future<void> close() async {}
+
+  @override
+  void writeln([Object? obj = '']) =>
+      command(jsonDecode(obj as String) as Map<String, Object?>);
+}
+
+class _Receiver extends Fake implements Process {
+  _Receiver({
+    bool ready = true,
+    this.crashOnApply = false,
+    this.brokenInput = false,
+  }) {
+    if (ready) {
+      emit({'event': 'ready', 'managed': true, 'code': 'aBc123'});
+    }
+  }
+
+  final bool crashOnApply;
+  final bool brokenInput;
+  final _events = StreamController<List<int>>();
+  final _status = Completer<int>();
+  bool stopped = false;
+  final decisions = <Map<String, Object?>>[];
+
+  void emit(Map<String, Object?> event) =>
+      _events.add(utf8.encode('${jsonEncode(event)}\n'));
+
+  void finish(int code) {
+    _status.complete(code);
+    unawaited(_events.close());
+  }
+
+  @override
+  Future<int> get exitCode => _status.future;
+
+  @override
+  Stream<List<int>> get stdout => _events.stream;
+
+  @override
+  Stream<List<int>> get stderr => Stream.value(utf8.encode('private path'));
+
+  @override
+  late final IOSink stdin = _Input((command) {
+    if (command['command'] == 'stop') {
+      if (brokenInput) throw StateError('closed pipe');
+      stopped = true;
+      finish(0);
+    } else if (command['command'] == 'decide') {
+      decisions.add(command);
+    } else if (command['command'] == 'apply_settings') {
+      if (crashOnApply) {
+        finish(-6);
+        return;
+      }
+      final config = command['config'] as Map;
+      emit({
+        'event': 'settings_result',
+        'request': config['request'],
+        'settings': config['settings'],
+        'endpoint': '127.0.0.1:53980',
+      });
+    }
+  });
+}
+
+void main() {
+  Map<String, Object?> stage(String code, {int id = 1, bool video = true}) => {
+    'event': 'session_stage',
+    'stage': code,
+    'engine': 'native_udp',
+    'request': id,
+    'video_enabled': video,
+    'elapsed_ms': 12,
+    'detail': '/Users/private',
+    'peer': '10.8.1.9',
+  };
+
+  test(
+    'feedback separates concurrent attempts and exports only known codes',
+    () {
+      final log = ReceiverDiagnostics()
+        ..add(stage('approved', id: 1234))
+        ..add(stage('approved', id: 5678, video: false))
+        ..add(stage('route_direct', id: 1234))
+        ..add(stage('control_ready', id: 5678, video: false))
+        ..add(stage('cursor_arrow_missing', id: 1234))
+        ..add(stage('cursor_embedded', id: 1234))
+        ..add(stage('first_frame_confirmed', id: 1234))
+        ..add(stage('untrusted', id: 1234))
+        ..add(stage('approved')..['engine'] = 'untrusted')
+        ..add(stage('approved')..['elapsed_ms'] = -1)
+        ..add(stage('receiver_exited', id: 1234));
+      addTearDown(log.dispose);
+      expect(log.stages.map((s) => s.attempt), [1, 2, 1, 2, 1, 1, 1]);
+      expect(log.stages[3].summary, contains('文件'));
+      expect(log.stages.last.summary, contains('主控已确认首帧'));
+      final report = sanitizedDesktopDiagnostics(
+        platform: 'macos',
+        version: null,
+        receiverReady: true,
+        directoryStatus: null,
+        history: const [],
+        receiverStages: log.stages,
+      );
+      final json = jsonEncode(report['receiver_stages']);
+      for (final secret in [
+        'untrusted',
+        '/Users',
+        '10.8.1.9',
+        '1234',
+        '5678',
+      ]) {
+        expect(json, isNot(contains(secret)));
+      }
+      for (var i = 0; i < 100; i++) {
+        log.add(stage('approved', id: i + 20));
+      }
+      expect(log.stages, hasLength(48));
+    },
+  );
+
+  testWidgets(
+    'startup is revocable and a crash preserves the last observed stage',
+    (tester) async {
+      final receivers = <_Receiver>[];
+      final host = HostController.withReceiver(
+        _Desktop(),
+        platform: 'macos',
+        startReceiver: () async {
+          receivers.add(_Receiver());
+          return receivers.last;
+        },
+      );
+      await host.initialize();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: FeedbackPage(host: host)),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('暂无会话事件。'), findsOneWidget);
+      String? visibleStages() =>
+          tester.widget<SelectableText>(find.byType(SelectableText)).data;
+      const details = {'request': 1, 'peer': '10.1.0.1', 'grant': 'view'};
+      receivers.single
+        ..emit(stage('approved'))
+        ..emit({'event': 'starting', ...details})
+        ..emit(stage('route_relay'))
+        ..emit(stage('cursor_init'));
+      await tester.pumpAndSettle();
+      expect(host.incomingStarting, isTrue);
+      expect(host.peer, details['peer']);
+      expect(visibleStages(), contains('正在初始化光标'));
+      expect(find.text('暂无会话事件。'), findsNothing);
+      receivers.single.finish(-6);
+      await tester.pumpAndSettle();
+      expect(host.receiverExitStatus, 'signal 6');
+      expect(visibleStages(), contains('接收程序异常退出'));
+      expect(host.peer, isNull);
+      expect(host.incomingStarting, isFalse);
+      expect(host.receiverStages.map((s) => s.code), [
+        'approved',
+        'route_relay',
+        'cursor_init',
+        'receiver_exited',
+      ]);
+      await tester.pump(const Duration(seconds: 5));
+      expect(receivers, hasLength(2));
+      receivers.last
+        ..emit(stage('approved'))
+        ..emit({'event': 'starting', ...details})
+        ..emit(stage('first_frame_confirmed'))
+        ..emit({'event': 'active', ...details})
+        ..emit(stage('control_ready'));
+      await tester.pump();
+      expect(host.receiverStages.last.attempt, 2);
+      expect(host.incomingStarting, isFalse);
+      expect(host.peer, details['peer']);
+      host.clearReceiverDiagnostics();
+      await tester.pump();
+      expect(find.text('暂无会话事件。'), findsOneWidget);
+      expect(host.receiverExitStatus, isNull);
+      expect(host.receiverStages, isEmpty);
+      expect(host.peer, details['peer']);
+      await tester.pumpWidget(const SizedBox.shrink());
+      host.dispose();
+      await tester.pump();
+    },
+  );
+
+  testWidgets('closing during a broken pipe does not restart the helper', (
+    tester,
+  ) async {
+    final receiver = _Receiver(brokenInput: true);
+    var launches = 0;
+    final host = HostController.withReceiver(
+      _Desktop(),
+      platform: 'macos',
+      startReceiver: () async {
+        launches++;
+        return receiver;
+      },
+    );
+    await host.initialize();
+    host.dispose();
+    receiver.finish(-6);
+    await tester.pump(const Duration(seconds: 30));
+    expect(launches, 1);
+  });
+
+  testWidgets('only the current receiver can accept a recycled request ID', (
+    tester,
+  ) async {
+    final receivers = <_Receiver>[];
+    final host = HostController.withReceiver(
+      _Desktop(),
+      platform: 'macos',
+      startReceiver: () async {
+        receivers.add(_Receiver());
+        return receivers.last;
+      },
+    );
+    await host.initialize();
+    const event = {
+      'event': 'request',
+      'request': 1,
+      'peer': '10.0.0.1',
+      'request_input': true,
+      'can_input': true,
+      'displays': true,
+    };
+    receivers.single.emit(event);
+    await tester.pump();
+    final previous = host.request!;
+    receivers.single.finish(-6);
+    await tester.pump();
+    expect(host.request, isNull);
+    await tester.pump(const Duration(seconds: 5));
+    expect(receivers, hasLength(2));
+    receivers.last.emit(event);
+    await tester.pump();
+    final current = host.request!;
+    expect(current.canControl, isTrue);
+    host.decide(previous, 'control', rememberController: true);
+    host.decide(previous, 'deny');
+    expect(receivers.last.decisions, isEmpty);
+    host.decide(current, 'control');
+    expect(receivers.last.decisions.single, {
+      'command': 'decide',
+      'request': 1,
+      'decision': 'control',
+    });
+    host.dispose();
+    await tester.pump();
+  });
+
+  testWidgets('macOS bounds crashes across ready events and manual recovery', (
+    tester,
+  ) async {
+    final receivers = <_Receiver>[];
+    final host = HostController.withReceiver(
+      _Desktop(),
+      platform: 'macos',
+      startReceiver: () async {
+        receivers.add(_Receiver());
+        return receivers.last;
+      },
+    );
+    await host.initialize();
+    // Crash one second before a network refresh. Polling must honor backoff.
+    await tester.pump(const Duration(seconds: 14));
+    receivers.single.finish(-6);
+    await tester.pump();
+    expect(host.receiverExitStatus, 'signal 6');
+    expect(host.issue, contains('SIGABRT'));
+    expect(host.issue, contains('5 秒后自动重试'));
+    expect(host.issue, isNot(contains('private path')));
+    expect(host.code, isNull);
+    await tester.pump(const Duration(seconds: 4));
+    expect(receivers, hasLength(1));
+    await tester.pump(const Duration(seconds: 1));
+    expect(receivers, hasLength(2));
+    expect(host.code, 'aBc123');
+    expect(host.issue, isNull);
+
+    receivers.last.finish(-11);
+    await tester.pump();
+    expect(host.receiverExitStatus, 'signal 11');
+    expect(host.issue, contains('SIGSEGV'));
+    expect(host.issue, contains('自动重试已暂停'));
+    await host.saveSettings(host.settings.withLanListener(port: 54001));
+    await tester.pump(const Duration(minutes: 3));
+    expect(host.settings.port, 54001);
+    expect(receivers, hasLength(2));
+    expect(host.issue, contains('自动重试已暂停'));
+
+    await host.saveSettings(host.settings.withLanListener(lanAllowed: false));
+    expect(receivers, hasLength(2));
+    await host.saveSettings(host.settings.withLanListener(lanAllowed: true));
+    expect(receivers, hasLength(3));
+    expect(host.issue, isNull);
+    receivers.last.finish(23);
+    await tester.pump();
+    expect(host.receiverExitStatus, 'exit 23');
+    expect(host.issue, contains('5 秒后自动重试'));
+    host.dispose();
+    await tester.pump(const Duration(seconds: 20));
+    expect(receivers, hasLength(3));
+  });
+
+  testWidgets('macOS startup faults count before ready and during apply', (
+    tester,
+  ) async {
+    var attempts = 0;
+    final host = HostController.withReceiver(
+      _Desktop(),
+      platform: 'macos',
+      startReceiver: () async {
+        if (++attempts == 1) return _Receiver(ready: false)..finish(-6);
+        return _Receiver(crashOnApply: true);
+      },
+    );
+    await host.initialize();
+    expect(host.issue, contains('5 秒后自动重试'));
+    await tester.pump(const Duration(seconds: 5));
+    expect(host.issue, contains('自动重试已暂停'));
+    expect(host.receiverExitStatus, 'signal 6');
+    await tester.pump(const Duration(minutes: 1));
+    expect(attempts, 2);
+    host.dispose();
+  });
+
+  for (final lan in [true, false]) {
+    testWidgets(
+      're-enabling ${lan ? 'LAN' : 'ID'} restarts with both modes configured',
+      (tester) async {
+        var attempts = 0;
+        final host = HostController.withReceiver(
+          _Desktop(),
+          defaultDirectory: 'https://directory.example.test',
+          platform: 'macos',
+          startReceiver: () async => _Receiver(crashOnApply: ++attempts <= 2),
+        );
+        await host.initialize();
+        await tester.pump(const Duration(seconds: 5));
+        expect(host.issue, contains('自动重试已暂停'));
+        final enabled = host.settings;
+        final disabled = lan
+            ? enabled.withLanListener(lanAllowed: false)
+            : enabled.withLanListener(idReceiveDisabled: true);
+        await host.saveSettings(disabled);
+        await tester.pump(const Duration(seconds: 25));
+        expect(attempts, 2);
+        await host.saveSettings(enabled);
+        expect(attempts, 3);
+        expect(host.issue, isNull);
+        host.dispose();
+        await tester.pump();
+      },
+    );
+  }
+
+  testWidgets(
+    'applying deferred settings on exit never skips the retry delay',
+    (tester) async {
+      final desktop = _Desktop()
+        ..settings = const DesktopSettings(idReceiveDisabled: true).toJson();
+      final first = _Receiver();
+      var attempts = 0;
+      final host = HostController.withReceiver(
+        desktop,
+        defaultDirectory: 'https://directory.example.test',
+        platform: 'macos',
+        startReceiver: () async => attempts++ == 0 ? first : _Receiver(),
+      );
+      await host.initialize();
+      first.emit({
+        'event': 'active',
+        'request': 4,
+        'peer': '10.0.0.1',
+        'grant': 'view',
+      });
+      await tester.pump();
+      await host.saveSettings(
+        host.settings.withLanListener(port: 54002, idReceiveDisabled: false),
+        afterSession: true,
+      );
+      expect(host.hasDeferredSettings, isTrue);
+      first.finish(-6);
+      await tester.pump();
+      expect(host.hasDeferredSettings, isFalse);
+      expect(host.settings.port, 54002);
+      expect(host.peer, isNull);
+      expect(attempts, 1);
+      await tester.pump(const Duration(seconds: 5));
+      expect(attempts, 2);
+      host.dispose();
+      await tester.pump();
+    },
+  );
+
+  testWidgets(
+    'startup timeout counts exactly once even when stop closes stdout',
+    (tester) async {
+      final children = <_Receiver>[];
+      final host = HostController.withReceiver(
+        _Desktop(),
+        platform: 'macos',
+        startReceiver: () async {
+          children.add(_Receiver(ready: false));
+          return children.last;
+        },
+      );
+      final initialized = host.initialize();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 9));
+      await initialized;
+      expect(children.single.stopped, isTrue);
+      expect(host.issue, contains('5 秒后自动重试'));
+      await tester.pump(const Duration(seconds: 14));
+      expect(children, hasLength(2));
+      expect(children.last.stopped, isTrue);
+      expect(host.issue, contains('自动重试已暂停'));
+      host.dispose();
+    },
+  );
+
+  testWidgets('Windows keeps its existing fault format and retry policy', (
+    tester,
+  ) async {
+    var attempts = 0;
+    final host = HostController.withReceiver(
+      _Desktop(),
+      platform: 'windows',
+      startReceiver: () async {
+        attempts++;
+        return _Receiver(ready: false)..finish(0xc0000005);
+      },
+    );
+    await host.initialize();
+    expect(host.receiverExitStatus, '0xC0000005');
+    expect(host.issue, contains('稍后将自动重试'));
+    await tester.pump(const Duration(seconds: 14));
+    expect(attempts, 1);
+    await tester.pump(const Duration(seconds: 20));
+    expect(attempts, 2);
+    expect(host.issue, contains('自动重试已暂停'));
+    await host.saveSettings(host.settings);
+    expect(attempts, 3);
+    host.dispose();
+  });
+
+  testWidgets('a stable lifetime restores one retry and disabling cancels it', (
+    tester,
+  ) async {
+    final receivers = <_Receiver>[];
+    final host = HostController.withReceiver(
+      _Desktop(),
+      platform: 'macos',
+      startReceiver: () async {
+        receivers.add(_Receiver());
+        return receivers.last;
+      },
+    );
+    await host.initialize();
+    receivers.single.finish(-6);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pump(const Duration(minutes: 2));
+    receivers.last.finish(-6);
+    await tester.pump();
+    expect(host.issue, contains('5 秒后自动重试'));
+    await host.saveSettings(host.settings.withLanListener(lanAllowed: false));
+    await tester.pump(const Duration(minutes: 1));
+    expect(receivers, hasLength(2));
+    host.dispose();
+  });
+
+  testWidgets('normal exit during a network probe cannot revive the agent', (
+    tester,
+  ) async {
+    final probe = Completer<List<String>>();
+    final first = _Receiver();
+    var attempts = 0;
+    final host = HostController.withReceiver(
+      _Desktop(),
+      platform: 'macos',
+      interfaces: () async => attempts == 0 ? ['127.0.0.1'] : probe.future,
+      startReceiver: () async => attempts++ == 0 ? first : _Receiver(),
+    );
+    await host.initialize();
+    await tester.pump(const Duration(seconds: 15));
+    first.finish(0);
+    await tester.pump();
+    probe.complete(['127.0.0.1']);
+    await tester.pump(const Duration(minutes: 1));
+    expect(host.receiverExitStatus, isNull);
+    expect(host.issue, contains('已退出'));
+    expect(attempts, 1);
+    host.dispose();
+  });
+
+  testWidgets('disposing a pending startup stops the child before ready', (
+    tester,
+  ) async {
+    final child = _Receiver(ready: false);
+    final host = HostController.withReceiver(
+      _Desktop(),
+      platform: 'macos',
+      startReceiver: () async => child,
+    );
+    final initialized = host.initialize();
+    await tester.pump();
+    host.dispose();
+    await initialized;
+    expect(child.stopped, isTrue);
+  });
+}

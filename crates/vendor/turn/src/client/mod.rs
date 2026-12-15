@@ -45,6 +45,58 @@ const DEFAULT_RTO_IN_MS: u16 = 200;
 const MAX_DATA_BUFFER_SIZE: usize = u16::MAX as usize; // message size limit for Chromium
 const MAX_READ_QUEUE_SIZE: usize = 1024;
 
+// The reason is arbitrary bytes from the server. Formatting ErrorCodeAttribute
+// can panic on invalid UTF-8, and valid text can contain private information.
+fn rejection(response: &Message, code: ErrorCode) -> Error {
+    Error::Other(format!("{} (error {}: rejected)", response.typ, code.0))
+}
+
+#[derive(Clone, Copy)]
+enum AllocateStep {
+    Challenge,
+    Authenticated,
+}
+
+impl AllocateStep {
+    fn error(self, cause: impl std::fmt::Display) -> Error {
+        let step = match self {
+            Self::Challenge => "challenge",
+            Self::Authenticated => "authenticated",
+        };
+        Error::Other(format!("Allocate {step}: {cause}"))
+    }
+
+    fn field(self, name: &'static str) -> impl FnOnce(stun::Error) -> Error {
+        move |err| {
+            let why = match err {
+                stun::Error::ErrAttributeNotFound => "missing",
+                _ => "invalid",
+            };
+            self.error(format_args!("{why} {name}"))
+        }
+    }
+
+    fn response(self, result: Result<TransactionResult>) -> Result<Message> {
+        let msg = result.map_err(|err| self.error(err))?.msg;
+        if msg.typ.method == METHOD_ALLOCATE {
+            if msg.typ.class == CLASS_ERROR_RESPONSE {
+                let mut code = ErrorCodeAttribute::default();
+                code.get_from(&msg).map_err(self.field("ERROR-CODE"))?;
+                if matches!(self, Self::Challenge)
+                    && matches!(code.code, CODE_UNAUTHORIZED | CODE_STALE_NONCE)
+                {
+                    return Ok(msg);
+                }
+                return Err(self.error(rejection(&msg, code.code)));
+            }
+            if msg.typ.class == CLASS_SUCCESS_RESPONSE && matches!(self, Self::Authenticated) {
+                return Ok(msg);
+            }
+        }
+        Err(self.error(Error::ErrUnexpectedResponse))
+    }
+}
+
 //              interval [msec]
 // 0: 0 ms      +500
 // 1: 500 ms	+1000
@@ -151,10 +203,15 @@ impl RelayConnObserver for ClientInternal {
 
         // wait_for_result waits for the transaction result
         let mut result_ch_rx = result_ch_rx.ok_or(Error::ErrWaitForResultOnNonResultTransaction)?;
-        let tr = result_ch_rx
+        let mut tr = result_ch_rx
             .recv()
             .await
             .ok_or(Error::ErrTransactionClosed)?;
+        // A failed retransmission has a default (empty) message. Decoding it
+        // as a real response would misreport transport failure as missing data.
+        if let Some(err) = tr.err.take() {
+            return Err(err);
+        }
         Ok(tr)
     }
 }
@@ -530,14 +587,13 @@ impl ClientInternal {
         ])?;
 
         log::debug!("client.Allocate call PerformTransaction 1");
-        let tr_res = self
-            .perform_transaction(&msg, &self.turn_serv_addr.clone(), false)
-            .await?;
-        let res = tr_res.msg;
-
-        // Anonymous allocate failed, trying to authenticate.
-        let nonce = Nonce::get_from_as(&res, ATTR_NONCE)?;
-        self.realm = Realm::get_from_as(&res, ATTR_REALM)?;
+        let step = AllocateStep::Challenge;
+        let res = step.response(
+            self.perform_transaction(&msg, &self.turn_serv_addr.clone(), false)
+                .await,
+        )?;
+        let nonce = Nonce::get_from_as(&res, ATTR_NONCE).map_err(step.field("NONCE"))?;
+        self.realm = Realm::get_from_as(&res, ATTR_REALM).map_err(step.field("REALM"))?;
 
         self.integrity = MessageIntegrity::new_long_term_integrity(
             self.username.text.clone(),
@@ -560,29 +616,25 @@ impl ClientInternal {
         ])?;
 
         log::debug!("client.Allocate call PerformTransaction 2");
-        let tr_res = self
-            .perform_transaction(&msg, &self.turn_serv_addr.clone(), false)
-            .await?;
-        let res = tr_res.msg;
-
-        if res.typ.class == CLASS_ERROR_RESPONSE {
-            let mut code = ErrorCodeAttribute::default();
-            let result = code.get_from(&res);
-            if result.is_err() {
-                return Err(Error::Other(format!("{}", res.typ)));
-            } else {
-                return Err(Error::Other(format!("{} (error {})", res.typ, code)));
-            }
-        }
+        let step = AllocateStep::Authenticated;
+        let res = step.response(
+            self.perform_transaction(&msg, &self.turn_serv_addr.clone(), false)
+                .await,
+        )?;
 
         // Getting relayed addresses from response.
         let mut relayed = RelayedAddress::default();
-        relayed.get_from(&res)?;
+        relayed
+            .get_from(&res)
+            .map_err(step.field("XOR-RELAYED-ADDRESS"))?;
         let relayed_addr = SocketAddr::new(relayed.ip, relayed.port);
 
         // Getting lifetime from response
         let mut lifetime = Lifetime::default();
-        lifetime.get_from(&res)?;
+        lifetime.get_from(&res).map_err(step.field("LIFETIME"))?;
+        if lifetime.0.is_zero() {
+            return Err(step.error("invalid LIFETIME"));
+        }
 
         let (read_ch_tx, read_ch_rx) = mpsc::channel(MAX_READ_QUEUE_SIZE);
         {

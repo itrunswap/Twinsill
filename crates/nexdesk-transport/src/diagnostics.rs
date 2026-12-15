@@ -24,41 +24,86 @@ pub struct NativeDiagnostic {
     pub detail: String,
 }
 
+/// Confirmed milestones of one controller attempt. Never inferred from log text.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeStartupStage {
+    Accepted,
+    IceSelected,
+    FirstFrameWait,
+    FirstFrameDecoded,
+}
+
 #[derive(Clone)]
 pub struct NativeDiagnostics {
     attempt: u64,
-    latest: Arc<Mutex<Option<NativeDiagnostic>>>,
+    state: Arc<Mutex<AttemptState>>,
+}
+
+#[derive(Default)]
+struct AttemptState {
+    startup: Option<NativeStartupStage>,
+    diagnostic: Option<NativeDiagnostic>,
+    terminal: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Record {
+    IfEmpty,
+    Replace,
+    Terminal,
 }
 
 impl Default for NativeDiagnostics {
     fn default() -> Self {
         Self {
             attempt: NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed),
-            latest: Arc::default(),
+            state: Arc::default(),
         }
     }
 }
 
 impl NativeDiagnostics {
+    pub fn startup_stage(&self) -> Option<NativeStartupStage> {
+        self.state.lock().ok()?.startup
+    }
+
+    pub fn advance_startup(&self, stage: NativeStartupStage) {
+        if let Ok(mut state) = self.state.lock()
+            && !state.terminal
+        {
+            state.startup = state.startup.max(Some(stage));
+        }
+    }
+
     pub fn latest(&self) -> Option<NativeDiagnostic> {
-        self.latest.lock().ok()?.clone()
+        self.state.lock().ok()?.diagnostic.clone()
     }
 
     /// Record a reason for this attempt. The detail must already be redacted.
     pub fn fail(&self, code: &'static str, detail: impl AsRef<str>) {
-        self.record(code, detail.as_ref(), true);
+        self.record(code, detail.as_ref(), Record::Replace);
     }
 
     /// Log a secondary cause and surface it only if no more specific cause is known.
     pub fn fail_if_empty(&self, code: &'static str, detail: impl AsRef<str>) {
-        self.record(code, detail.as_ref(), false);
+        self.record(code, detail.as_ref(), Record::IfEmpty);
     }
 
-    fn record(&self, code: &'static str, detail: &str, replace: bool) {
-        if let Ok(mut latest) = self.latest.lock()
-            && (replace || latest.is_none())
+    /// This attempt has failed. Keep its final observation even if the ICE
+    /// bridge reports further errors while shutting down. Retries own a new
+    /// NativeDiagnostics, whereas clones always refer to this same attempt.
+    pub fn fail_terminal(&self, code: &'static str, detail: impl AsRef<str>) {
+        self.record(code, detail.as_ref(), Record::Terminal);
+    }
+
+    fn record(&self, code: &'static str, detail: &str, mode: Record) {
+        if let Ok(mut latest) = self.state.lock()
+            && !latest.terminal
+            && (!matches!(mode, Record::IfEmpty) || latest.diagnostic.is_none())
         {
-            *latest = Some(NativeDiagnostic {
+            latest.terminal = matches!(mode, Record::Terminal);
+            latest.diagnostic = Some(NativeDiagnostic {
                 code,
                 detail: detail.to_owned(),
             });
@@ -185,5 +230,37 @@ mod tests {
             .clone()
             .fail_if_empty("actor_closed", "datagram path closed");
         assert_eq!(diagnostics.latest().unwrap().code, "ice_receive");
+    }
+
+    #[test]
+    fn progress_never_becomes_a_failure_or_regresses_across_clones() {
+        use NativeStartupStage::*;
+        let diagnostics = NativeDiagnostics::default();
+        assert_eq!(diagnostics.startup_stage(), None);
+        let media = diagnostics.clone();
+        diagnostics.advance_startup(Accepted);
+        media.advance_startup(IceSelected);
+        diagnostics.advance_startup(Accepted);
+        assert_eq!(diagnostics.startup_stage(), Some(IceSelected));
+        media.advance_startup(FirstFrameWait);
+        assert_eq!(diagnostics.latest(), None);
+        diagnostics.fail_terminal("first_frame_no_packets", "packets=0");
+        media.advance_startup(FirstFrameDecoded);
+        assert_eq!(diagnostics.startup_stage(), Some(FirstFrameWait));
+        assert_eq!(NativeDiagnostics::default().startup_stage(), None);
+    }
+
+    #[test]
+    fn terminal_observation_survives_teardown_only_for_that_attempt() {
+        let diagnostics = NativeDiagnostics::default();
+        let bridge = diagnostics.clone();
+        diagnostics.fail("ice_send", "send failed");
+        diagnostics.fail_terminal("first_frame_no_packets", "packets=0");
+        let retry = NativeDiagnostics::default();
+        retry.fail("ice_timeout", "timeout");
+        bridge.fail("ice_receive_closed", "closing");
+        bridge.fail_if_empty("actor_closed", "closed");
+        assert_eq!(diagnostics.latest().unwrap().code, "first_frame_no_packets");
+        assert_eq!(retry.latest().unwrap().code, "ice_timeout");
     }
 }

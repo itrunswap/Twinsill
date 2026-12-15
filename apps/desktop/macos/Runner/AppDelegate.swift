@@ -35,11 +35,17 @@ class AppDelegate: FlutterAppDelegate {
   }
 
   private func earlierInstance() -> NSRunningApplication? {
-    guard let bundleId = Bundle.main.bundleIdentifier else { return nil }
+    guard let bundleId = Bundle.main.bundleIdentifier,
+          let executable = Bundle.main.executableURL?.lastPathComponent else { return nil }
     let current = NSRunningApplication.current
     let candidates = [current] + NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
     let ordered = candidates
-      .filter { !$0.isTerminated }
+      // The helper shares the bundle identifier and can outlive the window
+      // briefly while it revokes sessions after stdin closes.
+      .filter {
+        !$0.isTerminated && ($0.processIdentifier == current.processIdentifier ||
+          $0.executableURL?.lastPathComponent == executable)
+      }
       .min { first, second in
         // Use the same ordering even when two launches are still in progress.
         let firstDate = first.launchDate ?? .distantPast

@@ -18,7 +18,7 @@ mod display;
 mod remote_devices;
 pub use cursor::SystemCursor;
 #[cfg(target_os = "macos")]
-pub use cursor::{run_agent_loop, stop_agent_loop};
+pub use cursor::{prepare_agent_app, run_agent_loop, stop_agent_loop};
 pub mod network;
 mod system_info;
 

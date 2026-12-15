@@ -27,6 +27,7 @@ struct Fixture {
     root: tempfile::TempDir,
     ready: Option<Value>,
     file_transfer_peer: Option<FileTransferPeer>,
+    system_cursor: bool,
 }
 
 impl Fixture {
@@ -69,6 +70,7 @@ impl Fixture {
             root,
             ready: None,
             file_transfer_peer: None,
+            system_cursor: false,
         }
     }
 
@@ -83,6 +85,71 @@ impl Fixture {
         })
         .await
         .unwrap()
+    }
+
+    async fn verify_startup(&mut self, engine: TransportPreference, video: bool) {
+        let mut phases = Vec::new();
+        let mut elapsed = 0;
+        let mut request = None;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = self.events.recv().await {
+                let name = event["event"].as_str();
+                if !matches!(name, Some("session_stage" | "starting" | "active")) {
+                    continue;
+                }
+                assert_eq!(event["video_enabled"], video);
+                let id = event["request"].as_u64().unwrap();
+                assert_eq!(*request.get_or_insert(id), id);
+                if name == Some("session_stage") {
+                    assert_eq!(event["engine"], json!(engine));
+                    // Only the six allowlisted fields. No peer, path, or raw error.
+                    assert_eq!(event.as_object().unwrap().len(), 6);
+                    let ms = event["elapsed_ms"].as_u64().unwrap();
+                    assert!(ms >= elapsed);
+                    elapsed = ms;
+                    phases.push(event["stage"].as_str().unwrap().to_owned());
+                    if event["stage"] == "control_ready" {
+                        break;
+                    }
+                } else {
+                    phases.push(name.unwrap().to_owned());
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(phases.first().map(String::as_str), Some("approved"));
+        assert!(
+            phases.ends_with(&["active".into(), "control_ready".into()]),
+            "{phases:?}"
+        );
+        let index = |name| phases.iter().position(|phase| phase == name);
+        let starting = index("starting").unwrap();
+        let active = index("active").unwrap();
+        assert!(starting < active);
+        let native_video = engine == TransportPreference::NativeUdp && video;
+        assert_eq!(index("first_frame_confirmed").is_some(), native_video);
+        assert_eq!(index("first_frame_wait").is_some(), native_video);
+        assert_eq!(index("capture_start").is_some(), video);
+        assert_eq!(index("control_wait").is_some(), !native_video);
+        if engine == TransportPreference::NativeUdp {
+            let route = index("route_direct").unwrap();
+            assert!(starting < route && route < active);
+            if video {
+                let confirmed = index("first_frame_confirmed").unwrap();
+                assert!(route < index("capture_start").unwrap());
+                assert!(index("first_frame_wait").unwrap() < confirmed && confirmed < active);
+            }
+        }
+        if self.system_cursor && video {
+            assert!(index("cursor_init").unwrap() < index("capture_start").unwrap());
+            assert_ne!(
+                index("cursor_separate").is_some(),
+                index("cursor_embedded").is_some()
+            );
+        } else {
+            assert!(!phases.iter().any(|p| p.starts_with("cursor_")));
+        }
     }
 
     fn set_transport(&self, transport_engine: TransportPreference) {
@@ -120,6 +187,7 @@ impl Fixture {
     ) -> Result<ConnectedDesktop, SessionError> {
         let (address, code, pin) = self.credentials().await;
         let file_transfer_peer = self.file_transfer_peer.clone();
+        let system_cursor = video_enabled && self.system_cursor;
         let capabilities = if video_enabled {
             Capabilities::CLIPBOARD
         } else {
@@ -143,7 +211,7 @@ impl Fixture {
                 capabilities: Some(capabilities),
                 controller: None,
                 force_relay: false,
-                system_cursor: false,
+                system_cursor,
                 transport_engine: engine,
                 prefer_hardware_decode,
                 start_chroma_444: false,
@@ -230,6 +298,7 @@ async fn file_only_session(engine: TransportPreference) {
             path: RelativePath(vec!["renamed.txt".into()]),
         },
     ];
+    fixture.verify_startup(engine, false).await;
     for (index, request) in exchanges.into_iter().enumerate() {
         let id = (index + 1) as u64;
         assert!(files.send(&encode(id, &request, Vec::new()).unwrap()));
@@ -701,6 +770,7 @@ async fn desktop_connects_with_exactly_the_selected_engine() {
             .unwrap()
             .unwrap();
         assert!(frame.width > 0 && frame.height > 0);
+        fixture.verify_startup(engine, true).await;
         let stats = view.stats().await.unwrap();
         assert_eq!(stats.transport_engine, view.engine());
         if view.engine() == TransportEngine::NativeUdp {
@@ -870,15 +940,76 @@ async fn macos_real_screen_uses_videotoolbox_native_udp() {
         .next()
         .expect("active ScreenCaptureKit display");
     let mut fixture = Fixture::start("h264", &["--screen", &display.id.to_string()]);
-    let mut session = fixture
-        .attempt(TransportPreference::NativeUdp)
-        .await
-        .unwrap();
+    // Reconnect to the same Agent to exercise both a cold table and a second
+    // sampler lease. A failed initialization must not poison later sessions.
+    for system_cursor in [true, true, false] {
+        verify_macos_screen(&mut fixture, TransportPreference::NativeUdp, system_cursor).await;
+    }
+    #[cfg(feature = "webrtc")]
+    {
+        fixture.set_transport(TransportPreference::WebRtc);
+        verify_macos_screen(&mut fixture, TransportPreference::WebRtc, true).await;
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn verify_macos_screen(
+    fixture: &mut Fixture,
+    engine: TransportPreference,
+    system_cursor: bool,
+) {
+    fixture.system_cursor = system_cursor;
+    let mut session = fixture.attempt(engine).await.unwrap();
     let view = &mut session.connection.view;
     assert!(session.connection.native_fallback_reason.is_none());
-    assert_eq!(view.engine(), TransportEngine::NativeUdp);
     let mut pipes = view.take_pipes().unwrap();
-    let channel = pipes.collaboration.as_mut().unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(8), pipes.control.wait_open())
+            .await
+            .unwrap()
+    );
+    assert!(
+        pipes
+            .control
+            .send(&ControlMessage::Action(Action::heartbeat(true)).pack())
+    );
+    let packet = tokio::time::timeout(Duration::from_secs(5), pipes.control.recv())
+        .await
+        .expect("initial desktop state")
+        .expect("control channel stays open");
+    let Some(ControlMessage::State(state)) = ControlMessage::unpack(&packet) else {
+        panic!("expected the initial desktop state");
+    };
+    // Opted-in clients receive either a live shape or Hidden for embedded video.
+    assert_eq!(state.cursor_kind.is_some(), system_cursor);
+    fixture.verify_startup(engine, true).await;
+    if engine == TransportPreference::WebRtc {
+        assert_eq!(view.engine(), TransportEngine::WebRtc);
+        let frame = tokio::time::timeout(Duration::from_secs(12), view.next_frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(frame.width > 0 && frame.height > 0);
+    } else {
+        assert_eq!(view.engine(), TransportEngine::NativeUdp);
+        verify_macos_video(view, pipes.collaboration.as_mut().unwrap()).await;
+    }
+    assert!(
+        pipes
+            .control
+            .send(&ControlMessage::Action(Action::simple(ActionKind::Close)).pack())
+    );
+    fixture.event("ended").await;
+    view.close_native().await;
+    assert!(
+        matches!(fixture.child.try_wait(), Ok(None)),
+        "Agent must remain alive after disconnect (system_cursor={system_cursor})"
+    );
+}
+
+#[cfg(target_os = "macos")]
+async fn verify_macos_video(view: &mut nexdesk_media::DesktopView, channel: &mut ControlPipe) {
     assert!(
         channel.send(
             &encode(

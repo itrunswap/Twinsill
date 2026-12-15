@@ -95,7 +95,7 @@ class _AppShellState extends State<AppShell> {
     onDirectoryError: () => _notice('无法打开接收文件夹。'),
   );
   RawDialogRoute<void>? _consentDialog;
-  int? _consentId;
+  HostRequest? _consentRequest;
   late final _history = DeviceHistory(widget.desktop);
   late final _discovery = LanDiscovery(
     widget.desktop == null
@@ -369,9 +369,9 @@ class _AppShellState extends State<AppShell> {
     final request = host?.request;
     final current = _consentDialog;
     final navigator = Navigator.of(context, rootNavigator: true);
-    if (_consentId != request?.id && current != null) {
+    if (!identical(_consentRequest, request) && current != null) {
       _consentDialog = null;
-      _consentId = null;
+      _consentRequest = null;
       if (current.isActive) navigator.removeRoute(current);
     }
     if (request == null || host == null || _consentDialog != null) return;
@@ -382,9 +382,10 @@ class _AppShellState extends State<AppShell> {
       builder: (_) => ConnectionApprovalDialog(
         request: request,
         onDecision: (decision, capabilities, remember) {
+          if (decided || !identical(_consentRequest, request)) return;
           decided = true;
           host.decide(
-            request.id,
+            request,
             decision,
             capabilities: capabilities,
             rememberController: remember,
@@ -399,15 +400,15 @@ class _AppShellState extends State<AppShell> {
       ),
     );
     _consentDialog = dialog;
-    _consentId = request.id;
+    _consentRequest = request;
     unawaited(
       navigator.push(dialog).then((_) {
         if (identical(_consentDialog, dialog)) {
           _consentDialog = null;
-          _consentId = null;
+          _consentRequest = null;
         }
-        if (!decided && host.request?.id == request.id) {
-          host.decide(request.id, 'deny');
+        if (!decided && identical(host.request, request)) {
+          host.decide(request, 'deny');
         }
       }),
     );
@@ -1558,6 +1559,7 @@ class _AppShellState extends State<AppShell> {
 
   String get _status => switch (_host) {
     null => '远控核心不可用',
+    HostController host when host.incomingStarting => '正在建立来访连接',
     HostController host when host.peer != null => '本机正在共享',
     HostController host when host.directoryStatus == 'online' =>
       '本机可被控 · ID 在线',

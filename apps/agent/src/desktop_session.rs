@@ -38,12 +38,51 @@ use zeroize::Zeroizing;
 
 use crate::{
     collaboration::{Collaboration, SessionAlive},
-    desktop_host::{DesktopHost, Incoming, SessionSlot},
+    desktop_host::{DesktopHost, Incoming, SessionSlot, report},
     file_service::FileService,
     server::{Host, LoginRoute},
 };
 
 const CONNECT_TIME: Duration = Duration::from_secs(12);
+
+// One local attempt spans gathering, route selection and media startup. Never
+// put peer identities, addresses, SDP, or dependency error messages on this path.
+struct SessionTrace {
+    diagnostics: NativeDiagnostics,
+    request: u64,
+    engine: TransportPreference,
+    video: bool,
+    start: Instant,
+}
+
+impl SessionTrace {
+    fn mark(&self, stage: &'static str) {
+        let elapsed = self.start.elapsed().as_millis();
+        self.diagnostics.note(
+            stage,
+            format!(
+                "host {:?} video={} elapsed_ms={elapsed}",
+                self.engine, self.video
+            ),
+        );
+        report(serde_json::json!({
+            "event": "session_stage", "request": self.request, "stage": stage,
+            "engine": self.engine, "video_enabled": self.video, "elapsed_ms": elapsed,
+        }));
+    }
+
+    #[cfg(any(feature = "webrtc", windows, target_os = "macos"))]
+    fn media_error(&self, error: &nexdesk_media::MediaError) {
+        use nexdesk_media::MediaError;
+        self.mark(match error {
+            MediaError::CaptureUnavailable => "capture_unavailable",
+            MediaError::CaptureWorker(_) => "capture_worker_failed",
+            MediaError::CodecUnavailable => "no_common_codec",
+            MediaError::IceTimeout => "ice_timeout",
+            _ => "media_start_failed",
+        });
+    }
+}
 
 pub(crate) async fn finish(
     State(host): State<Arc<Host>>,
@@ -163,7 +202,7 @@ pub(crate) async fn finish_session(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let slot = desktop.reserve(video_enabled)?;
+    let mut slot = desktop.reserve(video_enabled)?;
     let target = desktop.capture();
     #[cfg(target_os = "macos")]
     if video_enabled
@@ -288,6 +327,7 @@ pub(crate) async fn finish_session(
         .unwrap_or_default()
         .intersection(available);
     if !video_enabled && !requested.any_files() {
+        NativeDiagnostics::unscoped("host_file_share_unavailable", "no shared file scope");
         return Err(StatusCode::FORBIDDEN);
     }
     let (id, access) = tokio::select! {
@@ -301,8 +341,17 @@ pub(crate) async fn finish_session(
         }, offer.resume.as_deref()) => result?,
     };
     if !video_enabled && !access.capabilities.any_files() {
+        NativeDiagnostics::unscoped("host_file_access_denied", "no file capability granted");
         return Err(StatusCode::FORBIDDEN);
     }
+    let trace = SessionTrace {
+        diagnostics: NativeDiagnostics::default(),
+        request: id,
+        engine,
+        video: video_enabled,
+        start: Instant::now(),
+    };
+    trace.mark("approved");
     media_settings.audio = access.capabilities.includes(Capabilities::AUDIO);
     let shell = access.capabilities.includes(Capabilities::SHELL);
     let ice = directory
@@ -314,43 +363,70 @@ pub(crate) async fn finish_session(
     );
     let prepare = async {
         if let Some((remote, key)) = native_request {
-            return prepare_native(&host.media, media_settings, ice, loopback, remote, key)
-                .await
-                .map_err(TransportRejection::Native);
+            trace.mark("ice_gathering");
+            return prepare_native(
+                &host.media,
+                media_settings,
+                ice,
+                loopback,
+                remote,
+                key,
+                trace.diagnostics.clone(),
+            )
+            .await
+            .map_err(TransportRejection::Native);
         }
         #[cfg(feature = "webrtc")]
         {
-            let (peer, sdp, pipes) = if directory.is_some() {
-                host.media
-                    .answer_routed(&offer.sdp, media_settings, ice, shell)
-                    .await
-            } else {
-                host.media.answer_desktop(&offer.sdp, media_settings).await
-            }
-            .map_err(|_| TransportRejection::WebRtcStartupFailed)?;
+            let (peer, sdp, pipes) = host
+                .media
+                .answer_routed_observed(&offer.sdp, media_settings, ice, shell, &|code| {
+                    trace.mark(code)
+                })
+                .await
+                .map_err(|error| {
+                    trace.media_error(&error);
+                    TransportRejection::WebRtcStartupFailed
+                })?;
             Ok((HostTransport::WebRtc(Box::new((peer, pipes))), sdp))
         }
         #[cfg(not(feature = "webrtc"))]
         Err(TransportRejection::WebRtcUnavailable)
     };
+    let canceled = |status| {
+        trace.mark("startup_cancelled");
+        Err(status)
+    };
     let prepared = tokio::select! {
         biased;
-        _ = revoked.changed() => return Err(StatusCode::FORBIDDEN),
-        _ = shutdown.changed() => return Err(StatusCode::SERVICE_UNAVAILABLE),
-        _ = closed.wait_for(|value| *value) => return Err(StatusCode::FORBIDDEN),
+        _ = revoked.changed() => return canceled(StatusCode::FORBIDDEN),
+        _ = shutdown.changed() => return canceled(StatusCode::SERVICE_UNAVAILABLE),
+        _ = closed.wait_for(|value| *value) => return canceled(StatusCode::FORBIDDEN),
         result = tokio::time::timeout(Duration::from_secs(8), prepare) => result,
     };
     let (transport, sdp) = match prepared {
         Ok(Ok(answer)) => answer,
-        Ok(Err(reason)) => return reject_transport(key, remote, reason),
+        Ok(Err(reason)) => {
+            if let TransportRejection::Native(failure) = reason {
+                trace.mark(failure.code());
+            }
+            desktop.record(remote.is_some(), "transport");
+            return reject_transport(key, remote, reason);
+        }
         Err(_) if engine == TransportPreference::NativeUdp => {
+            trace.mark("local_gather_timeout");
+            desktop.record(remote.is_some(), "transport");
             return reject_transport(
                 key,
                 remote,
                 TransportRejection::Native(NativeFallbackReason::RemoteGatherFailed),
             );
         }
-        Err(_) => return Err(StatusCode::GATEWAY_TIMEOUT),
+        Err(_) => {
+            trace.mark("media_start_timeout");
+            desktop.record(remote.is_some(), "transport");
+            return Err(StatusCode::GATEWAY_TIMEOUT);
+        }
     };
     let grant = access.input;
     let capabilities = access.capabilities;
@@ -361,7 +437,9 @@ pub(crate) async fn finish_session(
     if transfer_peer.label.is_empty() {
         transfer_peer.label = ip.to_string();
     }
-    let resume = desktop.begin(id, ip, access, epoch)?;
+    let resume = desktop
+        .begin(id, ip, access, epoch)
+        .inspect_err(|_| trace.mark("startup_cancelled"))?;
     let mut answer = DesktopAnswer {
         sdp,
         grant,
@@ -376,6 +454,7 @@ pub(crate) async fn finish_session(
         .and_then(|answer| key.seal(&Zeroizing::new(answer)).ok());
     let directory = remote.is_some();
     let Some(answer) = answer else {
+        trace.mark("answer_failed");
         desktop
             .end(
                 id,
@@ -396,9 +475,13 @@ pub(crate) async fn finish_session(
             _ = revoked.changed() => None,
             _ = shutdown.changed() => None,
             _ = receiver_closed(&mut disconnected), if !directory => None,
-            selected = start_transport(transport, &host, media_settings, &offer.sdp, shell) => selected,
+            selected = start_transport(transport, &host, media_settings, &offer.sdp, shell, &trace) => Some(selected),
         };
-        let Some((peer, pipes)) = selected else {
+        if selected.is_none() {
+            slot.revoke_startup();
+            trace.mark("startup_cancelled");
+        }
+        let Some((peer, pipes)) = selected.flatten() else {
             desktop
                 .end(
                     id,
@@ -433,6 +516,7 @@ pub(crate) async fn finish_session(
             });
         run(DesktopSession {
             owner: desktop,
+            trace,
             id,
             peer,
             channel: pipes.control,
@@ -452,7 +536,7 @@ pub(crate) async fn finish_session(
             revoked,
             shutdown,
             closed: (!directory).then_some(closed),
-            _slot: slot,
+            slot,
         })
         .await;
     });
@@ -514,17 +598,21 @@ async fn prepare_native(
     loopback: bool,
     remote: NativeCandidates,
     key: NativeSessionKey,
+    diagnostics: NativeDiagnostics,
 ) -> Result<(HostTransport, String), NativeFallbackReason> {
-    let (local, (codecs, chroma_444)) = tokio::join!(PendingNative::gather(ice, loopback), async {
-        if settings.video_enabled {
-            tokio::join!(
-                media.native_encode_codecs(&settings, &remote.codecs),
-                media.native_encode_444(&settings, remote.chroma_444 && remote.bt709_full),
-            )
-        } else {
-            (vec![nexdesk_media::Codec::H264], false)
-        }
-    },);
+    let (local, (codecs, chroma_444)) = tokio::join!(
+        PendingNative::gather_with_diagnostics(ice, loopback, diagnostics),
+        async {
+            if settings.video_enabled {
+                tokio::join!(
+                    media.native_encode_codecs(&settings, &remote.codecs),
+                    media.native_encode_444(&settings, remote.chroma_444 && remote.bt709_full),
+                )
+            } else {
+                (vec![nexdesk_media::Codec::H264], false)
+            }
+        },
+    );
     let mut local = local.map_err(|_| NativeFallbackReason::RemoteGatherFailed)?;
     if codecs.is_empty() {
         local.diagnostics().fail(
@@ -557,15 +645,20 @@ async fn start_transport(
     settings: DesktopMediaSettings,
     offer: &str,
     shell: bool,
+    trace: &SessionTrace,
 ) -> Option<(HostPeer, DesktopPipes)> {
     let native = match transport {
         #[cfg(feature = "webrtc")]
-        HostTransport::WebRtc(session) => return Some(*session),
+        HostTransport::WebRtc(session) => {
+            trace.mark("control_wait");
+            return Some(*session);
+        }
         HostTransport::Native(native) => *native,
     };
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         native.local.close().await;
+        trace.mark("native_startup_failed");
         let _ = (native.remote, native.key);
         let _ = (host, settings, offer, shell);
         None
@@ -576,24 +669,40 @@ async fn start_transport(
         use nexdesk_session::native_ice::Role;
         let diagnostics = native.local.diagnostics().clone();
         let mut pending_link = None;
+        let mut waiting_for_activation = false;
+        trace.mark("ice_connecting");
         let native = async {
             let link = native
                 .local
                 .connect(native.remote, native.key, Role::Host)
                 .await
+                .inspect_err(|reason| trace.mark(reason.code()))
                 .ok()?;
+            trace.mark(if link.path.relayed {
+                "route_relay"
+            } else {
+                "route_direct"
+            });
             pending_link = Some(link.clone());
             let Ok((peer, mut pipes)) = host
                 .media
-                .native_desktop(link, settings, offer, shell)
+                .native_desktop_observed(link, settings, offer, shell, &|code| trace.mark(code))
                 .await
+                .inspect_err(|error| trace.media_error(error))
             else {
                 diagnostics.fail_if_empty("native_startup_failed", "host media could not start");
                 return None;
             };
             // Video peers confirm their first frame. File peers confirm the control stream.
+            waiting_for_activation = true;
+            trace.mark(if settings.video_enabled {
+                "first_frame_wait"
+            } else {
+                "control_wait"
+            });
             loop {
                 let Some(commit) = pipes.control.recv().await else {
+                    trace.mark("activation_closed");
                     diagnostics.fail_if_empty(
                         "host_activation_closed",
                         "control stream closed while awaiting native activation",
@@ -601,9 +710,13 @@ async fn start_transport(
                     return None;
                 };
                 if commit == NATIVE_ACTIVATE {
+                    if settings.video_enabled {
+                        trace.mark("first_frame_confirmed");
+                    }
                     return Some((peer, pipes));
                 }
                 if !peer.accept_native_codec_fallback(&commit) {
+                    trace.mark("activation_invalid");
                     diagnostics.fail_if_empty(
                         "host_activation_closed",
                         "unexpected record while awaiting native activation",
@@ -616,14 +729,19 @@ async fn start_transport(
         if let Ok(Some(session)) = selected {
             return Some(session);
         }
+        if selected.is_err() {
+            let code = if waiting_for_activation {
+                "activation_timeout"
+            } else if pending_link.is_some() {
+                "media_start_timeout"
+            } else {
+                "ice_timeout"
+            };
+            trace.mark(code);
+            diagnostics.fail_if_empty(code, "host startup deadline");
+        }
         if let Some(link) = pending_link {
             link.close().await;
-        }
-        if selected.is_err() {
-            diagnostics.fail_if_empty(
-                "host_activation_timeout",
-                "controller did not activate Native UDP before the host deadline",
-            );
         }
         None
     }
@@ -631,6 +749,7 @@ async fn start_transport(
 
 struct DesktopSession {
     owner: Arc<DesktopHost>,
+    trace: SessionTrace,
     id: u64,
     peer: HostPeer,
     channel: ControlPipe,
@@ -650,7 +769,7 @@ struct DesktopSession {
     revoked: watch::Receiver<u64>,
     shutdown: watch::Receiver<bool>,
     closed: Option<watch::Receiver<bool>>,
-    _slot: SessionSlot,
+    slot: SessionSlot,
 }
 
 enum SessionMessage {
@@ -689,6 +808,7 @@ impl Drop for KeepDisplayAwake {
 async fn run(session: DesktopSession) {
     let DesktopSession {
         owner,
+        trace,
         id,
         peer,
         mut channel,
@@ -708,7 +828,7 @@ async fn run(session: DesktopSession) {
         mut revoked,
         mut shutdown,
         mut closed,
-        _slot,
+        mut slot,
     } = session;
     let display_awake = if video_enabled {
         KeepDisplayAwake::for_session().await
@@ -728,11 +848,19 @@ async fn run(session: DesktopSession) {
     let mut cursor = peer.cursor.as_deref().cloned();
     let mut desktop = RemoteDesktop::new(target, input, can_switch_displays, dimension_limit);
     desktop.state.security = security;
-    desktop.state.cursor_kind = cursor.as_ref().map(|c| *c.borrow() as u32);
+    desktop.state.cursor_kind = cursor
+        .as_ref()
+        .map(|c| *c.borrow())
+        .or(peer.cursor_fallback)
+        .map(|kind| kind as u32);
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut contact = ControlContact::new(Instant::now());
-    let mut connected = false;
+    let activate = |slot: &mut SessionSlot| {
+        if slot.activate(&owner, id, directory) {
+            trace.mark("control_ready");
+        }
+    };
     let mut pointer_order = nexdesk_session::pointer::PointerReceiver::default();
     let mut last_sent = None;
     let native = peer.native_link();
@@ -759,9 +887,8 @@ async fn run(session: DesktopSession) {
                 if matches!(link, PeerConnectionState::Failed | PeerConnectionState::Closed) {
                     break (EndReason::Closed, true, "host media connection failed");
                 }
-                if !connected && link == PeerConnectionState::Connected && channel.is_open() {
-                    owner.control_ready(id, true);
-                    connected = true;
+                if !slot.connected() && link == PeerConnectionState::Connected && channel.is_open() {
+                    activate(&mut slot);
                 }
                 if contact.expired(now) { break (EndReason::Closed, contact.last.is_some(), "controller heartbeat expired"); }
                 if contact.interrupted(now, link) { desktop.suspend_input(); }
@@ -807,9 +934,8 @@ async fn run(session: DesktopSession) {
                 }
                 let (motion, packet) = match message {
                     SessionMessage::Collaboration(event) => {
-                        if !connected && matches!(event, crate::collaboration::Event::Request(..)) {
-                            owner.control_ready(id, true);
-                            connected = true;
+                        if !slot.connected() && matches!(event, crate::collaboration::Event::Request(..)) {
+                            activate(&mut slot);
                         }
                         collaboration.handle(event, &peer, &mut desktop);
                         continue;
@@ -823,9 +949,8 @@ async fn run(session: DesktopSession) {
                     if motion { continue; }
                     break (EndReason::Protocol, false, "invalid control message");
                 };
-                if !connected && !motion {
-                    owner.control_ready(id, true);
-                    connected = true;
+                if !slot.connected() && !motion {
+                    activate(&mut slot);
                 }
                 let action = if motion {
                     let Some(action) = pointer_order.motion(action) else { continue };
@@ -862,6 +987,16 @@ async fn run(session: DesktopSession) {
         }
     };
     owner.control_ready(id, false);
+    if reason == EndReason::Revoked && !slot.connected() {
+        slot.revoke_startup();
+    }
+    trace.mark(match reason {
+        EndReason::CaptureUnavailable => "capture_unavailable",
+        EndReason::Protocol => "control_protocol",
+        EndReason::Revoked => "revoked",
+        EndReason::Closed if !slot.connected() => "control_start_failed",
+        EndReason::Closed => "ended",
+    });
     if let Some(native) = native {
         native.diagnostics.note(
             "host_end",
@@ -894,7 +1029,7 @@ async fn run(session: DesktopSession) {
     // Release before returning the desktop slot to a reconnecting session.
     drop(display_awake);
     // A failed attempt to reconnect leaves the original expiry in charge.
-    let lock = if video_enabled && connected {
+    let lock = if video_enabled && slot.connected() {
         desktop.take_disconnect_lock().or(inherited_lock)
     } else {
         None
@@ -905,7 +1040,7 @@ async fn run(session: DesktopSession) {
             resumable,
             directory,
             lock,
-            _slot,
+            slot,
             nexdesk_platform::lock_screen,
         )
         .await;

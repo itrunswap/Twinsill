@@ -21,7 +21,7 @@ mod video;
 pub use congestion::{CongestionState, InputLatency, TransportStats};
 pub use crypto::{MasterKey, Role};
 pub use datagrams::Datagram;
-pub use diagnostics::{NativeDiagnostic, NativeDiagnostics};
+pub use diagnostics::{NativeDiagnostic, NativeDiagnostics, NativeStartupStage};
 pub use endpoint::{
     Endpoint, EndpointConfig, MAX_INPUT_PAYLOAD, ReliableReceiver, ReliableSender, ReliableStream,
 };

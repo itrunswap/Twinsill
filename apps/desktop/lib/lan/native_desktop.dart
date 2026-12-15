@@ -623,6 +623,8 @@ final class DesktopInfo {
     this.sourceHeight = 0,
     this.route,
     this.transportEngine,
+    this.nativeDiagnosticCode,
+    this.nativeStartupStage,
     this.fecRecoveredShards,
     this.rttMs,
     this.decodeFps,
@@ -675,6 +677,8 @@ final class DesktopInfo {
       sourceHeight: data['height'] as int? ?? 0,
       route: json['route'] as String?,
       transportEngine: json['transport_engine'] as String?,
+      nativeDiagnosticCode: json['native_diagnostic_code'] as String?,
+      nativeStartupStage: json['native_startup_stage'] as String?,
       fecRecoveredShards: json['fec_recovered_shards'] as int?,
       rttMs: (json['rtt_ms'] as num?)?.toDouble(),
       decodeFps: (json['decode_fps'] as num?)?.toDouble(),
@@ -708,7 +712,8 @@ final class DesktopInfo {
   final String? identity;
   final int generation;
   final int sourceWidth, sourceHeight;
-  final String? route, transportEngine;
+  final String? route, transportEngine, nativeDiagnosticCode;
+  final String? nativeStartupStage;
   final int? fecRecoveredShards;
   final double? rttMs, decodeFps;
   final double? receiveKbps;
@@ -745,6 +750,8 @@ final class DesktopInfo {
       sourceHeight == other.sourceHeight &&
       route == other.route &&
       transportEngine == other.transportEngine &&
+      nativeDiagnosticCode == other.nativeDiagnosticCode &&
+      nativeStartupStage == other.nativeStartupStage &&
       fecRecoveredShards == other.fecRecoveredShards &&
       rttMs == other.rttMs &&
       decodeFps == other.decodeFps &&

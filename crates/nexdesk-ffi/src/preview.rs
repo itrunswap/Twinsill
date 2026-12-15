@@ -250,6 +250,10 @@ impl Viewer {
         self.status.store(status, Relaxed);
     }
 
+    pub(crate) fn status(&self) -> u32 {
+        self.status.load(Relaxed)
+    }
+
     pub(crate) fn clear(&self) {
         if let Ok(mut latest) = self.latest.lock() {
             *latest = None;
@@ -371,7 +375,7 @@ async fn receive(
 #[unsafe(no_mangle)]
 pub extern "C" fn nexdesk_m1_status(id: u64) -> u32 {
     crate::ffi_guard(STOPPED, || {
-        lookup(id).map_or(STOPPED, |viewer| viewer.status.load(Relaxed))
+        lookup(id).map_or(STOPPED, |viewer| viewer.status())
     })
 }
 

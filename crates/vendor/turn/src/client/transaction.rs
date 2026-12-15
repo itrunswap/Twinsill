@@ -32,11 +32,7 @@ async fn on_rtx_timeout(
         if let Some(tr) = tm.delete(tr_key) {
             if !tr
                 .write_result(TransactionResult {
-                    err: Some(Error::Other(format!(
-                        "{:?} {}",
-                        Error::ErrAllRetransmissionsFailed,
-                        tr_key
-                    ))),
+                    err: Some(Error::ErrAllRetransmissionsFailed),
                     ..Default::default()
                 })
                 .await
@@ -58,11 +54,7 @@ async fn on_rtx_timeout(
         if let Some(tr) = tm.delete(tr_key) {
             if !tr
                 .write_result(TransactionResult {
-                    err: Some(Error::Other(format!(
-                        "{:?} {}",
-                        Error::ErrAllRetransmissionsFailed,
-                        tr_key
-                    ))),
+                    err: Some(Error::ErrFailedToRetransmitTransaction),
                     ..Default::default()
                 })
                 .await

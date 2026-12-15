@@ -196,6 +196,13 @@ void main() {
       await tester.pump();
       expect(paint, paints..path());
 
+      // An embedded macOS cursor must not be covered by a second scaled arrow.
+      changes.add(11);
+      await tester.pump();
+      expect(activeCursor(), SystemMouseCursors.none);
+      expect(paint, findsNothing);
+      expect(tester.element(find.byType(Texture)), same(texture));
+
       changes.add(1);
       await tester.pump();
       expect(activeCursor(), SystemMouseCursors.text);

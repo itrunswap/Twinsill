@@ -54,7 +54,6 @@ use crate::{
     CaptureStatus, CaptureTarget, ControlPipe, FrameSize, IceServer, MediaError,
     PeerConnectionState, Preset, Quality,
     capture::{CaptureSettings, CaptureTask, FrameSink},
-    channel::{self, CURSOR_ATTRIBUTE},
     sound,
     still::{self, StillSource},
 };
@@ -63,7 +62,7 @@ use crate::{
 use crate::{
     PixelFrame, ReceivedSound,
     capture::{PROBE_HEIGHT, PROBE_WIDTH},
-    channel::POINTER_ATTRIBUTE,
+    channel::{self, CURSOR_ATTRIBUTE, POINTER_ATTRIBUTE},
     pixels::PixelPool,
     still::StillReceiver,
 };
@@ -226,6 +225,8 @@ impl Drop for Feed {
 
 pub struct HostPeer {
     pub cursor: Option<Arc<tokio::sync::watch::Receiver<nexdesk_core::CursorKind>>>,
+    /// Static overlay hint when the host draws the cursor in the capture instead.
+    pub cursor_fallback: Option<nexdesk_core::CursorKind>,
     link: HostLink,
     feed: Option<Arc<Feed>>,
     applied_quality: Mutex<Option<AppliedQuality>>,
@@ -514,6 +515,19 @@ impl HostMedia {
         offer: &str,
         shell: bool,
     ) -> Result<(HostPeer, DesktopPipes), MediaError> {
+        self.native_desktop_observed(link, options, offer, shell, &|_| {})
+            .await
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    pub async fn native_desktop_observed(
+        &self,
+        link: crate::NativeLink,
+        options: DesktopMediaSettings,
+        offer: &str,
+        shell: bool,
+        observe: &(dyn Fn(&'static str) + Sync),
+    ) -> Result<(HostPeer, DesktopPipes), MediaError> {
         use crate::native_send::NativeEncoderOutput;
 
         let pipes = DesktopPipes::native(
@@ -528,20 +542,10 @@ impl HostMedia {
                 pipes,
             ));
         }
-        let cursor = if matches!(
-            options.capture,
-            CaptureTarget::Source {
-                kind: crate::CaptureKind::Screen,
-                ..
-            }
-        ) && channel::advertised(offer, CURSOR_ATTRIBUTE)
-        {
-            crate::cursor::watch().await
-        } else {
-            None
-        };
+        let cursor = crate::cursor::for_capture(Some(options.capture), offer, observe).await;
+        observe("capture_start");
         let mut settings = CaptureSettings::new(self.cfg.fps);
-        settings.separate_cursor = cursor.is_some();
+        settings.separate_cursor = cursor.updates.is_some();
         #[cfg(target_os = "windows")]
         settings.chroma_444.store(link.start_chroma_444, Relaxed);
         let cap = Quality::new(crate::Preset::Auto, self.cfg.fps)
@@ -596,7 +600,8 @@ impl HostMedia {
         });
         Ok((
             HostPeer {
-                cursor,
+                cursor: cursor.updates,
+                cursor_fallback: cursor.fallback,
                 link: HostLink::Native {
                     link,
                     output: Some(output),
@@ -657,7 +662,7 @@ impl HostMedia {
     #[cfg(feature = "webrtc")]
     pub async fn answer(&self, offer: &str) -> Result<(HostPeer, String), MediaError> {
         let (peer, answer, _) = self
-            .answer_session(offer, None, IceOptions::Lan, false)
+            .answer_session(offer, None, IceOptions::Lan, false, &|_| {})
             .await?;
         Ok((peer, answer))
     }
@@ -668,10 +673,8 @@ impl HostMedia {
         offer: &str,
         settings: DesktopMediaSettings,
     ) -> Result<(HostPeer, String, DesktopPipes), MediaError> {
-        let (peer, answer, pipe) = self
-            .answer_session(offer, Some(settings), IceOptions::Lan, false)
-            .await?;
-        Ok((peer, answer, pipe.ok_or(MediaError::WebRtc)?))
+        self.answer_routed(offer, settings, IceOptions::Lan, false)
+            .await
     }
 
     #[cfg(feature = "webrtc")]
@@ -682,8 +685,21 @@ impl HostMedia {
         ice: IceOptions,
         shell: bool,
     ) -> Result<(HostPeer, String, DesktopPipes), MediaError> {
+        self.answer_routed_observed(offer, settings, ice, shell, &|_| {})
+            .await
+    }
+
+    #[cfg(feature = "webrtc")]
+    pub async fn answer_routed_observed(
+        &self,
+        offer: &str,
+        settings: DesktopMediaSettings,
+        ice: IceOptions,
+        shell: bool,
+        observe: &(dyn Fn(&'static str) + Sync),
+    ) -> Result<(HostPeer, String, DesktopPipes), MediaError> {
         let (peer, answer, pipe) = self
-            .answer_session(offer, Some(settings), ice, shell)
+            .answer_session(offer, Some(settings), ice, shell, observe)
             .await?;
         Ok((peer, answer, pipe.ok_or(MediaError::WebRtc)?))
     }
@@ -695,6 +711,7 @@ impl HostMedia {
         settings: Option<DesktopMediaSettings>,
         ice: IceOptions,
         shell: bool,
+        observe: &(dyn Fn(&'static str) + Sync),
     ) -> Result<(HostPeer, String, Option<DesktopPipes>), MediaError> {
         if settings.is_some_and(|settings| !settings.video_enabled) {
             let routed = ice.routed();
@@ -717,21 +734,8 @@ impl HostMedia {
         let desktop = settings.is_some();
         let extended = settings.as_ref().is_some_and(|settings| settings.extended);
         let wants_still = extended && still::advertised(offer);
-        let separate_cursor = settings.as_ref().is_some_and(|s| {
-            matches!(
-                s.capture,
-                CaptureTarget::Source {
-                    kind: crate::CaptureKind::Screen,
-                    ..
-                }
-            )
-        }) && channel::advertised(offer, CURSOR_ATTRIBUTE);
-        let cursor = if separate_cursor {
-            crate::cursor::watch().await
-        } else {
-            None
-        };
-        let separate_cursor = cursor.is_some();
+        let cursor = crate::cursor::for_capture(settings.map(|s| s.capture), offer, observe).await;
+        let separate_cursor = cursor.updates.is_some();
         let wants_pointer = desktop && channel::advertised(offer, POINTER_ATTRIBUTE);
         let large_still = still::large_frames(offer);
         let encoding = settings.as_ref().and_then(|settings| settings.encoding);
@@ -795,6 +799,7 @@ impl HostMedia {
             .transpose()?;
         peer.connection.set_remote_description(offer).await?;
         let feed = if let Some(settings) = settings {
+            observe("capture_start");
             self.create_feed(
                 CaptureSetup {
                     target: settings.capture,
@@ -923,7 +928,8 @@ impl HostMedia {
         }
         Ok((
             HostPeer {
-                cursor,
+                cursor: cursor.updates,
+                cursor_fallback: cursor.fallback,
                 link: HostLink::WebRtc {
                     peer,
                     sender: Some(sender),
@@ -1120,6 +1126,7 @@ impl HostPeer {
     fn file_transfer(link: HostLink) -> Self {
         Self {
             cursor: None,
+            cursor_fallback: None,
             link,
             feed: None,
             applied_quality: Mutex::new(None),
