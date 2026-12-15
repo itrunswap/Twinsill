@@ -26,7 +26,7 @@ extension _WorkspaceCommands on _AppShellState {
     final selected = await NdModal.show<NdCommand>(
       context,
       builder: (_) => ListenableBuilder(
-        listenable: _commandUpdates,
+        listenable: _devicesUpdates,
         builder: (_, _) => NdCommandPalette(
           commands: _commands(),
           direct: _connecting.value ? null : _directCommand,
@@ -67,9 +67,12 @@ extension _WorkspaceCommands on _AppShellState {
       for (final destination in WorkspaceDestination.values)
         NdCommand(
           id: 'go-${destination.name}',
-          label: '前往${destination.label}',
+          label: destination == WorkspaceDestination.wall
+              ? '打开屏幕墙'
+              : '前往${destination.label}',
           glyph: destination.glyph,
           keywords: switch (destination) {
+            WorkspaceDestination.wall => const ['前往屏幕墙', 'wall'],
             WorkspaceDestination.transfer => const [
               '文件传输',
               '传输',
@@ -85,6 +88,32 @@ extension _WorkspaceCommands on _AppShellState {
           },
           run: () => _selectPage(destination),
         ),
+      if (!_connecting.value)
+        NdCommand(
+          id: 'add-device',
+          label: '连接新设备',
+          glyph: NdGlyph.add,
+          keywords: const ['添加设备', '设备 ID', '局域网 IP'],
+          run: () => unawaited(_quickConnect()),
+        ),
+      if (_canChangeTheme)
+        NdCommand(
+          id: 'toggle-device-cover',
+          label: '切换设备卡片封面风格',
+          glyph: NdGlyph.palette,
+          keywords: const ['柔光微景', '深邃石板', '外观', 'cover'],
+          run: () => unawaited(
+            _saveAppearance(
+              _preferences.withValue(
+                WorkspacePreferences.deviceCoverStyleKey,
+                (_preferences.deviceCoverStyle == DeviceCoverStyle.soft
+                        ? DeviceCoverStyle.slate
+                        : DeviceCoverStyle.soft)
+                    .name,
+              ),
+            ),
+          ),
+        ),
       if (_canToggleReceiver)
         NdCommand(
           id: 'toggle-receiver',
@@ -96,17 +125,19 @@ extension _WorkspaceCommands on _AppShellState {
     ];
   }
 
-  NdCommand _deviceCommand(RecentDevice device, String status) => NdCommand(
-    id: recentTarget(device),
-    label: formatDeviceId(device.label),
-    glyph: device.origin == null ? NdGlyph.lan : NdGlyph.desktop,
-    detail: device.origin == null
-        ? device.endpoint
-        : formatDeviceId(device.address),
-    keywords: [device.address, device.group, status],
-    run: () =>
-        unawaited(_connect(recent: device, mode: DeviceConnectionMode.control)),
-  );
+  NdCommand _deviceCommand(RecentDevice device, String status) {
+    final display = DeviceDisplayInfo.resolve(_withMetadata(device));
+    return NdCommand(
+      id: recentTarget(device),
+      label: display.title,
+      glyph: deviceOsGlyph(display.os, lan: display.isLan),
+      detail: display.subtitleCode ?? display.channel,
+      keywords: [device.address, device.group, status, ?display.hostName],
+      run: () => unawaited(
+        _connect(recent: device, mode: DeviceConnectionMode.control),
+      ),
+    );
+  }
 
   NdCommand? _directCommand(String query) {
     final validator = widget.validator;
@@ -130,16 +161,10 @@ extension _WorkspaceCommands on _AppShellState {
       glyph: NdGlyph.link,
       detail: isId ? formatDeviceId(id) : endpoint.endpoint,
       run: () => unawaited(
-        _connect(
-          mode: DeviceConnectionMode.control,
-          input: (
-            lan: !isId,
-            address: address,
-            port: '$port',
-            code: '',
-            security: false,
-            remember: null,
-          ),
+        _quickConnect(
+          initial: isId ? AddDeviceEntry.id : AddDeviceEntry.lan,
+          initialAddress: address,
+          defaultPort: isId ? null : port,
         ),
       ),
     );

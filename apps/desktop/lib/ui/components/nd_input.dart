@@ -184,6 +184,7 @@ class NdSearchInput extends StatelessWidget {
   const NdSearchInput({
     super.key,
     required this.controller,
+    this.fieldKey,
     this.hint = '搜索',
     this.autofocus = false,
     this.focusNode,
@@ -193,6 +194,7 @@ class NdSearchInput extends StatelessWidget {
   });
 
   final TextEditingController controller;
+  final Key? fieldKey;
   final FocusNode? focusNode;
   final String hint;
   final bool autofocus;
@@ -201,6 +203,7 @@ class NdSearchInput extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => NdInput(
+    fieldKey: fieldKey,
     controller: controller,
     prefixGlyph: NdGlyph.search,
     hint: hint,

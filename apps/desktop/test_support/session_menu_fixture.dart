@@ -1,11 +1,22 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:twinsill_desktop/connection/video_quality.dart';
 import 'package:twinsill_desktop/lan/native_collaboration.dart';
 import 'package:twinsill_desktop/lan/native_desktop.dart';
 import 'package:twinsill_desktop/lan/physical_display_mode.dart';
 import 'package:twinsill_desktop/preview/native_preview.dart';
+
+// An unmocked platform call can outlive a fake-async widget test. Deliver
+// the same missing-plugin reply as a runner without a standalone wall.
+void useEmbeddedWall() {
+  TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+      .setMockMethodCallHandler(
+        const MethodChannel('dev.nexdesk/wall_window'),
+        (_) async => throw MissingPluginException(),
+      );
+}
 
 const slowMode = PhysicalDisplayMode(1920, 1080, 24000);
 const fastMode = PhysicalDisplayMode(1920, 1080, 144000);
@@ -188,6 +199,7 @@ class MenuCollaborationFixture extends Fake implements NativeCollaboration {
   final calls = <String>[];
   final lockRequests = <(int, bool, bool)>[];
   final powerRequests = <(int, String)>[];
+  final textRequests = <(int, int, String)>[];
   final lockOnDisconnect = <int, bool>{};
   int deviceProbes = 0;
   Map<String, String> devices = const {
@@ -243,6 +255,15 @@ class MenuCollaborationFixture extends Fake implements NativeCollaboration {
   }) async {
     calls.add(kind);
     switch (kind) {
+      case 'text':
+        textRequests.add((
+          viewer,
+          fields['generation'] as int,
+          fields['text'] as String,
+        ));
+        return const {
+          'ok': {'kind': 'ok'},
+        };
       case 'power_action':
         powerRequests.add((viewer, fields['action'] as String));
         return const {

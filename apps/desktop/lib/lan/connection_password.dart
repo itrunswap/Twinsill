@@ -1,6 +1,8 @@
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../connection/connection_attempt.dart';
 import '../connection/device_id.dart';
 import '../connection/password_policy.dart';
 import '../connection/session_permissions.dart';
@@ -42,27 +44,53 @@ final class ConnectionPassword {
   final bool deviceAuthorization;
   final bool security;
   final int capabilities;
+
+  // A stored request has no manual password to fall back to.
+  ConnectionPassword? withSavePolicy(bool enabled) {
+    if (enabled) return this;
+    if (stored) return null;
+    if (!remember) return this;
+    return ConnectionPassword(
+      code: code,
+      control: control,
+      remember: false,
+      stored: false,
+      capabilities: capabilities,
+      deviceAuthorization: deviceAuthorization,
+      security: security,
+    );
+  }
 }
 
 Future<ConnectionPassword?> askConnectionPassword(
   BuildContext context, {
+  ConnectionAttempt? attempt,
   required String target,
   required bool saved,
   required bool offersCollaboration,
   bool videoEnabled = true,
   bool allowRemember = true,
+  ValueListenable<bool>? passwordPolicy,
   DesktopPermissions permissions = const DesktopPermissions(),
-}) => NdModal.show<ConnectionPassword>(
-  context,
-  builder: (_) => _PasswordDialog(
+}) {
+  Widget dialog(bool enabled) => _PasswordDialog(
     target: target,
-    saved: saved && allowRemember,
-    allowRemember: allowRemember,
+    saved: saved && allowRemember && enabled,
+    allowRemember: allowRemember && enabled,
     offersCollaboration: offersCollaboration,
     videoEnabled: videoEnabled,
     permissions: permissions,
-  ),
-);
+  );
+  return (attempt ?? ConnectionAttempt()).show<ConnectionPassword>(
+    context,
+    builder: (_) => passwordPolicy == null
+        ? dialog(true)
+        : ValueListenableBuilder<bool>(
+            valueListenable: passwordPolicy,
+            builder: (_, enabled, _) => dialog(enabled),
+          ),
+  );
+}
 
 class _PasswordDialog extends StatefulWidget {
   const _PasswordDialog({
@@ -90,6 +118,13 @@ class _PasswordDialogState extends State<_PasswordDialog> {
   bool _obscure = true;
   bool _security = false;
   bool get _valid => _stored || isSecurityPassword(_code.text);
+
+  @override
+  void didUpdateWidget(_PasswordDialog oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.saved) _stored = false;
+    if (!widget.allowRemember) _remember = false;
+  }
 
   void _submit() {
     if (!_valid) return;

@@ -28,14 +28,14 @@ pub use audio::{
 pub use clipboard::Clipboard;
 pub use display::{DisplayMode, Monitor};
 pub use remote_devices::{RemoteDevices, probe_devices};
-pub use system_info::{SystemInfo, system_info, system_name};
+pub use system_info::{SystemInfo, host_name, system_info, system_name};
 
-#[cfg(target_os = "macos")]
-pub use native::capture_display_ids;
 pub use native::{
     NativeInput, initialize, lock_screen, request_permissions, restart_computer, screen_region,
     set_keep_display_awake, set_prevent_sleep, shutdown_computer,
 };
+#[cfg(target_os = "macos")]
+pub use native::{capture_display_ids, screen_recording_allowed};
 #[cfg(target_os = "windows")]
 pub use native::{file_volumes, prepare_managed_receiver};
 

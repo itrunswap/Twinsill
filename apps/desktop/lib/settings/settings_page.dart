@@ -41,6 +41,9 @@ enum SettingsCategory {
 }
 
 class SettingsPage extends StatelessWidget {
+  static const _menuWidth = 184.0;
+  static const _contentWidth = 880.0;
+
   const SettingsPage({
     super.key,
     required this.category,
@@ -78,51 +81,61 @@ class SettingsPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Padding(
     padding: const EdgeInsets.fromLTRB(NdSpace.xxl, NdSpace.xl, NdSpace.xxl, 0),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: NdSpace.md,
-      children: [
-        Row(
-          spacing: NdSpace.sm,
-          children: [
-            Expanded(
-              child: Text(
-                '设置',
-                style: NdTextStyle.title.copyWith(color: context.nd.text),
-              ),
-            ),
-            if (host?.hasDeferredSettings == true)
-              const Tooltip(
-                message: '更改将在当前来访会话结束后应用。',
-                child: NdBadge('待生效', tone: NdBadgeTone.amber),
-              ),
-            NdButton(
-              glyph: NdGlyph.refresh,
-              onPressed: saving ? null : () => _restore(context),
-              child: const Text('恢复默认设置'),
-            ),
-          ],
+    child: Align(
+      alignment: AlignmentDirectional.topStart,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(
+          maxWidth: _menuWidth + NdSpace.lg + _contentWidth,
         ),
-        if (suggestedDirectory != null)
-          NdCard(
-            padding: const EdgeInsets.all(NdSpace.sm),
-            child: Row(
-              spacing: NdSpace.sm,
-              children: [
-                const Expanded(
-                  child: Text('确认切换 ID 服务后继续连接。', style: NdTextStyle.body),
-                ),
-                NdButton(
-                  variant: NdButtonVariant.ghost,
-                  onPressed: onCancelDirectory,
-                  child: const Text('取消切换'),
-                ),
-              ],
+        child: _content(context),
+      ),
+    ),
+  );
+
+  Widget _content(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    spacing: NdSpace.md,
+    children: [
+      Row(
+        spacing: NdSpace.sm,
+        children: [
+          Expanded(
+            child: Text(
+              '设置',
+              style: NdTextStyle.title.copyWith(color: context.nd.text),
             ),
           ),
-        Expanded(child: _layout()),
-      ],
-    ),
+          if (host?.hasDeferredSettings == true)
+            const Tooltip(
+              message: '更改将在当前来访会话结束后应用。',
+              child: NdBadge('待生效', tone: NdBadgeTone.amber),
+            ),
+          NdButton(
+            glyph: NdGlyph.refresh,
+            onPressed: saving ? null : () => _restore(context),
+            child: const Text('恢复默认设置'),
+          ),
+        ],
+      ),
+      if (suggestedDirectory != null)
+        NdCard(
+          padding: const EdgeInsets.all(NdSpace.sm),
+          child: Row(
+            spacing: NdSpace.sm,
+            children: [
+              const Expanded(
+                child: Text('确认切换 ID 服务后继续连接。', style: NdTextStyle.body),
+              ),
+              NdButton(
+                variant: NdButtonVariant.ghost,
+                onPressed: onCancelDirectory,
+                child: const Text('取消切换'),
+              ),
+            ],
+          ),
+        ),
+      Expanded(child: _layout()),
+    ],
   );
 
   Widget _layout() => LayoutBuilder(
@@ -172,7 +185,7 @@ class SettingsPage extends StatelessWidget {
           : Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                SizedBox(width: 184, child: menu),
+                SizedBox(width: _menuWidth, child: menu),
                 const SizedBox(width: NdSpace.lg),
                 Expanded(child: main),
               ],
@@ -184,15 +197,9 @@ class SettingsPage extends StatelessWidget {
       SingleChildScrollView(
         key: PageStorageKey(section),
         padding: const EdgeInsets.only(bottom: NdSpace.xxl),
-        child: Align(
-          alignment: Alignment.topLeft,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 760),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: _groups(context, section),
-            ),
-          ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: _groups(context, section),
         ),
       );
 
@@ -255,7 +262,7 @@ class SettingsPage extends StatelessWidget {
                     _set(WorkspacePreferences.autoOpenDownloadDirKey, value),
         ),
       ],
-      SettingsCategory.appearance => [_themeSettings(context)],
+      SettingsCategory.appearance => _appearanceSettings(context),
       SettingsCategory.display => [
         _group('全局连接设置', '为新会话配置默认窗口与单设备预设', [
           _toggle(
@@ -366,12 +373,16 @@ class SettingsPage extends StatelessWidget {
           if (config != null) ...[
             _row(
               '编码格式',
-              '本机作为被控端时优先使用的格式，由两端协商。',
+              config.usesNativeUdp
+                  ? 'Native UDP 由两端协商编码格式。VP8 仅适用于 WebRTC。'
+                  : '本机作为被控端时优先使用的格式，由两端协商。',
               NdSelect<DesktopVideoCodec>(
                 width: 216,
-                value: config.videoCodec,
+                value: config.effectiveVideoCodec,
                 options: {
-                  for (final item in DesktopVideoCodec.values) item: item.label,
+                  for (final item in DesktopVideoCodec.values)
+                    if (!config.usesNativeUdp || item != DesktopVideoCodec.vp8)
+                      item: item.label,
                 },
                 onChanged: !canApply
                     ? null
@@ -386,11 +397,13 @@ class SettingsPage extends StatelessWidget {
             ),
             _row(
               '硬编优先',
-              '本机作为被控端时优先使用显卡硬件编码。',
+              config.usesNativeUdp
+                  ? 'Native UDP 优先使用硬件编码。切换至 WebRTC 可选择强制软编。'
+                  : '本机作为被控端时优先使用显卡硬件编码。',
               NdSwitch(
-                value: !config.softwareEncoding,
+                value: !config.effectiveSoftwareEncoding,
                 label: '硬编优先',
-                onChanged: !canApply
+                onChanged: !canApply || config.usesNativeUdp
                     ? null
                     : (value) => onReceiverChanged(
                         config.withLanListener(softwareEncoding: !value),
@@ -444,10 +457,30 @@ class SettingsPage extends StatelessWidget {
             'forward_shortcuts',
             fallback: true,
           ),
+          _row(
+            '远控中文输入法',
+            preferences.unicodeInput
+                ? '使用被控端输入法时，在远端选字。使用本机输入法时，在本机选字后将文字发送到远端。'
+                : '当前使用被控端输入法。使用本机输入法需先开启下方 Unicode 文本直传。',
+            NdSelect<String>(
+              width: 216,
+              value: preferences.unicodeInput
+                  ? preferences.remoteImeMode.name
+                  : RemoteImeMode.remote.name,
+              options: const {'remote': '使用被控端输入法（推荐）', 'local': '使用本机输入法直输'},
+              onChanged: saving || !preferences.unicodeInput
+                  ? null
+                  : (mode) {
+                      if (mode != null) {
+                        _set(WorkspacePreferences.remoteImeModeKey, mode);
+                      }
+                    },
+            ),
+          ),
           _toggle(
             '本地输入法直传（Unicode）',
             '在已授权的会话中允许使用本机输入法发送文本。',
-            'unicode_input',
+            WorkspacePreferences.unicodeInputKey,
             fallback: true,
           ),
         ]),
@@ -625,14 +658,17 @@ class SettingsPage extends StatelessWidget {
       _group('被控共享范围', '选择来访会话可以访问的显示器与文件。', [
         _row(
           '初始共享显示器',
-          '新来访会话首先看到的画面。',
+          host?.sourceIssue ?? '新来访会话首先看到的画面。',
           _receiverSelection(
             value: config.source,
             options: {
               '': '自动选择显示器',
               for (final source in host?.sources ?? const <HostSource>[])
-                source.id: source.label,
-              if (config.source.isNotEmpty &&
+                if (!config.usesNativeUdp || source.id != 'picker')
+                  source.id: source.label,
+              if (config.usesNativeUdp && config.source == 'picker')
+                'picker': '系统选屏（仅 WebRTC）'
+              else if (config.source.isNotEmpty &&
                   host?.sources.any((source) => source.id == config.source) !=
                       true)
                 config.source: '之前的显示器暂不可用',
@@ -897,52 +933,128 @@ class SettingsPage extends StatelessWidget {
     ],
   );
 
-  Widget _themeSettings(BuildContext context) {
+  List<Widget> _appearanceSettings(BuildContext context) {
     final blocked = appearanceSaving ?? saving;
-    return _group('外观与显示', '设置工作台与独立远控窗口的显示方式。', [
-      _row(
-        '明暗模式',
-        '跟随系统会在系统外观改变时自动切换。',
-        NdSegmented<ThemeMode>(
-          key: const ValueKey('settings-theme-mode'),
-          value: preferences.themeMode,
-          options: const {
-            ThemeMode.system: '跟随系统',
-            ThemeMode.light: '亮色',
-            ThemeMode.dark: '暗色',
-          },
-          onChanged: blocked
-              ? null
-              : (mode) {
-                  if (mode != preferences.themeMode) {
-                    (onAppearanceChanged ?? onSave)(
-                      preferences.withThemeMode(mode),
-                    );
-                  }
+    final save = onAppearanceChanged ?? onSave;
+    ValueChanged<T>? select<T extends Enum>(String key, T current) {
+      if (blocked) return null;
+      return (value) {
+        if (value != current) save(preferences.withValue(key, value.name));
+      };
+    }
+
+    final setCover = select(
+      WorkspacePreferences.deviceCoverStyleKey,
+      preferences.deviceCoverStyle,
+    );
+    return [
+      _group('主题与视觉', '', [
+        _row(
+          '明暗模式',
+          '跟随系统会在系统外观改变时自动切换。',
+          NdSegmented<ThemeMode>(
+            key: const ValueKey('settings-theme-mode'),
+            value: preferences.themeMode,
+            options: const {
+              ThemeMode.system: '跟随系统',
+              ThemeMode.light: '亮色',
+              ThemeMode.dark: '暗色',
+            },
+            onChanged: blocked
+                ? null
+                : (mode) {
+                    if (mode != preferences.themeMode) {
+                      save(preferences.withThemeMode(mode));
+                    }
+                  },
+          ),
+        ),
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _row(
+              '设备卡片封面',
+              '同步应用于最近连接、设备和文件中心的卡片视图。',
+              NdSegmented<DeviceCoverStyle>(
+                value: preferences.deviceCoverStyle,
+                options: const {
+                  DeviceCoverStyle.soft: '柔光微景',
+                  DeviceCoverStyle.slate: '深邃石板',
                 },
+                onChanged: setCover,
+              ),
+            ),
+            Row(
+              spacing: NdSpace.md,
+              children: [
+                for (final style in DeviceCoverStyle.values)
+                  Expanded(
+                    child: _CoverPreview(
+                      style: style,
+                      selected: style == preferences.deviceCoverStyle,
+                      onPressed: setCover == null
+                          ? null
+                          : () => setCover(style),
+                    ),
+                  ),
+              ],
+            ),
+          ],
         ),
-      ),
-      if (defaultTargetPlatform == TargetPlatform.windows ||
-          defaultTargetPlatform == TargetPlatform.macOS)
+      ]),
+      _group('工作台布局与窗口', '', [
+        _row(
+          '远程协助布局',
+          '左右双核并排显示本机凭证与控制区，最多展示 6 台最近连接的设备。',
+          NdSegmented<AssistLayout>(
+            value: preferences.assistLayout,
+            options: const {
+              AssistLayout.stacked: '上下标准',
+              AssistLayout.split: '左右双核',
+            },
+            onChanged: select(
+              WorkspacePreferences.assistLayoutKey,
+              preferences.assistLayout,
+            ),
+          ),
+        ),
+        _row(
+          '设备页布局',
+          '列表为全宽工作台，可在列表右上角切换卡片视图与列表视图。',
+          NdSegmented<DevicesLayout>(
+            value: preferences.devicesLayout,
+            options: const {
+              DevicesLayout.split: '分栏详情',
+              DevicesLayout.list: '列表',
+            },
+            onChanged: select(
+              WorkspacePreferences.devicesLayoutKey,
+              preferences.devicesLayout,
+            ),
+          ),
+        ),
+        if (defaultTargetPlatform == TargetPlatform.windows ||
+            defaultTargetPlatform == TargetPlatform.macOS)
+          _toggle(
+            '使用多标签模式打开新连接',
+            '开启后弹出多台设备合并在同一个窗口内以标签页切换；关闭后每台设备打开各自独立的系统窗口。',
+            WorkspacePreferences.multiTabWindowKey,
+            fallback: true,
+          ),
         _toggle(
-          '使用多标签模式打开新连接',
-          '开启后弹出多台设备合并在同一个窗口内以标签页切换；关闭后每台设备打开各自独立的系统窗口。',
-          WorkspacePreferences.multiTabWindowKey,
-          fallback: true,
+          '标签页显示设备代码',
+          '在远控标签页和屏幕墙标签上优先显示设备代码（设备 ID / 地址），便于按编号区分。',
+          WorkspacePreferences.tabShowDeviceCodeKey,
         ),
-      _toggle(
-        '标签页显示设备代码',
-        '在远控标签页和屏幕墙标签上优先显示设备代码（设备 ID / 地址），便于按编号区分。',
-        WorkspacePreferences.tabShowDeviceCodeKey,
-      ),
-      Padding(
-        padding: const EdgeInsets.only(top: NdSpace.md),
-        child: Text(
-          '界面使用 Inter 和 HarmonyOS Sans SC 字体。',
-          style: NdTextStyle.caption.copyWith(color: context.nd.textMuted),
+        Padding(
+          padding: const EdgeInsets.only(top: NdSpace.md),
+          child: Text(
+            '界面使用 Inter 和 HarmonyOS Sans SC 字体。',
+            style: NdTextStyle.caption.copyWith(color: context.nd.textMuted),
+          ),
         ),
-      ),
-    ]);
+      ]),
+    ];
   }
 
   Widget _macModifierSettings() {

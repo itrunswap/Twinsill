@@ -31,6 +31,8 @@ enum NdGlyph {
   edit,
   file,
   external,
+  grid,
+  list,
   fullscreen,
   fullscreenExit,
   fitScreen,
@@ -135,6 +137,17 @@ class _GlyphPainter extends CustomPainter {
     }
 
     switch (glyph) {
+      case NdGlyph.grid:
+        for (final x in [3.5, 13.5]) {
+          for (final y in [3.5, 13.5]) {
+            box(x, y, 7, 7, 1.5);
+          }
+        }
+      case NdGlyph.list:
+        for (final y in [5.5, 12.0, 18.5]) {
+          canvas.drawCircle(Offset(4, y), 1.6, ink);
+          line(9, y, 20.5, y);
+        }
       case NdGlyph.wall:
         for (final x in [3.0, 13.0]) {
           for (final y in [3.0, 13.0]) {
@@ -539,7 +552,11 @@ class _GlyphPainter extends CustomPainter {
         line(4, 12, 15, 12);
         line(4, 18, 10, 18);
       case NdGlyph.play:
-        path(const [Offset(8, 5), Offset(19, 12), Offset(8, 19)], closed: true);
+        path(
+          const [Offset(8, 5), Offset(19, 12), Offset(8, 19)],
+          solid: filled,
+          closed: true,
+        );
       case NdGlyph.pause:
         line(8, 5, 8, 19);
         line(16, 5, 16, 19);

@@ -480,7 +480,11 @@ interface class NativeDesktop {
 
   Future<Object?> local(Map<String, Object?> request) {
     final path = preview.libraryPath;
-    return Isolate.run(() => _localOperation(path, request));
+    // The existing native ABI names the set_recent_group operation recent_group.
+    final wire = request['operation'] == 'set_recent_group'
+        ? {...request, 'operation': 'recent_group'}
+        : request;
+    return Isolate.run(() => _localOperation(path, wire));
   }
 }
 
@@ -598,6 +602,11 @@ final class LocalSettingsIssue extends StateError {
   String toString() => message;
 }
 
+String? _optionalText(Object? value) {
+  final text = value is String ? value.trim() : '';
+  return text.isEmpty ? null : text;
+}
+
 final class DesktopInfo {
   const DesktopInfo({
     this.identity,
@@ -629,6 +638,7 @@ final class DesktopInfo {
     this.renderMs,
     this.os = '',
     this.remoteOs,
+    this.hostName,
     this.appVersion = '',
     this.storageFailed = false,
     this.savedCredentials,
@@ -679,10 +689,14 @@ final class DesktopInfo {
       decodeMs: (json['decode_ms'] as num?)?.toDouble(),
       renderMs: (json['render_ms'] as num?)?.toDouble(),
       os: json['os'] as String? ?? '',
-      remoteOs: switch (data['host_os'] ?? data['os'] ?? json['os']) {
-        'macOS' || 'macos' => 'macOS',
-        'Windows' || 'windows' => 'Windows',
-        'Linux' || 'linux' => 'Linux',
+      hostName: _optionalText(data['host_name']),
+      remoteOs: switch ((_optionalText(data['host_os']) ??
+              _optionalText(data['os']) ??
+              _optionalText(json['os']))
+          ?.toLowerCase()) {
+        'macos' => 'macOS',
+        'windows' => 'Windows',
+        'linux' => 'Linux',
         _ => null,
       },
       appVersion: json['app_version'] as String? ?? '',
@@ -706,7 +720,7 @@ final class DesktopInfo {
   final String? renderBackend;
   final double? decodeMs, renderMs;
   final String os, appVersion;
-  final String? remoteOs;
+  final String? remoteOs, hostName;
   final bool canInput, storageFailed, mediaInterrupted;
   final bool sessionSecuritySupported;
   final bool? lockOnDisconnect;
@@ -746,6 +760,7 @@ final class DesktopInfo {
       renderMs == other.renderMs &&
       os == other.os &&
       remoteOs == other.remoteOs &&
+      hostName == other.hostName &&
       appVersion == other.appVersion &&
       listEquals(displays, other.displays);
 }
@@ -773,8 +788,12 @@ final class RecentDevice {
     this.origin,
     this.connectedAt,
     this.identity,
+    this.hostName,
+    this.hostOs,
   });
   factory RecentDevice.fromJson(Map json) => RecentDevice(
+    hostName: _optionalText(json['host_name']),
+    hostOs: _optionalText(json['host_os']),
     endpoint: json['endpoint'] as String,
     address: json['address'] as String,
     port: json['port'] as int,
@@ -785,6 +804,8 @@ final class RecentDevice {
     identity: json['identity'] as String?,
   );
   factory RecentDevice.fromDirectory(Map json) => RecentDevice(
+    hostName: _optionalText(json['host_name']),
+    hostOs: _optionalText(json['host_os']),
     endpoint: "${json['device']} · ${json['origin']}",
     address: json['device'] as String,
     port: 0,
@@ -796,8 +817,25 @@ final class RecentDevice {
     identity: json['identity'] as String?,
   );
   final String endpoint, address, label, group;
-  final String? origin, identity;
+  final String? origin, identity, hostName, hostOs;
   final int port;
   final int? connectedAt;
   final bool remembered;
+
+  RecentDevice withHostMetadata(String? name, String? os) {
+    if (name == hostName && os == hostOs) return this;
+    return RecentDevice(
+      endpoint: endpoint,
+      address: address,
+      port: port,
+      label: label,
+      remembered: remembered,
+      group: group,
+      origin: origin,
+      identity: identity,
+      connectedAt: connectedAt,
+      hostName: name,
+      hostOs: os,
+    );
+  }
 }

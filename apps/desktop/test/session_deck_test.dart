@@ -1,14 +1,20 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:twinsill_desktop/connection/desktop_settings.dart';
+import 'package:twinsill_desktop/connection/transport_engine.dart';
+import 'package:twinsill_desktop/connection/window_connection.dart';
+import 'package:twinsill_desktop/lan/connection_password.dart';
 import 'package:twinsill_desktop/lan/native_collaboration.dart';
 import 'package:twinsill_desktop/lan/native_desktop.dart';
 import 'package:twinsill_desktop/lan/remote_surface.dart';
 import 'package:twinsill_desktop/lan/session_deck_screen.dart';
 import 'package:twinsill_desktop/lan/session_window.dart';
+import 'package:twinsill_desktop/preview/native_preview.dart';
 import 'package:twinsill_desktop/session/cascading_menu.dart';
 import 'package:twinsill_desktop/session/session_control_bar.dart';
 import 'package:twinsill_desktop/settings/workspace_preferences.dart';
@@ -41,6 +47,7 @@ SessionWindowLaunch _launch(
   int id, {
   WorkspacePreferences preferences = const WorkspacePreferences(),
   bool fromWall = true,
+  bool saved = false,
   bool controlPaused = false,
 }) => SessionWindowLaunch(
   viewer: id,
@@ -49,7 +56,7 @@ SessionWindowLaunch _launch(
   port: 0,
   origin: 'https://example.test',
   settings: const DesktopSettings(),
-  saved: false,
+  saved: saved,
   fromWall: fromWall,
   controlPaused: controlPaused,
   preferences: preferences,
@@ -165,7 +172,236 @@ Future<void> _rightClick(WidgetTester tester, int id) async {
   await tester.pumpAndSettle();
 }
 
+class _SlowDeck extends _DeckDesktop {
+  final gate = Completer<void>();
+  bool pending = false;
+  @override
+  Future<Object?> local(Map<String, Object?> req) async {
+    if (req['operation'] == 'recent') {
+      pending = true;
+      await gate.future;
+    }
+    return super.local(req);
+  }
+}
+
 void main() {
+  testWidgets('delayed history while closing', (tester) async {
+    final native = _SlowDeck();
+    await _open(tester, native, []);
+    await _tap(tester, find.byTooltip('快速连接新设备'));
+    expect(native.pending, isTrue);
+    final closing = _command(tester, 'requestCloseWindow');
+    await tester.pumpAndSettle();
+    expect(find.text('关闭远控窗口？'), findsOneWidget);
+    native.gate.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('从近期设备新建标签'), findsNothing);
+    expect(find.text('继续会话').hitTestable(), findsOneWidget);
+    await _tap(tester, find.text('继续会话'));
+    await _tap(tester, find.byTooltip('快速连接新设备'));
+    expect(find.text('从近期设备新建标签'), findsOneWidget);
+    await _tap(tester, find.text('取消'));
+    await closing;
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+  testWidgets('late addTab during close all', (tester) async {
+    final native = _DeckDesktop();
+    await _open(tester, native, []);
+    final closing = _command(tester, 'requestCloseWindow');
+    await tester.pumpAndSettle();
+    expect(find.text('关闭远控窗口？'), findsOneWidget);
+    await _command(tester, 'addTab', _launch(8).encode());
+    await _poll(tester);
+    await _tap(tester, find.text('关闭全部标签'));
+    expect(native.preview.stopped, isEmpty);
+    expect(find.text('将断开此窗口中的 2 路远程连接。'), findsOneWidget);
+    await _tap(tester, find.text('关闭全部标签'));
+    await closing;
+    expect(native.preview.stopped, [7, 8]);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+  testWidgets('open picker receives new tab that matches choice', (
+    tester,
+  ) async {
+    final native = _DeckDesktop();
+    final calls = <MethodCall>[];
+    await _open(tester, native, calls);
+    await _tap(tester, find.byTooltip('快速连接新设备'));
+    expect(find.text('从近期设备新建标签'), findsOneWidget);
+    bool canSubmit() =>
+        tester
+            .widget<NdButton>(find.widgetWithText(NdButton, '打开远控标签'))
+            .onPressed !=
+        null;
+    await _tap(tester, find.text('新设备').first);
+    expect(canSubmit(), isTrue);
+    await _command(
+      tester,
+      'addTab',
+      const SessionWindowLaunch(
+        viewer: 10,
+        address: '192.168.1.10',
+        port: 53980,
+        origin: null,
+        settings: DesktopSettings(),
+        saved: true,
+      ).encode(),
+    );
+    await _poll(tester);
+    expect(find.text('标签已开'), findsNWidgets(2));
+    expect(canSubmit(), isFalse);
+    final closing = _command(tester, 'requestCloseTab', 10);
+    await tester.pumpAndSettle();
+    await _tap(tester, find.text('断开连接'));
+    await closing;
+    await tester.pumpAndSettle();
+    expect(find.text('标签已开'), findsOneWidget);
+    expect(canSubmit(), isFalse);
+    await _tap(tester, find.text('新设备').first);
+    expect(canSubmit(), isTrue);
+    await _tap(tester, find.text('取消'));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  test(
+    'a delayed password preference read cannot undo a newer broadcast',
+    () async {
+      final native = _LivePrefsDeck();
+      final policy = WindowPasswordPolicy(native, true);
+      final read = Completer<bool>();
+      native.pending = read.future;
+      final refresh = policy.refresh();
+      policy.update(false);
+      read.complete(true);
+      await refresh;
+      expect(policy.value, isFalse);
+      native.pending = null;
+      await policy.refresh();
+      expect(policy.value, isTrue);
+      native.pending = Future.error(StateError('unavailable'));
+      await policy.refresh();
+      expect(policy.value, isFalse);
+      policy.dispose();
+    },
+  );
+
+  testWidgets(
+    'an open stored password prompt switches to manual input and can opt in again',
+    (tester) async {
+      final native = _LivePrefsDeck();
+      await _open(tester, native, [], initial: _launch(7, saved: true));
+      await _reconnect(tester, native);
+      expect(find.text('使用已保存的密码'), findsOneWidget);
+      native.save = false;
+      await _command(tester, 'savePasswords', false);
+      await tester.pumpAndSettle();
+      expect(find.text('使用已保存的密码'), findsNothing);
+      expect(find.text('记住密码'), findsNothing);
+      await tester.enterText(
+        find.byKey(const ValueKey('connection-password')),
+        'Ab12Cd',
+      );
+      native.save = true;
+      await _command(tester, 'savePasswords', true);
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<NdCheckbox>(find.widgetWithText(NdCheckbox, '记住密码'))
+            .value,
+        isFalse,
+      );
+      await _tap(tester, find.text('记住密码'));
+      await _tap(tester, find.text('确认连接'));
+      expect(native.requested.single.stored, isFalse);
+      expect(native.requested.single.remember, isTrue);
+      expect(native.requested.single.code, 'Ab12Cd');
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'a missed password broadcast cannot reuse a saved secret on reconnect',
+    (tester) async {
+      final native = _LivePrefsDeck();
+      await _open(tester, native, [], initial: _launch(7, saved: true));
+      await _reconnect(tester, native);
+      expect(find.text('使用已保存的密码'), findsOneWidget);
+      native.save = false;
+      await _tap(tester, find.text('确认连接'));
+      expect(native.requested, isEmpty);
+      expect(find.text('已关闭保存密码，请重新连接并手动输入密码。'), findsOneWidget);
+      await _tap(tester, find.text('重新连接'));
+      expect(find.text('使用已保存的密码'), findsNothing);
+      await _confirmPassword(tester);
+      expect(native.requested.single.stored, isFalse);
+      expect(native.requested.single.remember, isFalse);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'open deck reads the current password preference for add and reconnect',
+    (tester) async {
+      final native = _LivePrefsDeck();
+      await _open(tester, native, []);
+      native.save = false;
+      await _tap(tester, find.byTooltip('快速连接新设备'));
+      await _tap(tester, find.text('通过 ID / IP 添加 →'));
+      final remember = tester.widget<NdCheckbox>(
+        find.widgetWithText(NdCheckbox, '记住密码'),
+      );
+      expect(remember.value, isFalse);
+      expect(remember.onChanged, isNull);
+      await _tap(tester, find.text('取消'));
+      await _reconnect(tester, native);
+      expect(find.text('记住密码'), findsNothing);
+      await _confirmPassword(tester);
+      expect(native.requested.single.remember, isFalse);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets('reconnect rechecks the password preference after the dialog', (
+    tester,
+  ) async {
+    final native = _LivePrefsDeck();
+    await _open(tester, native, []);
+    await _reconnect(tester, native);
+    await _tap(tester, find.text('记住密码'));
+    native.save = false;
+    await _confirmPassword(tester);
+    expect(native.requested.single.remember, isFalse);
+    expect(native.requested.single.code, 'Ab12Cd');
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+    'a connection prompt dismisses the tab menu and releases the active viewer',
+    (tester) async {
+      final native = _DeckDesktop();
+      await _open(tester, native, []);
+      await _rightClick(tester, 7);
+      expect(find.text('复制被控信息'), findsOneWidget);
+      native.actions.clear();
+      final pending = _command(tester, 'connectionPrompt', {
+        'target': '工作站',
+        'fingerprint': '01-02',
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('核对设备指纹'), findsOneWidget);
+      expect(find.text('复制被控信息'), findsNothing);
+      expect(
+        native.actions.any(
+          (a) => a.viewer == 7 && a.action == DesktopAction.release,
+        ),
+        isTrue,
+      );
+      await _tap(tester, find.text('取消'));
+      await pending;
+    },
+  );
+
   for (final brightness in Brightness.values) {
     testWidgets(
       '${brightness.name} deck tabs attach to the strip and show keyboard focus',
@@ -321,8 +557,24 @@ void main() {
       ]);
       expect(native.preview.attached, [7, 8, 9]);
       await _tap(tester, find.byTooltip('快速连接新设备'));
+      await tester.pumpAndSettle();
+      expect(find.text('从近期设备新建标签'), findsOneWidget);
+      expect(find.text('标签已开'), findsOneWidget);
+      expect(calls.where((call) => call.method == 'quickConnect'), isEmpty);
+      await tester.tap(find.text('新设备'));
+      await tester.pump();
+      await tester.tap(find.text('打开远控标签'));
+      await tester.pumpAndSettle();
       expect(calls.last.method, 'quickConnect');
-      expect(calls.last.arguments, 7);
+      expect(calls.last.arguments, [
+        7,
+        {
+          'recent': true,
+          'address': '192.168.1.10',
+          'port': 53980,
+          'origin': null,
+        },
+      ]);
     },
   );
 
@@ -911,6 +1163,13 @@ void main() {
       await _poll(tester);
       final cancel = _command(tester, 'requestCloseWindow');
       await tester.pumpAndSettle();
+      final blocked = _command(tester, 'connectionPrompt', {
+        'target': '工作站',
+        'fingerprint': '01-02',
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('核对设备指纹'), findsNothing);
+      await blocked;
       await _tap(tester, find.text('继续会话'));
       await cancel;
       expect(native.preview.stopped, [7]);
@@ -985,7 +1244,76 @@ void main() {
   );
 }
 
+Future<void> _reconnect(WidgetTester tester, _LivePrefsDeck native) async {
+  native.preview.state = const PreviewState(status: 3);
+  await tester.pump(const Duration(milliseconds: 600));
+  await tester.pumpAndSettle();
+  await _tap(tester, find.text('重新连接'));
+}
+
+Future<void> _confirmPassword(WidgetTester tester) async {
+  await tester.enterText(
+    find.byKey(const ValueKey('connection-password')),
+    'Ab12Cd',
+  );
+  await tester.pumpAndSettle();
+  await _tap(tester, find.text('确认连接'));
+}
+
+class _LivePrefsDeck extends _DeckDesktop {
+  bool save = true;
+  Future<bool>? pending;
+  final requested = <ConnectionPassword>[];
+
+  @override
+  Future<Object?> local(Map<String, Object?> request) async {
+    if (request['operation'] == 'workspace_preferences') {
+      return {'save_passwords': await pending ?? save};
+    }
+    return super.local(request);
+  }
+
+  @override
+  int connectTarget(
+    String address,
+    int port,
+    String? origin,
+    ConnectionPassword password, {
+    bool forceRelay = false,
+    TransportEnginePreference? transportEngine,
+    bool videoEnabled = true,
+  }) {
+    requested.add(password);
+    return 0;
+  }
+}
+
 class _DeckDesktop extends MenuDesktopFixture {
+  @override
+  bool get supportsDirectory => true;
+
+  @override
+  Future<Object?> local(Map<String, Object?> request) async =>
+      switch (request['operation']) {
+        'recent' => const [
+          {
+            'address': '192.168.1.10',
+            'port': 53980,
+            'label': '新设备',
+            'endpoint': '192.168.1.10:53980',
+            'remembered': true,
+          },
+        ],
+        'directory_recent' => const [
+          {
+            'device': '123456787',
+            'origin': 'https://example.test',
+            'label': '设备 7',
+            'remembered': true,
+          },
+        ],
+        _ => super.local(request),
+      };
   _DeckDesktop()
     : super(
         control: true,

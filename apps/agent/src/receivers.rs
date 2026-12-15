@@ -66,6 +66,26 @@ struct DirectoryReceiver {
 }
 
 impl ManagedReceivers {
+    pub(crate) async fn refresh_source(
+        &mut self,
+        desktop: &DesktopHost,
+        request: u64,
+        source: String,
+    ) {
+        let selection = source.clone();
+        let result = tokio::task::spawn_blocking(move || capture_target(&selection)).await;
+        let error = match result {
+            Err(_) => Some("source"),
+            Ok(target) if !desktop.refresh_capture(target) => Some("busy"),
+            Ok(target) => {
+                // An unavailable display must be validated again on the next attempt.
+                self.source = (target.is_some() || source.is_empty()).then_some(source);
+                self.source.is_none().then_some("source")
+            }
+        };
+        report(json!({"event":"settings_result", "request":request, "error":error}));
+    }
+
     pub(crate) async fn apply(
         &mut self,
         desktop: &DesktopHost,
@@ -296,6 +316,7 @@ impl ManagedReceivers {
             "directory":self.directory.as_ref().map(|link| link.value.origin.as_str()),
             "generation":self.directory.as_ref().map(|link| link.value.generation),
             "lan_issue":lan_issue, "share_issue":share_issue,
+            "source_issue":self.source.is_none().then_some("source"),
         }));
         Ok(())
     }

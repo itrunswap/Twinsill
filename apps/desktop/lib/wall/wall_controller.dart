@@ -16,7 +16,12 @@ import 'synchronized_input.dart';
 import 'wall_session.dart';
 
 final class WallController extends ChangeNotifier with WidgetsBindingObserver {
-  WallController(this.native, {required this.onEnded, this.appearance}) {
+  WallController(
+    this.native, {
+    required this.onEnded,
+    this.appearance,
+    this.onPopOut,
+  }) {
     WidgetsBinding.instance.addObserver(this);
   }
 
@@ -24,6 +29,7 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
   final NativeDesktop? native;
   final void Function(String? issue) onEnded;
   final ThemeMode Function()? appearance;
+  final Future<bool> Function(SessionWindowLaunch)? onPopOut;
   final _sessions = <SessionTarget, WallSession>{};
   final _visibleTiles = <WallSession, Object>{};
   final _syncTargets = <int>{};
@@ -33,6 +39,7 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
   final _poller = SessionPoller();
   WorkspacePreferences? _preferences;
   WallSession? _selected, _focused;
+  WallSession? _fullscreen;
   SessionMediaReport? _lastEndedMedia;
   int _columns = 0;
   bool _showing = false, _appVisible = true, _disposed = false;
@@ -47,6 +54,14 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
   int get wallCount => tiles.length;
   WallSession? get selected => _selected;
   WallSession? get focused => _focused;
+  bool get fullscreen => _focused != null && _fullscreen == _focused;
+
+  void setFullscreen(bool value) {
+    if (_disposed || _focused == null || fullscreen == value) return;
+    _fullscreen = value ? _focused : null;
+    notifyListeners();
+  }
+
   int get columns => _columns;
   int get count => _sessions.length;
   bool get isFull => count >= maxSessions;
@@ -58,6 +73,12 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
   void applyPreferences(WorkspacePreferences preferences) {
     final previous = _preferences;
     _preferences = preferences;
+    if (previous?.remoteImeMode != preferences.remoteImeMode ||
+        previous?.unicodeInput != preferences.unicodeInput) {
+      for (final session in sessions) {
+        session.applyImeSettings(preferences);
+      }
+    }
     if (previous?.scaleCursor != preferences.scaleCursor) {
       for (final session in sessions) {
         session.setScaleCursor(preferences.scaleCursor);
@@ -179,8 +200,14 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
   int columnsFor(double availableWidth, int count) {
     if (_columns != 0) return _columns;
     if (count < 2) return 1;
-    final fitting = ((availableWidth + 16) / 274).floor().clamp(1, 4);
-    return math.min(fitting, math.sqrt(count).ceil());
+    final fitting = ((availableWidth + 16) / 274).floor().clamp(1, 6);
+    // On wide screens, use a fifth or sixth column if it saves a row.
+    final square = math.sqrt(count).ceil();
+    if (fitting > 4 && count > 8) {
+      final rows = (count / fitting).ceil();
+      if (rows < (count / square).ceil()) return (count / rows).ceil();
+    }
+    return math.min(fitting, square);
   }
 
   void setColumns(int count) {
@@ -190,17 +217,23 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
   }
 
+  /// Ownership transfers only on success. A rejected viewer stays with
+  /// its caller, which may need to return it to another window.
   WallSession? add(SessionWindowLaunch launch, {bool activate = true}) {
     final desktop = native;
-    if (desktop == null || _disposed || !launch.videoEnabled) return null;
-    final session = WallSession(desktop, launch);
-    if (isFull || _sessions.containsKey(session.target)) {
-      session.dispose();
+    if (desktop == null || _disposed || !launch.videoEnabled || isFull) {
       return null;
     }
-    _sessions[session.target] = session;
+    final target = sessionTarget(launch.origin, launch.address, launch.port);
+    if (contains(target)) return null;
+    final session = WallSession(desktop, launch);
+    _sessions[target] = session;
+    if (_preferences case final preferences?) {
+      session.applyImeSettings(preferences);
+    }
     if (activate) {
       _input?.release();
+      _fullscreen = null;
       _focused = session.fullscreen ? session : null;
       _selected = session;
     }
@@ -232,6 +265,7 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
     }
     _input?.release();
     _focused?.release();
+    _fullscreen = null;
     _selected = _focused = session;
     _updatePresentation();
     notifyListeners();
@@ -241,6 +275,7 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
     if (_focused == null) return;
     _input?.release();
     _focused!.release();
+    _fullscreen = null;
     _focused = null;
     _updatePresentation();
     notifyListeners();
@@ -305,9 +340,13 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
     final opened = await session.openWindow(
       appearance: appearance,
       workspace: () => _preferences,
+      open: onPopOut,
     );
     if (_disposed || _sessions[session.target] != session) return opened;
-    if (opened) {
+    if (opened && onPopOut != null) {
+      // The home engine now tracks the deck. Never stop its viewer here.
+      _remove(session, notify: false);
+    } else if (opened) {
       _syncTargets.remove(session.viewer);
       if (_focused == session) _focused = null;
       if (_selected == session) _selected = tiles.firstOrNull;
@@ -317,7 +356,30 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
     return opened;
   }
 
-  bool windowClosed(int viewer, {int? returnedViewer, bool? controlPaused}) {
+  // A deck owned by another engine needs a routing record, never a texture.
+  WallSession? trackWindow(SessionWindowLaunch launch) {
+    final desktop = native;
+    if (_disposed || desktop == null || isFull) return null;
+    final target = sessionTarget(launch.origin, launch.address, launch.port);
+    if (contains(target)) return null;
+    final session = WallSession(desktop, launch)..inWindow = true;
+    _sessions[target] = session;
+    notifyListeners();
+    return session;
+  }
+
+  void untrackWindow(WallSession session) {
+    if (_disposed || !session.inWindow) return;
+    _remove(session, notify: false);
+    notifyListeners();
+  }
+
+  bool windowClosed(
+    int viewer, {
+    int? returnedViewer,
+    bool? controlPaused,
+    void Function(SessionWindowLaunch)? onDocked,
+  }) {
     if (_disposed || native == null) return false;
     final session = sessions
         .where((session) => session.viewer == viewer)
@@ -344,6 +406,18 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
       session.inWindow = false;
       _remove(session);
       return false;
+    }
+    if (onDocked != null) {
+      final launch = session.windowLaunch(
+        returnedViewer: returnedViewer,
+        paused: controlPaused,
+        workspace: _preferences,
+        theme: appearance?.call(),
+      );
+      session.inWindow = true;
+      untrackWindow(session);
+      onDocked(launch);
+      return true;
     }
     _input?.release();
     _focused?.release();
@@ -381,14 +455,25 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void _startPoll() {
+    var tick = 0;
     _poller.ensureStarted(const Duration(milliseconds: 200), () {
+      // Hidden tiles normally skip desktop details. Sample them occasionally
+      // so an identity arriving after a switch back to Home is not missed.
+      final inspectHidden = ++tick % 5 == 0;
+      var identityChanged = false;
       for (final session in tiles) {
         if (session.handoff) continue;
-        session.poll();
+        final before = session.info;
+        session.poll(inspectHidden: inspectHidden);
+        if (session.info.hostName != before.hostName ||
+            session.info.remoteOs != before.remoteOs) {
+          identityChanged = true;
+        }
         if (session.issue case final issue?) {
           _remove(session, issue: '${session.label} · $issue');
         }
       }
+      if (identityChanged) notifyListeners();
       _input?.reconcile(_inputEligibility);
     });
   }
@@ -403,6 +488,7 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
     _syncTargets.remove(session.viewer);
     _sessions.remove(session.target);
     _visibleTiles.remove(session);
+    if (_fullscreen == session) _fullscreen = null;
     if (_focused == session) _focused = null;
     if (_selected == session) {
       _selected = tiles.firstOrNull;

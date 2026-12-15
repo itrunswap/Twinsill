@@ -8,6 +8,7 @@ import '../lan/remote_surface.dart';
 import '../lan/session_status.dart';
 import '../lan/session_tools.dart';
 import '../session/session_control_bar.dart';
+import '../session/session_display_controller.dart';
 import '../session/display_preview_bar.dart';
 import '../session/session_display_menu.dart';
 import '../session/session_file_overlay.dart';
@@ -39,7 +40,7 @@ class _FocusSessionViewState extends State<FocusSessionView> {
     focusRemote: _focus.requestFocus,
   );
   late final _modes = session.displayModes;
-  late final _updates = Listenable.merge([session, _modes]);
+  late final _updates = Listenable.merge([session, _modes, widget.wall]);
   final _shortcuts = <PhysicalKeyboardKey>{};
   WallSession get session => widget.session;
   String? _checkedDisplay;
@@ -94,6 +95,16 @@ class _FocusSessionViewState extends State<FocusSessionView> {
     if (mounted) setState(() => _menuOpen = open);
   }
 
+  bool _syncEnabled() => widget.wall.syncEnabled;
+
+  void _changeIme(RemoteImeMode mode) {
+    if (widget.wall.syncEnabled) return;
+    if (mode == RemoteImeMode.local && !session.canLocalIme) return;
+    _release();
+    setState(() => session.imeModeOverride = mode);
+    _focus.requestFocus();
+  }
+
   void _back() {
     _release();
     widget.wall.back();
@@ -113,6 +124,7 @@ class _FocusSessionViewState extends State<FocusSessionView> {
       await renderer.setFullscreen(value);
       if (mounted) {
         setState(() => _fullscreen = value);
+        widget.wall.setFullscreen(value);
         if (remember) {
           session.fullscreen = value;
           session.remember();
@@ -200,6 +212,12 @@ class _FocusSessionViewState extends State<FocusSessionView> {
   }
 
   @override
+  void didUpdateWidget(FocusSessionView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _fullscreen = widget.wall.fullscreen;
+  }
+
+  @override
   void dispose() {
     _updates.removeListener(_refreshLocalMode);
     _focus.removeListener(_surfaceFocusChanged);
@@ -245,6 +263,8 @@ class _FocusSessionViewState extends State<FocusSessionView> {
                 onMenuChanged: _menuVisibilityChanged,
                 onToggleControl: _toggleControl,
                 onKeys: _sendKeys,
+                onImeChanged: _changeIme,
+                syncEnabled: _syncEnabled,
                 onFullscreen: () => _fullScreen(!_fullscreen),
                 onBack: _back,
                 onEnd: session.handoff ? null : _disconnect,
@@ -316,6 +336,11 @@ class _FocusSessionViewState extends State<FocusSessionView> {
       );
     }
     final preferences = session.preferences;
+    final tools = SessionToolActions(
+      context,
+      session,
+      syncEnabled: _syncEnabled,
+    );
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -328,6 +353,8 @@ class _FocusSessionViewState extends State<FocusSessionView> {
           frameWidth: frames.width,
           frameHeight: frames.height,
           generation: session.info.generation,
+          imeMode: tools.effectiveImeMode,
+          onCommitText: tools.imeSender,
           canInput:
               !_menuOpen &&
               session.canControl &&

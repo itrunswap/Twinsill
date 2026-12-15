@@ -258,17 +258,36 @@ class WorkspaceSidebar extends StatelessWidget {
     };
     final childKey = ValueKey('workspace-nav-${item.name}');
     if (compact) {
-      return Center(
-        child: NdIconButton(
-          key: childKey,
-          glyph: item.glyph,
-          variant: NdButtonVariant.navigation,
-          tooltip: count == null || count == 0
-              ? item.label
-              : '${item.label} $count',
-          active: active,
-          onPressed: () => onSelect(item),
-        ),
+      final button = NdIconButton(
+        key: childKey,
+        glyph: item.glyph,
+        variant: NdButtonVariant.navigation,
+        tooltip: count == null || count == 0
+            ? item.label
+            : '${item.label} $count',
+        active: active,
+        onPressed: () => onSelect(item),
+      );
+      if (item != WorkspaceDestination.wall || sessions == 0) {
+        return Center(child: button);
+      }
+      return Stack(
+        clipBehavior: Clip.none,
+        alignment: Alignment.center,
+        children: [
+          button,
+          PositionedDirectional(
+            top: -2,
+            end: -4,
+            child: IgnorePointer(
+              child: Transform.scale(
+                scale: .8,
+                alignment: Alignment.topRight,
+                child: NdBadge('$sessions', mono: true, tone: NdBadgeTone.blue),
+              ),
+            ),
+          ),
+        ],
       );
     }
     return NdButton(

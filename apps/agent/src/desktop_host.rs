@@ -217,6 +217,10 @@ enum LocalCommand {
     SetSource {
         source: String,
     },
+    RefreshSource {
+        request: u64,
+        source: String,
+    },
     Configure {
         source: String,
         path: String,
@@ -873,6 +877,26 @@ impl DesktopHost {
         }
     }
 
+    /// A resource refresh must not revoke a running file transfer, or move
+    /// a live desktop to another screen. The next video handshake reads the
+    /// target only after it holds the same slot.
+    pub(crate) fn refresh_capture(&self, target: Option<CaptureTarget>) -> bool {
+        if target == self.capture() {
+            return true;
+        }
+        let Ok(_slot) = self.reserve(true) else {
+            return false;
+        };
+        let Ok(mut local) = self.local.lock() else {
+            return false;
+        };
+        local
+            .resume
+            .retain(|_, resume| !resume.access.video_enabled);
+        self.capture.send_replace(target);
+        true
+    }
+
     pub(crate) fn configure_shared(
         &self,
         target: Option<Option<CaptureTarget>>,
@@ -950,6 +974,11 @@ impl DesktopHost {
                     Some(LocalCommand::ApplySettings { config }) => {
                         if let Some(receivers) = &mut receivers {
                             receivers.apply(&self, &host, *config).await;
+                        }
+                    }
+                    Some(LocalCommand::RefreshSource { request, source }) => {
+                        if let Some(receivers) = &mut receivers {
+                            receivers.refresh_source(&self, request, source).await;
                         }
                     }
                     Some(LocalCommand::RevokeController {
@@ -1195,6 +1224,22 @@ fn code_text(code: &AccessCode) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_refresh_preserves_file_sessions_and_waits_for_video() -> Result<(), StatusCode> {
+        let host = DesktopHost::new(CaptureTarget::Pattern, false, None);
+        let revoked = host.revocation(true);
+        let _file = host.reserve(false)?;
+        let video = host.reserve(true)?;
+        assert!(!host.refresh_capture(None));
+        assert_eq!(host.capture(), Some(CaptureTarget::Pattern));
+        drop(video);
+        assert!(host.refresh_capture(None));
+        assert!(host.capture().is_none());
+        assert!(host.refresh_capture(Some(CaptureTarget::Pattern)));
+        assert!(matches!(revoked.has_changed(), Ok(false)));
+        Ok(())
+    }
 
     fn incoming(video_enabled: bool, capabilities: Capabilities) -> Incoming {
         Incoming {

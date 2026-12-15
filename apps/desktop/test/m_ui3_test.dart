@@ -106,8 +106,10 @@ void main() {
       var commitUnconfirmed = false;
       var taskId = 0;
       final center = TransferCenter.withTransport(
-        (_, _) async => {
-          'ok': {'task': ++taskId},
+        (_, request) async => {
+          'ok': request['operation'] == 'upload_path'
+              ? {'task': ++taskId}
+              : true,
         },
         (viewer) => {
           'tasks': [
@@ -150,7 +152,11 @@ void main() {
         );
         expect(find.byType(DualPaneFileBrowser), findsNothing);
         expect(find.text('暂无设备'), findsOneWidget);
-        expect(find.text('传输任务'), findsNothing);
+        final chip = find.byKey(const ValueKey('file-center-live-chip'));
+        final drawer = find.byKey(const ValueKey('transfer-queue-drawer'));
+        final send = find.byKey(const ValueKey('file-center-confirm-send'));
+        final track = find.byKey(const ValueKey('file-center-progress'));
+        expect(chip, findsNothing);
 
         const target = (viewer: 3, label: '工作站 3');
         center.setSessions(center, [target]);
@@ -158,23 +164,46 @@ void main() {
         await tester.pump();
         await tester.pump(TransferCenter.pollInterval);
         expect(find.text('example.txt'), findsNothing);
-        await tester.ensureVisible(find.text('传输任务'));
-        await tester.tap(find.text('传输任务'));
+        expect(find.text('传输中 1 项 · 25%'), findsOneWidget);
+        expect(tester.widget<LinearProgressIndicator>(track).value, .25);
+        expect(tester.getSize(track).height, 2);
+        final footerPosition = tester.getRect(send);
+        await tester.tap(chip);
+        await tester.pump();
+        expect(drawer, findsOneWidget);
+        expect(tester.getRect(send), footerPosition);
+        expect(tester.getBottomLeft(drawer).dy, lessThan(footerPosition.top));
+        await tester.tap(chip);
+        await tester.pump();
+        expect(drawer, findsNothing);
+        await tester.tap(chip);
         await tester.pump();
         expect(find.text('example.txt'), findsOneWidget);
         final bar = tester.widget<LinearProgressIndicator>(
-          find.byType(LinearProgressIndicator),
+          find.descendant(
+            of: drawer,
+            matching: find.byType(LinearProgressIndicator),
+          ),
         );
         expect(bar.value, .25);
         expect(bar.minHeight, 6);
         phase = 'complete';
         await tester.pump(TransferCenter.pollInterval);
+        expect(track, findsNothing);
+        expect(find.text('本次已完成 1 项'), findsOneWidget);
         expect(find.text('已完成 · SHA-256 已校验'), findsOneWidget);
         expect(find.text('打开目录'), findsOneWidget);
+        await tester.tap(find.text('清空已完成'));
+        await tester.pumpAndSettle();
+        expect(chip, findsNothing);
+        expect(drawer, findsNothing);
         phase = 'failed';
         center.uploadPaths(['other.txt'], [target]);
         await tester.pump();
         await tester.pump(TransferCenter.pollInterval);
+        expect(drawer, findsNothing);
+        await tester.tap(chip);
+        await tester.pumpAndSettle();
         await tester.ensureVisible(find.text('异常'));
         await tester.tap(find.text('异常'));
         await tester.pumpAndSettle();
@@ -193,7 +222,89 @@ void main() {
 
         await tester.binding.setSurfaceSize(const Size(420, 730));
         await tester.pumpAndSettle();
+        expect(find.text('本次已结束 1 项'), findsOneWidget);
+        await tester.tap(find.byTooltip('关闭传输队列'));
+        await tester.pumpAndSettle();
+        expect(drawer, findsNothing);
+        await tester.tap(chip);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('全部记录'));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('file-history-search')),
+          findsOneWidget,
+        );
+        expect(drawer, findsNothing);
+        expect(chip, findsNothing);
         expect(tester.takeException(), isNull);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        files.dispose();
+        center.dispose();
+      }
+    },
+  );
+
+  testWidgets(
+    'the live chip weights active bytes and never marks omissions green',
+    (tester) async {
+      final native = MenuDesktopFixture();
+      var finished = false;
+      final center = TransferCenter.withTransport(
+        (_, _) async => const {},
+        (_) => {
+          'tasks': [
+            {
+              'id': 1,
+              'phase': finished ? 'complete' : 'transferring',
+              'bytes': 50,
+              'size': 100,
+            },
+            {
+              'id': 2,
+              'phase': finished ? 'complete' : 'paused',
+              'bytes': 30,
+              'size': 300,
+            },
+            {
+              'id': 3,
+              'phase': 'complete',
+              'bytes': 600,
+              'size': 600,
+              'omitted': 1,
+            },
+          ],
+        },
+      );
+      final files = FileSessionManager(
+        native,
+        center,
+        onEnded: (_) {},
+        localIdentity: () => (name: null, code: null),
+      );
+      try {
+        center.setSessions(center, [(viewer: 1, label: '工作站')]);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: TransferPage(
+                files: files,
+                transfers: center,
+                devices: const [],
+                connectDevice: (_, {required openWindow}) async => null,
+                connectAddress: (_) async => null,
+              ),
+            ),
+          ),
+        );
+        final track = find.byKey(const ValueKey('file-center-progress'));
+        expect(tester.widget<LinearProgressIndicator>(track).value, .20);
+        expect(find.text('传输中 2 项 · 20%'), findsOneWidget);
+        finished = true;
+        await tester.pump(TransferCenter.pollInterval);
+        expect(track, findsNothing);
+        expect(find.text('本次已结束 3 项'), findsOneWidget);
+        expect(find.text('本次已完成 3 项'), findsNothing);
       } finally {
         await tester.pumpWidget(const SizedBox.shrink());
         files.dispose();

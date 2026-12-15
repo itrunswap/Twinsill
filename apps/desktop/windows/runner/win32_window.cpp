@@ -4,6 +4,7 @@
 #include <dwmapi.h>
 #include <flutter_windows.h>
 #include <windowsx.h>
+#include <algorithm>
 
 #include "resource.h"
 
@@ -35,10 +36,19 @@ static int g_active_window_count = 0;
 
 using EnableNonClientDpiScaling = BOOL __stdcall(HWND hwnd);
 
-// Scale helper to convert logical scaler values to physical using passed in
-// scale factor
-int Scale(int source, double scale_factor) {
-  return static_cast<int>(source * scale_factor);
+constexpr char kWindowKey[] = "Software\\NexDesk";
+
+// Store one versioned value per role. Only the display locator uses physical pixels.
+struct Placement {
+  DWORD version;
+  RECT monitor;
+  int x, y, width, height;
+  DWORD maximized;
+};
+
+int MonitorDpi(HMONITOR monitor) {
+  const int dpi = monitor ? static_cast<int>(FlutterDesktopGetDpiForMonitor(monitor)) : 0;
+  return dpi > 0 ? dpi : 96;
 }
 
 void ExtendFrame(HWND window) {
@@ -174,8 +184,10 @@ void WindowClassRegistrar::UnregisterWindowClass() {
   class_registered_ = false;
 }
 
-Win32Window::Win32Window(bool custom_frame, bool no_activate)
-    : custom_frame_(custom_frame), no_activate_(no_activate) {
+Win32Window::Win32Window(WindowRole role)
+    : role_(role), spec_(nexdesk::SpecFor(role)),
+      custom_frame_(role != WindowRole::HostNotice),
+      no_activate_(role == WindowRole::HostNotice) {
   ++g_active_window_count;
 }
 
@@ -184,32 +196,77 @@ Win32Window::~Win32Window() {
   Destroy();
 }
 
-bool Win32Window::Create(const std::wstring& title,
-                         const Point& origin,
-                         const Size& size) {
-  const POINT target_point = {static_cast<LONG>(origin.x),
-                              static_cast<LONG>(origin.y)};
-  HMONITOR monitor = MonitorFromPoint(target_point, MONITOR_DEFAULTTONEAREST);
-  UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
-  double scale_factor = dpi / 96.0;
-  const LONG left = Scale(origin.x, scale_factor);
-  const LONG top = Scale(origin.y, scale_factor);
-  return CreateAtPixelBounds(
-      title, {left, top, left + Scale(size.width, scale_factor),
-               top + Scale(size.height, scale_factor)});
+bool Win32Window::Create(const std::wstring& title, HWND home) {
+  Placement saved{};
+  DWORD length = sizeof(saved);
+  HMONITOR monitor = nullptr;
+  const bool stored = RegGetValueA(HKEY_CURRENT_USER, kWindowKey, spec_.name,
+      RRF_RT_REG_BINARY, nullptr, &saved, &length) == ERROR_SUCCESS &&
+      length == sizeof(saved) && saved.version == 1 && saved.width > 0 &&
+      saved.height > 0 && !IsRectEmpty(&saved.monitor);
+  if (stored) monitor = MonitorFromRect(&saved.monitor, MONITOR_DEFAULTTONULL);
+  const bool restore = monitor != nullptr;
+  if (!monitor) {
+    monitor = !stored && home ? MonitorFromWindow(home, MONITOR_DEFAULTTONEAREST)
+                              : MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+  }
+  MONITORINFO info{sizeof(info)};
+  if (!GetMonitorInfoW(monitor, &info)) return false;
+  const auto& work = info.rcWork;
+  const int scale = MonitorDpi(monitor);
+  const nexdesk::WindowBounds previous{
+      saved.x, saved.y, saved.width, saved.height, saved.maximized != 0};
+  const auto placed = nexdesk::InitialBounds(
+      role_, MulDiv(work.right - work.left, 96, scale),
+      MulDiv(work.bottom - work.top, 96, scale), restore ? &previous : nullptr);
+  restore_maximized_ = placed.maximized;
+  const LONG width = MulDiv(placed.width, scale, 96);
+  const LONG height = MulDiv(placed.height, scale, 96);
+  const LONG left = std::min(work.right - width, work.left + MulDiv(placed.x, scale, 96));
+  const LONG top = std::min(work.bottom - height, work.top + MulDiv(placed.y, scale, 96));
+  return CreateAtPixelBounds(title, {left, top, left + width, top + height});
+}
+
+void Win32Window::SavePlacement(HWND window) const {
+  // Fullscreen presentation removes WS_THICKFRAME and temporarily covers the monitor.
+  if (!shown_ || no_activate_ || !HasResizeFrame(window)) return;
+  WINDOWPLACEMENT placement{sizeof(placement)};
+  if (!GetWindowPlacement(window, &placement) || IsRectEmpty(&placement.rcNormalPosition)) return;
+  // Use the restore rectangle even while iconic. A minimized HWND may no
+  // longer have the position or DPI of its normal window.
+  const auto monitor = MonitorFromRect(&placement.rcNormalPosition, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO info{sizeof(info)};
+  if (!GetMonitorInfoW(monitor, &info)) return;
+  const auto& rect = placement.rcNormalPosition;
+  const int dpi = MonitorDpi(monitor);
+  // rcNormalPosition uses workspace coordinates in both states. Subtract
+  // rcMonitor here and add rcWork on restore to account for a taskbar once.
+  const bool maximized = spec_.allow_maximize &&
+      (placement.showCmd == SW_SHOWMAXIMIZED ||
+       (IsIconic(window) && (placement.flags & WPF_RESTORETOMAXIMIZED)));
+  const Placement saved{1, info.rcMonitor,
+      MulDiv(rect.left - info.rcMonitor.left, 96, dpi),
+      MulDiv(rect.top - info.rcMonitor.top, 96, dpi),
+      MulDiv(rect.right - rect.left, 96, dpi),
+      MulDiv(rect.bottom - rect.top, 96, dpi), maximized ? 1u : 0u};
+  RegSetKeyValueA(HKEY_CURRENT_USER, kWindowKey, spec_.name,
+                  REG_BINARY, &saved, sizeof(saved));
 }
 
 bool Win32Window::CreateAtPixelBounds(const std::wstring& title,
                                      const RECT& bounds) {
   Destroy();
+  shown_ = false;
   const wchar_t* window_class =
       WindowClassRegistrar::GetInstance()->GetWindowClass();
 
   const DWORD ex_style = no_activate_
       ? WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW : 0;
+  DWORD style = no_activate_ ? WS_POPUP : WS_OVERLAPPEDWINDOW;
+  if (!spec_.allow_maximize) style &= ~WS_MAXIMIZEBOX;
+  if (restore_maximized_) style |= WS_MAXIMIZE;
   HWND window = CreateWindowExW(
-      ex_style, window_class, title.c_str(),
-      no_activate_ ? WS_POPUP : WS_OVERLAPPEDWINDOW,
+      ex_style, window_class, title.c_str(), style,
       bounds.left, bounds.top, bounds.right - bounds.left,
       bounds.bottom - bounds.top,
       nullptr, nullptr, GetModuleHandle(nullptr), this);
@@ -232,7 +289,9 @@ bool Win32Window::CreateAtPixelBounds(const std::wstring& title,
 }
 
 bool Win32Window::Show() {
-  return ShowWindow(window_handle_, no_activate_ ? SW_SHOWNOACTIVATE : SW_SHOWNORMAL);
+  shown_ = true;
+  return ShowWindow(window_handle_, no_activate_ ? SW_SHOWNOACTIVATE :
+                    restore_maximized_ ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
 }
 
 // static
@@ -250,6 +309,16 @@ LRESULT CALLBACK Win32Window::WndProc(HWND const window,
     that->window_handle_ = window;
   } else if (Win32Window* that = GetThisFromHandle(window)) {
     if (that->custom_frame_) {
+      if (message == WM_SHOWWINDOW && wparam) that->shown_ = true;
+      if (message == WM_ENTERSIZEMOVE) that->sizing_ = true;
+      if (message == WM_EXITSIZEMOVE) that->sizing_ = false;
+      // Capture close even when Flutter or the tray consumes it. During a
+      // live resize write only once, when the user releases the frame.
+      if (message == WM_EXITSIZEMOVE || message == WM_CLOSE || message == WM_DESTROY ||
+          (message == WM_SIZE && !that->sizing_ &&
+           (wparam == SIZE_RESTORED || wparam == SIZE_MAXIMIZED))) {
+        that->SavePlacement(window);
+      }
       if (message == WM_NCCALCSIZE && wparam && lparam) {
         auto* dimensions = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
         FitMaximizedClient(window, dimensions->rgrc[0]);
@@ -270,6 +339,29 @@ Win32Window::MessageHandler(HWND hwnd,
                             WPARAM const wparam,
                             LPARAM const lparam) noexcept {
   switch (message) {
+    case WM_SYSCOMMAND:
+      if (!spec_.allow_maximize && (wparam & 0xfff0) == SC_MAXIMIZE) return 0;
+      break;
+    case WM_GETMINMAXINFO: {
+      const auto result = DefWindowProc(hwnd, message, wparam, lparam);
+      if (no_activate_ || !HasResizeFrame(hwnd)) return result;
+      auto* limits = reinterpret_cast<MINMAXINFO*>(lparam);
+      // WM_DPICHANGED may still be in flight during a cross-monitor drag.
+      const auto monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+      const int dpi = MonitorDpi(monitor);
+      auto pixels = [dpi](int logical) -> LONG { return MulDiv(logical, dpi, 96); };
+      auto effective = spec_;
+      MONITORINFO info{sizeof(info)};
+      if (GetMonitorInfoW(monitor, &info)) {
+        const auto& work = info.rcWork;
+        effective = nexdesk::LimitsFor(role_, MulDiv(work.right - work.left, 96, dpi),
+                                       MulDiv(work.bottom - work.top, 96, dpi));
+      }
+      limits->ptMinTrackSize = {pixels(effective.min_width), pixels(effective.min_height)};
+      if (spec_.max_width) limits->ptMaxTrackSize.x = pixels(spec_.max_width);
+      if (spec_.max_height) limits->ptMaxTrackSize.y = pixels(spec_.max_height);
+      return result;
+    }
     case WM_DESTROY:
       window_handle_ = nullptr;
       Destroy();
@@ -299,7 +391,7 @@ Win32Window::MessageHandler(HWND hwnd,
     }
 
     case WM_ACTIVATE:
-      if (!no_activate_ && child_content_ != nullptr) {
+      if (LOWORD(wparam) != WA_INACTIVE && !no_activate_ && child_content_ != nullptr) {
         SetFocus(child_content_);
       }
       return 0;

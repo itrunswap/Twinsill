@@ -67,12 +67,14 @@ class SessionFileArea extends StatefulWidget {
     required this.preview,
     required this.child,
     this.active = true,
+    this.acceptLegacyDrop = true,
   });
 
   final SessionDisplayController session;
   final NativePreview preview;
   final Widget child;
   final bool active;
+  final bool acceptLegacyDrop;
 
   @override
   State<SessionFileArea> createState() => _SessionFileAreaState();
@@ -147,6 +149,7 @@ class _SessionFileAreaState extends State<SessionFileArea> {
       fit: StackFit.expand,
       children: [
         WindowFileDrop(
+          acceptLegacyDrop: widget.acceptLegacyDrop,
           enabled:
               widget.active &&
               session.displayAvailable &&

@@ -1,4 +1,5 @@
 import 'dart:io' show InternetAddress;
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -7,9 +8,12 @@ import '../connection/desktop_settings.dart';
 import '../connection/device_id.dart';
 import '../connection/password_policy.dart';
 import '../connection/target_validator.dart';
+import '../devices/device_identity.dart';
 import '../devices/devices_page.dart' show DeviceConnectionMode;
 import '../lan/connection_password.dart';
 import '../lan/host_controller.dart';
+import '../lan/native_desktop.dart' show RecentDevice;
+import '../settings/workspace_preferences.dart';
 import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
 import '../ui/workspace_widgets.dart';
@@ -18,6 +22,9 @@ import 'connection_mode_menu.dart';
 part 'assist_components.dart';
 
 enum AssistMode { deviceId, lan }
+
+bool _compactHeight(BuildContext context) =>
+    MediaQuery.sizeOf(context).height < 640;
 
 typedef AssistTarget = ({
   bool lan,
@@ -29,6 +36,9 @@ typedef AssistTarget = ({
 });
 
 class AssistPage extends StatefulWidget {
+  static int recentLimitFor(AssistLayout layout) =>
+      layout == AssistLayout.split ? 6 : 3;
+
   const AssistPage({
     super.key,
     required this.validator,
@@ -36,16 +46,26 @@ class AssistPage extends StatefulWidget {
     required this.connecting,
     required this.active,
     required this.onConnect,
+    this.layout = AssistLayout.stacked,
+    this.recentDevices = const [],
+    this.recentOnline,
+    this.onConnectRecent,
+    this.onViewAllDevices,
     this.canRequestFiles = false,
     required this.onReceiverChanged,
     required this.onSettings,
     this.rememberPasswords = true,
   });
 
+  final AssistLayout layout;
   final TargetValidator? validator;
   final HostController? host;
   final bool connecting, active, rememberPasswords;
   final Future<void> Function(AssistTarget, DeviceConnectionMode) onConnect;
+  final List<RecentDevice> recentDevices;
+  final bool? Function(RecentDevice)? recentOnline;
+  final void Function(RecentDevice, DeviceConnectionMode)? onConnectRecent;
+  final VoidCallback? onViewAllDevices;
   final bool canRequestFiles;
   final Future<void> Function(DesktopSettings) onReceiverChanged;
   final VoidCallback onSettings;
@@ -240,29 +260,104 @@ class _AssistPageState extends State<AssistPage> {
   }
 
   @override
-  Widget build(BuildContext context) => WorkspacePage(
-    title: '远程协助',
-    actions: NdSegmented<AssistMode>(
-      value: _mode,
-      options: const {AssistMode.deviceId: '设备 ID', AssistMode.lan: '局域网直连'},
-      onChanged: widget.connecting ? null : _select,
-    ),
-    child: Align(
-      alignment: AlignmentDirectional.topStart,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 760),
+  Widget build(BuildContext context) => Align(
+    alignment: AlignmentDirectional.topStart,
+    child: ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 880 + NdSpace.xxl * 2),
+      child: WorkspacePage(
+        title: '远程协助',
+        actions: NdSegmented<AssistMode>(
+          value: _mode,
+          options: const {
+            AssistMode.deviceId: '设备 ID',
+            AssistMode.lan: '局域网直连',
+          },
+          onChanged: widget.connecting ? null : _select,
+        ),
         child: LayoutBuilder(
-          builder: (context, bounds) => Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            spacing: NdSpace.xxl,
-            children: [_local(bounds.maxWidth), _remote(bounds.maxWidth)],
-          ),
+          builder: (context, bounds) {
+            final width = bounds.maxWidth;
+            final gap = _compactHeight(context) ? NdSpace.md : NdSpace.lg;
+            final sideBySide =
+                widget.layout == AssistLayout.split && width >= 600;
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: gap,
+              children: [
+                if (sideBySide)
+                  IntrinsicHeight(
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      spacing: gap,
+                      children: [
+                        Expanded(
+                          flex: 42,
+                          child: _local((width - gap) * .42, sideBySide: true),
+                        ),
+                        Expanded(
+                          flex: 58,
+                          child: _remote((width - gap) * .58, sideBySide: true),
+                        ),
+                      ],
+                    ),
+                  )
+                else ...[
+                  _local(width),
+                  _remote(width),
+                ],
+                _recent(),
+              ],
+            );
+          },
         ),
       ),
     ),
   );
 
-  Widget _local(double width) {
+  Widget _recent() {
+    final recent = widget.recentDevices
+        .take(AssistPage.recentLimitFor(widget.layout))
+        .toList(growable: false);
+    Widget card(RecentDevice device) => _RecentDeviceCard(
+      device: device,
+      online: widget.recentOnline?.call(device),
+      canRequestFiles: widget.canRequestFiles,
+      connect: widget.connecting ? null : widget.onConnectRecent,
+    );
+    return Column(
+      key: const ValueKey('assist-recent'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: _compactHeight(context) ? NdSpace.sm : NdSpace.md,
+      children: [
+        Row(
+          spacing: NdSpace.sm,
+          children: [
+            NdIcon(NdGlyph.laptop, size: 18, color: context.nd.accentText),
+            Expanded(child: _heading('最近连接')),
+            NdButton(
+              size: NdButtonSize.sm,
+              variant: NdButtonVariant.ghost,
+              trailing: const NdIcon(NdGlyph.chevronRight, size: 14),
+              onPressed: widget.onViewAllDevices,
+              child: const Text('查看全部'),
+            ),
+          ],
+        ),
+        NdDeviceCollection(
+          listView: false,
+          nested: true,
+          itemCount: recent.length,
+          itemBuilder: (_, index, _) => card(recent[index]),
+          empty: Text(
+            '连接过的设备会显示在这里。',
+            style: NdTextStyle.caption.copyWith(color: context.nd.textMuted),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _local(double width, {bool sideBySide = false}) {
     final host = widget.host;
     final settings = host?.settings;
     final enabled =
@@ -283,15 +378,17 @@ class _AssistPageState extends State<AssistPage> {
         : _lan
         ? _displayAddress(lan!.address, _localAddressVisible)
         : formatDeviceId(endpoint, maskMiddle: !_localAddressVisible);
-    final split = width >= 568;
-    final credentialWidth = split ? (width - 56) / 2 : width - 32;
-    final stackActions = credentialWidth < 272;
+    final stackActions = width < (sideBySide ? 220 : 300);
+    final valueStyle = NdTextStyle.identifier.copyWith(
+      fontSize: _lan || sideBySide ? 20 : 24,
+      fontWeight: FontWeight.w600,
+    );
     final addressBox = _CredentialBox(
       stackActions: stackActions,
       label: Text(_lan ? '本机局域网 IP' : '本机识别码'),
       trailingLabel: _lan && endpoint != null ? '端口 ${lan!.port}' : null,
       value: localAddress,
-      valueStyle: NdTextStyle.identifier.copyWith(fontSize: _lan ? 22 : 26),
+      valueStyle: valueStyle,
       actions: [
         _credentialAction(
           NdGlyph.copy,
@@ -312,9 +409,7 @@ class _AssistPageState extends State<AssistPage> {
     final passwordBox = _CredentialBox(
       stackActions: stackActions,
       label: ConnectionModeMenu(host: host, directory: !_lan),
-      valueStyle: securityOnly
-          ? NdTextStyle.body
-          : NdTextStyle.identifier.copyWith(fontSize: 22),
+      valueStyle: securityOnly ? NdTextStyle.body : valueStyle,
       value: securityOnly
           ? '仅支持安全密码连接'
           : code == null
@@ -359,96 +454,67 @@ class _AssistPageState extends State<AssistPage> {
         endpoint != null &&
         issue == null &&
         (_lan || host?.directoryStatus == 'online');
-    return _AssistSection(
-      key: const ValueKey('assist-local-card'),
-      icon: _lan ? NdGlyph.lan : NdGlyph.desktop,
-      title: '允许连接本机',
-      actions: [
-        NdBadge(
-          ready
-              ? '可连接'
-              : host != null && !enabled
-              ? '已关闭'
-              : '未就绪',
-          tone: ready ? NdBadgeTone.green : NdBadgeTone.neutral,
-          dot: true,
-        ),
-        NdSwitch(
-          label: _lan ? '接收局域网连接' : '接收 ID 连接',
-          value: enabled,
-          onChanged:
-              host == null || settings == null || host.loading || host.applying
-              ? null
-              : (value) => widget.onReceiverChanged(
-                  settings.withLanListener(
-                    lanAllowed: _lan ? value : null,
-                    idReceiveDisabled: _lan ? null : !value,
-                  ),
-                ),
-        ),
-      ],
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: NdSpace.xs,
-        children: [
-          NdCard(
-            filled: true,
-            child: split
-                ? Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    spacing: NdSpace.xxl,
-                    children: [
-                      Expanded(child: addressBox),
-                      Expanded(child: passwordBox),
-                    ],
-                  )
-                : Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    spacing: NdSpace.lg,
-                    children: [addressBox, passwordBox],
-                  ),
-          ),
-          Wrap(
-            spacing: NdSpace.sm,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              NdButton(
-                key: const ValueKey('assist-copy'),
-                size: NdButtonSize.sm,
-                variant: NdButtonVariant.ghost,
-                glyph: NdGlyph.copy,
-                onPressed: endpoint == null || !securityOnly && code == null
-                    ? null
-                    : () => securityOnly
-                          ? _copy(endpoint, label)
-                          : _copy('$endpoint\n$code', '$label和密码'),
-                child: const Text('复制邀请信息'),
-              ),
-              if (host != null &&
-                  (host.directoryOrigin == null && !_lan || _lan))
-                NdButton(
-                  size: NdButtonSize.sm,
-                  variant: NdButtonVariant.ghost,
-                  onPressed: widget.onSettings,
-                  child: Text(_lan ? '监听网卡与端口' : '配置 ID 服务'),
-                ),
-            ],
-          ),
-          if (issue != null)
-            Text(issue, style: Theme.of(context).textTheme.bodySmall),
-        ],
+    return _LocalCard(
+      lan: _lan,
+      sideBySide: sideBySide,
+      inlineCredentials: width >= 568,
+      status: NdBadge(
+        ready
+            ? '可连接'
+            : host != null && !enabled
+            ? '已关闭'
+            : '未就绪',
+        tone: ready ? NdBadgeTone.green : NdBadgeTone.neutral,
+        dot: true,
       ),
+      copy: NdButton(
+        key: const ValueKey('assist-copy'),
+        size: NdButtonSize.sm,
+        variant: sideBySide ? NdButtonVariant.secondary : NdButtonVariant.ghost,
+        glyph: NdGlyph.copy,
+        onPressed: endpoint == null || !securityOnly && code == null
+            ? null
+            : () => securityOnly
+                  ? _copy(endpoint, label)
+                  : _copy('$endpoint\n$code', '$label和密码'),
+        child: const Text('复制邀请信息'),
+      ),
+      settings: host != null && (_lan || host.directoryOrigin == null)
+          ? NdButton(
+              size: NdButtonSize.sm,
+              variant: NdButtonVariant.ghost,
+              onPressed: widget.onSettings,
+              child: Text(_lan ? '监听网卡与端口' : '配置 ID 服务'),
+            )
+          : null,
+      receiver: NdSwitch(
+        label: _lan ? '接收局域网连接' : '接收 ID 连接',
+        value: enabled,
+        onChanged:
+            host == null || settings == null || host.loading || host.applying
+            ? null
+            : (value) => widget.onReceiverChanged(
+                settings.withLanListener(
+                  lanAllowed: _lan ? value : null,
+                  idReceiveDisabled: _lan ? null : !value,
+                ),
+              ),
+      ),
+      address: addressBox,
+      password: passwordBox,
+      issue: issue,
     );
   }
 
-  Widget _remote(double width) {
-    final inline = width >= 380;
-    final target = _targetField(inline);
+  Widget _remote(double width, {bool sideBySide = false}) {
+    final buttonSize = sideBySide ? NdButtonSize.sm : NdButtonSize.lg;
+    final buttonHeight = sideBySide ? 34.0 : 40.0;
+    final target = _targetField(width, height: buttonHeight);
     final connect = NdButton(
       key: const ValueKey('assist-connect'),
       variant: NdButtonVariant.accent,
-      size: NdButtonSize.lg,
-      height: 40,
+      size: buttonSize,
+      height: buttonHeight,
       glyph: NdGlyph.link,
       loading: widget.connecting,
       onPressed: _canConnect
@@ -458,23 +524,18 @@ class _AssistPageState extends State<AssistPage> {
     );
     final files = NdButton(
       key: const ValueKey('assist-connect-files'),
-      size: NdButtonSize.lg,
-      height: 40,
-      glyph: NdGlyph.transfer,
+      size: buttonSize,
+      height: buttonHeight,
+      glyph: sideBySide && width < 390 ? null : NdGlyph.transfer,
       onPressed: _canConnect && widget.canRequestFiles
           ? () => _connect(DeviceConnectionMode.files)
           : null,
       child: const Text('仅文件传输'),
     );
-    final connectActions = Row(
-      mainAxisSize: MainAxisSize.min,
-      spacing: NdSpace.sm,
-      children: [connect, files],
-    );
     final password = NdInput(
       fieldKey: const ValueKey('assist-password'),
       label: '连接密码',
-      height: 40,
+      height: buttonHeight,
       hint: '输入临时密码或安全密码',
       controller: _password,
       focusNode: _passwordFocus,
@@ -492,68 +553,77 @@ class _AssistPageState extends State<AssistPage> {
         () => setState(() => _remotePasswordVisible = !_remotePasswordVisible),
       ),
     );
-    final remember = NdCheckbox(
-      key: const ValueKey('assist-remember'),
-      label: '记住密码',
-      value: widget.rememberPasswords && _rememberPassword,
-      onChanged: !widget.rememberPasswords || widget.connecting
-          ? null
-          : (value) => setState(() => _rememberPassword = value),
-    );
-    return _AssistSection(
-      key: const ValueKey('assist-remote-card'),
-      icon: NdGlyph.link,
-      title: '控制其他电脑',
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: NdSpace.md,
-        children: [
-          if (width >= 500)
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              spacing: NdSpace.sm,
-              children: [
-                Expanded(child: target),
-                connectActions,
-              ],
-            )
-          else ...[
-            target,
-            Wrap(
-              spacing: NdSpace.sm,
-              runSpacing: NdSpace.xs,
-              children: [connect, files],
-            ),
-          ],
-          if (inline)
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              spacing: NdSpace.md,
-              children: [
-                Expanded(child: password),
-                Padding(
-                  padding: const EdgeInsets.only(bottom: NdSpace.xs),
-                  child: IntrinsicWidth(child: remember),
-                ),
-              ],
-            )
-          else ...[
-            password,
-            Align(alignment: AlignmentDirectional.centerStart, child: remember),
-          ],
-          if (isTemporaryPassword(_password.text))
-            SecurityPasswordChoice(
-              value: _remoteSecurity,
-              onChanged: widget.connecting
-                  ? null
-                  : (value) => setState(() => _remoteSecurity = value),
-            ),
-        ],
+    final remember = SizedBox(
+      height: buttonHeight,
+      child: NdCheckbox(
+        key: const ValueKey('assist-remember'),
+        label: '记住密码',
+        value: widget.rememberPasswords && _rememberPassword,
+        onChanged: !widget.rememberPasswords || widget.connecting
+            ? null
+            : (value) => setState(() => _rememberPassword = value),
       ),
+    );
+    // Keep the field widths stable when larger system text needs more button space.
+    final fontSize = NdTextStyle.button.fontSize!;
+    final scale = MediaQuery.textScalerOf(context).scale(fontSize) / fontSize;
+    final actionWidth = width / math.max(1.0, scale);
+    final inlineChoice = !sideBySide && actionWidth >= 568;
+    final securityChoice = isTemporaryPassword(_password.text)
+        ? SecurityPasswordChoice(
+            value: _remoteSecurity,
+            onChanged: widget.connecting
+                ? null
+                : (value) => setState(() => _remoteSecurity = value),
+          )
+        : null;
+    return _RemoteCard(
+      sideBySide: sideBySide,
+      children: [
+        if (!sideBySide && width >= 500)
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            spacing: NdSpace.md,
+            children: [
+              Expanded(flex: 13, child: target),
+              Expanded(flex: 10, child: password),
+            ],
+          )
+        else ...[
+          target,
+          password,
+        ],
+        if (!inlineChoice && securityChoice != null) securityChoice,
+        if (!sideBySide && actionWidth >= 440)
+          Row(
+            spacing: NdSpace.sm,
+            children: [
+              remember,
+              if (inlineChoice && securityChoice != null) securityChoice,
+              const Spacer(),
+              files,
+              connect,
+            ],
+          )
+        else
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            spacing: NdSpace.sm,
+            runSpacing: NdSpace.sm,
+            children: [
+              remember,
+              Wrap(
+                spacing: NdSpace.sm,
+                runSpacing: NdSpace.sm,
+                children: [files, connect],
+              ),
+            ],
+          ),
+      ],
     );
   }
 
-  Widget _targetField(bool inline) => _lan
+  Widget _targetField(double width, {required double height}) => _lan
       ? _AssistField(
           label: '对方局域网 IP 与端口',
           child: Row(
@@ -562,7 +632,7 @@ class _AssistPageState extends State<AssistPage> {
               Expanded(
                 child: NdInput(
                   fieldKey: const ValueKey('assist-ip'),
-                  height: 40,
+                  height: height,
                   controller: _address,
                   focusNode: _targetFocus,
                   inputFormatters: [LengthLimitingTextInputFormatter(100)],
@@ -575,10 +645,10 @@ class _AssistPageState extends State<AssistPage> {
                 ),
               ),
               SizedBox(
-                width: inline ? 92 : 72,
+                width: width >= 380 ? 92 : 72,
                 child: NdInput(
                   fieldKey: const ValueKey('assist-port'),
-                  height: 40,
+                  height: height,
                   controller: _port,
                   enabled: !widget.connecting,
                   textInputAction: TextInputAction.next,
@@ -596,7 +666,7 @@ class _AssistPageState extends State<AssistPage> {
         )
       : NdInput(
           fieldKey: const ValueKey('assist-id'),
-          height: 40,
+          height: height,
           label: '对方的识别码',
           hint: '9 位数字（例如 731 048 295）',
           suffix: _targetAction(_id),

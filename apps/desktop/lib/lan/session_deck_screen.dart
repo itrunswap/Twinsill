@@ -6,6 +6,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderAbstractViewport;
 import 'package:flutter/services.dart';
 
+import '../connection/add_device_dialogs.dart';
+import '../connection/target_validator.dart';
+import '../connection/window_connection.dart';
+import '../devices/device_history.dart';
 import '../session/cascading_menu.dart';
 import '../session/floating_control_menu.dart';
 import '../session/session_popovers.dart';
@@ -16,6 +20,7 @@ import '../ui/theme/nd_theme.dart';
 import '../ui/window_title_bar.dart';
 import 'native_collaboration.dart';
 import 'native_desktop.dart';
+import 'remote_local_ime.dart';
 import 'session_deck_header.dart';
 import 'session_screen.dart';
 import 'session_tools.dart';
@@ -26,10 +31,12 @@ class SessionDeckScreen extends StatefulWidget {
     super.key,
     required this.native,
     required this.initial,
+    this.validator,
   });
 
   static const titleBarHeight = SessionWindow.deckTitleBarHeight;
   final NativeDesktop? native;
+  final TargetValidator? validator;
   final SessionWindowLaunch initial;
 
   @override
@@ -38,6 +45,18 @@ class SessionDeckScreen extends StatefulWidget {
 
 class _SessionDeckScreenState extends State<SessionDeckScreen> {
   final _tabs = <_Tab>[];
+  late final _history = DeviceHistory(widget.native);
+  late final _passwords = WindowPasswordPolicy(
+    widget.native,
+    widget.initial.preferences.savePasswords,
+  );
+  late final _validator = widget.validator ?? RustTargetValidator.tryLoad();
+  ConnectionAttempt? _adding;
+  final _tabsChanged = ValueNotifier(0);
+  Set<SessionTarget> get _opened => {
+    for (final tab in _tabs)
+      sessionTarget(tab.launch.origin, tab.launch.address, tab.launch.port),
+  };
   late final _transfers = TransferCenter(widget.native);
   final _fullscreen = ValueNotifier(false);
   final _deckFocus = FocusNode(debugLabel: 'remote session deck');
@@ -53,6 +72,7 @@ class _SessionDeckScreenState extends State<SessionDeckScreen> {
   bool _confirmingClose = false;
   bool _contextMenuOpen = false;
   late bool _showDeviceCode = widget.initial.preferences.tabShowDeviceCode;
+  WorkspacePreferences? _imeSettings;
 
   @override
   void initState() {
@@ -63,11 +83,19 @@ class _SessionDeckScreenState extends State<SessionDeckScreen> {
     _active = initial;
     initial.controller.setActive(true);
     SessionWindow.onDeckEvents(
+      prompt: (data) async {
+        final tab = _active;
+        if (!mounted || _confirmingClose || tab == null) return null;
+        _tabMenu.close();
+        return tab.controller.connectionPrompt(data);
+      },
       addTab: _addTab,
       selectTab: _selectId,
       requestCloseTab: _requestCloseTab,
       requestCloseWindow: _requestCloseWindow,
       onFullscreenChanged: _windowModeChanged,
+      onImeSettings: (value) => setState(() => _imeSettings = value),
+      onSavePasswords: _passwords.update,
       onTabLabelsChanged: (enabled) {
         if (_showDeviceCode != enabled) {
           setState(() => _showDeviceCode = enabled);
@@ -92,6 +120,9 @@ class _SessionDeckScreenState extends State<SessionDeckScreen> {
       tab.controller.dispose();
     }
     _fullscreen.dispose();
+    _history.dispose();
+    _tabsChanged.dispose();
+    _passwords.dispose();
     _transfers.dispose();
     super.dispose();
   }
@@ -116,6 +147,7 @@ class _SessionDeckScreenState extends State<SessionDeckScreen> {
     }
     final tab = _newTab(launch);
     setState(() => _tabs.add(tab));
+    _tabsChanged.value++;
     _select(tab);
   }
 
@@ -137,6 +169,7 @@ class _SessionDeckScreenState extends State<SessionDeckScreen> {
     final index = _tabs.indexWhere((tab) => tab.id == id);
     if (!mounted || index < 0) return;
     final removed = _tabs[index];
+    if (_adding?.tab == id) _adding?.cancel();
     if (_menuTarget == removed) _tabMenu.close();
     setState(() {
       _tabs.removeAt(index);
@@ -150,6 +183,7 @@ class _SessionDeckScreenState extends State<SessionDeckScreen> {
       if (_tabs.isEmpty) _popovers.closeAll();
     });
     removed.controller.dispose();
+    _tabsChanged.value++;
   }
 
   Future<void> _close(_Tab tab, {required bool confirmed}) async {
@@ -163,6 +197,7 @@ class _SessionDeckScreenState extends State<SessionDeckScreen> {
   Future<void> _requestCloseTab(int id) async {
     final tab = _find(id);
     if (_confirmingClose || tab == null) return;
+    if (_adding?.tab == id || _adding?.showing == false) _adding?.cancel();
     _tabMenu.close();
     _confirmingClose = true;
     try {
@@ -192,37 +227,55 @@ class _SessionDeckScreenState extends State<SessionDeckScreen> {
     _Tab? keep,
   }) async {
     if (_confirmingClose || closing.isEmpty) return;
+    _adding?.cancel();
     _tabMenu.close();
     _confirmingClose = true;
     _active?.controller.session?.release();
     try {
-      final confirmed = await NdModal.show<bool>(
-        context,
-        builder: (context) => NdModal(
-          title: title,
-          actions: [
-            NdButton(
-              variant: NdButtonVariant.ghost,
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('继续会话'),
+      var remaining = closing;
+      while (remaining.isNotEmpty) {
+        if (!mounted) return;
+        final scope = remaining;
+        final confirmed = await NdModal.show<bool>(
+          context,
+          builder: (context) => NdModal(
+            title: title,
+            actions: [
+              NdButton(
+                variant: NdButtonVariant.ghost,
+                onPressed: () => Navigator.pop(context, false),
+                child: const Text('继续会话'),
+              ),
+              NdButton(
+                variant: NdButtonVariant.danger,
+                onPressed: () => Navigator.pop(context, true),
+                child: Text(action),
+              ),
+            ],
+            child: Text(
+              keep == null
+                  ? '将断开此窗口中的 ${scope.length} 路远程连接。'
+                  : '保留 ${keep.launch.label}，断开另外 ${scope.length} 路远程连接。',
             ),
-            NdButton(
-              variant: NdButtonVariant.danger,
-              onPressed: () => Navigator.pop(context, true),
-              child: Text(action),
-            ),
-          ],
-          child: Text(
-            keep == null
-                ? '将断开此窗口中的 ${closing.length} 路远程连接。'
-                : '保留 ${keep.launch.label}，断开另外 ${closing.length} 路远程连接。',
           ),
-        ),
-      );
-      if (confirmed != true || !mounted) return;
-      if (keep != null && _tabs.contains(keep)) _select(keep);
-      for (final tab in closing) {
-        if (mounted && _tabs.contains(tab)) await _close(tab, confirmed: true);
+        );
+        if (confirmed != true || !mounted) return;
+        if (keep != null && !_tabs.contains(keep)) return;
+        final current = _tabs.where((tab) => tab != keep).toList();
+        if (current.any((tab) => !scope.contains(tab))) {
+          remaining = current;
+          continue;
+        }
+        if (keep != null && _tabs.contains(keep)) _select(keep);
+        for (final tab in scope) {
+          if (mounted && _tabs.contains(tab)) {
+            await _close(tab, confirmed: true);
+          }
+        }
+        // A new tab can also arrive while closing the confirmed ones.
+        remaining = _tabs
+            .where((tab) => tab != keep && !scope.contains(tab))
+            .toList();
       }
     } finally {
       _confirmingClose = false;
@@ -230,13 +283,54 @@ class _SessionDeckScreenState extends State<SessionDeckScreen> {
   }
 
   Future<void> _quickConnect() async {
+    final tab = _active;
+    if (tab == null || _confirmingClose || _adding?.active == true) return;
+    final attempt = _adding = ConnectionAttempt(tab.id);
+    bool active() => attempt.active && !_confirmingClose && _tabs.contains(tab);
     _tabMenu.close();
-    if (_active case final tab?) {
-      tab.controller.session?.release();
-      final notice = NdToastOverlay.notifier(context);
-      if (!await SessionWindow.quickConnect(tab.id)) {
-        notice('无法打开快速连接。');
+    tab.controller.session?.release();
+    try {
+      await Future.wait([loadDeviceChoices(_history), _passwords.refresh()]);
+      if (!mounted || !active()) return;
+      final selection = await showAddDeviceFlow(
+        context,
+        attempt: attempt,
+        destination: AddDeviceDestination.session,
+        initial: _history.devices.isEmpty
+            ? AddDeviceEntry.id
+            : AddDeviceEntry.recent,
+        validator: _validator,
+        passwordPolicy: _passwords,
+        changes: Listenable.merge([_history, _tabsChanged]),
+        choices: () => recentDeviceChoices(_history, opened: _opened),
+      );
+      if (!mounted ||
+          selection == null ||
+          !active() ||
+          selection.overlaps(_opened)) {
+        return;
       }
+      final requests = await prepareDeviceRequests(
+        context,
+        selection,
+        attempt: attempt,
+        passwordPolicy: _passwords,
+      );
+      if (!mounted ||
+          requests == null ||
+          !active() ||
+          selection.overlaps(_opened)) {
+        return;
+      }
+      final issue = await SessionWindow.quickConnectTarget(
+        tab.id,
+        requests.single,
+      );
+      if (mounted && active() && issue != null) {
+        NdToastOverlay.show(context, issue);
+      }
+    } finally {
+      if (_adding == attempt) _adding = null;
     }
   }
 
@@ -265,6 +359,7 @@ class _SessionDeckScreenState extends State<SessionDeckScreen> {
   }
 
   KeyEventResult _onDeckKey(KeyEvent event) {
+    if (RemoteLocalIme.composing) return KeyEventResult.ignored;
     final key = event.physicalKey;
     if (event is KeyUpEvent) {
       return _localKeys.remove(key)
@@ -386,6 +481,8 @@ class _SessionDeckScreenState extends State<SessionDeckScreen> {
                               child: LanSessionScreen(
                                 native: native,
                                 launch: tab.launch,
+                                passwordPolicy: _passwords,
+                                imeSettings: _imeSettings,
                                 deckTab: tab.controller,
                                 transfers: _transfers,
                               ),

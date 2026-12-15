@@ -239,6 +239,30 @@ void main() {
           await process.stdin.flush();
           await event('active');
           await _waitFor(() => preview.inspect(id).status == 2);
+          // Both the video and file-only paths must publish identity without
+          // requesting a media report or waiting for another desktop state.
+          await _waitFor(() => desktop.inspect(id).hostName != null);
+          final info = desktop.inspect(id);
+          expect(info.remoteOs?.toLowerCase(), Platform.operatingSystem);
+          final endpoint = "127.0.0.1:${ready['port']}";
+          final timer = Stopwatch()..start();
+          RecentDevice? saved;
+          do {
+            final rows = await desktop.local({'operation': 'recent'}) as List;
+            saved = rows
+                .whereType<Map>()
+                .map(RecentDevice.fromJson)
+                .where((row) => row.endpoint == endpoint)
+                .firstOrNull;
+            if (saved?.hostName == info.hostName &&
+                saved?.hostOs == Platform.operatingSystem) {
+              break;
+            }
+            await Future<void>.delayed(const Duration(milliseconds: 50));
+          } while (timer.elapsed < const Duration(seconds: 5));
+          expect(saved?.hostName, info.hostName);
+          expect(saved?.hostOs, Platform.operatingSystem);
+          expect(saved?.label, endpoint);
           if (!videoEnabled) {
             expect(preview.inspect(id).width, 0);
             expect(preview.inspect(id).height, 0);

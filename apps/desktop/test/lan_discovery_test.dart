@@ -160,11 +160,18 @@ void main() {
       expect(find.text('NexDesk-00123456'), findsNothing);
       expect(find.text('办公室'), findsOneWidget);
       expect(find.text('Linux'), findsOneWidget);
+      expect(find.byTooltip('复制设备地址'), findsOneWidget);
+      expect(find.text('已记住'), findsOneWidget);
+      expect(find.text('修改分组'), findsOneWidget);
+      expect(find.text('忘记密码'), findsOneWidget);
       await tester.tap(find.widgetWithText(NdButton, '远程控制'));
       expect(selected, same(recorded));
 
       await tester.tap(find.text(second.label));
       await tester.pumpAndSettle();
+      expect(find.text('修改分组'), findsNothing);
+      expect(find.text('忘记密码'), findsNothing);
+      expect(find.text('移除记录'), findsNothing);
       await tester.tap(find.widgetWithText(NdButton, '仅观看'));
       expect(selected?.address, second.address);
       expect(selected?.port, second.port);

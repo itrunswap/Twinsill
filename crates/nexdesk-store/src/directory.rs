@@ -11,6 +11,10 @@ pub struct RecentDirectory {
     pub origin: String,
     pub device: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_os: String,
     pub group: String,
     pub identity: String,
     pub remembered: bool,
@@ -20,7 +24,7 @@ pub struct RecentDirectory {
 impl Store {
     pub fn directory_recent(&self) -> Result<Vec<RecentDirectory>, StoreError> {
         let mut statement = self.db.prepare(
-            "SELECT r.origin, device, label, identity, remembered, connected_at, COALESCE(g.name,'')
+            "SELECT r.origin, device, label, identity, remembered, connected_at, COALESCE(g.name,''), r.host_name, r.host_os
              FROM id_recent r LEFT JOIN recent_group g ON g.origin=r.origin AND g.target=r.device
              ORDER BY connected_at DESC, r.origin, device LIMIT 32",
         )?;
@@ -33,6 +37,8 @@ impl Store {
                 remembered: row.get(4)?,
                 connected_at: row.get(5)?,
                 group: row.get(6)?,
+                host_name: row.get(7)?,
+                host_os: row.get(8)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -145,6 +151,7 @@ impl Store {
             return Ok(None);
         }
         let transaction = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let remember = self.allowed_password(token, remember)?;
         let previous = self.directory_row(origin, device)?;
         if let Some((identity, _)) = &previous
             && identity.parse::<HostIdentity>()? != pin
@@ -170,10 +177,24 @@ impl Store {
             ],
         )?;
         transaction.commit()?;
-        if remember.is_some() {
-            self.note_save(key, token);
-        }
+        self.note_connection(key, token, remember.is_some());
         Ok(Some(remembered))
+    }
+
+    pub fn update_directory_metadata(
+        &self,
+        origin: &ServerOrigin,
+        device: &DeviceId,
+        host_name: Option<&str>,
+        host_os: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.write_recent_metadata(
+            origin.as_str(),
+            &device.to_string(),
+            None,
+            host_name,
+            host_os,
+        )
     }
 
     pub fn directory_rename(

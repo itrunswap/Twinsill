@@ -72,7 +72,12 @@ class NdGlassChip extends StatelessWidget {
                     icon: icon,
                     glyph: glyph,
                     onPressed: onPressed,
-                    child: Text(label, style: ink),
+                    child: Text(
+                      label,
+                      style: ink,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ),
           )
         else
@@ -93,6 +98,7 @@ class NdGlassChip extends StatelessWidget {
                   child: Text(
                     label,
                     style: ink,
+                    maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
                 ),

@@ -9,7 +9,7 @@ use axum::{
     extract::{ConnectInfo, OriginalUri, State},
     http::{HeaderMap, StatusCode, header},
 };
-use nexdesk_core::TransportPreference;
+use nexdesk_core::{NativeVideoIssue, TransportPreference};
 use nexdesk_directory::{IceConfiguration, RemoteIdentity};
 use nexdesk_media::{
     CaptureKind, CaptureRegion, CaptureTarget, ControlPipe, DesktopMediaSettings, DesktopPipes,
@@ -26,7 +26,7 @@ use nexdesk_session::{
         LEGACY_DESKTOP_DIMENSION, MAX_DESKTOP_DIMENSION, RECOVERY_GRACE, SessionSecurity,
     },
     ice_options,
-    native_ice::PendingNative,
+    native_ice::{NativeDiagnostics, PendingNative},
     pairing::{LoginConfirmation, NativeSessionKey, ProtectedAnswer, ProtectedOffer, SignalKey},
     transport::{
         NATIVE_DESCRIPTION, NativeCandidates, NativeFallbackReason, TransportCapabilities,
@@ -102,7 +102,6 @@ pub(crate) async fn finish_session(
     let desktop = host.desktop.clone().ok_or(StatusCode::NOT_FOUND)?;
     let mut revoked = desktop.revocation(directory.is_some());
     let epoch = *revoked.borrow();
-    let target = desktop.capture();
     let mut shutdown = host.shutdown.clone();
     if *shutdown.borrow() || *closed.borrow() || closed.has_changed().is_err() {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -165,9 +164,36 @@ pub(crate) async fn finish_session(
         return Err(StatusCode::BAD_REQUEST);
     }
     let slot = desktop.reserve(video_enabled)?;
+    let target = desktop.capture();
+    #[cfg(target_os = "macos")]
+    if video_enabled
+        && engine == TransportPreference::NativeUdp
+        && matches!(target, None | Some(CaptureTarget::Source { .. }))
+        && matches!(
+            tokio::task::spawn_blocking(nexdesk_platform::screen_recording_allowed).await,
+            Ok(false)
+        )
+    {
+        return reject_transport(
+            key,
+            remote,
+            TransportRejection::Native(NativeFallbackReason::RemoteVideo(
+                NativeVideoIssue::ScreenRecordingDenied,
+            )),
+        );
+    }
     let target = match (video_enabled, target) {
         (true, Some(target)) => target,
         (true, None) => {
+            if engine == TransportPreference::NativeUdp {
+                return reject_transport(
+                    key,
+                    remote,
+                    TransportRejection::Native(NativeFallbackReason::RemoteVideo(
+                        NativeVideoIssue::NoDisplay,
+                    )),
+                );
+            }
             return reject_transport(key, remote, TransportRejection::CaptureUnavailable);
         }
         (false, _) => CaptureTarget::Pattern,
@@ -188,12 +214,26 @@ pub(crate) async fn finish_session(
         start_paused: false,
     };
     let native_request = if engine == TransportPreference::NativeUdp {
+        if video_enabled {
+            // Managed preferences are shared with WebRTC. Do not overwrite
+            // them when choosing a compatible encoder for this session.
+            if let Some(encoding) = &mut media_settings.encoding {
+                native_encoding(encoding);
+            }
+            if let Some(issue) = host.media.native_video_issue(&media_settings) {
+                return reject_transport(
+                    key,
+                    remote,
+                    TransportRejection::Native(NativeFallbackReason::RemoteVideo(issue)),
+                );
+            }
+        }
         let Some((remote_candidates, native_key)) = extension
             .as_ref()
             .and_then(TransportCapabilities::native_candidates)
             .cloned()
             .zip(native_key)
-            .filter(|_| host.media.supports_native(&media_settings, engine))
+            .filter(|_| TransportPreference::NATIVE_SUPPORTED)
         else {
             return reject_transport(
                 key,
@@ -419,11 +459,31 @@ pub(crate) async fn finish_session(
     Ok(ProtectedAnswer { answer })
 }
 
+fn native_encoding(encoding: &mut nexdesk_media::EncodingPreference) {
+    if encoding.software && cfg!(any(target_os = "macos", feature = "webrtc")) {
+        NativeDiagnostics::unscoped(
+            "native_encoding_adjusted",
+            "software preference applies to WebRTC",
+        );
+        encoding.software = false;
+    }
+    if encoding.codec == Some(nexdesk_media::Codec::Vp8) {
+        NativeDiagnostics::unscoped(
+            "native_encoding_adjusted",
+            "VP8 preference applies to WebRTC",
+        );
+        encoding.codec = None;
+    }
+}
+
 fn reject_transport(
     key: SignalKey,
     remote: Option<&RemoteIdentity>,
     reason: TransportRejection,
 ) -> Result<ProtectedAnswer, StatusCode> {
+    if let TransportRejection::Native(failure) = reason {
+        NativeDiagnostics::unscoped(failure.code(), failure.to_string());
+    }
     let mut sdp = NATIVE_DESCRIPTION.to_owned();
     TransportCapabilities::rejected(reason)
         .advertise(&mut sdp)
@@ -933,6 +993,7 @@ impl RemoteDesktop {
                 generation: 1,
                 os: std::env::consts::OS.into(),
                 host_os: Some(nexdesk_platform::system_name().into()),
+                host_name: nexdesk_platform::host_name().map(str::to_owned),
                 app_version: option_env!("NEXDESK_VERSION")
                     .unwrap_or(env!("CARGO_PKG_VERSION"))
                     .into(),
@@ -1348,6 +1409,32 @@ fn display_choices() -> Result<Vec<Choice>, nexdesk_media::MediaError> {
 mod recovery_tests {
     use super::*;
     use tokio::sync::oneshot;
+
+    #[test]
+    fn native_session_keeps_webrtc_preferences_and_compatible_codecs() {
+        use nexdesk_media::{Codec, EncodingPreference};
+        let saved = EncodingPreference {
+            codec: Some(Codec::Vp8),
+            software: true,
+        };
+        let mut session = saved;
+        native_encoding(&mut session);
+        assert_eq!(session.codec, None);
+        assert_eq!(
+            session.software,
+            !cfg!(any(target_os = "macos", feature = "webrtc"))
+        );
+        assert_eq!(saved.codec, Some(Codec::Vp8));
+        assert!(saved.software);
+        for codec in [None, Some(Codec::H264), Some(Codec::Hevc)] {
+            let mut preferred = EncodingPreference {
+                codec,
+                software: false,
+            };
+            native_encoding(&mut preferred);
+            assert_eq!(preferred.codec, codec);
+        }
+    }
 
     fn lock_request() -> Incoming {
         Incoming {

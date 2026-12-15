@@ -22,7 +22,7 @@ String? sessionError(int status, {required bool byId}) => switch (status) {
   23 => '两端的传输引擎不匹配。请在「设置 → 网络与代理」为两台设备选择同一个引擎。',
   24 => '本机或被控端的当前版本未启用 WebRTC。请安装支持 WebRTC 的版本，或在两端选择 Native UDP。',
   25 => '本机平台不支持 Native UDP。$_switchToWebRtc',
-  26 => '被控端不支持当前会话的 Native UDP。$_switchToWebRtc',
+  26 => '被控端未能启用 Native UDP。请更新两端版本，检查被控端的共享显示器和编码设置。$_switchToWebRtc',
   27 => '本机收集 Native UDP 候选失败。$_switchToWebRtc',
   28 => '本机收集 Native UDP 候选超时。$_switchToWebRtc',
   29 => '被控端未能收集 Native UDP 候选。$_switchToWebRtc',
@@ -34,6 +34,13 @@ String? sessionError(int status, {required bool byId}) => switch (status) {
   35 => 'Native UDP 媒体通道启动失败。$_switchToWebRtc',
   36 => 'Native UDP 会话断开，重连未能恢复。$_switchToWebRtc',
   37 => '无法读取本机传输引擎设置。请打开「设置 → 网络与代理」检查保存状态。',
+  38 => '被控端没有可共享的显示器。请检查录屏权限，在「设置 → 安全与授权」刷新并选择显示器。',
+  39 => '被控端正在使用系统选屏窗口。请在被控端「设置 → 安全与授权 → 初始共享显示器」选择具体显示器，或在两端改用 WebRTC。',
+  40 => '被控端使用 Native UDP 共享屏幕需要 macOS 12.3 或更高版本。$_switchToWebRtc',
+  41 => '被控端设置了强制软编。请在被控端「设置 → 连接设置」打开硬编优先。',
+  42 => 'Native UDP 不支持 VP8。请在被控端「设置 → 连接设置」将编码格式改为自动或 H.264。',
+  43 => '未收到有效的 Native UDP 协商响应。请确认两端版本兼容，使用设备 ID 时还需检查目录服务。',
+  44 => '被控 Mac 尚未授权录屏。请在 Mac 的「系统设置 → 隐私与安全性」允许邻窗录制屏幕，返回应用后刷新显示器列表。',
   _ => '视频或控制通道未能建立。',
 };
 

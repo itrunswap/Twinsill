@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import '../session/cascading_menu.dart';
 import '../session/session_display_controller.dart';
 import '../session/session_file_overlay.dart';
+import '../settings/workspace_preferences.dart';
 import '../ui/components/nd_components.dart';
 import 'native_collaboration.dart';
 import 'session_terminal.dart';
@@ -31,9 +32,10 @@ enum _PowerAction {
 
 /// Actions use the session owner's context so closing a cascade cannot cancel a dialog.
 class SessionToolActions {
-  const SessionToolActions(this.context, this.session);
+  const SessionToolActions(this.context, this.session, {this.syncEnabled});
   final BuildContext context;
   final SessionDisplayController session;
+  final bool Function()? syncEnabled;
 
   Future<void> _run(
     Future<void> Function(NativeCollaboration, int) work,
@@ -68,10 +70,103 @@ class SessionToolActions {
   bool get hasFiles =>
       session.allows(CollaborationCapability.fileRead) ||
       session.allows(CollaborationCapability.fileWrite);
-  bool get canType =>
-      session.canControl &&
-      session.allows(CollaborationCapability.text) &&
-      session.preferences.enabled('unicode_input', defaultValue: true);
+  bool get canType => session.canLocalIme;
+
+  // Only physical input is synchronized. Recheck before each queued text
+  // request as sync can be switched on while a previous request is in flight.
+  RemoteImeMode get effectiveImeMode => syncEnabled?.call() == true
+      ? RemoteImeMode.remote
+      : session.effectiveImeMode;
+
+  NdSubmenu imeMenu(ValueChanged<RemoteImeMode> onChanged) {
+    final local = effectiveImeMode == RemoteImeMode.local;
+    final syncing = syncEnabled?.call() == true;
+    final hint = syncing
+        ? '群控同步期间使用被控端输入法'
+        : !session.preferences.unicodeInput
+        ? '未启用 Unicode'
+        : !session.canControl
+        ? '需先获得控制权限'
+        : !canType
+        ? '远端不支持'
+        : null;
+    return NdSubmenu(
+      '输入法模式',
+      [
+        NdMenuItem(
+          '使用被控端输入法',
+          selected: !local,
+          onPressed: syncing ? null : () => onChanged(RemoteImeMode.remote),
+        ),
+        NdMenuItem(
+          '使用本机输入法直输',
+          selected: local,
+          hint: hint,
+          onPressed: hint == null ? () => onChanged(RemoteImeMode.local) : null,
+        ),
+      ],
+      width: 224,
+      glyph: NdGlyph.keyboard,
+    );
+  }
+
+  // Bind each queued commit to the viewer and display that accepted it.
+  Future<void> Function(String)? get imeSender {
+    final backend = session.collaboration;
+    if (backend == null || effectiveImeMode != RemoteImeMode.local) {
+      return null;
+    }
+    final viewer = session.viewer;
+    final generation = session.info.generation;
+    return (text) async {
+      try {
+        for (final part in _imeChunks(text)) {
+          if (!context.mounted ||
+              session.viewer != viewer ||
+              session.info.generation != generation ||
+              effectiveImeMode != RemoteImeMode.local) {
+            return;
+          }
+          await backend.remote(
+            viewer,
+            'text',
+            fields: {'generation': generation, 'text': part},
+          );
+        }
+      } on CollaborationIssue catch (error) {
+        _notice(error.message);
+      } on PlatformException {
+        _notice('无法向被控端发送文本。');
+      }
+    };
+  }
+
+  // The agent accepts 4096 UTF-8 bytes per request. Split only between
+  // Unicode scalars, including for commits from long IME candidate phrases.
+  static Iterable<String> _imeChunks(String text) sync* {
+    const limit = 4096;
+    if (text.length <= limit ~/ 3) {
+      yield text;
+      return;
+    }
+    final runes = text.runes.iterator;
+    var start = 0, bytes = 0;
+    while (runes.moveNext()) {
+      final size = switch (runes.current) {
+        <= 0x7f => 1,
+        <= 0x7ff => 2,
+        <= 0xffff => 3,
+        _ => 4,
+      };
+      if (bytes + size > limit) {
+        yield text.substring(start, runes.rawIndex);
+        start = runes.rawIndex;
+        bytes = 0;
+      }
+      bytes += size;
+    }
+    yield text.substring(start);
+  }
 
   Future<void> clipboard({required bool send}) => _run((backend, viewer) async {
     if (!session.allows(CollaborationCapability.clipboard)) return;

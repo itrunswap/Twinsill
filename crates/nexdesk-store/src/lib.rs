@@ -15,7 +15,8 @@ pub use preferences::{ApprovalPolicy, DesktopPermissions, DesktopPreferences};
 pub use transfer_history::{TransferHistoryEntry, TransferHistoryRecord};
 pub use trusted::{TrustedDevice, controller_key};
 pub use workspace::{
-    SessionPreset, SessionWindowChrome, WorkspacePreferences, WorkspaceProxy, WorkspaceThemeMode,
+    AssistLayout, DeviceCoverStyle, DevicesLayout, RemoteImeMode, SessionPreset,
+    SessionWindowChrome, WorkspacePreferences, WorkspaceProxy, WorkspaceThemeMode,
 };
 
 use std::{
@@ -51,8 +52,14 @@ const PROFILE_VERSION: u8 = 1;
 struct CredentialOrder {
     forgotten: u64,
     saved: u64,
+    connected: u64,
 }
-type CredentialOrders = Arc<Mutex<HashMap<(String, String), CredentialOrder>>>;
+#[derive(Default)]
+struct ProfileCredentialOrder {
+    devices: HashMap<(String, String), CredentialOrder>,
+    save_after: u64,
+}
+type CredentialOrders = Arc<Mutex<ProfileCredentialOrder>>;
 static PROFILE_ORDERS: LazyLock<Mutex<HashMap<PathBuf, CredentialOrders>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static CREDENTIAL_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -65,6 +72,120 @@ pub fn credential_write_token() -> u64 {
 #[cfg(test)]
 mod recent_tests {
     use super::*;
+
+    #[test]
+    fn groups_and_metadata_only_apply_to_the_current_recent_record()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let addr: SocketAddr = "127.0.0.1:54015".parse()?;
+        let origin: nexdesk_directory::ServerOrigin = "https://metadata.test".parse()?;
+        let device: nexdesk_core::DeviceId = "123456782".parse()?;
+        let old = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".parse()?;
+        let new = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA".parse()?;
+        for directory in [false, true] {
+            let store = Store::open_in_memory()?;
+            let (server, target) = if directory {
+                (origin.as_str(), device.to_string())
+            } else {
+                ("", addr.to_string())
+            };
+            let connect = |pin, token| {
+                if directory {
+                    store.directory_connected_secret_if_current(&origin, &device, pin, None, token)
+                } else {
+                    store.connected_secret_if_current(addr, pin, None, token)
+                }
+            };
+            let update = |pin, token, name, os| {
+                store.update_connection_metadata(server, &target, pin, token, Some(name), Some(os))
+            };
+            let first = credential_write_token();
+            connect(old, first)?;
+            store.set_recent_group(server, &target, "team")?;
+            if directory {
+                store.directory_forget(&origin, &device, true)?;
+            } else {
+                store.forget(addr, true)?;
+            }
+            update(old, first, "removed", "linux")?;
+            assert!(store.recent()?.is_empty() && store.directory_recent()?.is_empty());
+            assert!(matches!(
+                store.set_recent_group(server, &target, "team"),
+                Err(StoreError::Invalid)
+            ));
+            store.set_recent_group(server, &target, "")?;
+            let earlier = credential_write_token();
+            let latest = credential_write_token();
+            connect(new, latest)?;
+            if directory {
+                store.directory_rename(&origin, &device, "alias")?;
+            } else {
+                store.rename(addr, "alias")?;
+            }
+            update(new, latest, "current", "windows")?;
+            connect(new, earlier)?;
+            update(new, earlier, "late", "macos")?;
+            update(old, first, "old", "linux")?;
+            update(old, latest, "wrong pin", "linux")?;
+            let row = if directory {
+                let item = store.directory_recent()?.remove(0);
+                (item.label, item.host_name, item.host_os)
+            } else {
+                let item = store.recent()?.remove(0);
+                (item.label, item.host_name, item.host_os)
+            };
+            assert_eq!(row, ("alias".into(), "current".into(), "windows".into()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_recent_tables_migrate_without_losing_aliases()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("desktop.sqlite3");
+        Connection::open(&path)?.execute_batch(
+            "CREATE TABLE lan_recent (endpoint TEXT PRIMARY KEY,label TEXT,identity TEXT,remembered INTEGER,connected_at INTEGER);
+             CREATE TABLE id_recent (origin TEXT,device TEXT,label TEXT,identity TEXT,remembered INTEGER,connected_at INTEGER,PRIMARY KEY(origin,device));
+             INSERT INTO lan_recent (endpoint,label,identity,remembered,connected_at)
+             VALUES ('127.0.0.1:53980','办公室','pin',1,10);
+             INSERT INTO id_recent (origin,device,label,identity,remembered,connected_at)
+             VALUES ('https://office.test','123456789','家用电脑','pin',0,20);"
+        )?;
+        let addr = "127.0.0.1:53980".parse()?;
+        let origin = "https://office.test".parse()?;
+        let device = "123456789".parse()?;
+        {
+            let store = Store::open_at(&path)?;
+            assert!(store.recent()?[0].host_name.is_empty());
+            assert!(store.directory_recent()?[0].host_os.is_empty());
+            store.update_recent_metadata(addr, Some("  WORK-PC  "), Some("Windows"))?;
+            store.update_directory_metadata(&origin, &device, Some("Mac mini"), Some("macOS"))?;
+            for (name, os) in [
+                (None, Some(" ")),
+                (Some(""), None),
+                (Some("bad\nname"), Some("other")),
+            ] {
+                store.update_recent_metadata(addr, name, os)?;
+                store.update_directory_metadata(&origin, &device, name, os)?;
+            }
+        }
+        let reopened = Store::open_at(&path)?;
+        let lan = &reopened.recent()?[0];
+        assert_eq!(
+            (&*lan.label, &*lan.host_name, &*lan.host_os),
+            ("办公室", "WORK-PC", "windows")
+        );
+        assert!(lan.remembered);
+        let id = &reopened.directory_recent()?[0];
+        assert_eq!(
+            (&*id.label, &*id.host_name, &*id.host_os),
+            ("家用电脑", "Mac mini", "macos")
+        );
+        reopened.update_recent_metadata(addr, Some(&"机".repeat(65)), Some("LINUX"))?;
+        let lan = &reopened.recent()?[0];
+        assert_eq!((&*lan.host_name, &*lan.host_os), ("WORK-PC", "linux"));
+        Ok(())
+    }
 
     #[test]
     fn forget_supersedes_only_older_writes_for_the_same_device()
@@ -138,6 +259,76 @@ mod recent_tests {
                     old
                 )?,
                 Some(true)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn password_preference_gates_late_saves_without_forgetting_existing_secrets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let addr = "127.0.0.1:54012".parse()?;
+        let origin = "https://ordered.test".parse()?;
+        let device = "123456781".parse()?;
+        let pin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".parse()?;
+        let secret = |bytes: &[u8]| {
+            ConnectionSecret::parse(bytes, nexdesk_session::pairing::CredentialKind::Temporary)
+        };
+        let old = secret(b"test01")?;
+        let new = secret(b"test02")?;
+        for directory in [false, true] {
+            let store = Store::open_in_memory()?;
+            let toggle = |save_passwords| {
+                let mut preferences = store.workspace_preferences()?;
+                preferences.save_passwords = save_passwords;
+                store.save_workspace_preferences(preferences)
+            };
+            let save = |token, code| {
+                if directory {
+                    store.directory_connected_secret_if_current(
+                        &origin,
+                        &device,
+                        pin,
+                        Some(code),
+                        token,
+                    )
+                } else {
+                    store.connected_secret_if_current(addr, pin, Some(code), token)
+                }
+            };
+            let current = || {
+                if directory {
+                    store.directory_secret(&origin, &device)
+                } else {
+                    store.remembered_secret(addr)
+                }
+            };
+            let pending = credential_write_token();
+            toggle(false)?;
+            assert_eq!(save(pending, &old)?, Some(false));
+            assert!(current()?.is_none());
+            assert_eq!(store.recent()?.len() + store.directory_recent()?.len(), 1);
+            toggle(true)?;
+            assert_eq!(save(credential_write_token(), &old)?, Some(true));
+
+            let delayed = credential_write_token();
+            toggle(false)?;
+            assert_eq!(save(credential_write_token(), &new)?, Some(true));
+            assert!(
+                current()?.is_some_and(|(_, value)| value.keyring_bytes() == old.keyring_bytes())
+            );
+            let disabled = credential_write_token();
+            toggle(true)?;
+            for token in [delayed, disabled] {
+                assert_eq!(save(token, &new)?, Some(true));
+                assert!(
+                    current()?
+                        .is_some_and(|(_, value)| value.keyring_bytes() == old.keyring_bytes())
+                );
+            }
+            assert_eq!(save(credential_write_token(), &new)?, Some(true));
+            assert!(
+                current()?.is_some_and(|(_, value)| value.keyring_bytes() == new.keyring_bytes())
             );
         }
         Ok(())
@@ -325,7 +516,8 @@ mod recent_tests {
         assert_eq!(mode, "wal");
         let write = Transaction::new_unchecked(&writer.db, TransactionBehavior::Immediate)?;
         write.execute(
-            "INSERT INTO lan_recent VALUES ('127.0.0.1:53980','LAN','pin',0,1)",
+            "INSERT INTO lan_recent (endpoint,label,identity,remembered,connected_at)
+             VALUES ('127.0.0.1:53980','LAN','pin',0,1)",
             [],
         )?;
         assert!(reader.recent()?.is_empty());
@@ -372,9 +564,11 @@ mod recent_tests {
     fn recent_groups_follow_the_connection_scope_and_removal() -> Result<(), StoreError> {
         let store = Store::open_at(Path::new(":memory:"))?;
         store.db.execute_batch(
-            "INSERT INTO lan_recent VALUES ('127.0.0.1:53980','LAN','pin',0,1);
-             INSERT INTO id_recent VALUES ('https://office.test','123456789','办公电脑','pin',0,1);
-             INSERT INTO id_recent VALUES ('https://home.test','123456789','家用电脑','pin',0,1);",
+            "INSERT INTO lan_recent (endpoint,label,identity,remembered,connected_at)
+             VALUES ('127.0.0.1:53980','LAN','pin',0,1);
+             INSERT INTO id_recent (origin,device,label,identity,remembered,connected_at)
+             VALUES ('https://office.test','123456789','办公电脑','pin',0,1),
+                    ('https://home.test','123456789','家用电脑','pin',0,1);",
         )?;
         assert!(store.recent()?[0].group.is_empty());
         store.set_recent_group("", "127.0.0.1:53980", "工作台")?;
@@ -426,6 +620,10 @@ pub struct RecentDevice {
     pub address: String,
     pub port: u16,
     pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host_os: String,
     pub group: String,
     pub identity: String,
     pub remembered: bool,
@@ -450,6 +648,47 @@ pub struct Store {
     vault: Vault,
 }
 
+fn ensure_column(
+    db: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<(), StoreError> {
+    let exists = || {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+            params![table, column],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    if !exists()? {
+        // A second viewer may have migrated the same profile while we waited.
+        let migration = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+        if !exists()? {
+            migration.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+            ))?;
+        }
+        migration.commit()?;
+    }
+    Ok(())
+}
+
+fn recent_metadata<'a>(
+    host_name: Option<&'a str>,
+    host_os: Option<&str>,
+) -> (Option<&'a str>, Option<&'static str>) {
+    let name = host_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 64 && !s.chars().any(char::is_control));
+    let os = host_os.and_then(|raw| {
+        ["windows", "macos", "linux"]
+            .into_iter()
+            .find(|os| os.eq_ignore_ascii_case(raw.trim()))
+    });
+    (name, os)
+}
+
 impl Store {
     /// An isolated, ephemeral database and vault with no system keyring access.
     pub fn open_in_memory() -> Result<Self, StoreError> {
@@ -461,25 +700,47 @@ impl Store {
         self.credential_orders
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+            .devices
             .get(key)
             .is_none_or(|order| order.forgotten <= token && (!saving || order.saved <= token))
     }
 
-    fn note_save(&self, key: (String, String), token: u64) {
-        // Publish the successful *intent*, not the callback's completion time.
-        // A later intent must still win if both were queued before this commit.
-        self.credential_orders
+    // Called inside the recent-row write transaction. An off/on cycle must
+    // never reauthorize a save requested by an older, still connecting viewer.
+    fn allowed_password<'a>(
+        &self,
+        token: u64,
+        password: Option<&'a [u8]>,
+    ) -> Result<Option<&'a [u8]>, StoreError> {
+        if password.is_none() || !self.workspace_preferences()?.save_passwords {
+            return Ok(None);
+        }
+        let orders = self
+            .credential_orders
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .entry(key)
-            .or_default()
-            .saved = token;
+            .unwrap_or_else(|error| error.into_inner());
+        Ok(password.filter(|_| token > orders.save_after))
+    }
+
+    fn note_connection(&self, key: (String, String), token: u64, saved: bool) {
+        // A manual connection owns its display metadata even when it did not
+        // request a password save. Late callbacks cannot take ownership back.
+        let mut orders = self
+            .credential_orders
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let order = orders.devices.entry(key).or_default();
+        order.connected = order.connected.max(token);
+        if saved {
+            order.saved = token;
+        }
     }
 
     fn note_forget(&self, origin: &str, target: String) {
         self.credential_orders
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+            .devices
             .entry((origin.to_owned(), target))
             .or_default()
             .forgotten = credential_write_token();
@@ -521,7 +782,8 @@ impl Store {
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS lan_recent (
                 endpoint TEXT PRIMARY KEY, label TEXT NOT NULL, identity TEXT NOT NULL,
-                remembered INTEGER NOT NULL, connected_at INTEGER NOT NULL
+                remembered INTEGER NOT NULL, connected_at INTEGER NOT NULL,
+                host_name TEXT NOT NULL DEFAULT '', host_os TEXT NOT NULL DEFAULT ''
              );
              CREATE TABLE IF NOT EXISTS lan_listener (
                 id INTEGER PRIMARY KEY CHECK (id=1), address TEXT NOT NULL,
@@ -545,6 +807,7 @@ impl Store {
              CREATE TABLE IF NOT EXISTS id_recent (
                 origin TEXT NOT NULL, device TEXT NOT NULL, label TEXT NOT NULL,
                 identity TEXT NOT NULL, remembered INTEGER NOT NULL, connected_at INTEGER NOT NULL,
+                host_name TEXT NOT NULL DEFAULT '', host_os TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY(origin, device)
              );
              CREATE TABLE IF NOT EXISTS recent_group (
@@ -621,6 +884,11 @@ impl Store {
                 service TEXT NOT NULL, account TEXT NOT NULL, PRIMARY KEY(service, account)
              );",
         )?;
+        for table in ["lan_recent", "id_recent"] {
+            for column in ["host_name", "host_os"] {
+                ensure_column(&db, table, column, "TEXT NOT NULL DEFAULT ''")?;
+            }
+        }
         let credential_lock_path =
             (path != Path::new(":memory:")).then(|| path.with_file_name("credentials.lock"));
         let credential_orders = match &credential_lock_path {
@@ -669,7 +937,7 @@ impl Store {
 
     pub fn recent(&self) -> Result<Vec<RecentDevice>, StoreError> {
         let mut statement = self.db.prepare(
-            "SELECT endpoint, label, identity, remembered, connected_at, COALESCE(g.name,'')
+            "SELECT endpoint, label, identity, remembered, connected_at, COALESCE(g.name,''), r.host_name, r.host_os
              FROM lan_recent r LEFT JOIN recent_group g ON g.origin='' AND g.target=r.endpoint
              ORDER BY connected_at DESC, endpoint LIMIT 32",
         )?;
@@ -691,6 +959,8 @@ impl Store {
                 remembered: row.get(3)?,
                 connected_at: row.get(4)?,
                 group: row.get(5)?,
+                host_name: row.get(6)?,
+                host_os: row.get(7)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -797,6 +1067,7 @@ impl Store {
             return Ok(None);
         }
         let transaction = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let remember = self.allowed_password(token, remember)?;
         let previous = self.lan_row(addr)?;
         if let Some((identity, _)) = &previous
             && identity.parse::<HostIdentity>()? != pin
@@ -817,10 +1088,70 @@ impl Store {
             params![addr.to_string(), pin.to_string(), remembered],
         )?;
         transaction.commit()?;
-        if remember.is_some() {
-            self.note_save(key, token);
-        }
+        self.note_connection(key, token, remember.is_some());
         Ok(Some(remembered))
+    }
+
+    pub fn update_recent_metadata(
+        &self,
+        addr: SocketAddr,
+        host_name: Option<&str>,
+        host_os: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.write_recent_metadata("", &addr.to_string(), None, host_name, host_os)
+    }
+
+    /// An asynchronous viewer may only update the record it established.
+    pub fn update_connection_metadata(
+        &self,
+        origin: &str,
+        target: &str,
+        identity: HostIdentity,
+        token: u64,
+        host_name: Option<&str>,
+        host_os: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let _guard = self.lock_credentials()?;
+        let current = self
+            .credential_orders
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .devices
+            .get(&(origin.to_owned(), target.to_owned()))
+            .is_some_and(|order| order.connected == token && order.forgotten <= token);
+        if !current {
+            return Ok(());
+        }
+        self.write_recent_metadata(origin, target, Some(identity), host_name, host_os)
+    }
+
+    fn write_recent_metadata(
+        &self,
+        origin: &str,
+        target: &str,
+        identity: Option<HostIdentity>,
+        host_name: Option<&str>,
+        host_os: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let (name, os) = recent_metadata(host_name, host_os);
+        if name.is_none() && os.is_none() {
+            return Ok(());
+        }
+        let identity = identity.map(|pin| pin.to_string());
+        if origin.is_empty() {
+            self.db.execute(
+                "UPDATE lan_recent SET host_name=COALESCE(?2,host_name), host_os=COALESCE(?3,host_os)
+                 WHERE endpoint=?1 AND (?4 IS NULL OR identity=?4)",
+                params![target, name, os, identity],
+            )?;
+        } else {
+            self.db.execute(
+                "UPDATE id_recent SET host_name=COALESCE(?3,host_name), host_os=COALESCE(?4,host_os)
+                 WHERE origin=?1 AND device=?2 AND (?5 IS NULL OR identity=?5)",
+                params![origin, target, name, os, identity],
+            )?;
+        }
+        Ok(())
     }
 
     pub fn rename(&self, addr: SocketAddr, label: &str) -> Result<(), StoreError> {
@@ -851,7 +1182,7 @@ impl Store {
                 params![origin, target],
             )?;
         } else {
-            self.db.execute(
+            let changed = self.db.execute(
                 "INSERT INTO recent_group (origin, target, name)
                  SELECT ?1,?2,?3 WHERE
                      (?1='' AND EXISTS(SELECT 1 FROM lan_recent WHERE endpoint=?2)) OR
@@ -859,6 +1190,9 @@ impl Store {
                  ON CONFLICT(origin,target) DO UPDATE SET name=excluded.name",
                 params![origin, target, name],
             )?;
+            if changed == 0 {
+                return Err(StoreError::Invalid);
+            }
         }
         Ok(())
     }

@@ -77,12 +77,12 @@ final class DeviceHistory extends ChangeNotifier {
     }
   }
 
-  Future<void> refresh() async {
+  Future<void> refresh({bool reload = true}) async {
     if (_disposed || _native == null || _refreshing) return;
     _refreshing = true;
     notifyListeners();
     try {
-      await load();
+      if (reload) await load();
       for (final device
           in _devices.where((item) => item.origin != null).take(12)) {
         if (_disposed) return;

@@ -303,7 +303,7 @@ impl PreparedTransport {
                 .native_session_key()
                 .map(Some)
                 .ok_or(SessionError::Native(
-                    NativeFallbackReason::RemoteUnsupported,
+                    NativeFallbackReason::NegotiationFailed,
                 )),
             #[cfg(feature = "webrtc")]
             Self::WebRtc(_) => Ok(None),
@@ -317,7 +317,7 @@ impl PreparedTransport {
                 SessionError::Unsupported | SessionError::InvalidResponse
             )
         {
-            return NativeFallbackReason::RemoteUnsupported.into();
+            return NativeFallbackReason::NegotiationFailed.into();
         }
         error
     }
@@ -681,13 +681,16 @@ async fn finish_desktop(
     remote: Option<&RemoteIdentity>,
 ) -> Result<ConnectedDesktop, SessionError> {
     let clear = Zeroizing::new(answer_key.open(&response.answer)?);
-    let answer: DesktopAnswer =
-        serde_json::from_str(&clear).map_err(|_| SessionError::InvalidResponse)?;
+    let answer: DesktopAnswer = serde_json::from_str(&clear)
+        .map_err(|_| transport.offer_error(SessionError::InvalidResponse))?;
     if answer.remote.as_ref() != remote {
         return Err(SessionError::InvalidResponse);
     }
     let advertised = TransportCapabilities::from_sdp(&answer.sdp);
-    if let Some(rejection) = advertised.as_ref().and_then(|offer| offer.rejection) {
+    if let Some(rejection) = advertised
+        .as_ref()
+        .and_then(TransportCapabilities::rejection_reason)
+    {
         return Err(match rejection {
             TransportRejection::EngineMismatch => SessionError::TransportMismatch,
             TransportRejection::WebRtcUnavailable => SessionError::WebRtcUnavailable,
@@ -709,7 +712,7 @@ async fn finish_desktop(
     }
     let view = match transport {
         PreparedTransport::Native(pending) => {
-            let key = native_key.ok_or(NativeFallbackReason::RemoteUnsupported)?;
+            let key = native_key.ok_or(NativeFallbackReason::NegotiationFailed)?;
             let candidates = answer_native_candidates(advertised.as_ref())?.clone();
             finish_native(
                 pending,
@@ -796,7 +799,7 @@ async fn finish_native(
 fn answer_native_candidates(
     advertised: Option<&TransportCapabilities>,
 ) -> Result<&crate::transport::NativeCandidates, NativeFallbackReason> {
-    let advertised = advertised.ok_or(NativeFallbackReason::RemoteUnsupported)?;
+    let advertised = advertised.ok_or(NativeFallbackReason::NegotiationFailed)?;
     advertised
         .native_candidates()
         .ok_or(if advertised.native_gather_failed {
@@ -917,10 +920,10 @@ mod tests {
     }
 
     #[test]
-    fn distinguishes_missing_native_support_from_remote_gather_failure() {
+    fn distinguishes_missing_negotiation_from_remote_gather_failure() {
         assert!(matches!(
             answer_native_candidates(None),
-            Err(NativeFallbackReason::RemoteUnsupported)
+            Err(NativeFallbackReason::NegotiationFailed)
         ));
         let fallback = TransportCapabilities::web_rtc_after_native_gather_failure();
         assert!(matches!(

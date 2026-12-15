@@ -13,11 +13,13 @@ class AnchoredPopover extends StatefulWidget {
     required this.width,
     required this.anchor,
     required this.panel,
+    this.padding = const EdgeInsets.all(NdSpace.lg),
     this.onOpen,
     this.onClose,
   });
 
   final double width;
+  final EdgeInsets padding;
   final Widget Function(BuildContext, MenuController) anchor, panel;
   final VoidCallback? onOpen, onClose;
 
@@ -140,7 +142,7 @@ class _AnchoredPopoverState extends State<AnchoredPopover>
                 },
                 child: SingleChildScrollView(
                   primary: false,
-                  padding: const EdgeInsets.all(NdSpace.lg),
+                  padding: widget.padding,
                   child: Builder(
                     builder: (context) => widget.panel(context, _menu),
                   ),

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/services.dart';
@@ -18,6 +19,360 @@ import 'package:twinsill_desktop/ui/nexdesk_theme.dart';
 import '../test_support/session_menu_fixture.dart';
 
 void main() {
+  testWidgets(
+    'covers and list rows retain offline identity without repeating IDs',
+    (tester) async {
+      final center = TransferCenter(null);
+      final files = _files(null, center);
+      addTearDown(() {
+        files.dispose();
+        center.dispose();
+      });
+      final devices = [
+        for (final (id, name) in [
+          ('471572429', 'ThinkPad'),
+          ('123456789', null),
+        ])
+          FileCenterDevice(
+            RecentDevice.fromDirectory({
+              'device': id,
+              'label': id,
+              'origin': 'https://example.test',
+              'host_name': name,
+              'host_os': 'linux',
+            }),
+            online: false,
+          ),
+      ];
+      await tester.pumpWidget(
+        _app(files, center, devices: devices, brightness: Brightness.dark),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(NdDeviceCover), findsNWidgets(2));
+      expect(find.text('ThinkPad'), findsOneWidget);
+      expect(find.text('471 572 429'), findsOneWidget);
+      expect(find.text('123 456 789'), findsOneWidget);
+      expect(find.text('Linux'), findsNWidgets(2));
+      expect(
+        tester.widget<Text>(find.text('Linux').first).style?.color,
+        const Color(0xFF8E97A8).withValues(alpha: .9),
+      );
+      expect(find.text('双栏'), findsNWidgets(2));
+      await tester.tap(find.text('ThinkPad'));
+      await tester.pumpAndSettle();
+      expect(find.text('已选'), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('file-center-view-list')));
+      await tester.pumpAndSettle();
+      expect(find.byType(NdDeviceCover), findsNothing);
+      expect(find.text('ThinkPad'), findsOneWidget);
+      expect(find.text('471 572 429 · 离线'), findsOneWidget);
+      expect(find.textContaining('123 456 789'), findsOneWidget);
+      expect(find.text('离线'), findsOneWidget);
+      expect(
+        find.byWidgetPredicate(
+          (w) => w is NdIcon && w.glyph == NdGlyph.terminal,
+        ),
+        findsNWidgets(2),
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  for (final brightness in Brightness.values) {
+    testWidgets('file center uses the workspace surfaces in $brightness', (
+      tester,
+    ) async {
+      final center = TransferCenter(null);
+      final files = _files(null, center);
+      addTearDown(() {
+        files.dispose();
+        center.dispose();
+      });
+      await tester.pumpWidget(
+        _app(files, center, brightness: brightness, devices: _devices(2)),
+      );
+      await tester.pumpAndSettle();
+      final workspace = find.byKey(const ValueKey('file-center-workspace'));
+      final context = tester.element(workspace);
+      final palette = context.nd;
+      final background = Theme.of(context).scaffoldBackgroundColor;
+      expect(tester.widget<ColoredBox>(workspace).color, background);
+      final drop = tester.widget<Container>(
+        find.byKey(const ValueKey('file-center-drop-surface')),
+      );
+      final decoration = drop.decoration! as BoxDecoration;
+      expect(decoration.color, palette.workspaceHighlight);
+      expect((decoration.border! as Border).top.color, palette.border);
+
+      final all = find.widgetWithText(NdFilterPill, '全部');
+      expect(tester.widget<NdFilterPill>(all).selected, isTrue);
+      await tester.tap(find.widgetWithText(NdFilterPill, '在线'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<NdFilterPill>(all).selected, isFalse);
+      final history = find.widgetWithText(NdSegmented<String>, '传输记录');
+      expect(history, findsOneWidget);
+      await tester.tap(find.text('传输记录'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<ColoredBox>(workspace).color, background);
+      expect(tester.widget<NdFilterPill>(all).selected, isTrue);
+      expect(find.text('打开本地下载目录'), findsOneWidget);
+      expect(find.text('下载目录'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  for (final size in [const Size(1000, 650), const Size(880, 580)]) {
+    testWidgets(
+      'full-width device workbench keeps staging and send fixed at $size',
+      (tester) async {
+        await tester.binding.setSurfaceSize(size);
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final center = TransferCenter.withTransport(
+          (_, _) async => const {},
+          (_) => const {},
+        );
+        final files = _files(null, center);
+        addTearDown(() {
+          files.dispose();
+          center.dispose();
+        });
+        final devices = _devices(32);
+        final opened = <RecentDevice>[];
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          const MethodChannel('dev.nexdesk/m1_texture'),
+          (call) async => call.method == 'selectFiles'
+              ? [for (var i = 0; i < 8; ++i) 'C:/folder/report-$i.zip']
+              : null,
+        );
+        await tester.pumpWidget(
+          _app(
+            files,
+            center,
+            shell: true,
+            devices: devices,
+            connectDevice: (device, {required openWindow}) async {
+              expect(openWindow, isTrue);
+              opened.add(device);
+              return null;
+            },
+          ),
+        );
+        await tester.pumpAndSettle();
+        Finder tile(int index) =>
+            find.byKey(ValueKey(('file-center-select', devices[index].target)));
+        final first = tester.getRect(tile(0));
+        final second = tester.getRect(tile(1));
+        expect(first.top, second.top);
+        expect(first.right, lessThan(second.left));
+        final third = tester.getRect(tile(2));
+        expect(third.top, first.top);
+        expect(third.width, closeTo(first.width, .001));
+        expect(second.right, lessThan(third.left));
+        expect(tester.getTopLeft(tile(3)).dy, greaterThan(first.bottom));
+        expect(find.byType(NdDeviceCollectionToolbar), findsOneWidget);
+        expect(find.byType(NdViewModeToggle), findsOneWidget);
+        expect(find.byType(NdDeviceCollection), findsOneWidget);
+        for (var index = 0; index < 3; index++) {
+          final button = find.byKey(
+            ValueKey(('file-center-open', devices[index].target)),
+          );
+          expect(button.hitTestable(), findsOneWidget);
+          expect(
+            tester.getRect(tile(index)).contains(tester.getBottomRight(button)),
+            isTrue,
+          );
+        }
+        expect(find.text('设备列表'), findsNothing);
+        expect(find.text(devices.first.label), findsOneWidget);
+        final cover = find.descendant(
+          of: tile(0),
+          matching: find.byType(NdDeviceCover),
+        );
+        expect(tester.getSize(cover).height, 74);
+        expect(tester.widget<NdDeviceCover>(cover).statusLabel, '已连双栏');
+        expect(
+          tester.widget<NdDeviceCover>(cover).statusTone,
+          NdBadgeTone.blue,
+        );
+        expect(find.text('聚焦'), findsOneWidget);
+        expect(find.text('已选'), findsNothing);
+        for (final index in [2, 3]) {
+          expect(
+            tester.widget<Semantics>(tile(index)).properties.enabled,
+            isFalse,
+          );
+          await tester.tap(tile(index));
+          await tester.pumpAndSettle();
+          expect(
+            tester.widget<Semantics>(tile(index)).properties.selected,
+            isFalse,
+          );
+        }
+        final open = find.byKey(
+          ValueKey(('file-center-open', devices.first.target)),
+        );
+        await tester.tap(open);
+        await tester.pumpAndSettle();
+        expect(opened, [devices.first.device]);
+        expect(tester.widget<Semantics>(tile(0)).properties.selected, isFalse);
+        await tester.tap(tile(0));
+        await tester.pumpAndSettle();
+        expect(tester.widget<Semantics>(tile(0)).properties.selected, isTrue);
+        expect(find.text('已选'), findsOneWidget);
+        final card = find
+            .descendant(of: tile(0), matching: find.byType(Container))
+            .first;
+        final decoration =
+            tester.widget<Container>(card).foregroundDecoration!
+                as BoxDecoration;
+        expect((decoration.border! as Border).top.width, 1.5);
+        expect(tester.getRect(tile(0)), first);
+        await tester.tap(find.text('添加文件'));
+        await tester.pumpAndSettle();
+        final send = find.byKey(const ValueKey('file-center-confirm-send'));
+        final drop = find.byKey(const ValueKey('file-center-drop'));
+        final footer = tester.getRect(send);
+        final band = tester.getRect(drop);
+        expect(send.hitTestable(), findsOneWidget);
+        expect(footer.bottom, lessThanOrEqualTo(size.height));
+        expect(footer.top, greaterThan(size.height - 64));
+        expect(find.text('8 项 → 1 台设备'), findsOneWidget);
+        expect(find.text('已准备 8 个待发项目'), findsOneWidget);
+        await tester.drag(tile(0), const Offset(0, -450));
+        await tester.pumpAndSettle();
+        expect(tile(0).hitTestable(), findsNothing);
+        expect(tester.getRect(send), footer);
+        expect(tester.getRect(drop), band);
+        await tester.tap(find.widgetWithText(NdFilterPill, '已连双栏'));
+        await tester.pumpAndSettle();
+        expect(tile(0), findsOneWidget);
+        expect(tile(1), findsNothing);
+        await tester.tap(find.widgetWithText(NdFilterPill, '在线'));
+        await tester.pumpAndSettle();
+        expect(tile(1), findsOneWidget);
+        expect(tile(2), findsNothing);
+        final search = find.byKey(const ValueKey('file-center-device-search'));
+        await tester.enterText(search, devices[1].device.address);
+        await tester.pumpAndSettle();
+        expect(tile(0), findsNothing);
+        expect(tile(1), findsOneWidget);
+        expect(find.text('8 项 → 1 台设备'), findsOneWidget);
+        await tester.enterText(search, 'no match');
+        await tester.pumpAndSettle();
+        expect(find.text('没有匹配的设备'), findsOneWidget);
+        expect(tester.testTextInput.isVisible, isTrue);
+        await tester.enterText(search, '');
+        await tester.tap(find.byKey(const ValueKey('file-center-view-list')));
+        await tester.pumpAndSettle();
+        expect(
+          tester.getTopLeft(tile(1)).dy,
+          greaterThan(tester.getTopLeft(tile(0)).dy),
+        );
+        expect(find.text('聚焦双栏'), findsOneWidget);
+        expect(find.byType(NdDeviceListRow), findsWidgets);
+        expect(find.byTooltip('断开 ${devices[0].label} 的文件连接'), findsOneWidget);
+        expect(tester.widget<Semantics>(tile(0)).properties.selected, isTrue);
+        await tester.tap(open);
+        await tester.pumpAndSettle();
+        expect(opened, [devices.first.device, devices.first.device]);
+        expect(tester.widget<Semantics>(tile(0)).properties.selected, isTrue);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
+
+  testWidgets(
+    'history filters and searches loaded pages without hiding load more',
+    (tester) async {
+      final desktop = _HistoryDesktop();
+      final center = TransferCenter(desktop);
+      final files = _files(desktop, center);
+      addTearDown(() async {
+        files.dispose();
+        center.dispose();
+        await desktop.changes.close();
+      });
+      desktop.entries.addAll([
+        _entry(17, '收到.txt'),
+        _entry(16, '部分.txt', status: 'partial'),
+        _entry(15, '发送.txt', direction: 'upload', status: 'failed'),
+        _entry(14, '取消.txt', status: 'canceled'),
+        _entry(13, '略过.txt', status: 'skipped'),
+        for (int i = 12; i > 1; i--) _entry(i, '文件$i.txt'),
+        _entry(1, 'OLDER.txt', direction: 'upload'),
+      ]);
+      await tester.pumpWidget(_app(files, center));
+      await tester.tap(find.byKey(const ValueKey('file-center-history')));
+      await tester.pumpAndSettle();
+      Future<void> show(String filter) async {
+        await tester.tap(find.text(filter));
+        await tester.pumpAndSettle();
+      }
+
+      await show('下载');
+      expect(find.text('收到.txt'), findsOneWidget);
+      expect(find.text('发送.txt'), findsNothing);
+      await show('异常');
+      expect(find.text('收到.txt'), findsNothing);
+      expect(find.text('部分.txt'), findsOneWidget);
+      expect(find.text('取消.txt'), findsOneWidget);
+      expect(find.text('发送.txt'), findsOneWidget);
+      expect(find.text('略过.txt'), findsNothing);
+      await show('上传');
+      expect(find.text('部分.txt'), findsNothing);
+      expect(find.text('发送.txt'), findsOneWidget);
+      final search = find.byKey(const ValueKey('file-history-search'));
+      await tester.enterText(search, 'older');
+      await tester.pumpAndSettle();
+      expect(find.text('没有匹配的记录'), findsOneWidget);
+      await show('加载更多');
+      expect(find.text('OLDER.txt'), findsOneWidget);
+      expect(find.text('加载更多'), findsNothing);
+      await tester.enterText(search, '工作站');
+      await tester.pumpAndSettle();
+      expect(find.text('发送.txt'), findsOneWidget);
+      await show('全部');
+      expect(find.text('收到.txt'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets('larger type keeps three covers and their actions accessible', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(880, 580));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    final center = TransferCenter(null);
+    final files = _files(null, center);
+    addTearDown(() {
+      files.dispose();
+      center.dispose();
+    });
+    final devices = _devices(3);
+    await tester.pumpWidget(_app(files, center, shell: true, devices: devices));
+    await tester.pumpAndSettle();
+    expect(find.byType(NdDeviceCard), findsNWidgets(3));
+    final first = tester.getTopLeft(find.byType(NdDeviceCard).first);
+    for (final device in devices) {
+      final tile = find.byKey(ValueKey(('file-center-select', device.target)));
+      final button = find.byKey(ValueKey(('file-center-open', device.target)));
+      expect(tester.getTopLeft(tile).dy, first.dy);
+      expect(
+        tester.getRect(tile).contains(tester.getBottomRight(button)),
+        isTrue,
+      );
+      expect(button.hitTestable(), findsOneWidget);
+    }
+    await tester.tap(find.byType(NdDeviceCard).first);
+    await tester.pumpAndSettle();
+    expect(find.text('已选'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('file center fits its complete navigation in a 500 px window', (
     tester,
   ) async {
@@ -63,14 +418,41 @@ void main() {
     await tester.tap(history);
     await tester.pumpAndSettle();
     expect(find.text('项目资料.zip'), findsOneWidget);
-    await tester.tap(find.text('设备列表'));
+    expect(find.text('设备列表'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('file-center-send')));
     await tester.pumpAndSettle();
     expect(
       find.byKey(const ValueKey('file-center-device-search')),
       findsOneWidget,
     );
-    await tester.tap(find.text(device.label));
+    final target = const FileCenterDevice(device).target;
+    final select = find.byKey(ValueKey(('file-center-select', target)));
+    final open = find.byKey(ValueKey(('file-center-open', target)));
+    bool? selected() => tester.widget<Semantics>(select).properties.selected;
+    expect(find.text(device.label), findsOneWidget);
+    expect(find.text('双栏'), findsOneWidget);
+    await tester.tap(open);
+    await tester.pumpAndSettle();
     expect(opened, device);
+    expect(selected(), isFalse);
+    opened = null;
+    await tester.tap(select);
+    await tester.pumpAndSettle();
+    expect(selected(), isTrue);
+    expect(opened, isNull);
+    await tester.tap(find.byKey(const ValueKey('file-center-view-list')));
+    await tester.pumpAndSettle();
+    expect(find.text('双栏窗口'), findsOneWidget);
+    expect(selected(), isTrue);
+    await tester.tap(open);
+    await tester.pumpAndSettle();
+    expect(opened, device);
+    expect(selected(), isTrue);
+    await tester.tap(select);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('file-center-view-grid')));
+    await tester.pumpAndSettle();
+    expect(selected(), isFalse);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
@@ -97,19 +479,9 @@ void main() {
         find.descendant(of: history, matching: find.text('1')),
         findsOneWidget,
       );
-      await tester.tap(find.text('查看发送记录'));
+      await tester.tap(history);
       await tester.pumpAndSettle();
-      for (final value in [
-        '文件名',
-        '设备',
-        '大小',
-        '状态',
-        '操作',
-        '项目资料.zip',
-        '工作站',
-        '2 KB',
-        '传输成功',
-      ]) {
+      for (final value in ['项目资料.zip', '工作站 · 2 KB', '传输成功']) {
         expect(find.text(value), findsOneWidget);
       }
       expect(find.byTooltip('下载'), findsOneWidget);
@@ -202,6 +574,187 @@ void main() {
   });
 
   testWidgets(
+    'a connected read-only recipient can be opened but not selected',
+    (tester) async {
+      final center = TransferCenter(null);
+      final files = _files(null, center);
+      addTearDown(() {
+        files.dispose();
+        center.dispose();
+      });
+      final item = FileCenterDevice(
+        _devices(1).single.device,
+        connected: true,
+        online: true,
+        writable: false,
+      );
+      var opened = false;
+      await tester.pumpWidget(
+        _app(
+          files,
+          center,
+          devices: [item],
+          connectDevice: (device, {required openWindow}) async {
+            opened = device == item.device && openWindow;
+            return null;
+          },
+        ),
+      );
+      await tester.pumpAndSettle();
+      final cover = tester.widget<NdDeviceCover>(find.byType(NdDeviceCover));
+      expect(cover.statusLabel, '仅只读');
+      expect(cover.statusTone, NdBadgeTone.neutral);
+      expect(find.text('仅只读'), findsOneWidget);
+      await tester.tap(find.text(item.label));
+      await tester.pumpAndSettle();
+      expect(find.text('已选'), findsNothing);
+      await tester.tap(find.text('聚焦'));
+      expect(opened, isTrue);
+      await tester.tap(find.byKey(const ValueKey('file-center-view-list')));
+      await tester.pumpAndSettle();
+      expect(find.text('${item.address} · 仅只读'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets('list status dot border follows the hovered and selected row', (
+    tester,
+  ) async {
+    final center = TransferCenter(null);
+    final files = _files(null, center);
+    addTearDown(() {
+      files.dispose();
+      center.dispose();
+    });
+    final item = _devices(1).single;
+    await tester.pumpWidget(_app(files, center, devices: [item]));
+    await tester.tap(find.byKey(const ValueKey('file-center-view-list')));
+    await tester.pumpAndSettle();
+    final row = find.byKey(ValueKey(('file-center-select', item.target)));
+    final palette = tester.element(row).nd;
+    void checkFill(Color expected) {
+      final decorations = tester
+          .widgetList<Container>(
+            find.descendant(of: row, matching: find.byType(Container)),
+          )
+          .map((widget) => widget.decoration)
+          .whereType<BoxDecoration>();
+      final dot = decorations.singleWhere((d) => d.shape == BoxShape.circle);
+      expect(decorations.first.color, expected);
+      expect((dot.border! as Border).top.color, expected);
+    }
+
+    checkFill(palette.bgCard);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer();
+    addTearDown(mouse.removePointer);
+    final position = tester.getCenter(find.text(item.label));
+    await mouse.moveTo(position);
+    await tester.pumpAndSettle();
+    checkFill(Color.alphaBlend(palette.bgHover, palette.bgCard));
+    await mouse.down(position);
+    await mouse.up();
+    await tester.pumpAndSettle();
+    checkFill(Color.alphaBlend(palette.bgActive, palette.bgCard));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('disconnect is disabled while connecting and works when idle', (
+    tester,
+  ) async {
+    final desktop = MenuDesktopFixture(collaboration: _RecipientPermissions());
+    final center = TransferCenter(desktop);
+    final files = _files(desktop, center);
+    final item = _devices(1).single;
+    final disconnect = find.byTooltip('断开 ${item.label} 的文件连接');
+    final button = find.ancestor(
+      of: disconnect,
+      matching: find.byType(NdIconButton),
+    );
+    try {
+      final session = await files.add(
+        SessionWindowLaunch(
+          viewer: 1,
+          address: item.device.address,
+          port: item.device.port,
+          origin: item.device.origin,
+          settings: const DesktopSettings(),
+          saved: false,
+          videoEnabled: false,
+        ),
+      );
+      expect(session, isNotNull);
+      await tester.pumpWidget(
+        _app(files, center, devices: [item], connecting: true),
+      );
+      expect(tester.widget<NdIconButton>(button).onPressed, isNull);
+      await tester.tap(disconnect);
+      await tester.pump();
+      expect(files.sessionFor(item.target), same(session));
+      expect(desktop.preview.stopped, isEmpty);
+
+      await tester.pumpWidget(_app(files, center, devices: [item]));
+      expect(tester.widget<NdIconButton>(button).glyph, NdGlyph.linkOff);
+      expect(tester.widget<NdIconButton>(button).onPressed, isNotNull);
+      await tester.tap(find.text(item.label));
+      await tester.pumpAndSettle();
+      expect(find.text('已选'), findsOneWidget);
+      await tester.tap(disconnect);
+      await tester.pumpAndSettle();
+      expect(files.sessionFor(item.target), isNull);
+      expect(desktop.preview.stopped, [1]);
+      expect(find.text('已选'), findsOneWidget);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      files.dispose();
+      center.dispose();
+    }
+  });
+
+  testWidgets(
+    'footer switches from indeterminate to byte progress after scanning',
+    (tester) async {
+      var size = 0;
+      var bytes = 0;
+      final center = TransferCenter.withTransport(
+        (_, _) async => const {},
+        (_) => {
+          'tasks': [
+            {
+              'id': 1,
+              'phase': size == 0 ? 'scanning' : 'transferring',
+              'size': size,
+              'bytes': bytes,
+            },
+          ],
+        },
+      );
+      final files = _files(null, center);
+      final track = find.byKey(const ValueKey('file-center-progress'));
+      double? progress() => tester.widget<LinearProgressIndicator>(track).value;
+      try {
+        center.setSessions(center, [(viewer: 1, label: '工作站')]);
+        await tester.pumpWidget(_app(files, center));
+        expect(tester.getSize(track).height, 2);
+        expect(progress(), isNull);
+        expect(find.text('传输中 1 项 · 0%'), findsOneWidget);
+
+        size = 800;
+        bytes = 300;
+        await tester.pump(TransferCenter.pollInterval);
+        expect(progress(), (bytes / size).clamp(0.0, 1.0));
+        bytes = size + 1;
+        await tester.pump(TransferCenter.pollInterval);
+        expect(progress(), 1.0);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        files.dispose();
+        center.dispose();
+      }
+    },
+  );
+
+  testWidgets(
     'offline and read-only recipients are unchecked before clearing a sent draft',
     (tester) async {
       final desktop = MenuDesktopFixture(
@@ -227,7 +780,9 @@ void main() {
       ];
       final field = [
         for (final device in devices)
-          find.widgetWithText(NdCheckbox, device.label),
+          find.byKey(
+            ValueKey(('file-center-select', FileCenterDevice(device).target)),
+          ),
       ];
       Widget screen({bool firstOnline = true}) => _app(
         files,
@@ -262,25 +817,30 @@ void main() {
         await tester.pumpWidget(screen());
         await tester.tap(find.text('添加文件'));
         await tester.pumpAndSettle();
-        for (final checkbox in field) {
-          await tester.tap(checkbox);
+        for (final recipient in field) {
+          await tester.tap(recipient);
         }
         await tester.pumpAndSettle();
-        expect(find.text('已选中 3 项'), findsOneWidget);
+        expect(find.text('1 项 → 3 台设备'), findsOneWidget);
 
         await tester.pumpWidget(screen(firstOnline: false));
-        final offline = tester.widget<NdCheckbox>(field.first);
-        expect(offline.onChanged, isNull);
-        expect(offline.value, isFalse);
-        expect(find.text('已选中 2 项'), findsOneWidget);
+        final offline = tester.widget<Semantics>(field.first).properties;
+        expect(offline.enabled, isFalse);
+        expect(offline.selected, isFalse);
+        expect(find.text('1 项 → 2 台设备'), findsOneWidget);
 
         final send = find.byKey(const ValueKey('file-center-confirm-send'));
         await tester.ensureVisible(send);
         await tester.tap(send);
-        await tester.pumpAndSettle();
+        // This transport never reports a size, so the progress track keeps animating.
+        await tester.pump();
         expect(sent, [3]);
-        expect(tester.widget<NdCheckbox>(field[1]).value, isFalse);
-        expect(find.text('已选中 0 项'), findsOneWidget);
+        expect(tester.widget<Semantics>(field[1]).properties.selected, isFalse);
+        expect(find.textContaining('项 →'), findsNothing);
+        expect(
+          find.byKey(const ValueKey('file-center-live-chip')),
+          findsOneWidget,
+        );
         expect(
           find.byKey(const ValueKey(('file-center-path', r'C:\report.txt'))),
           findsNothing,
@@ -318,7 +878,15 @@ void main() {
 
     await tester.pumpWidget(_app(files, center, brightness: Brightness.dark));
     await tester.pumpAndSettle();
-    final zone = find.byType(NdDropZone);
+    final zone = find.byKey(const ValueKey('file-center-drop'));
+    BorderSide outline() {
+      final surface = tester.widget<Container>(
+        find.byKey(const ValueKey('file-center-drop-surface')),
+      );
+      return ((surface.decoration as BoxDecoration).border! as Border).top;
+    }
+
+    expect(outline().width, 1);
     final position = tester.getCenter(zone);
     Future<void> event(String method, Object? args) =>
         messenger.handlePlatformMessage(
@@ -331,42 +899,85 @@ void main() {
     final point = [position.dx, position.dy];
     await event('fileDrag', point);
     await tester.pump();
-    expect(tester.widget<NdDropZone>(zone).highlighted, isTrue);
-    await tester.runAsync(() async {
-      await event('filesDropped', {
+    expect(outline().width, 1.5);
+    await tester.runAsync(
+      () => event('filesDropped', {
         'position': point,
         'paths': [file.path, folder.path],
-      });
-      await Future<void>.delayed(const Duration(milliseconds: 30));
-    });
+      }),
+    );
+    // The platform reply precedes the real filesystem type checks. Pump
+    // frames while allowing those checks to finish outside the fake clock.
+    final prepared = find.text('已准备 2 个待发项目');
+    await tester.pump();
+    for (
+      var attempt = 0;
+      attempt < 100 && prepared.evaluate().isEmpty;
+      attempt++
+    ) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump();
+    }
     await tester.pumpAndSettle();
-    expect(tester.widget<NdDropZone>(zone).highlighted, isFalse);
+    expect(outline().width, 1);
+    expect(prepared, findsOneWidget);
     final stagedFolder = find.widgetWithText(NdButton, '送出目录');
     expect(tester.widget<NdButton>(stagedFolder).glyph, NdGlyph.folder);
     expect(find.text('送出文本.txt'), findsOneWidget);
     await tester.tap(stagedFolder);
     await tester.pump();
     expect(find.text('送出目录'), findsNothing);
+    await tester.tap(find.text('清空'));
+    await tester.pump();
+    expect(find.text('送出文本.txt'), findsNothing);
+    expect(find.text('将文件或文件夹拖到这里'), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 }
 
+List<FileCenterDevice> _devices(int count) => [
+  for (var id = 1; id <= count; ++id)
+    FileCenterDevice(
+      RecentDevice(
+        endpoint: '192.168.2.$id:53980',
+        address: '192.168.2.$id',
+        port: 53980,
+        label: '工作站 $id',
+        remembered: true,
+      ),
+      connected: id == 1,
+      online: id != 3,
+      writable: id != 4,
+    ),
+];
+
 Widget _app(
   FileSessionManager files,
   TransferCenter center, {
   Brightness brightness = Brightness.light,
+  bool shell = false,
+  bool connecting = false,
   List<FileCenterDevice> devices = const [],
   FileCenterConnect? connectDevice,
 }) => MaterialApp(
   theme: nexdeskTheme(brightness),
   home: Scaffold(
-    body: TransferPage(
-      files: files,
-      transfers: center,
-      devices: devices,
-      connectDevice: connectDevice ?? (_, {required openWindow}) async => null,
-      connectAddress: (_) async => null,
+    body: Padding(
+      padding: shell
+          ? const EdgeInsets.only(left: 224, top: 36)
+          : EdgeInsets.zero,
+      child: TransferPage(
+        files: files,
+        transfers: center,
+        devices: devices,
+        connecting: connecting,
+        connectDevice:
+            connectDevice ?? (_, {required openWindow}) async => null,
+        connectAddress: (_) async => null,
+      ),
     ),
   ),
 );

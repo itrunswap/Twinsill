@@ -22,9 +22,14 @@ Future<bool?> _invoke(String method) async {
 void _send(String method) => unawaited(_invoke(method));
 
 class WindowTitleBar extends StatelessWidget {
-  const WindowTitleBar({super.key, required this.sidebarWidth});
+  const WindowTitleBar({
+    super.key,
+    required this.sidebarWidth,
+    this.allowMaximize = true,
+  });
 
   final double sidebarWidth;
+  final bool allowMaximize;
 
   @override
   Widget build(BuildContext context) => SizedBox(
@@ -35,6 +40,7 @@ class WindowTitleBar extends StatelessWidget {
         children: [
           Expanded(
             child: WindowDragRegion(
+              allowMaximize: allowMaximize,
               child: Align(
                 alignment: AlignmentDirectional.centerStart,
                 child: SizedBox(
@@ -52,7 +58,7 @@ class WindowTitleBar extends StatelessWidget {
               ),
             ),
           ),
-          const WindowCaptionButtons(height: 36),
+          WindowCaptionButtons(height: 36, allowMaximize: allowMaximize),
         ],
       ),
     ),
@@ -60,26 +66,39 @@ class WindowTitleBar extends StatelessWidget {
 }
 
 class WindowDragRegion extends StatelessWidget {
-  const WindowDragRegion({super.key, required this.child});
+  const WindowDragRegion({
+    super.key,
+    required this.child,
+    this.allowMaximize = true,
+  });
 
   final Widget child;
+  final bool allowMaximize;
 
   @override
   Widget build(BuildContext context) => GestureDetector(
     key: const ValueKey('window-drag-region'),
     behavior: HitTestBehavior.opaque,
     excludeFromSemantics: true,
+    // Without a competing tap recognizer the pan wins on pointer down,
+    // starting a native move even on an ordinary click.
+    onTap: allowMaximize ? null : () {},
     onPanStart: (_) => _send('startDrag'),
-    onDoubleTap: () => _send('toggleMaximize'),
+    onDoubleTap: allowMaximize ? () => _send('toggleMaximize') : null,
     child: child,
   );
 }
 
 /// Windows only. On macOS the system traffic lights remain interactive.
 class WindowCaptionButtons extends StatefulWidget {
-  const WindowCaptionButtons({super.key, required this.height});
+  const WindowCaptionButtons({
+    super.key,
+    required this.height,
+    this.allowMaximize = true,
+  });
 
   final double height;
+  final bool allowMaximize;
 
   @override
   State<WindowCaptionButtons> createState() => _WindowCaptionButtonsState();
@@ -87,19 +106,37 @@ class WindowCaptionButtons extends StatefulWidget {
 
 class _WindowCaptionButtonsState extends State<WindowCaptionButtons> {
   bool _maximized = false;
-  bool _receivedWindowState = false;
+  int _revision = 0;
 
   @override
   void initState() {
     super.initState();
+    if (widget.allowMaximize) _subscribe();
+  }
+
+  @override
+  void didUpdateWidget(WindowCaptionButtons oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.allowMaximize == oldWidget.allowMaximize) return;
+    if (widget.allowMaximize) {
+      _subscribe();
+    } else {
+      _revision++;
+      _maximized = false;
+      _windowChannel.setMethodCallHandler(null);
+    }
+  }
+
+  void _subscribe() {
     _windowChannel.setMethodCallHandler(_onWindowMessage);
     unawaited(_readInitialState());
   }
 
   Future<void> _readInitialState() async {
+    final revision = _revision;
     final maximized = await _invoke('isMaximized');
     if (mounted &&
-        !_receivedWindowState &&
+        revision == _revision &&
         maximized != null &&
         maximized != _maximized) {
       setState(() => _maximized = maximized);
@@ -108,15 +145,17 @@ class _WindowCaptionButtonsState extends State<WindowCaptionButtons> {
 
   Future<void> _onWindowMessage(MethodCall call) async {
     if (call.arguments case final bool maximized
-        when mounted && call.method == 'maximizedChanged') {
-      _receivedWindowState = true;
+        when mounted &&
+            widget.allowMaximize &&
+            call.method == 'maximizedChanged') {
+      _revision++;
       if (_maximized != maximized) setState(() => _maximized = maximized);
     }
   }
 
   @override
   void dispose() {
-    _windowChannel.setMethodCallHandler(null);
+    if (widget.allowMaximize) _windowChannel.setMethodCallHandler(null);
     super.dispose();
   }
 
@@ -125,12 +164,13 @@ class _WindowCaptionButtonsState extends State<WindowCaptionButtons> {
     mainAxisSize: MainAxisSize.min,
     children: [
       _button(context, '最小化', NdGlyph.minimize, 'minimize'),
-      _button(
-        context,
-        _maximized ? '还原窗口' : '最大化',
-        _maximized ? NdGlyph.restore : NdGlyph.maximize,
-        'toggleMaximize',
-      ),
+      if (widget.allowMaximize)
+        _button(
+          context,
+          _maximized ? '还原窗口' : '最大化',
+          _maximized ? NdGlyph.restore : NdGlyph.maximize,
+          'toggleMaximize',
+        ),
       _button(context, '关闭窗口', NdGlyph.close, 'close'),
     ],
   );

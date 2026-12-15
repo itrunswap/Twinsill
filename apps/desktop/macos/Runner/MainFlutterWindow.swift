@@ -3,7 +3,56 @@ import CoreVideo
 import FlutterMacOS
 import ServiceManagement
 
+private final class WindowPlacement {
+  private let role: DesktopWindowRole
+  private var normal = NSRect.zero
+  private var key: String { "nexdesk.window.\(role.rawValue)" }
+
+  init(_ role: DesktopWindowRole) { self.role = role }
+
+  func restore(_ window: NSWindow, controller: NSViewController, screen: NSScreen?) {
+    let data = UserDefaults.standard.dictionary(forKey: key)
+    let stored = (data?["normal"] as? String).map { NSRectFromString($0) }
+    var work = (screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+    var saved: NSRect?
+    if let stored, !stored.isEmpty, stored.minX.isFinite, stored.minY.isFinite,
+       stored.maxX.isFinite, stored.maxY.isFinite {
+      var overlap: CGFloat = 0
+      work = NSScreen.screens.first?.visibleFrame
+      for candidate in NSScreen.screens {
+        let intersection = candidate.frame.intersection(stored)
+        let area = intersection.width * intersection.height
+        if !intersection.isNull && area > overlap {
+          saved = stored
+          work = candidate.visibleFrame
+          overlap = area
+        }
+      }
+    }
+    configureWindowContent(window, controller: controller, role: role,
+                           visibleFrame: work, saved: saved)
+    normal = window.frame
+    if role != .main, saved != nil, data?["maximized"] as? Bool == true, !window.isZoomed {
+      window.zoom(nil)
+    }
+  }
+
+  func save(_ window: NSWindow) {
+    // An earlier instance may cause termination before restore() ran.
+    guard !normal.isEmpty, !window.inLiveResize, !window.isMiniaturized,
+          !window.styleMask.contains(.fullScreen)
+    else { return }
+    let zoomed = role != .main && window.isZoomed
+    if !zoomed { normal = window.frame }
+    guard !normal.isEmpty else { return }
+    var data: [String: Any] = ["normal": NSStringFromRect(normal)]
+    if role != .main { data["maximized"] = zoomed }
+    UserDefaults.standard.set(data, forKey: key)
+  }
+}
+
 class MainFlutterWindow: NSWindow {
+  private let placement = WindowPlacement(.main)
   private var remoteTexture: RemoteTextureChannel?
   private var background: NexDeskBackground?
   private var sessions: SessionWindows?
@@ -11,16 +60,7 @@ class MainFlutterWindow: NSWindow {
 
   func startFlutter() {
     let flutterViewController = FlutterViewController()
-    let windowFrame = self.frame
-    self.contentViewController = flutterViewController
-    if let work = (screen ?? NSScreen.main)?.visibleFrame {
-      let width = min(windowFrame.width, floor(work.width * 0.9))
-      let height = min(windowFrame.height, floor(work.height * 0.9))
-      setFrame(NSRect(x: work.midX - width / 2, y: work.midY - height / 2,
-                      width: width, height: height), display: true)
-    } else {
-      setFrame(windowFrame, display: true)
-    }
+    placement.restore(self, controller: flutterViewController, screen: screen)
     self.tabbingMode = .disallowed
 
     RegisterGeneratedPlugins(registry: flutterViewController)
@@ -33,6 +73,12 @@ class MainFlutterWindow: NSWindow {
       window: self, messenger: messenger,
       hasSessions: { [weak sessions] in sessions?.hasWindows == true },
       remoteTexture: remoteTexture)
+  }
+
+  func savePlacement() { placement.save(self) }
+
+  func confirmWallExit(_ reply: @escaping (Bool) -> Void) -> Bool {
+    sessions?.confirmWallExit(reply) ?? false
   }
 
   func closeHostNotices() {
@@ -56,11 +102,19 @@ private final class HostNoticeWindows {
   private var snapshot: [String: Any] = [:]
   private var revision = 0
   private var lastSizedRevision = 0
+  private var requestedHeight: CGFloat = 0
+  private var screenObserver: NSObjectProtocol?
   private var ready = false
   private var visible = false
 
   init(messenger: FlutterBinaryMessenger) {
     home = FlutterMethodChannel(name: Self.channelName, binaryMessenger: messenger)
+    screenObserver = NotificationCenter.default.addObserver(
+      forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+    ) { [weak self] _ in
+      guard let self, self.visible, self.lastSizedRevision > 0 else { return }
+      self.layout(height: self.requestedHeight)
+    }
     home.setMethodCallHandler { [weak self] call, reply in
       guard call.method == "present" else {
         reply(FlutterMethodNotImplemented)
@@ -94,6 +148,11 @@ private final class HostNoticeWindows {
   }
 
   func close() {
+    if let screenObserver {
+      NotificationCenter.default.removeObserver(screenObserver)
+      self.screenObserver = nil
+    }
+    home.setMethodCallHandler(nil)
     hide()
     ready = false
     channel?.setMethodCallHandler(nil)
@@ -164,6 +223,7 @@ private final class HostNoticeWindows {
   }
 
   private func layout(height: CGFloat) {
+    requestedHeight = height
     guard let panel, let work = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame else {
       return
     }
@@ -176,27 +236,43 @@ private final class HostNoticeWindows {
     if !panel.isVisible { panel.orderFrontRegardless() }
   }
 
-  deinit {
-    home.setMethodCallHandler(nil)
-    close()
-  }
+  deinit { close() }
 }
 
 private final class SessionWindows {
   private let channel: FlutterMethodChannel
   private let fileChannel: FlutterMethodChannel
+  private let wallChannel: FlutterMethodChannel
   private weak var homeWindow: NSWindow?
   private var sessionDeck: SessionFlutterWindow?
   private var fileDeck: SessionFlutterWindow?
+  private var wallWindow: SessionFlutterWindow?
   private var standaloneWindows: [Int64: SessionFlutterWindow] = [:]
   private var themeMode: String?
+  private var tabShowDeviceCode = false
 
-  var hasWindows: Bool { sessionDeck != nil || fileDeck != nil || !standaloneWindows.isEmpty }
+  var hasWindows: Bool {
+    wallWindow != nil || sessionDeck != nil || fileDeck != nil || !standaloneWindows.isEmpty
+  }
+
+  func confirmWallExit(_ reply: @escaping (Bool) -> Void) -> Bool {
+    guard let wallWindow, !wallWindow.closingWall else { return false }
+    wallWindow.show()
+    wallWindow.send("requestCloseWindow", arguments: true) { approved in
+      reply(approved as? Bool == true)
+    }
+    return true
+  }
 
   init(messenger: FlutterBinaryMessenger, homeWindow: NSWindow) {
     self.homeWindow = homeWindow
     channel = FlutterMethodChannel(name: "dev.nexdesk/session_window", binaryMessenger: messenger)
     fileChannel = FlutterMethodChannel(name: "dev.nexdesk/file_transfer_window", binaryMessenger: messenger)
+    wallChannel = FlutterMethodChannel(name: "dev.nexdesk/wall_window", binaryMessenger: messenger)
+    wallChannel.setMethodCallHandler { [weak self] call, reply in
+      guard let self else { reply(call.method == "requestFiles" ? nil : false); return }
+      self.handleWall(call, reply: reply)
+    }
     channel.setMethodCallHandler { [weak self] call, reply in
       guard let self else { reply(false); return }
       self.handle(call, files: false, reply: reply)
@@ -207,8 +283,66 @@ private final class SessionWindows {
     }
   }
 
-  private func handle(_ call: FlutterMethodCall, files: Bool, reply: FlutterResult) {
+  private func handleWall(_ call: FlutterMethodCall, reply: @escaping FlutterResult) {
     switch call.method {
+    case "open":
+      guard let values = call.arguments as? [String: Any],
+            let launch = values["launch"] as? String, !launch.isEmpty,
+            launch.utf8.count <= 16384 * 17, let sessions = values["sessions"] as? [String],
+            sessions.count <= 16, sessions.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 16384 })
+      else { reply(false); return }
+      if let wallWindow {
+        guard !wallWindow.closingWall else { reply(false); return }
+        for session in sessions { wallWindow.send("addSession", arguments: session) }
+        wallWindow.show()
+      } else {
+        openWall(launch).show()
+      }
+      reply(true)
+    case "addSession":
+      guard let launch = call.arguments as? String, !launch.isEmpty,
+            launch.utf8.count <= 16384 else { reply(false); return }
+      let wall = wallWindow ?? openWall(launch)
+      guard !wall.closingWall else { reply(false); return }
+      wall.show()
+      wall.send(call.method, arguments: launch, reply: reply)
+    case "selectSession", "disconnect":
+      guard let wallWindow, !wallWindow.closingWall else { reply(false); return }
+      if call.method == "selectSession" { wallWindow.show() }
+      wallWindow.send(call.method, arguments: call.arguments, reply: reply)
+    case "close":
+      guard let wallWindow, !wallWindow.closingWall else { reply(false); return }
+      wallWindow.send("requestCloseWindow")
+      reply(true)
+    default:
+      reply(FlutterMethodNotImplemented)
+    }
+  }
+
+  private func openWall(_ launch: String) -> SessionFlutterWindow {
+    let wall = SessionFlutterWindow(
+      initialTab: nil, title: "邻窗 Twinsill · 屏幕墙", launch: launch, screen: homeWindow?.screen,
+      homeChannel: channel, files: false, fileChannel: fileChannel, homeWall: wallChannel,
+      showHome: { [weak self] in self?.showHome() },
+      onClosed: { [weak self] in
+        self?.wallWindow = nil
+        self?.wallChannel.invokeMethod("wallClosed", arguments: nil)
+      })
+    wallWindow = wall
+    if let themeMode { wall.updateSetting("themeMode", value: themeMode) }
+    wall.updateSetting("tabShowDeviceCode", value: tabShowDeviceCode)
+    return wall
+  }
+
+  private func handle(_ call: FlutterMethodCall, files: Bool, reply: @escaping FlutterResult) {
+    switch call.method {
+    case "connectionPrompt" where !files:
+      guard let args = call.arguments as? [Any], args.count == 3,
+            let id = (args[0] as? NSNumber)?.int64Value, let isFile = args[1] as? Bool,
+            let deck = id == 0 ? wallWindow : (isFile ? fileDeck : sessionFor(id)),
+            id == 0 ? (!isFile && !deck.closingWall) : deck.containsTab(id)
+      else { reply(false); return }
+      deck.send(call.method, arguments: args[2], reply: reply)
     case "open":
       guard let values = call.arguments as? [String: Any],
             let id = (values["id"] as? NSNumber)?.int64Value, id > 0,
@@ -222,6 +356,11 @@ private final class SessionWindows {
         multiTab = enabled
       } else {
         multiTab = true
+      }
+      if let source = (values["inDeck"] as? NSNumber)?.int64Value {
+        guard !files, let deck = sessionFor(source) else { reply(false); return }
+        reply(deck.addTab(id, launch: launch))
+        return
       }
       if multiTab, let deck = files ? fileDeck : sessionDeck {
         reply(deck.addTab(id, launch: launch))
@@ -240,14 +379,20 @@ private final class SessionWindows {
       else if multiTab { sessionDeck = deck }
       else { standaloneWindows[id] = deck }
       if let themeMode { deck.updateSetting("themeMode", value: themeMode) }
+      deck.updateSetting("tabShowDeviceCode", value: tabShowDeviceCode)
       deck.show()
       reply(true)
     case "focus", "requestClose":
       guard let id = (call.arguments as? NSNumber)?.int64Value,
             let deck = files ? fileDeck : sessionFor(id) else { reply(false); return }
       reply(deck.focusTab(id, close: call.method == "requestClose"))
-    case "tabShowDeviceCode" where !files:
+    case "imeSettings" where !files:
+      guard let settings = call.arguments as? [String: Any] else { reply(false); return }
+      broadcastSetting(call.method, value: settings)
+      reply(true)
+    case "tabShowDeviceCode" where !files, "savePasswords" where !files:
       guard let enabled = call.arguments as? Bool else { reply(false); return }
+      if call.method == "tabShowDeviceCode" { tabShowDeviceCode = enabled }
       broadcastSetting(call.method, value: enabled)
       reply(true)
     case "themeMode" where !files:
@@ -264,11 +409,12 @@ private final class SessionWindows {
   private func broadcastSetting(_ method: String, value: Any) {
     sessionDeck?.updateSetting(method, value: value)
     fileDeck?.updateSetting(method, value: value)
+    wallWindow?.updateSetting(method, value: value)
     for window in standaloneWindows.values { window.updateSetting(method, value: value) }
   }
 
   private func sessionFor(_ id: Int64) -> SessionFlutterWindow? {
-    if let window = standaloneWindows[id], window.containsTab(id) { return window }
+    if let window = standaloneWindows.values.first(where: { $0.containsTab(id) }) { return window }
     if let deck = sessionDeck, deck.containsTab(id) { return deck }
     return nil
   }
@@ -283,6 +429,7 @@ private final class SessionWindows {
   deinit {
     channel.setMethodCallHandler(nil)
     fileChannel.setMethodCallHandler(nil)
+    wallChannel.setMethodCallHandler(nil)
   }
 }
 
@@ -308,31 +455,37 @@ private final class SessionDeckWindow: NSWindow {
 
 private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDraggingDestination {
   private let window: SessionDeckWindow
+  private let placement: WindowPlacement
   private let channel: FlutterMethodChannel
   private let windowChannel: FlutterMethodChannel
   private let homeChannel: FlutterMethodChannel
   private let fileChannel: FlutterMethodChannel
+  private let wallChannel: FlutterMethodChannel?
+  private(set) var closingWall = false
   private let files: Bool
   private let showHome: () -> Void
   private let onClosed: () -> Void
   private var remoteTexture: RemoteTextureChannel?
   private var tabs: Set<Int64>
-  private var pending: [(method: String, arguments: Any?)] = []
+  private var pending: [(method: String, arguments: Any?, reply: FlutterResult?)] = []
   private var pendingDock: [(id: Int64, viewer: Int64, paused: Bool)] = []
   private var ready = false
   private var transitioningFullscreen = false
+  private var transitioningZoom: (frame: NSRect, toZoomed: Bool)?
 
-  init(initialTab: Int64, title: String, launch: String, screen: NSScreen?,
+  init(initialTab: Int64?, title: String, launch: String, screen: NSScreen?,
        homeChannel: FlutterMethodChannel, files: Bool, fileChannel: FlutterMethodChannel,
+       homeWall: FlutterMethodChannel? = nil,
        showHome: @escaping () -> Void,
        onClosed: @escaping () -> Void) {
     let project = FlutterDartProject()
-    project.dartEntrypointArguments = [
-      files ? "--nexdesk-file-transfer-deck" : "--nexdesk-session-deck", launch
-    ]
+    let deckArgument = files ? "--nexdesk-file-transfer-deck" : "--nexdesk-session-deck"
+    project.dartEntrypointArguments = [homeWall == nil ? deckArgument : "--nexdesk-wall-window", launch]
     let controller = FlutterViewController(project: project)
+    let role: DesktopWindowRole = homeWall != nil ? .wall : (files ? .fileDeck : .sessionDeck)
+    placement = WindowPlacement(role)
     let window = SessionDeckWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 1060, height: 720),
+      contentRect: NSRect(origin: .zero, size: role.initialSize),
       styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
       backing: .buffered, defer: false)
     self.window = window
@@ -341,8 +494,10 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
     self.files = files
     self.showHome = showHome
     self.onClosed = onClosed
-    tabs = [initialTab]
+    tabs = initialTab.map { Set([$0]) } ?? []
     let messenger = controller.engine.binaryMessenger
+    wallChannel = homeWall == nil ? nil : FlutterMethodChannel(
+      name: "dev.nexdesk/wall_window", binaryMessenger: messenger)
     channel = FlutterMethodChannel(
       name: files ? "dev.nexdesk/file_transfer_window" : "dev.nexdesk/session_window",
       binaryMessenger: messenger)
@@ -354,17 +509,34 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
     window.isMovableByWindowBackground = false
     window.tabbingMode = .disallowed
     window.isReleasedWhenClosed = false
-    configureSessionContent(window, controller: controller, visibleFrame: (screen ?? NSScreen.main)?.visibleFrame)
-    if files {
-      let minimum = window.contentMinSize
-      window.contentMinSize = NSSize(width: min(480, minimum.width), height: min(320, minimum.height))
-    }
+    if role == .wall { window.collectionBehavior.insert(.fullScreenPrimary) }
     window.delegate = self
+    placement.restore(window, controller: controller, screen: screen)
     RegisterGeneratedPlugins(registry: controller)
     remoteTexture = RemoteTextureChannel(controller.registrar(forPlugin: "NexDeskTexture"), window: window)
     channel.setMethodCallHandler { [weak self] call, reply in
       guard let self else { reply(false); return }
       self.handleSessionCall(call, reply: reply)
+    }
+    if let homeWall {
+      wallChannel?.setMethodCallHandler { [weak self] call, reply in
+        guard let self else { reply(call.method == "requestFiles" ? nil : false); return }
+        switch call.method {
+        case "wallReady":
+          self.flushPending()
+          reply(true)
+        case "close":
+          guard !self.closingWall else { reply(true); return }
+          self.closingWall = true
+          reply(true)
+          self.scheduleDockOrClose()
+        case "wallCountChanged", "requestConnect", "connectTargets", "popOutSession", "requestFiles", "sessionEnded":
+          if call.method == "requestConnect" { self.showHome() }
+          homeWall.invokeMethod(call.method, arguments: call.arguments, result: reply)
+        default:
+          reply(FlutterMethodNotImplemented)
+        }
+      }
     }
     windowChannel.setMethodCallHandler { [weak self] call, reply in
       guard let self else { reply(false); return }
@@ -405,15 +577,17 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
     case "fitFrame":
       reply(fitFrame(call.arguments))
     case "deckReady":
-      ready = true
-      for command in pending {
-        channel.invokeMethod(command.method, arguments: command.arguments)
-      }
-      pending.removeAll()
+      flushPending()
       reply(true)
     case "quickConnect":
-      let fileTarget = call.arguments as? [Any]
-      let tab = files ? (fileTarget?.count == 4 ? fileTarget?.first : nil) : call.arguments
+      if let target = call.arguments as? [Any] {
+        guard target.count == (files ? 4 : 2),
+              let id = (target.first as? NSNumber)?.int64Value, tabs.contains(id)
+        else { reply(false); return }
+        homeChannel.invokeMethod(call.method, arguments: target, result: reply)
+        return
+      }
+      let tab = files ? nil : call.arguments
       guard let id = (tab as? NSNumber)?.int64Value, tabs.contains(id)
       else { reply(false); return }
       showHome()
@@ -429,7 +603,6 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
       if tabs.isEmpty && (transitioningFullscreen || window.styleMask.contains(.fullScreen)) {
         pendingDock.append((id, viewer, paused))
       } else {
-        showHome()
         homeChannel.invokeMethod("docked", arguments: [id, viewer, paused] as [Any])
       }
       reply(true)
@@ -492,24 +665,42 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
     return true
   }
 
-  private func send(_ method: String, arguments: Any? = nil) {
+  private func flushPending() {
+    ready = true
+    let commands = pending
+    pending.removeAll()
+    for command in commands {
+      send(command.method, arguments: command.arguments, reply: command.reply)
+    }
+  }
+
+  func send(_ method: String, arguments: Any? = nil, reply: FlutterResult? = nil) {
     if ready {
-      channel.invokeMethod(method, arguments: arguments)
+      let destination = wallChannel ?? channel
+      if let reply {
+        destination.invokeMethod(method, arguments: arguments, result: reply)
+      } else {
+        destination.invokeMethod(method, arguments: arguments)
+      }
       return
     }
     // The Flutter engine starts before its Dart method handler is installed.
     pending.removeAll { call in
-      call.method == method &&
+      call.reply == nil && call.method == method &&
         (method == "selectTab" || method == "requestCloseWindow" ||
-         method == "tabShowDeviceCode" || method == "themeMode" ||
+         method == "tabShowDeviceCode" || method == "themeMode" || method == "imeSettings" ||
+         method == "savePasswords" ||
          (method == "requestCloseTab" &&
           (call.arguments as? Int64) == (arguments as? Int64)))
     }
-    pending.append((method, arguments))
+    pending.append((method, arguments, reply))
   }
 
+  // The wall is a permanent workspace even while it has no tiles.
+  private var shouldClose: Bool { wallChannel == nil ? tabs.isEmpty : closingWall }
+
   func windowShouldClose(_ sender: NSWindow) -> Bool {
-    if tabs.isEmpty { return true }
+    if shouldClose { return true }
     send("requestCloseWindow")
     return false
   }
@@ -529,17 +720,17 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
   }
 
   private func scheduleDockOrClose() {
-    guard tabs.isEmpty || !pendingDock.isEmpty else { return }
+    guard shouldClose || !pendingDock.isEmpty else { return }
     DispatchQueue.main.async { [weak self] in self?.finishDockOrClose() }
   }
 
   private func finishDockOrClose() {
-    guard !transitioningFullscreen, tabs.isEmpty || !pendingDock.isEmpty else { return }
+    guard !transitioningFullscreen, shouldClose || !pendingDock.isEmpty else { return }
     if window.styleMask.contains(.fullScreen) {
       window.toggleFullScreen(nil)
     } else {
       publishPendingDock()
-      if tabs.isEmpty { window.close() }
+      if shouldClose { window.close() }
     }
   }
 
@@ -547,13 +738,45 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
     guard !pendingDock.isEmpty else { return }
     let docked = pendingDock
     pendingDock.removeAll()
-    showHome()
     for tab in docked {
       homeChannel.invokeMethod("docked", arguments: [tab.id, tab.viewer, tab.paused] as [Any])
     }
   }
 
+  func windowShouldZoom(_ window: NSWindow, toFrame newFrame: NSRect) -> Bool {
+    // Preserve the last user frame across intermediate move/resize callbacks.
+    if transitioningZoom == nil { savePlacement() }
+    transitioningZoom = (newFrame, !window.isZoomed)
+    return true
+  }
+
+  private func savePlacement() {
+    guard !transitioningFullscreen else { return }
+    if let target = transitioningZoom {
+      if target.toZoomed {
+        guard window.isZoomed else { return }
+      } else {
+        let frame = window.frame
+        guard !window.isZoomed, abs(frame.minX - target.frame.minX) < 1,
+              abs(frame.minY - target.frame.minY) < 1,
+              abs(frame.width - target.frame.width) < 1,
+              abs(frame.height - target.frame.height) < 1 else { return }
+      }
+      transitioningZoom = nil
+    }
+    placement.save(window)
+  }
+
+  func windowDidEndLiveResize(_ notification: Notification) {
+    transitioningZoom = nil
+    savePlacement()
+  }
+
+  func windowDidMove(_ notification: Notification) { savePlacement() }
+  func windowDidResize(_ notification: Notification) { savePlacement() }
+
   func windowWillEnterFullScreen(_ notification: Notification) {
+    savePlacement()
     transitioningFullscreen = true
   }
 
@@ -566,7 +789,7 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
   func windowDidFailToEnterFullScreen(_ window: NSWindow) { fullscreenTransitionEnded() }
 
   func windowDidFailToExitFullScreen(_ window: NSWindow) {
-    if tabs.isEmpty { window.close() }
+    if shouldClose { window.close() }
     else {
       publishPendingDock()
       fullscreenTransitionEnded()
@@ -575,11 +798,15 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
 
   private func fullscreenTransitionEnded() {
     transitioningFullscreen = false
-    channel.invokeMethod("fullscreenChanged", arguments: window.styleMask.contains(.fullScreen))
+    (wallChannel ?? channel).invokeMethod("fullscreenChanged", arguments: window.styleMask.contains(.fullScreen))
     scheduleDockOrClose()
   }
 
   func windowWillClose(_ notification: Notification) {
+    savePlacement()
+    for command in pending { command.reply?(false) }
+    pending.removeAll()
+    wallChannel?.setMethodCallHandler(nil)
     channel.setMethodCallHandler(nil)
     windowChannel.setMethodCallHandler(nil)
     window.unregisterDraggedTypes()
@@ -697,7 +924,18 @@ private final class NexDeskBackground: NSObject, NSWindowDelegate, NSDraggingDes
     item = status
   }
 
+  func windowShouldZoom(_ window: NSWindow, toFrame newFrame: NSRect) -> Bool { false }
+
+  func windowDidEndLiveResize(_ notification: Notification) {
+    (window as? MainFlutterWindow)?.savePlacement()
+  }
+
+  func windowDidMove(_ notification: Notification) {
+    (window as? MainFlutterWindow)?.savePlacement()
+  }
+
   func windowShouldClose(_ sender: NSWindow) -> Bool {
+    (sender as? MainFlutterWindow)?.savePlacement()
     if item != nil {
       sender.orderOut(nil)
       return false
@@ -710,6 +948,7 @@ private final class NexDeskBackground: NSObject, NSWindowDelegate, NSDraggingDes
   }
 
   func windowWillClose(_ notification: Notification) {
+    (notification.object as? MainFlutterWindow)?.savePlacement()
     (notification.object as? MainFlutterWindow)?.closeHostNotices()
   }
 

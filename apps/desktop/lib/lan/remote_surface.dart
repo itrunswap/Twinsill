@@ -6,8 +6,12 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../settings/workspace_preferences.dart';
+import '../ui/components/nd_glass_chip.dart';
 import '../ui/theme/nd_palette.dart';
 import 'native_desktop.dart';
+import 'remote_ime.dart';
+import 'remote_local_ime.dart';
 import 'remote_modifiers.dart';
 
 enum SurfaceScale {
@@ -122,6 +126,9 @@ class RemoteSurface extends StatefulWidget {
     required this.frameHeight,
     required this.generation,
     required this.canInput,
+    this.suppressLocalIme = true,
+    this.imeMode = RemoteImeMode.remote,
+    this.onCommitText,
     this.scale = SurfaceScale.fit,
     this.zoomPercent,
     this.measurements,
@@ -143,6 +150,9 @@ class RemoteSurface extends StatefulWidget {
   final int viewer, texture, frameWidth, frameHeight, generation;
   final FocusNode focus;
   final bool canInput;
+  final bool suppressLocalIme;
+  final RemoteImeMode imeMode;
+  final Future<void> Function(String text)? onCommitText;
   final SurfaceScale scale;
   final int? zoomPercent;
   final SurfaceMeasurements? measurements;
@@ -169,9 +179,52 @@ class _RemoteSurfaceState extends State<RemoteSurface>
   final _horizontal = ScrollController();
   final _cursorPosition = ValueNotifier<Offset?>(null);
   final _pressedMappedKeys = <PhysicalKeyboardKey, int>{};
+  int _keyEpoch = 0;
   StreamSubscription<int>? _cursorSubscription;
   MouseCursor _cursor = SystemMouseCursors.basic;
   bool get _usesRemoteCursor => widget.canInput && widget.onOpenPreview == null;
+  bool _appActive = true;
+  final _localIme = RemoteLocalIme();
+  final _canvasKey = GlobalKey();
+  Offset? _lastAnchor;
+  bool _positionPending = false;
+
+  bool get _localImeEnabled =>
+      widget.imeMode == RemoteImeMode.local && widget.onCommitText != null;
+
+  void _compositionChanged() {
+    // The IME may consume the key-up of a modifier pressed before composing.
+    if (_localIme.isComposing && _pressedMappedKeys.isNotEmpty) _release();
+  }
+
+  void _syncLocalIme() {
+    final active = widget.canInput && widget.focus.hasFocus && _appActive;
+    final local = _localImeEnabled;
+    final controller = RemoteImeController.instance;
+    if (!active || !local) _localIme.reset();
+    controller.setSuppressed(this, active && !local && widget.suppressLocalIme);
+    if (active && local) {
+      // Restore the HWND before TextInput.show, even during a focus handoff.
+      if (!_localIme.attached) controller.releaseAll();
+      _localIme.open(widget.onCommitText!);
+      _scheduleCaret();
+    }
+  }
+
+  void _scheduleCaret() {
+    if (!_localIme.attached || _positionPending) return;
+    _positionPending = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _positionPending = false;
+      if (mounted) _updateCaret();
+    });
+  }
+
+  void _updateCaret() {
+    if (!_localIme.attached) return;
+    final box = _canvasKey.currentContext?.findRenderObject();
+    if (box is RenderBox) _localIme.position(box, _lastAnchor);
+  }
 
   void _listenCursor() {
     _cursorSubscription?.cancel();
@@ -196,18 +249,43 @@ class _RemoteSurfaceState extends State<RemoteSurface>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _appActive = lifecycle == null || lifecycle == AppLifecycleState.resumed;
+    _localIme.composingText.addListener(_compositionChanged);
+    widget.focus.addListener(_syncLocalIme);
+    _syncLocalIme();
     _listenCursor();
   }
 
   @override
   void didUpdateWidget(RemoteSurface old) {
     super.didUpdateWidget(old);
+    if (old.focus != widget.focus) {
+      old.focus.removeListener(_syncLocalIme);
+      widget.focus.addListener(_syncLocalIme);
+    }
+    final inputChanged =
+        old.imeMode != widget.imeMode ||
+        (old.onCommitText == null) != (widget.onCommitText == null);
+    if (old.viewer != widget.viewer || old.generation != widget.generation) {
+      _lastAnchor = null;
+    }
+    if (old.viewer != widget.viewer ||
+        old.generation != widget.generation ||
+        old.focus != widget.focus ||
+        old.canInput && !widget.canInput ||
+        inputChanged) {
+      _localIme.reset();
+    }
+    _syncLocalIme();
     if (old.viewer != widget.viewer ||
         old.cursorChanges != widget.cursorChanges) {
       _listenCursor();
     }
     if (old.measurements != widget.measurements) old.measurements?.detach(this);
-    if (old.canInput && !widget.canInput ||
+    if (inputChanged ||
+        old.focus != widget.focus ||
+        old.canInput && !widget.canInput ||
         old.generation != widget.generation ||
         old.scale != widget.scale ||
         old.zoomPercent != widget.zoomPercent ||
@@ -221,11 +299,20 @@ class _RemoteSurfaceState extends State<RemoteSurface>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state != AppLifecycleState.resumed) _release();
+    _appActive = state == AppLifecycleState.resumed;
+    _syncLocalIme();
+    if (!_appActive) {
+      RemoteImeController.instance.releaseAll();
+      _release();
+    }
   }
 
   @override
   void dispose() {
+    widget.focus.removeListener(_syncLocalIme);
+    _localIme.composingText.removeListener(_compositionChanged);
+    _localIme.dispose();
+    RemoteImeController.instance.setSuppressed(this, false);
     _release();
     widget.measurements?.detach(this);
     _cursorSubscription?.cancel();
@@ -237,6 +324,7 @@ class _RemoteSurfaceState extends State<RemoteSurface>
   }
 
   void _release() {
+    _keyEpoch++;
     _cancelMove();
     _cursorPosition.value = null;
     _pressedMappedKeys.clear();
@@ -268,18 +356,33 @@ class _RemoteSurfaceState extends State<RemoteSurface>
 
   KeyEventResult _key(FocusNode _, KeyEvent event) {
     final physical = event.physicalKey;
+    // Windows can report VK_PROCESSKEY before the first composing update.
+    // Let the platform handle it without running session or ancestor shortcuts.
+    if (_localImeEnabled && (_localIme.isComposing || _isImeKey(event))) {
+      _localIme.noteInputKey(event);
+      return KeyEventResult.skipRemainingHandlers;
+    }
     if (widget.canInput &&
         event is KeyUpEvent &&
         _pressedMappedKeys.containsKey(physical)) {
       _sendKey(physical, false);
       return KeyEventResult.handled;
     }
+    final keyboard = HardwareKeyboard.instance;
+    if (widget.canInput &&
+        _localImeEnabled &&
+        !keyboard.isControlPressed &&
+        !keyboard.isAltPressed &&
+        !keyboard.isMetaPressed &&
+        _isPrintable(event)) {
+      _localIme.noteInputKey(event);
+      return KeyEventResult.skipRemainingHandlers;
+    }
     if (widget.onShortcut?.call(event) == true) return KeyEventResult.handled;
     if (!widget.canInput) return KeyEventResult.ignored;
     final usage = physical.usbHidUsage;
     if (usage < 0x00070004 || usage > 0x000700e7) return KeyEventResult.ignored;
     if (!widget.forwardShortcuts) {
-      final keyboard = HardwareKeyboard.instance;
       final systemKey = usage == 0x000700e3 || usage == 0x000700e7;
       final systemChord =
           keyboard.isMetaPressed ||
@@ -295,6 +398,30 @@ class _RemoteSurfaceState extends State<RemoteSurface>
     return KeyEventResult.handled;
   }
 
+  static bool _isImeKey(KeyEvent event) {
+    // The CJK conversion range includes LogicalKeyboardKey.process.
+    final id = event.logicalKey.keyId;
+    return id >= LogicalKeyboardKey.convert.keyId &&
+        id <= LogicalKeyboardKey.zenkakuHankaku.keyId;
+  }
+
+  static bool _isPrintable(KeyEvent event) {
+    final character = event.character;
+    if (character != null &&
+        character.isNotEmpty &&
+        !LogicalKeyboardKey.isControlCharacter(character)) {
+      return true;
+    }
+    final id = event.logicalKey.keyId;
+    if (id >= 0x20 && id <= 0x10ffff && id != 0x7f) return true;
+    // Some desktop layouts omit character data on key-up and keypad events.
+    final usage = event.physicalKey.usbHidUsage;
+    return usage >= 0x70054 &&
+        usage <= 0x70063 &&
+        usage != 0x70058 &&
+        event.logicalKey.keyLabel.startsWith('Numpad');
+  }
+
   void _sendKey(PhysicalKeyboardKey physical, bool down) {
     final sent = sendMappedKey(
       _pressedMappedKeys,
@@ -305,13 +432,25 @@ class _RemoteSurfaceState extends State<RemoteSurface>
         widget.modifierMapping,
       ),
       down: down,
-      send: (usage) => widget.send(
-        widget.viewer,
-        DesktopAction.key,
-        generation: widget.generation,
-        code: usage,
-        down: down,
-      ),
+      send: (usage) {
+        bool dispatch() => widget.send(
+          widget.viewer,
+          DesktopAction.key,
+          generation: widget.generation,
+          code: usage,
+          down: down,
+        );
+        // Resolve key mapping synchronously so a queued key-up still matches
+        // its key-down. A release cancels pending edges without delaying it.
+        final epoch = _keyEpoch;
+        if (_localImeEnabled &&
+            _localIme.deferKey(() {
+              if (mounted && epoch == _keyEpoch && !dispatch()) _release();
+            })) {
+          return true;
+        }
+        return dispatch();
+      },
     );
     if (!sent) _release();
   }
@@ -393,8 +532,30 @@ class _RemoteSurfaceState extends State<RemoteSurface>
   }
 
   @override
-  Widget build(BuildContext context) => LayoutBuilder(
+  Widget build(BuildContext context) => Stack(
+    fit: StackFit.expand,
+    children: [
+      _viewport(),
+      if (_localImeEnabled)
+        Positioned(
+          left: 12,
+          right: 12,
+          bottom: 16,
+          child: IgnorePointer(
+            child: ValueListenableBuilder<String>(
+              valueListenable: _localIme.composingText,
+              builder: (_, text, _) => text.isEmpty
+                  ? const SizedBox.shrink()
+                  : Center(child: NdGlassChip(label: '本机输入法 · $text')),
+            ),
+          ),
+        ),
+    ],
+  );
+
+  Widget _viewport() => LayoutBuilder(
     builder: (context, constraints) {
+      _scheduleCaret();
       if (constraints.maxWidth <= 0 || constraints.maxHeight <= 0) {
         widget.measurements?.detach(this);
         return const SizedBox.shrink();
@@ -536,8 +697,33 @@ class _RemoteSurfaceState extends State<RemoteSurface>
     },
   );
 
+  void _focusOnPointerDown() {
+    if (!widget.canInput && widget.onShortcut == null) return;
+    final focus = widget.focus;
+    if (focus.hasFocus && _localImeEnabled && !_localIme.attached) {
+      _syncLocalIme();
+    }
+    if (defaultTargetPlatform == TargetPlatform.windows &&
+        !focus.hasFocus &&
+        primaryFocus?.context?.findAncestorWidgetOfExactType<EditableText>() !=
+            null) {
+      // The field's tap-outside handler runs later in this pointer dispatch
+      // and can otherwise replace our focus request with its enclosing scope.
+      scheduleMicrotask(() {
+        if (mounted && widget.focus == focus && _appActive) {
+          focus.requestFocus();
+        }
+      });
+    } else {
+      focus.requestFocus();
+    }
+  }
+
   void _previewTap(Offset position, Size size, int button) {
     widget.onSelectPreview?.call();
+    if (!widget.canInput && widget.suppressLocalIme && _appActive) {
+      RemoteImeController.instance.preparePreviewFocus(widget.focus);
+    }
     widget.focus.requestFocus();
     if (!widget.canInput || size.isEmpty) return;
     final (x, y) = _point(position, size);
@@ -556,11 +742,13 @@ class _RemoteSurfaceState extends State<RemoteSurface>
 
   Widget _surface(Size size, Widget texture, {required bool scaledCursor}) =>
       SizedBox.fromSize(
+        key: _canvasKey,
         size: size,
         child: Focus(
           focusNode: widget.focus,
           onKeyEvent: _key,
           onFocusChange: (focused) {
+            _syncLocalIme();
             if (!focused) _release();
           },
           child: MouseRegion(
@@ -609,9 +797,9 @@ class _RemoteSurfaceState extends State<RemoteSurface>
                 : Listener(
                     behavior: HitTestBehavior.opaque,
                     onPointerDown: (event) {
-                      if (widget.canInput || widget.onShortcut != null) {
-                        widget.focus.requestFocus();
-                      }
+                      _lastAnchor = event.localPosition;
+                      _focusOnPointerDown();
+                      _updateCaret();
                       _pointer(event, size, buttonEvent: true);
                     },
                     onPointerUp: (event) =>

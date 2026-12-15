@@ -1,10 +1,8 @@
 #include <flutter/dart_project.h>
 #include <flutter/flutter_view_controller.h>
-#include <flutter_windows.h>
 #include <ole2.h>
 #include <windows.h>
 
-#include <algorithm>
 #include <memory>
 
 #include "flutter_window.h"
@@ -28,26 +26,6 @@ void ActivatePreviousInstance() {
     if (process) AllowSetForegroundWindow(process);
   }
   PostMessageW(HWND_BROADCAST, message, 0, 0);
-}
-
-bool CreateMainWindow(FlutterWindow& window) {
-  constexpr int kWidth = 1160;
-  constexpr int kHeight = 720;
-  RECT work{};
-  if (!::SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0) ||
-      work.right <= work.left || work.bottom <= work.top) {
-    return window.Create(kMainWindowTitle, {10, 10}, {kWidth, kHeight});
-  }
-
-  const HMONITOR monitor = ::MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
-  const int dpi = static_cast<int>(FlutterDesktopGetDpiForMonitor(monitor));
-  const LONG work_width = work.right - work.left;
-  const LONG work_height = work.bottom - work.top;
-  const LONG width = (std::min<LONG>)(MulDiv(kWidth, dpi, 96), work_width * 9 / 10);
-  const LONG height = (std::min<LONG>)(MulDiv(kHeight, dpi, 96), work_height * 9 / 10);
-  const LONG left = work.left + (work_width - width) / 2;
-  const LONG top = work.top + (work_height - height) / 2;
-  return window.CreateAtPixelBounds(kMainWindowTitle, {left, top, left + width, top + height});
 }
 
 }  // namespace
@@ -79,8 +57,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
 
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 
-  FlutterWindow window(project);
-  if (!CreateMainWindow(window)) {
+  FlutterWindow window(project, nexdesk::WindowRole::Main);
+  if (!window.Create(kMainWindowTitle)) {
     return EXIT_FAILURE;
   }
   window.SetQuitOnClose(true);

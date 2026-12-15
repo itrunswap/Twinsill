@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -8,13 +9,27 @@ import '../connection/password_policy.dart';
 import '../lan/host_controller.dart';
 import '../lan/native_desktop.dart';
 import '../lan/session_tools.dart';
+import '../settings/workspace_preferences.dart';
 import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
 import '../wall/wall_session.dart';
 import 'device_history.dart';
+import 'device_identity.dart';
 import 'lan_discovery.dart';
 
+part 'devices_components.dart';
+part 'devices_workbench.dart';
+
 enum DeviceConnectionMode { control, view, wall, files }
+
+enum _DeviceFilter {
+  all('全部'),
+  online('在线'),
+  lan('局域网');
+
+  const _DeviceFilter(this.label);
+  final String label;
+}
 
 class DevicesPage extends StatefulWidget {
   const DevicesPage({
@@ -25,21 +40,27 @@ class DevicesPage extends StatefulWidget {
     required this.onAdd,
     required this.onConnect,
     required this.onAction,
+    this.layout = DevicesLayout.split,
     this.discovered = const [],
+    this.liveIdentities = const {},
     this.sessionFor,
+    this.onExternalWall,
     this.fileConnected,
     this.canRequestFiles = false,
     this.connecting = false,
   });
 
+  final DevicesLayout layout;
   final HostController? host;
   final List<RecentDevice> devices;
   final List<DiscoveredLanDevice> discovered;
+  final Map<SessionTarget, LiveDeviceIdentity> liveIdentities;
   final String? Function(RecentDevice) presence;
   final VoidCallback onAdd;
   final void Function(RecentDevice, DeviceConnectionMode) onConnect;
   final void Function(RecentDevice, RecentAction) onAction;
   final WallSession? Function(RecentDevice)? sessionFor;
+  final bool Function(RecentDevice)? onExternalWall;
   final bool Function(RecentDevice)? fileConnected;
   final bool canRequestFiles, connecting;
 
@@ -48,9 +69,10 @@ class DevicesPage extends StatefulWidget {
 }
 
 class _DevicesPageState extends State<DevicesPage> {
-  static const _listWidth = 300.0;
+  static const _listWidth = 248.0;
   static const _detailMinimum = 200.0;
   final _query = TextEditingController();
+  _DeviceFilter _filter = _DeviceFilter.all;
   SessionTarget? _selected;
   bool _showDetails = false;
   bool _showAllRecent = false;
@@ -95,13 +117,23 @@ class _DevicesPageState extends State<DevicesPage> {
       }
       recent.putIfAbsent(
         target,
-        () => _DeviceEntry(device, nearby.remove(target), recorded: true),
+        () => _DeviceEntry(
+          device,
+          nearby.remove(target),
+          recorded: true,
+          live: widget.liveIdentities[target],
+        ),
       );
     }
     return [
       ...recent.values,
       for (final found in nearby.values)
-        _DeviceEntry(found.asTarget(), found, recorded: false),
+        _DeviceEntry(
+          found.asTarget(),
+          found,
+          recorded: false,
+          live: widget.liveIdentities[found.target],
+        ),
     ];
   }
 
@@ -115,36 +147,82 @@ class _DevicesPageState extends State<DevicesPage> {
   WallSession? _sessionFor(_DeviceEntry entry) =>
       widget.sessionFor?.call(entry.device);
 
+  Listenable _sessionChanges(Iterable<_DeviceEntry> entries) =>
+      Listenable.merge(
+        entries.map(_sessionFor).whereType<WallSession>().toList(),
+      );
+
   bool _fileConnected(_DeviceEntry entry) =>
       widget.fileConnected?.call(entry.device) == true;
 
-  NdBadge? _sessionBadge(WallSession? session) => switch (session?.inWindow) {
-    true => const NdBadge('远控中', tone: NdBadgeTone.green),
-    false => const NdBadge('屏幕墙', tone: NdBadgeTone.blue),
-    null => null,
-  };
+  bool _external(_DeviceEntry entry) =>
+      widget.onExternalWall?.call(entry.device) == true;
+
+  NdBadge? _sessionBadge(_DeviceEntry entry, WallSession? session) =>
+      switch (session?.inWindow) {
+        true => const NdBadge('远控中', tone: NdBadgeTone.green),
+        false => const NdBadge('屏幕墙', tone: NdBadgeTone.blue),
+        null when _external(entry) => const NdBadge(
+          '屏幕墙',
+          tone: NdBadgeTone.blue,
+        ),
+        null => null,
+      };
 
   String _status(_DeviceEntry entry, WallSession? session) {
     if (entry.nearby != null ||
+        _external(entry) ||
         session?.ready == true ||
-        _fileConnected(entry) ||
-        widget.presence(entry.device) == '上次查询在线') {
+        _fileConnected(entry)) {
       return '在线';
     }
-    return widget.presence(entry.device) == '上次查询离线' ? '离线' : '未知';
+    return switch (widget.presence(entry.device)) {
+      '上次查询在线' => '在线',
+      '上次查询离线' => '离线',
+      _ => '未知',
+    };
   }
+
+  bool _online(_DeviceEntry entry) =>
+      _status(entry, _sessionFor(entry)) == '在线';
+
+  bool _lan(_DeviceEntry entry) =>
+      entry.device.origin == null || entry.nearby != null;
+
+  NdSearchInput _search() => NdSearchInput(
+    key: const ValueKey('devices-search'),
+    controller: _query,
+    hint: '搜索设备、ID 或 IP',
+    onChanged: (_) => setState(() {}),
+  );
+
+  NdFilterPill _pill(_DeviceFilter filter, {int? count}) => NdFilterPill(
+    key: ValueKey('devices-filter-${filter.name}'),
+    label: filter.label,
+    count: count,
+    selected: _filter == filter,
+    onPressed: () => setState(() => _filter = filter),
+  );
 
   @override
   Widget build(BuildContext context) {
     final host = widget.host;
+    final fullWidth = widget.layout == DevicesLayout.list;
     final localName = _localName;
-    final showLocal = _matches([
+    final matchesLocal = _matches([
       localName,
       '本设备 本机',
       host?.directoryDevice,
       host?.endpoint,
     ]);
-    final entries = _entries()
+    final showLocal =
+        matchesLocal &&
+        switch (_filter) {
+          _DeviceFilter.all => true,
+          _DeviceFilter.online => _localOnline,
+          _DeviceFilter.lan => _query.text.trim().isNotEmpty,
+        };
+    final matches = _entries()
         .where(
           (entry) => _matches([
             entry.name,
@@ -152,10 +230,46 @@ class _DevicesPageState extends State<DevicesPage> {
             entry.device.endpoint,
             entry.device.group,
             entry.nearby?.label,
+            entry.display.hostName,
+            entry.display.code,
             entry.system,
           ]),
         )
         .toList();
+    // A session may become ready while its row is hidden by the online filter.
+    return ListenableBuilder(
+      listenable: fullWidth || _filter == _DeviceFilter.online
+          ? _sessionChanges(matches)
+          : const AlwaysStoppedAnimation(null),
+      builder: (context, _) {
+        final entries = switch (_filter) {
+          _DeviceFilter.all => matches,
+          _DeviceFilter.online => matches.where(_online).toList(),
+          _DeviceFilter.lan => matches.where(_lan).toList(),
+        };
+        if (fullWidth) {
+          return _DeviceWorkbench(
+            entries: entries,
+            onAdd: widget.connecting ? null : widget.onAdd,
+            localBanner: showLocal || host?.peer != null
+                ? _localDetails(localName, compact: true)
+                : null,
+            filters: [
+              _pill(_DeviceFilter.all, count: matches.length),
+              _pill(_DeviceFilter.online, count: matches.where(_online).length),
+              _pill(_DeviceFilter.lan, count: matches.where(_lan).length),
+            ],
+            search: _search(),
+            itemBuilder: _collectionItem,
+            detailBuilder: _remoteDetails,
+          );
+        }
+        return _layout(localName, showLocal, entries);
+      },
+    );
+  }
+
+  Widget _layout(String localName, bool showLocal, List<_DeviceEntry> entries) {
     final active =
         entries.where((entry) => entry.target == _selected).firstOrNull ??
         (showLocal ? null : entries.firstOrNull);
@@ -172,7 +286,7 @@ class _DevicesPageState extends State<DevicesPage> {
                 ),
               )
             : active == null
-            ? _localDetails(context, localName)
+            ? _localDetails(localName)
             : _remoteDetails(active);
         if (!split) {
           return !_showDetails || empty
@@ -229,9 +343,6 @@ class _DevicesPageState extends State<DevicesPage> {
     }
     final canExpand = _query.text.trim().isEmpty && recent.length > 6;
     final shown = canExpand && !_showAllRecent ? recent.take(6) : recent;
-    final online = mine
-        .where((entry) => _status(entry, _sessionFor(entry)) == '在线')
-        .length;
     return ColoredBox(
       color: context.nd.bgSurface,
       child: Column(
@@ -239,29 +350,27 @@ class _DevicesPageState extends State<DevicesPage> {
         spacing: NdSpace.sm,
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(
-              NdSpace.md,
-              NdSpace.lg,
-              NdSpace.md,
-              0,
-            ),
+            padding: const EdgeInsets.fromLTRB(10, NdSpace.md, 10, 0),
             child: Row(
               spacing: NdSpace.sm,
               children: [
-                Expanded(
-                  child: NdSearchInput(
-                    key: const ValueKey('devices-search'),
-                    controller: _query,
-                    hint: '搜索设备、ID 或 IP',
-                    onChanged: (_) => setState(() {}),
-                  ),
-                ),
-                NdButton(
+                Expanded(child: _search()),
+                NdIconButton(
                   variant: NdButtonVariant.accent,
                   glyph: NdGlyph.add,
+                  tooltip: '添加设备',
                   onPressed: widget.connecting ? null : widget.onAdd,
-                  child: const Text('添加'),
                 ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            child: Row(
+              spacing: NdSpace.xs,
+              children: [
+                for (final filter in _DeviceFilter.values)
+                  Expanded(child: _pill(filter)),
               ],
             ),
           ),
@@ -276,7 +385,7 @@ class _DevicesPageState extends State<DevicesPage> {
               ),
               children: [
                 if (recent.isNotEmpty) ...[
-                  const _DeviceGroupHeader('最近连接'),
+                  _DeviceGroupHeader('最近连接', count: '${recent.length}'),
                   for (final entry in shown)
                     _remoteRow(entry, active, group: 'recent'),
                   if (canExpand)
@@ -293,27 +402,31 @@ class _DevicesPageState extends State<DevicesPage> {
                       ),
                     ),
                 ],
-                if (showLocal || mine.isNotEmpty) ...[
-                  _DeviceGroupHeader(
-                    '我的设备',
-                    count:
-                        '${online + (showLocal && _localOnline ? 1 : 0)}/${mine.length + (showLocal ? 1 : 0)}',
-                  ),
-                  if (showLocal)
-                    _DeviceListItem(
-                      key: const ValueKey('device-local'),
-                      name: localName,
-                      icon: _systemIcon(Platform.operatingSystem),
-                      subtitle: localAddress == null
-                          ? null
-                          : formatDeviceId(localAddress),
-                      online: _localOnline,
-                      selected: active == null,
-                      local: true,
-                      onSelect: () => _select(null),
+                if (mine.isNotEmpty) ...[
+                  ListenableBuilder(
+                    listenable: _sessionChanges(mine),
+                    builder: (context, _) => _DeviceGroupHeader(
+                      '我的设备',
+                      count: '${mine.where(_online).length}/${mine.length}',
                     ),
+                  ),
                   for (final entry in mine)
                     _remoteRow(entry, active, group: 'mine'),
+                ],
+                if (showLocal) ...[
+                  const _DeviceGroupHeader('本机'),
+                  _DeviceListItem(
+                    key: const ValueKey('device-local'),
+                    name: localName,
+                    icon: deviceOsGlyph(Platform.operatingSystem),
+                    subtitle: localAddress == null
+                        ? null
+                        : formatDeviceId(localAddress),
+                    online: _localOnline,
+                    selected: active == null,
+                    local: true,
+                    onSelect: () => _select(null),
+                  ),
                 ],
                 if (!showLocal && entries.isEmpty)
                   Padding(
@@ -344,27 +457,57 @@ class _DevicesPageState extends State<DevicesPage> {
       listenable: session ?? const AlwaysStoppedAnimation(null),
       builder: (context, _) => _DeviceListItem(
         name: entry.name,
-        icon: _systemIcon(entry.nearby?.os),
-        subtitle: [
-          entry.system,
-          formatDeviceId(entry.code),
-        ].whereType<String>().join(' · '),
+        icon: entry.icon,
+        subtitle: entry.display.subtitleCode ?? entry.display.channel,
         online: _status(entry, session) == '在线',
         selected: active?.target == entry.target,
         onSelect: () => _select(entry.target),
-        sessionBadge: _sessionBadge(session),
+        onQuickConnect: widget.connecting || session?.handoff == true
+            ? null
+            : () =>
+                  widget.onConnect(entry.device, DeviceConnectionMode.control),
+        sessionBadge: _sessionBadge(entry, session),
         fileConnected: _fileConnected(entry),
       ),
     );
   }
 
-  Widget _localDetails(BuildContext context, String name) {
+  Widget _collectionItem(
+    _DeviceEntry entry, {
+    required bool listView,
+    required bool selected,
+    required VoidCallback open,
+  }) {
+    final session = _sessionFor(entry);
+    final status = _status(entry, session);
+    final sessionBadge = _sessionBadge(entry, session);
+    final device = entry.device;
+    return _WorkbenchDevice(
+      key: ValueKey(('devices-item', entry.target)),
+      entry: entry,
+      listView: listView,
+      selected: selected,
+      status: status,
+      sessionBadge: sessionBadge,
+      fileConnected: _fileConnected(entry),
+      open: open,
+      control: widget.connecting || session?.handoff == true
+          ? null
+          : () => widget.onConnect(device, DeviceConnectionMode.control),
+      files: widget.connecting || !widget.canRequestFiles
+          ? null
+          : () => widget.onConnect(device, DeviceConnectionMode.files),
+    );
+  }
+
+  Widget _localDetails(String name, {bool compact = false}) {
     final host = widget.host;
     final byId =
         host?.settings.idReceiveDisabled == false &&
         host?.directoryDevice != null;
     final code = byId ? host?.directoryDevice : host?.endpoint;
     final mode = host?.passwordMode(byId);
+    final modeLabel = mode?.shortLabel ?? '待就绪';
     final temporary = mode == ConnectionPasswordMode.security
         ? null
         : byId
@@ -375,86 +518,86 @@ class _DevicesPageState extends State<DevicesPage> {
       (final String target, _, ConnectionPasswordMode.security) => target,
       _ => null,
     };
-    return _details([
-      _DeviceTitle(
-        name: name,
-        status: const NdBadge('本设备', tone: NdBadgeTone.blue),
-      ),
-      NdCard(
-        filled: true,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: NdSpace.sm,
-          children: [
-            _DeviceCode(
-              label: byId || code == null ? '设备代码' : '局域网地址',
-              value: code,
-              onCopy: code == null ? null : () => _copy(code, '已复制本机连接地址。'),
-            ),
-            Row(
-              spacing: NdSpace.sm,
-              children: [
-                Expanded(
-                  child: Text(
-                    '连接模式',
-                    style: NdTextStyle.body.copyWith(
-                      color: context.nd.textSecondary,
-                    ),
-                  ),
-                ),
-                NdBadge(mode?.shortLabel ?? '待就绪'),
-              ],
-            ),
-          ],
-        ),
-      ),
-      Align(
-        alignment: AlignmentDirectional.centerStart,
-        child: NdButton(
-          variant: NdButtonVariant.accent,
-          size: NdButtonSize.lg,
-          glyph: NdGlyph.copy,
-          onPressed: invitation == null
-              ? null
-              : () => _copy(invitation, '已复制邀请信息。'),
-          child: const Text('复制邀请信息'),
-        ),
-      ),
-      switch (host?.peer) {
-        final peer? => NdSectionCard(
-          title: '正在访问本机',
-          filled: true,
-          child: Wrap(
+    final copyCode = NdIconButton(
+      tooltip: byId || code == null ? '复制设备代码' : '复制局域网地址',
+      glyph: NdGlyph.copy,
+      size: NdButtonSize.sm,
+      onPressed: code == null ? null : () => _copy(code, '已复制本机连接地址。'),
+    );
+    final copyInvitation = NdButton(
+      variant: compact ? NdButtonVariant.secondary : NdButtonVariant.accent,
+      size: compact ? NdButtonSize.sm : NdButtonSize.md,
+      glyph: NdGlyph.copy,
+      onPressed: invitation == null
+          ? null
+          : () => _copy(invitation, '已复制邀请信息。'),
+      child: const Text('复制邀请信息'),
+    );
+    final peer = host?.peer;
+    final incoming = peer == null || host == null
+        ? null
+        : Wrap(
             crossAxisAlignment: WrapCrossAlignment.center,
             spacing: NdSpace.sm,
             runSpacing: NdSpace.sm,
             children: [
+              if (compact) const Text('正在访问本机', style: NdTextStyle.label),
               Text(
                 formatDeviceId(peer),
                 overflow: TextOverflow.ellipsis,
                 style: NdTextStyle.body.merge(NdTextStyle.tnum),
               ),
               NdBadge(
-                host!.incomingById ? '设备 ID' : '局域网',
+                host.incomingById ? '设备 ID' : '局域网',
                 tone: NdBadgeTone.blue,
               ),
               NdButton(
                 variant: NdButtonVariant.danger,
+                size: compact ? NdButtonSize.sm : NdButtonSize.md,
                 glyph: NdGlyph.linkOff,
                 onPressed: host.revoke,
                 child: const Text('断开'),
               ),
             ],
+          );
+    final formatted = formatDeviceId(code ?? '—');
+    if (compact) {
+      return _LocalDeviceBanner(
+        name: name,
+        code: formatted,
+        modeLabel: modeLabel,
+        online: _localOnline,
+        copyCode: copyCode,
+        copyInvitation: copyInvitation,
+        incoming: incoming,
+      );
+    }
+    return _details([
+      _DeviceHero(
+        name: name,
+        icon: deviceOsGlyph(Platform.operatingSystem),
+        online: _localOnline,
+        status: const NdBadge('本设备', tone: NdBadgeTone.blue),
+        trailing: copyInvitation,
+        child: _DeviceProperties([
+          _PropertyRow(
+            byId || code == null ? '设备代码' : '局域网地址',
+            formatted,
+            action: copyCode,
           ),
-        ),
-        null => DefaultTextStyle.merge(
+          _PropertyRow('连接模式', modeLabel),
+        ]),
+      ),
+      if (incoming != null)
+        NdSectionCard(title: '正在访问本机', filled: true, child: incoming)
+      else
+        DefaultTextStyle.merge(
           style: NdTextStyle.body.copyWith(color: context.nd.textMuted),
           child: const Wrap(
             spacing: NdSpace.sm,
             children: [Text('正在访问本机'), Text('当前没有连入的会话。')],
           ),
         ),
-      },
     ]);
   }
 
@@ -469,143 +612,115 @@ class _DevicesPageState extends State<DevicesPage> {
             ? null
             : SessionToolActions(context, session);
         final idle = !widget.connecting && session?.handoff != true;
-        final onWall = session != null && !session.inWindow;
-        VoidCallback connect(DeviceConnectionMode mode) =>
-            () => widget.onConnect(device, mode);
-        final actions = <Widget>[
-          _connectionButton(
-            session == null ? '远程控制' : '聚焦远控',
-            NdGlyph.mouse,
-            idle ? connect(DeviceConnectionMode.control) : null,
-            primary: true,
-          ),
-          if (session?.inWindow != true)
-            _connectionButton(
-              '仅观看',
-              NdGlyph.eye,
-              idle ? connect(DeviceConnectionMode.view) : null,
-            ),
-          _connectionButton(
-            onWall ? '查看屏幕墙' : '加入屏幕墙',
-            NdGlyph.wall,
-            idle ? connect(DeviceConnectionMode.wall) : null,
-          ),
-          _connectionButton(
-            '文件传输',
-            NdGlyph.folder,
-            !widget.connecting && widget.canRequestFiles
-                ? connect(DeviceConnectionMode.files)
-                : null,
-          ),
-        ];
+        final onWall = _external(entry) || session != null && !session.inWindow;
         return _details([
-          _DeviceTitle(
+          _DeviceHero(
             name: entry.name,
+            icon: entry.icon,
+            online: status == '在线',
             status: NdBadge(
               status,
               dot: true,
               tone: status == '在线' ? NdBadgeTone.green : NdBadgeTone.neutral,
             ),
-            badges: [
-              NdBadge(
-                device.origin == null ? '局域网' : '设备 ID',
-                tone: NdBadgeTone.blue,
-              ),
-              if (entry.trusted) const NdBadge('已信任', tone: NdBadgeTone.green),
-              ?_sessionBadge(session),
-              if (_fileConnected(entry))
-                const NdBadge('文件已连', tone: NdBadgeTone.blue),
-              if (session != null &&
-                  session.ready &&
-                  session.info.route != null)
-                NdBadge(
-                  '${session.routeLabel} · ${session.rttLabel}',
-                  mono: true,
-                ),
-              if (device.group.isNotEmpty) NdBadge(device.group),
-            ],
-          ),
-          NdCard(
-            filled: true,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              spacing: NdSpace.xs,
+            subtitle: _DeviceAddress(
+              address: entry.display.subtitleCode,
+              system: entry.system,
+              onCopy: () => _copy(entry.code, '已复制设备地址。'),
+            ),
+            child: Wrap(
+              spacing: NdSpace.sm,
+              runSpacing: NdSpace.xs,
               children: [
-                _DeviceCode(
-                  label: device.origin == null ? '局域网地址' : '设备代码',
-                  value: entry.code,
-                  onCopy: () => _copy(entry.code, '已复制设备地址。'),
+                NdBadge(
+                  device.origin == null ? '局域网' : '设备 ID',
+                  tone: NdBadgeTone.blue,
                 ),
-                if (entry.system case final system?)
-                  Text(
-                    system,
-                    style: NdTextStyle.caption.copyWith(
-                      color: context.nd.textSecondary,
-                    ),
+                if (entry.trusted)
+                  const NdBadge('已信任', tone: NdBadgeTone.green),
+                ?_sessionBadge(entry, session),
+                if (_fileConnected(entry))
+                  const NdBadge('文件已连', tone: NdBadgeTone.blue),
+                if (session != null &&
+                    session.ready &&
+                    session.info.route != null)
+                  NdBadge(
+                    '${session.routeLabel} · ${session.rttLabel}',
+                    mono: true,
                   ),
               ],
             ),
           ),
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            spacing: NdSpace.sm,
-            children: [
-              const Text('基础连接', style: NdTextStyle.heading),
-              LayoutBuilder(
-                builder: (context, box) {
-                  final columns = ((box.maxWidth + NdSpace.sm) / 116)
-                      .floor()
-                      .clamp(1, actions.length);
-                  final width =
-                      (box.maxWidth - (columns - 1) * NdSpace.sm) / columns;
-                  return Wrap(
-                    spacing: NdSpace.sm,
-                    runSpacing: NdSpace.sm,
-                    children: [
-                      for (final action in actions)
-                        SizedBox(width: width.clamp(0.0, 128.0), child: action),
-                    ],
-                  );
-                },
-              ),
-            ],
+          _DeviceConnections(
+            inWindow: session?.inWindow == true,
+            onWall: onWall,
+            idle: idle,
+            canRequestFiles: !widget.connecting && widget.canRequestFiles,
+            onConnect: (mode) => widget.onConnect(device, mode),
           ),
-          if (entry.recorded || session != null)
-            NdSectionCard(
-              title: '管理设备',
-              filled: true,
-              child: Wrap(
-                spacing: NdSpace.sm,
-                runSpacing: NdSpace.sm,
-                children: [
-                  if (entry.recorded) ...[
-                    _manage(entry, RecentAction.rename, '编辑别名'),
-                    _manage(entry, RecentAction.group, '修改分组'),
+          _DeviceProperties([
+            if (entry.display.manualAlias != null &&
+                entry.display.hostName != null)
+              _PropertyRow('主机名称', entry.display.hostName!),
+            _PropertyRow(
+              '设备分组',
+              device.group.isEmpty ? '未分组' : device.group,
+              action: entry.recorded
+                  ? _manage(entry, RecentAction.group, '修改分组')
+                  : null,
+            ),
+            _PropertyRow(
+              '保存密码',
+              device.remembered ? '已记住' : '未保存',
+              action: entry.recorded && device.remembered
+                  ? _manage(entry, RecentAction.forget, '忘记密码')
+                  : null,
+            ),
+            _PropertyRow('连接方式', device.origin == null ? '局域网直连' : '设备 ID 目录'),
+            _PropertyRow('信任状态', entry.trusted ? '已信任设备' : '普通设备'),
+          ]),
+          if (entry.recorded || session != null || onWall)
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              spacing: NdSpace.sm,
+              runSpacing: NdSpace.sm,
+              children: [
+                Wrap(
+                  spacing: NdSpace.xs,
+                  runSpacing: NdSpace.xs,
+                  children: [
+                    if (entry.recorded)
+                      _manage(entry, RecentAction.rename, '编辑别名'),
                     if (device.origin != null)
                       _manage(entry, RecentAction.presence, '查询在线状态'),
-                    if (device.remembered)
-                      _manage(entry, RecentAction.forget, '忘记密码'),
-                    _manage(entry, RecentAction.remove, '移除记录', danger: true),
+                    if (terminal?.hasTerminal == true)
+                      NdButton(
+                        variant: NdButtonVariant.ghost,
+                        size: NdButtonSize.sm,
+                        glyph: NdGlyph.terminal,
+                        onPressed: idle ? terminal!.terminal : null,
+                        child: const Text('远程终端'),
+                      ),
                   ],
-                  if (terminal?.hasTerminal == true)
-                    NdButton(
-                      variant: NdButtonVariant.ghost,
-                      size: NdButtonSize.sm,
-                      glyph: NdGlyph.terminal,
-                      onPressed: idle ? terminal!.terminal : null,
-                      child: const Text('远程终端'),
-                    ),
-                  if (session != null)
-                    _manage(
-                      entry,
-                      RecentAction.disconnect,
-                      '断开会话',
-                      danger: true,
-                    ),
-                ],
-              ),
+                ),
+                Wrap(
+                  spacing: NdSpace.xs,
+                  runSpacing: NdSpace.xs,
+                  children: [
+                    if (session != null || onWall)
+                      _manage(
+                        entry,
+                        RecentAction.disconnect,
+                        '断开会话',
+                        danger: true,
+                      ),
+                    if (entry.recorded)
+                      _manage(entry, RecentAction.remove, '移除记录', danger: true),
+                  ],
+                ),
+              ],
             ),
-        ]);
+        ], target: entry.target);
       },
     );
   }
@@ -622,57 +737,16 @@ class _DevicesPageState extends State<DevicesPage> {
     child: Text(label),
   );
 
-  Widget _connectionButton(
-    String label,
-    NdGlyph icon,
-    VoidCallback? onPressed, {
-    bool primary = false,
-  }) {
-    final p = context.nd;
-    return NdButton(
-      variant: primary ? NdButtonVariant.accent : NdButtonVariant.ghost,
-      height: 80,
-      padding: const EdgeInsets.all(NdSpace.sm),
-      expand: true,
-      onPressed: onPressed,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        spacing: NdSpace.sm,
-        children: [
-          DecoratedBox(
-            decoration: BoxDecoration(
-              color: primary ? p.accentFg.withValues(alpha: .16) : p.accentSoft,
-              borderRadius: BorderRadius.circular(NdRadius.filled),
-            ),
-            child: SizedBox.square(
-              dimension: 36,
-              child: NdIcon(
-                icon,
-                size: 20,
-                color: primary ? p.accentFg : p.accentText,
-              ),
-            ),
-          ),
-          Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: NdTextStyle.button,
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _details(List<Widget> children) => SingleChildScrollView(
-    key: PageStorageKey(('device-details', _selected)),
-    padding: const EdgeInsets.all(NdSpace.xxl),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: NdSpace.lg,
-      children: children,
-    ),
-  );
+  Widget _details(List<Widget> children, {SessionTarget? target}) =>
+      SingleChildScrollView(
+        key: PageStorageKey(('device-details', target)),
+        padding: const EdgeInsets.all(NdSpace.lg),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: NdSpace.lg,
+          children: children,
+        ),
+      );
 
   static String get _localName {
     try {
@@ -684,235 +758,27 @@ class _DevicesPageState extends State<DevicesPage> {
 }
 
 final class _DeviceEntry {
-  const _DeviceEntry(this.device, this.nearby, {required this.recorded});
+  _DeviceEntry(
+    this.device,
+    this.nearby, {
+    required this.recorded,
+    LiveDeviceIdentity? live,
+  }) : display = DeviceDisplayInfo.resolve(
+         device,
+         discoveredName: nearby?.label,
+         discoveredOs: nearby?.os,
+         liveHostName: live?.name,
+         liveOs: live?.os,
+       );
   final RecentDevice device;
+  final DeviceDisplayInfo display;
   final DiscoveredLanDevice? nearby;
   final bool recorded;
 
   SessionTarget get target => recentTarget(device);
   bool get trusted => device.identity?.isNotEmpty == true;
-  String get name => formatDeviceId(
-    device.label == device.endpoint ? nearby?.label ?? code : device.label,
-  );
+  String get name => display.title;
+  NdGlyph get icon => deviceOsGlyph(display.os, lan: display.isLan);
   String get code => device.origin == null ? device.endpoint : device.address;
-  String? get system => nearby?.system;
-}
-
-NdGlyph _systemIcon(String? os) => switch (os) {
-  'windows' => NdGlyph.windows,
-  'macos' => NdGlyph.laptop,
-  'linux' => NdGlyph.terminal,
-  _ => NdGlyph.desktop,
-};
-
-class _DeviceGroupHeader extends StatelessWidget {
-  const _DeviceGroupHeader(this.label, {this.count});
-  final String label;
-  final String? count;
-
-  @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.fromLTRB(
-      NdSpace.sm,
-      NdSpace.sm,
-      NdSpace.sm,
-      NdSpace.xs,
-    ),
-    child: Row(
-      spacing: NdSpace.sm,
-      children: [
-        Text(label, style: NdTextStyle.heading),
-        if (count case final total?) NdBadge(total, mono: true),
-      ],
-    ),
-  );
-}
-
-class _DeviceListItem extends StatelessWidget {
-  const _DeviceListItem({
-    super.key,
-    required this.name,
-    required this.icon,
-    required this.subtitle,
-    required this.online,
-    required this.selected,
-    required this.onSelect,
-    this.local = false,
-    this.sessionBadge,
-    this.fileConnected = false,
-  });
-
-  final String name;
-  final NdGlyph icon;
-  final String? subtitle;
-  final bool online, selected, local;
-  final Widget? sessionBadge;
-  final bool fileConnected;
-  final VoidCallback onSelect;
-
-  @override
-  Widget build(BuildContext context) {
-    final p = context.nd;
-    const radius = BorderRadius.all(Radius.circular(NdRadius.md));
-    return ConstrainedBox(
-      constraints: const BoxConstraints(minHeight: 48),
-      child: NdTappable(
-        selected: selected,
-        onPressed: onSelect,
-        builder: (context, states) => DecoratedBox(
-          decoration: BoxDecoration(
-            borderRadius: radius,
-            color: selected
-                ? p.bgActive
-                : states.contains(WidgetState.hovered)
-                ? p.bgHover
-                : NexDeskPalette.clear,
-            border: Border.all(
-              color: states.contains(WidgetState.focused)
-                  ? p.borderFocus
-                  : NexDeskPalette.clear,
-              strokeAlign: BorderSide.strokeAlignOutside,
-            ),
-          ),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(
-              horizontal: NdSpace.sm,
-              vertical: NdSpace.xs,
-            ),
-            child: Row(
-              spacing: NdSpace.sm,
-              children: [
-                NdStatusDot(color: online ? p.green : p.iconMuted),
-                NdIcon(
-                  icon,
-                  size: 16,
-                  color: online ? p.accentText : p.iconMuted,
-                ),
-                Expanded(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: NdTextStyle.label,
-                      ),
-                      if (subtitle case final detail? when detail.isNotEmpty)
-                        Text(
-                          detail,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: NdTextStyle.caption
-                              .merge(NdTextStyle.tnum)
-                              .copyWith(color: p.textSecondary),
-                        ),
-                    ],
-                  ),
-                ),
-                if (local) const NdBadge('本设备', tone: NdBadgeTone.blue),
-                ?sessionBadge,
-                if (fileConnected)
-                  const NdBadge('文件已连', tone: NdBadgeTone.blue),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _DeviceTitle extends StatelessWidget {
-  const _DeviceTitle({
-    required this.name,
-    required this.status,
-    this.badges = const [],
-  });
-  final String name;
-  final Widget status;
-  final List<Widget> badges;
-
-  @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    spacing: NdSpace.sm,
-    children: [
-      Row(
-        spacing: NdSpace.sm,
-        children: [
-          Expanded(
-            child: Text(
-              name,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: NdTextStyle.title.merge(NdTextStyle.tnum),
-            ),
-          ),
-          status,
-        ],
-      ),
-      if (badges.isNotEmpty)
-        Wrap(spacing: NdSpace.sm, runSpacing: NdSpace.xs, children: badges),
-    ],
-  );
-}
-
-class _DeviceCode extends StatelessWidget {
-  const _DeviceCode({
-    required this.label,
-    required this.value,
-    required this.onCopy,
-  });
-  final String label;
-  final String? value;
-  final VoidCallback? onCopy;
-
-  @override
-  Widget build(BuildContext context) {
-    final p = context.nd;
-    final caption = Text(
-      label,
-      style: NdTextStyle.body.copyWith(color: p.textSecondary),
-    );
-    return LayoutBuilder(
-      builder: (context, bounds) {
-        final inline = bounds.maxWidth >= 256;
-        final content = Row(
-          spacing: NdSpace.xs,
-          children: [
-            Expanded(
-              child: Text(
-                formatDeviceId(value ?? '—'),
-                textAlign: inline ? TextAlign.end : TextAlign.start,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: NdTextStyle.identifier.copyWith(color: p.text),
-              ),
-            ),
-            NdIconButton(
-              tooltip: '复制$label',
-              glyph: NdGlyph.copy,
-              size: NdButtonSize.sm,
-              onPressed: onCopy,
-            ),
-          ],
-        );
-        return inline
-            ? Row(
-                spacing: NdSpace.md,
-                children: [
-                  caption,
-                  Expanded(child: content),
-                ],
-              )
-            : Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [caption, content],
-              );
-      },
-    );
-  }
+  String? get system => deviceOsLabel(display.os);
 }

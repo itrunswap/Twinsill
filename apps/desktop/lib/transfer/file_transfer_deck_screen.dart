@@ -4,14 +4,15 @@ import 'dart:ui' show PointerDeviceKind;
 
 import 'package:flutter/material.dart';
 
+import '../connection/add_device_dialogs.dart';
 import '../connection/target_validator.dart';
+import '../connection/window_connection.dart';
 import '../devices/device_history.dart';
 import '../lan/native_desktop.dart';
 import '../lan/session_status.dart';
 import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
 import '../ui/window_title_bar.dart';
-import '../wall/quick_connect_dialog.dart';
 import 'dual_pane_file_browser.dart';
 import 'file_transfer_panel.dart';
 import 'file_transfer_window.dart';
@@ -22,10 +23,12 @@ class FileTransferDeckScreen extends StatefulWidget {
     super.key,
     required this.native,
     required this.initial,
+    this.validator,
     this.transfers,
   });
 
   final NativeDesktop? native;
+  final TargetValidator? validator;
   final FileTransferWindowLaunch initial;
   final TransferCenter? transfers;
 
@@ -36,6 +39,11 @@ class FileTransferDeckScreen extends StatefulWidget {
 class _FileTransferDeckScreenState extends State<FileTransferDeckScreen> {
   late final _center = widget.transfers ?? TransferCenter(widget.native);
   late final _history = DeviceHistory(widget.native);
+  late final _passwords = WindowPasswordPolicy(
+    widget.native,
+    widget.initial.session.preferences.savePasswords,
+  );
+  late final _validator = widget.validator ?? RustTargetValidator.tryLoad();
   final _tabs = <FileTransferWindowLaunch>[];
   final _anchors = <int, GlobalKey>{};
   final _log = ValueNotifier<List<FileTransferEvent>>([]);
@@ -44,7 +52,13 @@ class _FileTransferDeckScreenState extends State<FileTransferDeckScreen> {
   late int _active;
   late bool _showDeviceCode =
       widget.initial.session.preferences.tabShowDeviceCode;
-  bool _closing = false, _connecting = false;
+  bool _closing = false;
+  ConnectionAttempt? _adding;
+  final _tabsChanged = ValueNotifier(0);
+  Set<SessionTarget> get _opened => {
+    for (final tab in _tabs)
+      sessionTarget(tab.session.origin, tab.session.address, tab.session.port),
+  };
 
   @override
   void initState() {
@@ -55,10 +69,16 @@ class _FileTransferDeckScreenState extends State<FileTransferDeckScreen> {
     _sync();
     _record(widget.initial.session.label, '建立文件连接');
     FileTransferWindow.onDeckEvents(
+      prompt: (data) async {
+        if (!mounted || _closing || _tabs.isEmpty) return null;
+        return showConnectionPrompt(context, data, passwordPolicy: _passwords);
+      },
+      onSavePasswords: _passwords.update,
       add: _add,
       select: _select,
       closeTab: (viewer) => _close([viewer]),
-      closeWindow: () => _close(_tabs.map((item) => item.viewer).toList()),
+      closeWindow: () =>
+          _close(_tabs.map((item) => item.viewer).toList(), window: true),
       onTabLabelsChanged: (enabled) {
         if (_showDeviceCode != enabled) {
           setState(() => _showDeviceCode = enabled);
@@ -75,6 +95,8 @@ class _FileTransferDeckScreenState extends State<FileTransferDeckScreen> {
     _center.setSessions(this, []);
     if (widget.transfers == null) _center.dispose();
     _history.dispose();
+    _tabsChanged.dispose();
+    _passwords.dispose();
     _log.dispose();
     super.dispose();
   }
@@ -128,6 +150,7 @@ class _FileTransferDeckScreenState extends State<FileTransferDeckScreen> {
       _active = launch.viewer;
     });
     _sync();
+    _tabsChanged.value++;
     _record(launch.session.label, '建立文件连接');
     _scrollToActive();
   }
@@ -160,70 +183,57 @@ class _FileTransferDeckScreenState extends State<FileTransferDeckScreen> {
       .length;
 
   Future<void> _quickConnect() async {
-    if (_connecting || _tabs.isEmpty) return;
-    _connecting = true;
+    if (_closing || _adding?.active == true || _tabs.isEmpty) return;
+    final source = _active;
+    final attempt = _adding = ConnectionAttempt(source);
+    bool active() =>
+        attempt.active && !_closing && _tabs.any((tab) => tab.viewer == source);
     try {
-      await _history.load();
-      if (!mounted || _tabs.isEmpty) return;
-      final validator = RustTargetValidator.tryLoad();
-      final targets = await NdModal.show<List<QuickConnectTarget>>(
+      await loadDeviceChoices(_history);
+      if (!mounted || !active()) return;
+      final selected = await showAddDeviceFlow(
         context,
-        builder: (context) => QuickConnectDialog(
-          title: '新建文件传输标签页',
-          devices: _history.devices,
-          validator: validator,
-          port: validator?.defaultLanPort ?? 53980,
-          requestPassword: false,
-          submitLabel: '连接设备',
-        ),
+        attempt: attempt,
+        destination: AddDeviceDestination.files,
+        initial: _history.devices.isEmpty
+            ? AddDeviceEntry.id
+            : AddDeviceEntry.recent,
+        validator: _validator,
+        changes: Listenable.merge([_history, _tabsChanged]),
+        choices: () => recentDeviceChoices(_history, opened: _opened),
       );
-      final selected = targets?.singleOrNull;
-      if (!mounted || selected == null || _tabs.isEmpty) return;
-      final (String, int, String?) target;
-      if (selected.recent case final recent?) {
-        final known = _tabs
-            .where(
-              (tab) =>
-                  sessionTarget(
-                    tab.session.origin,
-                    tab.session.address,
-                    tab.session.port,
-                  ) ==
-                  recentTarget(recent),
-            )
-            .firstOrNull;
-        if (known != null) {
-          _select(known.viewer);
-          return;
-        }
-        target = (recent.address, recent.port, recent.origin);
-      } else if (selected.input case final input?) {
-        target = (input.address, int.parse(input.port), null);
-      } else {
+      if (!mounted ||
+          selected == null ||
+          !active() ||
+          selected.overlaps(_opened)) {
         return;
       }
-      final (address, port, origin) = target;
-      if (!await FileTransferWindow.quickConnect(
-            _active,
-            address: address,
-            port: port,
-            origin: origin,
-          ) &&
-          mounted) {
-        NdToastOverlay.show(context, '未能发起文件连接，请重试。');
+      final recent = selected.recent.singleOrNull;
+      final input = selected.input;
+      final issue = await FileTransferWindow.quickConnect(
+        source,
+        address: recent?.address ?? input!.address,
+        port: recent?.port ?? int.parse(input!.port),
+        origin: recent?.origin,
+      );
+      if (mounted && active() && issue != null) {
+        NdToastOverlay.show(context, issue);
       }
     } finally {
-      _connecting = false;
+      if (_adding == attempt) _adding = null;
     }
   }
 
-  Future<void> _close(List<int> viewers) async {
+  Future<void> _close(List<int> viewers, {bool window = false}) async {
     if (!mounted || viewers.isEmpty) return;
     if (_closing) {
       _pendingCloses.addAll(viewers);
       return;
     }
     _closing = true;
+    if (viewers.contains(_adding?.tab) || _adding?.showing == false) {
+      _adding?.cancel();
+    }
     try {
       final tabs = [
         for (final viewer in viewers)
@@ -241,8 +251,10 @@ class _FileTransferDeckScreenState extends State<FileTransferDeckScreen> {
           if (!mounted) return;
         }
       }
-      final running = _running(live);
-      if (running > 0) {
+      var running = _running(live);
+      var changed = false;
+      while (running > 0 || changed) {
+        if (!mounted) return;
         final accepted = await NdModal.show<bool>(
           context,
           builder: (context) => NdModal(
@@ -259,10 +271,21 @@ class _FileTransferDeckScreenState extends State<FileTransferDeckScreen> {
                 child: const Text('确认关闭'),
               ),
             ],
-            child: Text('当前还有 $running 项文件任务。关闭将中断这些任务，远程协助窗口继续运行。'),
+            child: Text(
+              changed
+                  ? '窗口中新增了文件标签。确认关闭当前 ${live.length} 个标签并中断 $running 项文件任务？'
+                  : '当前还有 $running 项文件任务。关闭将中断这些任务，远程协助窗口继续运行。',
+            ),
           ),
         );
         if (accepted != true || !mounted) return;
+        if (!window) break;
+        final added = _tabs.where((tab) => !tabs.contains(tab)).toList();
+        if (added.isEmpty) break;
+        tabs.addAll(added);
+        live.addAll(added.map((tab) => tab.viewer));
+        running = _running(live);
+        changed = true;
       }
       for (final tab in tabs.where((tab) => live.contains(tab.viewer))) {
         await _closeTab(tab);
@@ -292,6 +315,7 @@ class _FileTransferDeckScreenState extends State<FileTransferDeckScreen> {
       }
     });
     _record(tab.session.label, '断开文件连接');
+    _tabsChanged.value++;
     _sync();
     _scrollToActive();
   }

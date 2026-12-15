@@ -62,7 +62,9 @@ final class DiscoveredLanDevice {
     endpoint: endpoint,
     address: address,
     port: port,
-    label: label,
+    label: endpoint,
+    hostName: label,
+    hostOs: os,
     remembered: false,
   );
 }

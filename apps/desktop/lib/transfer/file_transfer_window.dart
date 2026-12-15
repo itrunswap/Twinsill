@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter/services.dart';
 
+import '../connection/window_connection.dart';
 import '../lan/session_window.dart';
 
 final class FileTransferWindowLaunch {
@@ -58,12 +59,17 @@ abstract final class FileTransferWindow {
   static Future<bool> requestClose(int viewer) =>
       _operation('requestClose', viewer);
   static Future<bool> tabClosed(int viewer) => _operation('tabClosed', viewer);
-  static Future<bool> quickConnect(
+  static Future<String?> quickConnect(
     int viewer, {
     required String address,
     required int port,
     String? origin,
-  }) => _operation('quickConnect', [viewer, address, port, origin]);
+  }) => sendConnectionRequest(_channel, 'quickConnect', [
+    viewer,
+    address,
+    port,
+    origin,
+  ]);
   static Future<bool> ready() => _operation('deckReady');
 
   static Future<int?> fromRemote(
@@ -84,7 +90,12 @@ abstract final class FileTransferWindow {
 
   static void onHomeEvents({
     void Function(int viewer)? closed,
-    Future<void> Function(int viewer, String address, int port, String? origin)?
+    Future<String?> Function(
+      int viewer,
+      String address,
+      int port,
+      String? origin,
+    )?
     quickConnect,
     Future<int?> Function(int tab, int viewer, List<String> paths)? fromRemote,
   }) {
@@ -104,7 +115,8 @@ abstract final class FileTransferWindow {
                     final String? origin,
                   ],
                 ):
-                  await quickConnect?.call(viewer, address, port, origin);
+                  if (quickConnect == null) return false;
+                  return quickConnect(viewer, address, port, origin);
                 case (
                   'fromRemote',
                   [final int tab, final int viewer, final List paths],
@@ -116,17 +128,21 @@ abstract final class FileTransferWindow {
   }
 
   static void onDeckEvents({
+    ConnectionPrompt? prompt,
     void Function(FileTransferWindowLaunch)? add,
     void Function(int viewer)? select,
     Future<void> Function(int viewer)? closeTab,
     Future<void> Function()? closeWindow,
     void Function(bool)? onTabLabelsChanged,
+    void Function(bool)? onSavePasswords,
   }) {
     _channel.setMethodCallHandler(
       add == null
           ? null
           : (call) async {
               switch ((call.method, call.arguments)) {
+                case ('connectionPrompt', final Map data):
+                  return dispatchConnectionPrompt(prompt, data);
                 case ('addTab', final String launch):
                   add(FileTransferWindowLaunch.decode(launch));
                 case ('selectTab', final int viewer):
@@ -137,6 +153,8 @@ abstract final class FileTransferWindow {
                   await closeWindow?.call();
                 case ('tabShowDeviceCode', final bool enabled):
                   onTabLabelsChanged?.call(enabled);
+                case ('savePasswords', final bool enabled):
+                  onSavePasswords?.call(enabled);
                 case ('themeMode', final String mode):
                   SessionWindow.receiveThemeMode(mode);
               }

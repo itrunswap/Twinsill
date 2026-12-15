@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleListener;
 
 import '../connection/desktop_settings.dart';
 import '../connection/password_policy.dart';
@@ -38,6 +39,24 @@ final class HostRequest {
 final class HostSource {
   const HostSource(this.id, this.label);
   final String id, label;
+
+  static String resolve(DesktopSettings config, List<HostSource> sources) {
+    // An explicit system-picker choice is a consent boundary. Never replace
+    // it with an unattended screen share, even if a display is available.
+    if (config.source == 'picker') return 'picker';
+    if (config.usesNativeUdp) {
+      final screens = sources.where(
+        (source) => source.id.startsWith('screen:'),
+      );
+      if (config.source.isEmpty) return screens.firstOrNull?.id ?? '';
+      return screens.any((source) => source.id == config.source)
+          ? config.source
+          : '';
+    }
+    return sources.any((source) => source.id == config.source)
+        ? config.source
+        : sources.firstOrNull?.id ?? '';
+  }
 }
 
 typedef _IncomingSession = ({
@@ -94,6 +113,26 @@ final class HostController extends ChangeNotifier {
   Timer? _networkTimer;
   _HostProcess? _current;
   String? _resolvedAddress;
+  String? _resolvedSource;
+  String? _sourceError;
+  int _refreshRevision = 0;
+  bool _sourcePending = false;
+  bool _syncingSource = false;
+  AppLifecycleListener? _lifecycle;
+
+  String? get sourceIssue {
+    final config = settingsDraft;
+    if (config.usesNativeUdp && config.source == 'picker') {
+      return 'Native UDP 无法使用系统选屏窗口。请改选自动或具体显示器，或切换至 WebRTC。';
+    }
+    if (_sourceError != null) return _sourceError;
+    if (config.usesNativeUdp && !loading && _sourceFor(config).isEmpty) {
+      return defaultTargetPlatform == TargetPlatform.macOS
+          ? '没有可共享的显示器。请允许屏幕录制，再刷新显示器列表。'
+          : '没有可共享的显示器。请刷新列表或选择其他显示器。';
+    }
+    return null;
+  }
 
   String? get directoryOrigin => _settingsLoaded && native.supportsDirectory
       ? settings.activeDirectory(defaultDirectory)
@@ -102,8 +141,13 @@ final class HostController extends ChangeNotifier {
   String? get receiverExitStatus => _receiverExitStatus;
   DesktopSettings get settingsDraft => _deferred ?? settings;
   void syncTransportEngine(TransportEnginePreference engine) {
+    final changed = settings.transportEngine != engine;
     settings = settings.withLanListener(transportEngine: engine);
     _deferred = _deferred?.withLanListener(transportEngine: engine);
+    if (changed && !_disposed) {
+      _sourcePending = true;
+      unawaited(_syncSource());
+    }
   }
 
   bool get canConfigurePassword => _current != null && !applying && !_disposed;
@@ -159,6 +203,19 @@ final class HostController extends ChangeNotifier {
       loading = false;
       _notify();
       if (!_disposed) {
+        if (Platform.isMacOS) {
+          _lifecycle = AppLifecycleListener(
+            onResume: () {
+              if (_settingsLoaded &&
+                  (_resolvedSource == null ||
+                      _resolvedSource == '' ||
+                      sources.every((s) => s.id == 'picker'))) {
+                unawaited(refreshDevices());
+              }
+            },
+          );
+        }
+        unawaited(_syncSource());
         _networkTimer = Timer.periodic(
           const Duration(seconds: 15),
           (_) => unawaited(_refreshNetwork()),
@@ -168,15 +225,66 @@ final class HostController extends ChangeNotifier {
   }
 
   Future<void> refreshDevices() async {
+    final revision = ++_refreshRevision;
     final (addresses, displays) = await (_interfaces(), _sources()).wait;
-    if (_disposed) return;
+    if (_disposed || revision != _refreshRevision) return;
     interfaces = addresses;
     sources = displays;
+    _sourcePending = true;
     _notify();
+    await _syncSource();
+  }
+
+  // The Agent validates the actual screen again, independently of the
+  // discovery subprocess. Only update the capture target, never reapply LAN
+  // listeners, file roots or deferred permission changes during a refresh.
+  Future<void> _syncSource() async {
+    final receiver = _current;
+    if (!_sourcePending ||
+        receiver == null ||
+        _disposed ||
+        loading ||
+        applying ||
+        _rechecking ||
+        _syncingSource) {
+      return;
+    }
+    _sourcePending = false;
+    final source = _sourceFor(settings);
+    if (source == _resolvedSource && _sourceError == null) return;
+    _syncingSource = true;
+    try {
+      final id = ++_nextRequest;
+      final response = await receiver.exchange(id, {
+        'command': 'refresh_source',
+        'request': id,
+        'source': source,
+      });
+      if (_disposed || !identical(receiver, _current)) return;
+      if (response['error'] == 'busy') {
+        _sourcePending = true;
+        _sourceError = '正在共享屏幕。会话结束后将更新显示器。';
+      } else {
+        _sourceError = _receiverIssue(response['error']);
+        _resolvedSource = _sourceError == null ? source : null;
+      }
+    } on StateError {
+      _sourceError = '显示器更新失败，请刷新显示器列表。';
+    } on TimeoutException {
+      _sourceError = '更新显示器超时，请刷新显示器列表。';
+    } finally {
+      _syncingSource = false;
+      _notify();
+      if (_sourcePending && _sourceFor(settings) != source) {
+        unawaited(_syncSource());
+      }
+      if (_deferred != null) _applyDeferredWhenIdle();
+    }
   }
 
   Future<void> _refreshNetwork() async {
     if (loading ||
+        _syncingSource ||
         applying ||
         _disposed ||
         _rechecking ||
@@ -296,9 +404,7 @@ final class HostController extends ChangeNotifier {
   }
 
   String _sourceFor(DesktopSettings config) =>
-      sources.any((source) => source.id == config.source)
-      ? config.source
-      : sources.firstOrNull?.id ?? '';
+      HostSource.resolve(config, sources);
 
   Future<String?> checkDirectory(String origin) async {
     try {
@@ -352,7 +458,7 @@ final class HostController extends ChangeNotifier {
     DesktopSettings config, {
     bool afterSession = false,
   }) async {
-    if (loading || applying || _rechecking || _disposed) {
+    if (loading || applying || _rechecking || _syncingSource || _disposed) {
       return '正在处理其他设置，请稍后再试。';
     }
     applying = true;
@@ -378,6 +484,7 @@ final class HostController extends ChangeNotifier {
     } finally {
       applying = false;
       _notify();
+      unawaited(_syncSource());
     }
   }
 
@@ -387,7 +494,10 @@ final class HostController extends ChangeNotifier {
   }
 
   Future<void> _apply(DesktopSettings config, {required bool save}) async {
-    final source = _sourceFor(config);
+    final source =
+        _sourcePending && config.source == settings.source && _current != null
+        ? _resolvedSource ?? _sourceFor(config)
+        : _sourceFor(config);
     final address = _addressFor(config);
     final _HostProcess receiver;
     try {
@@ -420,6 +530,8 @@ final class HostController extends ChangeNotifier {
       _settingsLoaded = true;
     }
     _resolvedAddress = address;
+    _sourceError = _receiverIssue(response['source_issue']);
+    _resolvedSource = _sourceError == null ? source : null;
     final generation = response['generation'] as int?;
     if (_directoryGeneration != generation) {
       directoryDevice = null;
@@ -488,14 +600,28 @@ final class HostController extends ChangeNotifier {
   }
 
   Future<void> requestSystemPermissions() async {
+    String? error;
     try {
       final result = await Process.run(_executable, ['permissions']);
-      issue = (result.stdout as String).contains('true')
-          ? null
-          : '请在系统设置中授权录屏和辅助功能。';
+      final granted =
+          result.exitCode == 0 &&
+          switch (jsonDecode(result.stdout as String)) {
+            {'available': true} => true,
+            _ => false,
+          };
+      if (!granted) {
+        error = '请在系统设置中授权录屏和辅助功能。';
+      }
     } on ProcessException {
-      issue = '无法打开系统授权。';
+      error = '无法打开系统授权。';
+    } on FormatException {
+      error = '无法读取系统授权状态。';
     }
+    if (_disposed) return;
+    // Screen recording may already be granted even when input is denied.
+    await refreshDevices();
+    if (_disposed) return;
+    issue = error;
     _notify();
   }
 
@@ -654,9 +780,13 @@ final class HostController extends ChangeNotifier {
   }
 
   void _applyDeferredWhenIdle() {
+    if (_syncingSource) return;
     final deferred = _deferred;
-    if (deferred == null ||
-        applying ||
+    if (deferred == null) {
+      unawaited(_syncSource());
+      return;
+    }
+    if (applying ||
         _rechecking ||
         _disposed ||
         affectsCurrentSession(deferred)) {
@@ -776,6 +906,7 @@ final class HostController extends ChangeNotifier {
     request = null;
     code = identity = endpoint = null;
     lanIssue = shareIssue = null;
+    _resolvedSource = _sourceError = null;
     lanDiscoveryLabel = null;
     directoryCode = directoryIdentity = directoryDevice = directoryStatus =
         null;
@@ -853,6 +984,7 @@ final class HostController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _lifecycle?.dispose();
     _networkTimer?.cancel();
     _clearApprovals();
     if (_current case final receiver?) unawaited(receiver.stop());

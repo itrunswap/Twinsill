@@ -13,6 +13,7 @@ abstract interface class SessionDisplayController {
   DesktopInfo get info;
   PreviewState get frames;
   WorkspacePreferences get preferences;
+  RemoteImeMode? get imeModeOverride;
   NativeCollaboration? get collaboration;
   bool get ready;
   DateTime? get connectedAt;
@@ -44,6 +45,21 @@ abstract interface class SessionDisplayController {
   void selectDisplay(String id);
   void release();
   Future<VideoQuality> changeQuality(VideoQuality value);
+}
+
+extension SessionInputMode on SessionDisplayController {
+  bool get canLocalIme =>
+      canControl &&
+      collaboration != null &&
+      allows(CollaborationCapability.text) &&
+      preferences.unicodeInput;
+
+  RemoteImeMode get effectiveImeMode {
+    final desired = imeModeOverride ?? preferences.remoteImeMode;
+    return desired == RemoteImeMode.local && canLocalIme
+        ? RemoteImeMode.local
+        : RemoteImeMode.remote;
+  }
 }
 
 extension SessionDisplayMetrics on SessionDisplayController {

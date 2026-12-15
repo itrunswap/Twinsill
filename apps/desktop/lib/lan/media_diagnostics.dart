@@ -49,6 +49,13 @@ String? sessionEncryption(String? engine) => switch (engine) {
 
 const _nativeFallbackLabels = {
   'remote_unsupported': '被控端不支持此会话使用 Native UDP',
+  'remote_no_display': '被控端没有可共享的显示器',
+  'remote_screen_recording_denied': '被控 Mac 尚未授权录屏',
+  'remote_system_picker': '被控端使用了系统选屏窗口',
+  'remote_macos_version': '被控端的 macOS 版本低于 12.3',
+  'remote_software_encoding': '被控端强制使用软件编码',
+  'remote_vp8': '被控端选择了 VP8 编码',
+  'native_negotiation_failed': 'Native UDP 协商响应无效',
   'local_gather_failed': '本机收集 UDP 候选失败',
   'local_gather_timeout': '本机收集 UDP 候选超时',
   'remote_gather_failed': '被控端收集 UDP 候选失败',

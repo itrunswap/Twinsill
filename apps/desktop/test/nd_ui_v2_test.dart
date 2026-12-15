@@ -21,6 +21,7 @@ import 'package:twinsill_desktop/ui/components/nd_components.dart';
 import 'package:twinsill_desktop/ui/brand.dart';
 import 'package:twinsill_desktop/ui/theme/nd_theme.dart';
 import 'package:twinsill_desktop/ui/window_title_bar.dart';
+import 'package:twinsill_desktop/wall/wall_window.dart';
 import 'package:twinsill_desktop/ui/workspace_sidebar.dart';
 
 void main() {
@@ -204,6 +205,25 @@ void main() {
       );
     },
   );
+
+  testWidgets('play paints a solid triangle only when filled', (tester) async {
+    for (final filled in [false, true]) {
+      await tester.pumpWidget(
+        Center(
+          child: NdIcon(
+            NdGlyph.play,
+            size: 24,
+            color: Colors.black,
+            filled: filled,
+          ),
+        ),
+      );
+      expect(
+        tester.renderObject(find.byType(CustomPaint)),
+        paints..path(style: filled ? PaintingStyle.fill : PaintingStyle.stroke),
+      );
+    }
+  });
 
   testWidgets('regular text and controls inherit the selected font stack', (
     tester,
@@ -555,7 +575,7 @@ void main() {
     });
   });
 
-  testWidgets('only the Windows shell delegates caption actions to Win32', (
+  testWidgets('the Windows main shell offers drag, minimize and close only', (
     tester,
   ) async {
     const channel = MethodChannel('dev.nexdesk/window');
@@ -600,18 +620,13 @@ void main() {
     expect(side.border, Border(right: BorderSide(color: p.border)));
     await tester.drag(dragRegion, const Offset(80, 0));
     await tester.tap(find.byTooltip('最小化'));
-    await tester.tap(find.byTooltip('最大化'));
-    await tester.pump();
-    expect(calls, ['isMaximized', 'startDrag', 'minimize', 'toggleMaximize']);
-    await messenger.handlePlatformMessage(
-      channel.name,
-      channel.codec.encodeMethodCall(
-        const MethodCall('maximizedChanged', true),
-      ),
-      null,
-    );
-    await tester.pump();
-    expect(find.byTooltip('还原窗口'), findsOneWidget);
+    expect(find.byTooltip('最大化'), findsNothing);
+    expect(find.byTooltip('还原窗口'), findsNothing);
+    await tester.tap(dragRegion);
+    await tester.pump(const Duration(milliseconds: 80));
+    await tester.tap(dragRegion);
+    await tester.pumpAndSettle();
+    expect(calls, ['startDrag', 'minimize']);
     final close = find.byTooltip('关闭窗口');
     final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
     await mouse.addPointer(location: tester.getCenter(close));
@@ -650,6 +665,60 @@ void main() {
     }
   });
 
+  testWidgets('work windows delegate maximize, restore and caption actions', (
+    tester,
+  ) async {
+    const channel = MethodChannel('dev.nexdesk/window');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call.method);
+      return call.method != 'isMaximized';
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    Future<void> notifyMaximized(bool value) async {
+      await messenger.handlePlatformMessage(
+        channel.name,
+        channel.codec.encodeMethodCall(MethodCall('maximizedChanged', value)),
+        null,
+      );
+      await tester.pump();
+    }
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildNexDeskTheme(
+          Brightness.dark,
+          platform: TargetPlatform.windows,
+        ),
+        home: const Scaffold(
+          body: WindowTitleBar(sidebarWidth: 0, allowMaximize: true),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('最小化'));
+    await tester.tap(find.byTooltip('最大化'));
+    await notifyMaximized(true);
+    await tester.tap(find.byTooltip('还原窗口'));
+    await notifyMaximized(false);
+    expect(find.byTooltip('最大化'), findsOneWidget);
+    final dragRegion = find.byKey(const ValueKey('window-drag-region'));
+    await tester.tap(dragRegion);
+    await tester.pump(const Duration(milliseconds: 80));
+    await tester.tap(dragRegion);
+    await tester.tap(find.byTooltip('关闭窗口'));
+    await tester.pumpAndSettle();
+    expect(calls, [
+      'isMaximized',
+      'minimize',
+      'toggleMaximize',
+      'toggleMaximize',
+      'toggleMaximize',
+      'close',
+    ]);
+  });
+
   test(
     'workspace storage persists mode and accepts old theme keys',
     () async {
@@ -664,10 +733,27 @@ void main() {
         }),
       );
       for (final mode in ThemeMode.values) {
+        final ime = mode == ThemeMode.system
+            ? RemoteImeMode.remote
+            : RemoteImeMode.local;
+        final cover = mode == ThemeMode.dark
+            ? DeviceCoverStyle.slate
+            : DeviceCoverStyle.soft;
+        final assist = mode == ThemeMode.light
+            ? AssistLayout.split
+            : AssistLayout.stacked;
+        final devices = mode == ThemeMode.system
+            ? DevicesLayout.list
+            : DevicesLayout.split;
         await native.local({
           'operation': 'save_workspace_preferences',
           'settings': {
             ...before.withThemeMode(mode).toJson(),
+            WorkspacePreferences.deviceCoverStyleKey: cover.name,
+            WorkspacePreferences.assistLayoutKey: assist.name,
+            WorkspacePreferences.devicesLayoutKey: devices.name,
+            'remote_ime_mode': ime.name,
+            'unicode_input': mode != ThemeMode.dark,
             'theme_preset': 'warm_paper',
           },
         });
@@ -677,6 +763,11 @@ void main() {
         final saved = WorkspacePreferences.fromJson(value);
         expect(value.containsKey('theme_preset'), isFalse);
         expect(saved.themeMode, mode);
+        expect(saved.deviceCoverStyle, cover);
+        expect(saved.assistLayout, assist);
+        expect(saved.devicesLayout, devices);
+        expect(saved.remoteImeMode, ime);
+        expect(saved.unicodeInput, mode != ThemeMode.dark);
         expect(saved.wheelSpeed, before.wheelSpeed);
       }
     },
@@ -945,6 +1036,7 @@ void main() {
     (SessionWindowLaunch.deckArgument, 'dev.nexdesk/session_window'),
     (SessionWindowLaunch.argument, 'dev.nexdesk/session_window'),
     (FileTransferWindowLaunch.deckArgument, 'dev.nexdesk/file_transfer_window'),
+    (WallWindow.argument, 'dev.nexdesk/wall_window'),
   ]) {
     testWidgets(
       '$argument applies live theme messages and follows the system again',
@@ -965,16 +1057,25 @@ void main() {
           ),
           videoEnabled: !files,
         );
-        final wire = files
-            ? FileTransferWindowLaunch(session: launch).encode()
-            : launch.encode();
+        final wire = switch (argument) {
+          WallWindow.argument => WallWindowLaunch(
+            preferences: launch.preferences,
+          ).encode(),
+          FileTransferWindowLaunch.deckArgument => FileTransferWindowLaunch(
+            session: launch,
+          ).encode(),
+          _ => launch.encode(),
+        };
         var ready = false;
         rootBundle.evict('FontManifest.json');
         messenger.setMockMessageHandler('flutter/assets', (_) async {
           return ByteData.sublistView(Uint8List.fromList(utf8.encode('[]')));
         });
         messenger.setMockMethodCallHandler(channel, (call) async {
-          if (call.method == 'deckReady') ready = true;
+          if (call.method ==
+              (argument == WallWindow.argument ? 'wallReady' : 'deckReady')) {
+            ready = true;
+          }
           return true;
         });
         addTearDown(() {
@@ -1050,12 +1151,30 @@ void main() {
       await tester.enterText(search, ' [fd00::20] : 49313 ');
       await tester.pump();
       expect(find.text('[fd00::20]:49313'), findsOneWidget);
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      expect(find.text('远端 IP 与端口'), findsOneWidget);
+      expect(find.text('fd00::20'), findsOneWidget);
+      expect(find.text('49313'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      await _openPalette(tester, LogicalKeyboardKey.metaLeft);
       await tester.enterText(search, '012 345 678');
       await tester.pump();
       expect(find.widgetWithText(NdTappable, '012 345 678'), findsOneWidget);
       await tester.testTextInput.receiveAction(TextInputAction.done);
       await tester.pumpAndSettle();
       expect(find.byType(NdCommandPalette), findsNothing);
+      expect(find.text('012 345 678'), findsOneWidget);
+      expect(find.text('记住密码'), findsOneWidget);
+      final fields = find.descendant(
+        of: find.byType(NdModal),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(fields.at(1), 'Ab12Cd');
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('添加并连接'));
+      await tester.pumpAndSettle();
       expect(find.text('当前构建未加载远控核心。'), findsOneWidget);
       await tester.pump(NdMotion.toast);
     },

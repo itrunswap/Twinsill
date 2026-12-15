@@ -99,7 +99,29 @@ void main() {
       await tap(categoryItem('input'));
       expect(find.text('远控 macOS 按键映射'), findsOneWidget);
       expect(find.text('待接入'), findsNothing);
-      final selections = find.byType(NdSelect<String>);
+      expect(find.text('远控中文输入法'), findsOneWidget);
+      final ime = find.byWidgetPredicate(
+        (w) => w is NdSelect<String> && w.options.containsKey('local'),
+      );
+      expect(tester.widget<NdSelect<String>>(ime).value, 'remote');
+      expect(preferences.remoteImeMode, RemoteImeMode.remote);
+      await tap(ime);
+      await tap(find.byKey(const ValueKey('local')));
+      expect(
+        WorkspacePreferences.fromJson(preferences.forSession()).remoteImeMode,
+        RemoteImeMode.local,
+      );
+      final unicode = toggle('本地输入法直传（Unicode）');
+      await tap(unicode);
+      expect(tester.widget<NdSelect<String>>(ime).onChanged, isNull);
+      expect(tester.widget<NdSelect<String>>(ime).value, 'remote');
+      expect(find.textContaining('需先开启下方 Unicode'), findsOneWidget);
+      expect(preferences.remoteImeMode, RemoteImeMode.local);
+      await tap(unicode);
+      expect(tester.widget<NdSelect<String>>(ime).value, 'local');
+      final selections = find.byWidgetPredicate(
+        (w) => w is NdSelect<String> && w.options.containsKey('command'),
+      );
       expect(selections, findsNothing);
       await tap(toggle('启用跨平台修饰键映射'));
       expect(preferences.mapModifiers, isTrue);
@@ -920,6 +942,7 @@ void main() {
       final host = HostController(MenuDesktopFixture(), defaultDirectory: '')
         ..loading = false
         ..settings = const DesktopSettings(
+          transportEngine: TransportEnginePreference.webRtc,
           quality: 'smooth',
           fps: 60,
           streamResolution: StreamResolution.hd,
@@ -969,12 +992,79 @@ void main() {
       );
       expect(hardware.value, isFalse);
       expect(hardware.onChanged, isNotNull);
+      expect(codec.options, contains(DesktopVideoCodec.vp8));
+
+      host.settings = host.settings.withLanListener(
+        transportEngine: TransportEnginePreference.nativeUdp,
+        videoCodec: DesktopVideoCodec.vp8,
+      );
+      await tester.pumpWidget(settings(const WorkspacePreferences()));
+      final nativeCodec = tester.widget<NdSelect<DesktopVideoCodec>>(
+        find.byType(NdSelect<DesktopVideoCodec>),
+      );
+      expect(nativeCodec.value, DesktopVideoCodec.auto);
+      expect(nativeCodec.options, isNot(contains(DesktopVideoCodec.vp8)));
+      final nativeHardware = tester.widget<NdSwitch>(
+        find.byWidgetPredicate(
+          (widget) => widget is NdSwitch && widget.label == '硬编优先',
+        ),
+      );
+      expect(nativeHardware.value, isTrue);
+      expect(nativeHardware.onChanged, isNull);
 
       await tester.pumpWidget(
         settings(const WorkspacePreferences({'quality': 1, 'fps': 144})),
       );
       expect(find.text('144Hz'), findsOneWidget);
       expect(tester.widget<NdSwitch>(trueColor).value, isFalse);
+    },
+  );
+
+  testWidgets(
+    'Native UDP screen selector explains a saved picker and offers concrete screens only',
+    (tester) async {
+      final host = HostController(MenuDesktopFixture(), defaultDirectory: '')
+        ..loading = false
+        ..sources = const [
+          HostSource('screen:7', '显示器 1'),
+          HostSource('picker', '使用系统选屏窗口'),
+        ]
+        ..settings = const DesktopSettings(
+          transportEngine: TransportEnginePreference.nativeUdp,
+          source: 'picker',
+        );
+      addTearDown(host.dispose);
+      await tester.binding.setSurfaceSize(const Size(1100, 730));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      Future<void> show() => tester.pumpWidget(
+        MaterialApp(
+          theme: nexdeskTheme(Brightness.light),
+          home: Scaffold(
+            body: _settingsPage(
+              SettingsCategory.security,
+              const WorkspacePreferences(),
+              host: host,
+            ),
+          ),
+        ),
+      );
+      await show();
+      expect(find.textContaining('Native UDP 无法使用系统选屏窗口'), findsOneWidget);
+      host.settings = host.settings.withLanListener(source: '');
+      await show();
+      final selector = find.byWidgetPredicate(
+        (w) => w is NdSelect<String> && w.options.containsKey('screen:7'),
+      );
+      expect(
+        tester.widget<NdSelect<String>>(selector).options.containsKey('picker'),
+        isFalse,
+      );
+      host.syncTransportEngine(TransportEnginePreference.webRtc);
+      await show();
+      expect(
+        tester.widget<NdSelect<String>>(selector).options.containsKey('picker'),
+        isTrue,
+      );
     },
   );
 

@@ -16,12 +16,15 @@ class TransferQueueDrawer extends StatefulWidget {
     this.viewer,
     this.initiallyExpanded = false,
     this.maxBodyHeight = 240,
+    this.onClose,
+    this.onHistory,
   });
 
   final TransferCenter transfers;
   final int? viewer;
   final bool initiallyExpanded;
   final double maxBodyHeight;
+  final VoidCallback? onClose, onHistory;
 
   @override
   State<TransferQueueDrawer> createState() => _TransferQueueDrawerState();
@@ -51,6 +54,88 @@ class _TransferQueueDrawerState extends State<TransferQueueDrawer> {
         _Filter.complete => all.where((task) => task.finished),
         _Filter.failed => all.where((task) => task.retryable),
       };
+      final clear = NdButton(
+        size: NdButtonSize.sm,
+        variant: NdButtonVariant.ghost,
+        onPressed: all.any((task) => task.finished)
+            ? () {
+                center.clearFinished(viewer: widget.viewer, completeOnly: true);
+                if (center.tasks.isEmpty) widget.onClose?.call();
+              }
+            : null,
+        child: const Text('清空已完成'),
+      );
+      final filters = NdSegmented<_Filter>(
+        value: _filter,
+        options: const {
+          _Filter.all: '全部',
+          _Filter.active: '进行中',
+          _Filter.complete: '已完成',
+          _Filter.failed: '异常',
+        },
+        onChanged: (value) => setState(() => _filter = value),
+      );
+      final tasks = filtered.toList().reversed;
+      const empty = NdEmptyState(glyph: NdGlyph.transfer, title: '暂无传输任务');
+      Widget row(TransferTask task) =>
+          _TaskRow(key: ValueKey(task), task: task, transfers: center);
+      if (widget.onClose != null) {
+        final p = context.nd;
+        return Container(
+          key: const ValueKey('transfer-queue-drawer'),
+          decoration: BoxDecoration(
+            color: p.bgCard,
+            borderRadius: BorderRadius.circular(NdRadius.lg),
+            border: Border.all(color: p.border),
+            boxShadow: p.elevation,
+          ),
+          child: ListView.separated(
+            shrinkWrap: true,
+            primary: false,
+            padding: const EdgeInsets.all(NdSpace.sm),
+            itemCount: tasks.isEmpty ? 2 : tasks.length + 1,
+            separatorBuilder: (_, _) =>
+                Divider(height: 1, thickness: 1, color: p.border),
+            itemBuilder: (_, index) {
+              if (index > 0) {
+                return tasks.isEmpty ? empty : row(tasks.elementAt(index - 1));
+              }
+              return Padding(
+                padding: const EdgeInsets.only(bottom: NdSpace.sm),
+                child: Wrap(
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  runSpacing: NdSpace.xs,
+                  children: [
+                    filters,
+                    Wrap(
+                      children: [
+                        clear,
+                        NdButton(
+                          size: NdButtonSize.sm,
+                          variant: NdButtonVariant.ghost,
+                          onPressed: widget.onHistory,
+                          trailing: const NdIcon(
+                            NdGlyph.chevronRight,
+                            size: 14,
+                          ),
+                          child: const Text('全部记录'),
+                        ),
+                        NdIconButton(
+                          size: NdButtonSize.sm,
+                          glyph: NdGlyph.close,
+                          tooltip: '关闭传输队列',
+                          onPressed: widget.onClose,
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+        );
+      }
       return NdCollapsiblePanel(
         key: const ValueKey('transfer-queue-drawer'),
         title: const Text('传输任务'),
@@ -58,39 +143,16 @@ class _TransferQueueDrawerState extends State<TransferQueueDrawer> {
         expanded: _expanded,
         onToggle: () => setState(() => _expanded = !_expanded),
         maxBodyHeight: widget.maxBodyHeight,
-        trailing: !_expanded
-            ? null
-            : NdButton(
-                size: NdButtonSize.sm,
-                variant: NdButtonVariant.ghost,
-                onPressed: all.any((task) => task.finished)
-                    ? () => center.clearFinished(
-                        viewer: widget.viewer,
-                        completeOnly: true,
-                      )
-                    : null,
-                child: const Text('清空已完成'),
-              ),
+        trailing: _expanded ? clear : null,
         child: Padding(
           padding: const EdgeInsets.all(NdSpace.sm),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             spacing: NdSpace.xs,
             children: [
-              NdSegmented<_Filter>(
-                value: _filter,
-                options: const {
-                  _Filter.all: '全部',
-                  _Filter.active: '进行中',
-                  _Filter.complete: '已完成',
-                  _Filter.failed: '异常',
-                },
-                onChanged: (value) => setState(() => _filter = value),
-              ),
-              if (filtered.isEmpty)
-                const NdEmptyState(glyph: NdGlyph.transfer, title: '暂无传输任务'),
-              for (final task in filtered.toList().reversed)
-                _TaskRow(key: ValueKey(task), task: task, transfers: center),
+              filters,
+              if (tasks.isEmpty) empty,
+              for (final task in tasks) row(task),
             ],
           ),
         ),

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../lan/native_collaboration.dart';
 import '../lan/session_tools.dart';
+import '../settings/workspace_preferences.dart';
 import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
 import 'cascading_menu.dart';
@@ -23,12 +24,14 @@ class SessionControlBar extends StatelessWidget {
     required this.onMenuChanged,
     required this.onToggleControl,
     required this.onKeys,
+    required this.onImeChanged,
     required this.onFullscreen,
     required this.onEnd,
     this.onBack,
     this.onFiles,
     this.onPopOut,
     this.sync,
+    this.syncEnabled,
   });
 
   final SessionDisplayController session;
@@ -39,14 +42,20 @@ class SessionControlBar extends StatelessWidget {
   final bool paused, fullscreen;
   final ValueChanged<bool> onMenuChanged;
   final ValueChanged<List<int>> onKeys;
+  final ValueChanged<RemoteImeMode> onImeChanged;
   final VoidCallback onToggleControl, onFullscreen;
   final VoidCallback? onEnd, onBack, onFiles, onPopOut;
   final Widget Function(bool compact)? sync;
+  final bool Function()? syncEnabled;
 
   @override
   Widget build(BuildContext context) {
     final p = context.nd;
-    final tools = SessionToolActions(context, session);
+    final tools = SessionToolActions(
+      context,
+      session,
+      syncEnabled: syncEnabled,
+    );
     final displays = session.info.displays;
     final available = session.displayAvailable;
     final previewing = modes.busy || modes.preview != null;
@@ -232,6 +241,7 @@ class SessionControlBar extends StatelessWidget {
                     onPressed: available ? menu.toggle : null,
                   ),
                   items: [
+                    tools.imeMenu(onImeChanged),
                     NdMenuItem(
                       '发送文本',
                       glyph: NdGlyph.text,

@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 
+import '../connection/add_device_dialogs.dart';
 import '../lan/session_window.dart';
 import '../session/session_file_overlay.dart';
 import '../ui/anchored_popover.dart';
@@ -24,7 +25,7 @@ class WallPage extends StatelessWidget {
     this.onTransfer,
   });
   final WallController wall;
-  final VoidCallback onConnect;
+  final ValueChanged<AddDeviceEntry> onConnect;
   final void Function(WallSession?)? onTransfer;
 
   @override
@@ -67,10 +68,19 @@ class WallPage extends StatelessWidget {
                       title: '屏幕墙用于同时监看与群控多台设备',
                       actions: [
                         NdButton(
-                          glyph: NdGlyph.add,
+                          glyph: NdGlyph.list,
                           variant: NdButtonVariant.accent,
-                          onPressed: wall.isFull ? null : onConnect,
-                          child: const Text('添加设备到屏幕墙'),
+                          onPressed: wall.isFull
+                              ? null
+                              : () => onConnect(AddDeviceEntry.recent),
+                          child: const Text('从近期连接添加'),
+                        ),
+                        NdButton(
+                          glyph: NdGlyph.add,
+                          onPressed: wall.isFull
+                              ? null
+                              : () => onConnect(AddDeviceEntry.id),
+                          child: const Text('通过 ID / IP 添加'),
                         ),
                         if (windows.isNotEmpty)
                           _WindowSessionsButton(sessions: windows),
@@ -94,12 +104,29 @@ class _WallGrid extends StatelessWidget {
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, space) {
       final columns = wall.columnsFor(space.maxWidth, tiles.length);
-      ScreenTile item(WallSession session) => ScreenTile(
-        key: ValueKey(session.viewer),
-        wall: wall,
-        session: session,
-        selected: wall.selected == session,
-      );
+      Widget item(WallSession session) {
+        final tile = ScreenTile(
+          key: ValueKey(session.viewer),
+          wall: wall,
+          session: session,
+          selected: wall.selected == session,
+        );
+        if (wall.onPopOut == null) return tile;
+        return ListenableBuilder(
+          key: ValueKey(session.viewer),
+          listenable: session,
+          builder: (context, child) => SessionFileArea(
+            session: session,
+            preview: session.native.preview,
+            active:
+                !session.handoff && ModalRoute.isCurrentOf(context) != false,
+            acceptLegacyDrop: tiles.length == 1,
+            child: child!,
+          ),
+          child: tile,
+        );
+      }
+
       if (wall.columns == 0 && tiles.length == 1) {
         return Padding(
           padding: const EdgeInsets.only(bottom: 1),
@@ -150,7 +177,7 @@ class _WallHeader extends StatelessWidget {
   });
 
   final WallController wall;
-  final VoidCallback onConnect;
+  final ValueChanged<AddDeviceEntry> onConnect;
   final void Function(WallSession?)? onTransfer;
   final List<WallSession> windows;
 
@@ -180,12 +207,15 @@ class _WallHeader extends StatelessWidget {
               key: const ValueKey('wall-toolbar'),
               spacing: NdSpace.sm,
               children: [
-                if (box.maxWidth >= 172) Text('屏幕墙', style: NdTextStyle.title),
-                NdBadge(
-                  '已开 ${wall.wallCount}',
-                  tone: NdBadgeTone.blue,
-                  mono: true,
-                ),
+                if (wall.onPopOut == null) ...[
+                  if (box.maxWidth >= 172)
+                    Text('屏幕墙', style: NdTextStyle.title),
+                  NdBadge(
+                    '已开 ${wall.wallCount}',
+                    tone: NdBadgeTone.blue,
+                    mono: true,
+                  ),
+                ],
                 Expanded(child: _WallTabs(wall: wall)),
                 if (foldActions)
                   AnchoredPopover(
@@ -391,7 +421,7 @@ class _WallActions extends StatelessWidget {
   final WallController wall;
   final WallSession? selected;
   final bool compact, wrap;
-  final VoidCallback onConnect;
+  final ValueChanged<AddDeviceEntry> onConnect;
   final void Function(WallSession?)? onTransfer;
 
   @override
@@ -406,11 +436,10 @@ class _WallActions extends StatelessWidget {
           ? () => requestSessionFiles(context, session)
           : null;
       final actions = [
-        _action(
-          NdGlyph.add,
-          '添加到屏幕墙',
-          wall.isFull ? null : onConnect,
-          accent: true,
+        AddDeviceDropdown(
+          onSelected: onConnect,
+          disabled: wall.isFull,
+          compact: compact && !wrap && wall.onPopOut == null,
         ),
         ColumnPickerPopover(wall: wall, compact: compact && !wrap),
         SyncPopover(wall: wall, compact: compact && !wrap),
@@ -440,13 +469,8 @@ class _WallActions extends StatelessWidget {
     },
   );
 
-  Widget _action(
-    NdGlyph glyph,
-    String label,
-    VoidCallback? onPressed, {
-    bool accent = false,
-  }) {
-    final variant = accent ? NdButtonVariant.accent : NdButtonVariant.secondary;
+  Widget _action(NdGlyph glyph, String label, VoidCallback? onPressed) {
+    const variant = NdButtonVariant.secondary;
     return compact && !wrap
         ? NdIconButton(
             glyph: glyph,

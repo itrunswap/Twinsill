@@ -14,6 +14,7 @@ final class FileSession {
   FileSession(this.launch, this.capabilities);
 
   final SessionWindowLaunch launch;
+  DesktopInfo info = const DesktopInfo();
   int capabilities;
   bool inWindow = false;
   Future<bool>? _opening;
@@ -26,6 +27,13 @@ final class FileSession {
 }
 
 typedef CompanionConnectResult = ({FileSession? session, String? issue});
+
+final class _PendingCompanion {
+  final consumers = <bool Function()?>[];
+  late final Future<CompanionConnectResult> result;
+
+  bool get needed => consumers.any((active) => active == null || active());
+}
 
 final class FileSessionManager extends ChangeNotifier {
   FileSessionManager(
@@ -41,7 +49,7 @@ final class FileSessionManager extends ChangeNotifier {
   final ValueChanged<String?> onEnded;
   final ({String? name, String? code}) Function() localIdentity;
   final _sessions = <SessionTarget, FileSession>{};
-  final _pending = <SessionTarget, Future<CompanionConnectResult>>{};
+  final _pending = <SessionTarget, _PendingCompanion>{};
   final _connectingViewers = <int>{};
   Timer? _poller;
   bool _disposed = false;
@@ -68,7 +76,8 @@ final class FileSessionManager extends ChangeNotifier {
       await desktop.preview.stop(launch.viewer);
       return null;
     }
-    final session = FileSession(launch, grant);
+    final session = FileSession(launch, grant)
+      ..info = desktop.inspect(launch.viewer);
     _sessions[target] = session;
     _poller ??= Timer.periodic(
       const Duration(milliseconds: 350),
@@ -82,19 +91,31 @@ final class FileSessionManager extends ChangeNotifier {
     SessionWindowLaunch source,
     int viewer, {
     bool notify = true,
-  }) async => (await companionResult(source, viewer, notify: notify)).session;
+    bool Function()? active,
+  }) async => (await companionResult(
+    source,
+    viewer,
+    notify: notify,
+    active: active,
+  )).session;
 
   Future<CompanionConnectResult> companionResult(
     SessionWindowLaunch source,
     int viewer, {
     bool notify = true,
+    bool Function()? active,
   }) async {
+    if (active != null && !active()) return (session: null, issue: null);
     final target = sessionTarget(source.origin, source.address, source.port);
     if (_sessions[target] case final existing?) {
       return (session: existing, issue: null);
     }
     final pending = _pending[target];
-    if (pending != null) return pending;
+    if (pending != null) {
+      pending.consumers.add(active);
+      final result = await pending.result;
+      return active == null || active() ? result : (session: null, issue: null);
+    }
     if (_disposed || !source.videoEnabled) {
       return (session: null, issue: null);
     }
@@ -103,20 +124,23 @@ final class FileSessionManager extends ChangeNotifier {
       if (notify) onEnded(issue);
       return (session: null, issue: issue);
     }
-    final connection = _connectCompanion(source, viewer);
+    final connection = _PendingCompanion()..consumers.add(active);
     _pending[target] = connection;
+    connection.result = _connectCompanion(source, viewer, connection);
     try {
-      final result = await connection;
+      final result = await connection.result;
+      if (active != null && !active()) return (session: null, issue: null);
       if (notify && !_disposed && result.issue != null) onEnded(result.issue);
       return result;
     } finally {
-      _pending.remove(target);
+      if (_pending[target] == connection) _pending.remove(target);
     }
   }
 
   Future<CompanionConnectResult> _connectCompanion(
     SessionWindowLaunch source,
     int sourceViewer,
+    _PendingCompanion connection,
   ) async {
     final desktop = native;
     if (desktop == null || desktop.collaboration == null) {
@@ -135,8 +159,19 @@ final class FileSessionManager extends ChangeNotifier {
     try {
       // Native handles authentication, consent and connection deadlines.
       while (!_disposed) {
+        // Only the newly allocated viewer is provisional. Existing sessions
+        // and companions with another live consumer must survive a tab close.
+        if (!connection.needed) {
+          _pending.remove(
+            sessionTarget(source.origin, source.address, source.port),
+          );
+          _connectingViewers.remove(viewer);
+          await desktop.preview.stop(viewer);
+          return (session: null, issue: null);
+        }
         final status = desktop.preview.inspect(viewer).status;
         if (status == 2) {
+          _connectingViewers.remove(viewer);
           final session = await add(
             SessionWindowLaunch(
               viewer: viewer,
@@ -151,10 +186,19 @@ final class FileSessionManager extends ChangeNotifier {
               videoEnabled: false,
             ),
           );
+          if (session != null &&
+              session.viewer == viewer &&
+              !connection.needed &&
+              !session.inWindow &&
+              session._opening == null) {
+            await _remove(session);
+            return (session: null, issue: null);
+          }
           return (session: session, issue: null);
         }
         final issue = sessionError(status, byId: source.origin != null);
         if (issue != null || status == 12) {
+          _connectingViewers.remove(viewer);
           await desktop.preview.stop(viewer);
           return (session: null, issue: issue ?? '文件连接无法验证被控设备。');
         }
@@ -237,6 +281,7 @@ final class FileSessionManager extends ChangeNotifier {
   void _poll() {
     final desktop = native!;
     var changed = false;
+    var identityChanged = false;
     for (final session in sessions.toList()) {
       final status = desktop.preview.inspect(session.viewer).status;
       final issue = sessionError(status, byId: session.launch.origin != null);
@@ -246,6 +291,12 @@ final class FileSessionManager extends ChangeNotifier {
         }
         unawaited(_remove(session, issue: '${session.label} · $issue'));
       } else if (status == 2) {
+        final info = desktop.inspect(session.viewer);
+        if (session.info.hostName != info.hostName ||
+            session.info.remoteOs != info.remoteOs) {
+          session.info = info;
+          identityChanged = true;
+        }
         final grant = desktop.collaboration?.toolbarState(session.viewer).grant;
         if (grant != null && grant != session.capabilities) {
           session.capabilities = grant;
@@ -253,7 +304,11 @@ final class FileSessionManager extends ChangeNotifier {
         }
       }
     }
-    if (changed) _publish();
+    if (changed) {
+      _publish();
+    } else if (identityChanged) {
+      notifyListeners();
+    }
   }
 
   void _publish() {

@@ -121,6 +121,18 @@ final class DesktopSettings {
   TransportEnginePreference get transportEngine =>
       _transportEngine ?? TransportEnginePreference.platformDefault;
 
+  bool get usesNativeUdp =>
+      transportEngine == TransportEnginePreference.nativeUdp;
+
+  // Mirror the managed Agent's per-session policy. Keep the saved WebRTC
+  // preferences intact when changing the transport or unrelated settings.
+  DesktopVideoCodec get effectiveVideoCodec =>
+      usesNativeUdp && videoCodec == DesktopVideoCodec.vp8
+      ? DesktopVideoCodec.auto
+      : videoCodec;
+
+  bool get effectiveSoftwareEncoding => !usesNativeUdp && softwareEncoding;
+
   VideoQuality get videoQuality => VideoQuality(
     profile: VideoProfile.parse(quality),
     fps: fps,

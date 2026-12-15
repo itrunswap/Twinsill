@@ -159,12 +159,17 @@ pub fn request_permissions() -> bool {
     }
 }
 
+pub fn screen_recording_allowed() -> bool {
+    // SAFETY: This query takes no arguments and never prompts for permission.
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
 pub fn capture_display_ids() -> Option<Vec<u32>> {
     let mut displays = [0; 32];
     let mut count = 0;
     // SAFETY: The query is read-only and both output buffers are valid for the call.
     unsafe {
-        if !CGPreflightScreenCaptureAccess() {
+        if !screen_recording_allowed() {
             return Some(Vec::new());
         }
         if CGGetActiveDisplayList(displays.len() as u32, displays.as_mut_ptr(), &mut count) != 0 {

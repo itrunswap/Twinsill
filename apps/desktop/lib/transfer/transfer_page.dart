@@ -4,20 +4,23 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import '../connection/device_id.dart';
 import '../devices/device_history.dart';
+import '../devices/device_identity.dart';
 import '../lan/native_collaboration.dart';
 import '../lan/native_desktop.dart';
 import '../preview/native_preview.dart';
-import '../ui/anchored_popover.dart';
 import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
 import 'file_session_manager.dart';
+import 'local_directories.dart';
 import 'transfer_center.dart';
 import 'transfer_conflicts.dart';
 import 'transfer_history.dart';
+import 'transfer_list.dart';
 import 'transfer_queue_drawer.dart';
 import 'window_file_drop.dart';
+
+part 'transfer_components.dart';
 
 final class FileCenterDevice {
   const FileCenterDevice(
@@ -32,18 +35,24 @@ final class FileCenterDevice {
   final bool connected;
 
   SessionTarget get target => recentTarget(device);
-  String get label =>
-      device.label.trim().isEmpty ? address : formatDeviceId(device.label);
-  String get address =>
-      device.origin == null ? device.endpoint : formatDeviceId(device.address);
+  DeviceDisplayInfo get display => DeviceDisplayInfo.resolve(device);
+  String? get hostName => display.hostName;
+  String? get os => display.os;
+  bool get isLan => display.isLan;
+  String get label => display.title;
+  String get address => display.code;
   bool get canSelect => writable != false && online != false;
-  String get status => connected
-      ? '文件已连'
-      : switch (online) {
-          true => '在线',
-          false => '离线',
-          null => '状态未知',
-        };
+  String get status => switch ((connected, online, writable)) {
+    (_, _, false) => '仅只读',
+    (true, _, _) => '已连双栏',
+    (_, false, _) => '离线',
+    (_, true, _) => '在线',
+    _ => '未知',
+  };
+  String get detail {
+    final code = display.subtitleCode;
+    return code == null ? status : '$code · $status';
+  }
 }
 
 typedef FileCenterConnect = Future<FileSession?> Function(
@@ -52,6 +61,15 @@ typedef FileCenterConnect = Future<FileSession?> Function(
 });
 
 enum _SendMode { devices, address }
+
+enum _DeviceFilter {
+  all('全部'),
+  online('在线'),
+  connected('已连双栏');
+
+  const _DeviceFilter(this.label);
+  final String label;
+}
 
 class TransferPage extends StatefulWidget {
   const TransferPage({
@@ -65,6 +83,7 @@ class TransferPage extends StatefulWidget {
     this.connecting = false,
   });
 
+  static const maxFooterHeight = 92.0;
   final FileSessionManager files;
   final TransferCenter transfers;
   final List<FileCenterDevice> devices;
@@ -83,6 +102,9 @@ class _TransferPageState extends State<TransferPage> {
   final _selected = <SessionTarget>{};
   late final _history = TransferHistory(widget.files.native);
   _SendMode _mode = _SendMode.devices;
+  _DeviceFilter _filter = _DeviceFilter.all;
+  bool _listView = false;
+  bool _queueOpen = false;
   String _conflict = 'keep_both';
   bool _showHistory = false;
   bool _sending = false;
@@ -118,12 +140,22 @@ class _TransferPageState extends State<TransferPage> {
 
   void _selectView(bool showHistory) {
     if (_showHistory == showHistory) return;
-    setState(() => _showHistory = showHistory);
+    setState(() {
+      _showHistory = showHistory;
+      _queueOpen = false;
+    });
     if (showHistory) unawaited(_history.refresh());
   }
 
   void _notice(String text, {NdBadgeTone tone = NdBadgeTone.neutral}) {
-    if (mounted) NdToastOverlay.show(context, text, tone: tone);
+    if (mounted) {
+      NdToastOverlay.show(
+        context,
+        text,
+        tone: tone,
+        bottomInset: TransferPage.maxFooterHeight,
+      );
+    }
   }
 
   void _addPaths(Map<String, bool> paths) {
@@ -282,458 +314,439 @@ class _TransferPageState extends State<TransferPage> {
   @override
   Widget build(BuildContext context) {
     final p = context.nd;
-    final query = _search.text.trim().toLowerCase();
-    final devices = widget.devices
-        .where(
-          (item) => [
-            item.label,
-            item.address,
-            item.device.address,
-          ].any((value) => value.toLowerCase().contains(query)),
-        )
-        .toList();
-    final mine = devices.where((item) => item.online == true || item.connected);
-    final recent = devices.where(
-      (item) => item.online != true && !item.connected,
-    );
-    return LayoutBuilder(
-      builder: (context, size) {
-        final compact = size.maxWidth < 560;
-        final search = NdInput(
-          controller: _search,
-          fieldKey: const ValueKey('file-center-device-search'),
-          hint: '搜索设备',
-          prefixGlyph: NdGlyph.search,
-          onChanged: (_) => setState(() {}),
-        );
-        final send = _navigation(
-          '发送文件',
-          NdGlyph.upload,
-          false,
-          expand: !compact,
-        );
-        final history = ListenableBuilder(
-          listenable: _history,
-          builder: (_, _) => _navigation(
-            '传输记录',
-            NdGlyph.transfer,
-            true,
-            count: _history.countLabel,
-            expand: !compact,
+    return ColoredBox(
+      key: const ValueKey('file-center-workspace'),
+      color: p.bgShell,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _header(),
+          Expanded(
+            child: _showHistory
+                ? TransferHistoryView(history: _history)
+                : _workbench(),
           ),
-        );
-        final deviceList = [
-          _deviceGroup('我的设备', mine),
-          _deviceGroup('最近设备', recent),
-          if (devices.isEmpty)
-            Text(
-              query.isEmpty ? '暂无设备' : '没有匹配的设备',
-              style: NdTextStyle.caption.copyWith(color: p.textMuted),
-            ),
-        ];
-        final content = SingleChildScrollView(
-          key: ValueKey(_showHistory),
-          padding: const EdgeInsets.all(NdSpace.lg),
-          child: _showHistory
-              ? TransferHistoryView(
-                  history: _history,
-                  transfers: widget.transfers,
-                )
-              : _compose(devices),
-        );
-        if (compact) {
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Container(
-                padding: const EdgeInsets.all(NdSpace.sm),
-                decoration: BoxDecoration(
-                  color: p.bgSurface,
-                  border: Border(bottom: BorderSide(color: p.border)),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _openDownloads() async {
+    final transfers = widget.transfers;
+    await transfers.refreshDownloadRoot();
+    if (mounted) {
+      await openDownloadDirectory(context, transfers.downloadRoot.value ?? '');
+    }
+  }
+
+  Widget _header() => LayoutBuilder(
+    builder: (context, size) {
+      const send = 'file-center-send';
+      const history = 'file-center-history';
+      final width = size.maxWidth;
+      final inset = fileCenterInset(width);
+      return Padding(
+        padding: EdgeInsets.fromLTRB(inset, NdSpace.xl, inset, 0),
+        child: Row(
+          children: [
+            if (width >= 360) ...[
+              Semantics(
+                header: true,
+                child: Text(
+                  '文件中心',
+                  style: NdTextStyle.title.copyWith(color: context.nd.text),
                 ),
-                child: Wrap(
-                  spacing: NdSpace.xs,
-                  runSpacing: NdSpace.xs,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    send,
-                    history,
-                    AnchoredPopover(
-                      width: 300,
-                      anchor: (_, menu) => NdButton(
-                        glyph: NdGlyph.desktop,
-                        variant: NdButtonVariant.ghost,
-                        onPressed: () =>
-                            menu.isOpen ? menu.close() : menu.open(),
-                        child: const Text('设备列表'),
-                      ),
-                      panel: (_, _) => Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        spacing: NdSpace.sm,
-                        children: [search, ...deviceList],
+              ),
+              SizedBox(width: width < 480 ? NdSpace.md : NdSpace.xl),
+            ],
+            Expanded(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: NdSegmented<String>(
+                  value: _showHistory ? history : send,
+                  options: const {send: '发送文件', history: '传输记录'},
+                  onChanged: (tab) => _selectView(tab == history),
+                  optionBuilder: (tab, label) => tab == send
+                      ? Text(label)
+                      : ListenableBuilder(
+                          listenable: _history,
+                          builder: (_, _) => Row(
+                            mainAxisSize: MainAxisSize.min,
+                            spacing: 6,
+                            children: [
+                              Text(label),
+                              if (_history.countLabel case final count?)
+                                NdBadge(
+                                  count,
+                                  tone: _showHistory
+                                      ? NdBadgeTone.blue
+                                      : NdBadgeTone.neutral,
+                                ),
+                            ],
+                          ),
+                        ),
+                ),
+              ),
+            ),
+            if (width >= 440)
+              NdButton(
+                variant: NdButtonVariant.ghost,
+                size: NdButtonSize.sm,
+                glyph: NdGlyph.folder,
+                onPressed: _openDownloads,
+                child: Text(_showHistory ? '打开本地下载目录' : '下载目录'),
+              )
+            else
+              NdIconButton(
+                glyph: NdGlyph.folder,
+                tooltip: '下载目录',
+                onPressed: _openDownloads,
+              ),
+          ],
+        ),
+      );
+    },
+  );
+
+  Widget _workbench() => LayoutBuilder(
+    builder: (context, size) {
+      final width = size.maxWidth;
+      final inset = fileCenterInset(width);
+      final contentWidth = width - 2 * inset;
+      final targetCount = _mode == _SendMode.devices
+          ? _selected.length
+          : _address.text.trim().isEmpty
+          ? 0
+          : 1;
+      return ListenableBuilder(
+        listenable: widget.transfers,
+        child: Padding(
+          padding: EdgeInsets.symmetric(horizontal: inset),
+          child: _compose(contentWidth, size.maxHeight),
+        ),
+        builder: (context, body) {
+          final tasks = widget.transfers.tasks;
+          final split = tasks.isNotEmpty
+              ? contentWidth < 580
+              : contentWidth < 390 && targetCount > 0;
+          final footerHeight = split ? TransferPage.maxFooterHeight : 64.0;
+          final queueVisible = _queueOpen && tasks.isNotEmpty;
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(child: body!),
+                  _footer(contentWidth, footerHeight, split, targetCount),
+                ],
+              ),
+              if (queueVisible)
+                Positioned(
+                  left: inset,
+                  right: inset,
+                  bottom: footerHeight + 10,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxHeight: (size.maxHeight - footerHeight - 20).clamp(
+                        0.0,
+                        340.0,
                       ),
                     ),
-                  ],
+                    child: TransferQueueDrawer(
+                      transfers: widget.transfers,
+                      onClose: () => setState(() => _queueOpen = false),
+                      onHistory: () => _selectView(true),
+                    ),
+                  ),
                 ),
-              ),
-              Expanded(child: content),
             ],
           );
-        }
-        return Row(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            SizedBox(
-              width: (size.maxWidth * .33).clamp(104.0, 212.0),
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  color: p.bgSurface,
-                  border: Border(right: BorderSide(color: p.border)),
+        },
+      );
+    },
+  );
+
+  Widget _compose(double width, double height) {
+    final query = _search.text.trim().toLowerCase();
+    final devices = widget.devices.where((item) {
+      if (_filter == _DeviceFilter.online && item.online != true) return false;
+      if (_filter == _DeviceFilter.connected && !item.connected) return false;
+      return query.isEmpty ||
+          [
+            item.label,
+            ?item.hostName,
+            item.address,
+            item.device.address,
+          ].any((value) => value.toLowerCase().contains(query));
+    }).toList();
+    final controls = [
+      WindowFileDrop(
+        key: const ValueKey('file-center-drop'),
+        enabled: widget.active && !_busy,
+        onDrop: (paths) => unawaited(_drop(paths)),
+        builder: (_, hovering) => _StagingBand(
+          hovering: hovering,
+          busy: _busy,
+          paths: _paths,
+          pick: _pick,
+          remove: (path) => setState(() => _paths.remove(path)),
+          clear: () => setState(_paths.clear),
+        ),
+      ),
+      _toolbar(),
+    ];
+    final gap = width >= 580 ? NdSpace.lg : NdSpace.md;
+    // Keep the search field mounted across empty/non-empty results. Very
+    // small windows use one scrollable instead of nesting two viewports.
+    final compact = height < (width < 560 ? 420 : 340) || width < 340;
+    final Widget content;
+    if (_mode == _SendMode.address) {
+      content = Align(
+        alignment: Alignment.topCenter,
+        child: NdCard(
+          child: NdInput(
+            controller: _address,
+            fieldKey: const ValueKey('file-center-target'),
+            label: '接收设备',
+            hint: '9 位设备代码、电脑名、别名或局域网地址',
+            enabled: !_busy,
+            autocorrect: false,
+            onChanged: (_) => setState(() {}),
+            onSubmitted: (_) => unawaited(_send()),
+          ),
+        ),
+      );
+    } else {
+      content = _recipientsView(devices, nested: compact);
+    }
+    final body = Padding(
+      padding: EdgeInsets.symmetric(vertical: gap),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: gap,
+        children: [
+          ...controls,
+          if (compact) content else Expanded(child: content),
+        ],
+      ),
+    );
+    return compact ? SingleChildScrollView(child: body) : body;
+  }
+
+  Widget _toolbar() {
+    final devices = _mode == _SendMode.devices;
+    return NdDeviceCollectionToolbar(
+      filters: [
+        for (final filter in _DeviceFilter.values)
+          NdFilterPill(
+            label: filter.label,
+            count: filter == _DeviceFilter.all ? widget.devices.length : null,
+            selected: devices && _filter == filter,
+            onPressed: _busy
+                ? null
+                : () => setState(() {
+                    _mode = _SendMode.devices;
+                    _filter = filter;
+                  }),
+          ),
+        NdFilterPill(
+          key: const ValueKey('file-center-mode-address'),
+          label: '按代码 / IP',
+          selected: !devices,
+          onPressed: _busy
+              ? null
+              : () => setState(() => _mode = _SendMode.address),
+        ),
+      ],
+      search: devices
+          ? NdSearchInput(
+              controller: _search,
+              fieldKey: const ValueKey('file-center-device-search'),
+              hint: '搜索设备或代码',
+              onChanged: (_) => setState(() {}),
+            )
+          : null,
+      viewMode: devices
+          ? NdViewModeToggle(
+              keyPrefix: 'file-center-view',
+              listView: _listView,
+              onChanged: (list) => setState(() => _listView = list),
+            )
+          : null,
+    );
+  }
+
+  Widget _recipientsView(
+    List<FileCenterDevice> devices, {
+    required bool nested,
+  }) {
+    final noDevices = widget.devices.isEmpty;
+    final empty = NdEmptyState(
+      glyph: noDevices ? NdGlyph.desktop : NdGlyph.search,
+      title: noDevices ? '暂无设备' : '没有匹配的设备',
+      description: noDevices ? '选择「按代码 / IP」可直接发送给其他设备。' : '试试其他设备名称、代码或筛选条件。',
+    );
+    return NdDeviceCollection(
+      itemCount: devices.length,
+      listView: _listView,
+      nested: nested,
+      empty: nested
+          ? empty
+          : Center(child: SingleChildScrollView(child: empty)),
+      itemBuilder: (context, index, listView) {
+        final item = devices[index];
+        final selected = _selected.contains(item.target);
+        return _RecipientTile(
+          key: ValueKey(item.target),
+          item: item,
+          list: listView,
+          selected: selected,
+          toggle: _busy || !item.canSelect
+              ? null
+              : () => setState(() {
+                  if (selected) {
+                    _selected.remove(item.target);
+                  } else {
+                    _selected.add(item.target);
+                  }
+                }),
+          open: _busy
+              ? null
+              : () => unawaited(
+                  widget.connectDevice(item.device, openWindow: true),
                 ),
-                child: ListView(
-                  padding: const EdgeInsets.all(NdSpace.md),
-                  children: [
-                    search,
-                    const SizedBox(height: NdSpace.md),
-                    send,
-                    history,
-                    const SizedBox(height: NdSpace.lg),
-                    ...deviceList,
-                  ],
-                ),
-              ),
-            ),
-            Expanded(child: content),
-          ],
+          disconnect: _busy ? null : () => _disconnect(item),
         );
       },
     );
   }
 
-  Widget _navigation(
-    String label,
-    NdGlyph glyph,
-    bool history, {
-    required bool expand,
-    String? count,
-  }) => NdButton(
-    key: ValueKey(history ? 'file-center-history' : 'file-center-send'),
-    glyph: glyph,
-    variant: NdButtonVariant.navigation,
-    expand: expand,
-    active: _showHistory == history,
-    onPressed: () => _selectView(history),
-    child: Row(
-      mainAxisSize: expand ? MainAxisSize.max : MainAxisSize.min,
-      spacing: NdSpace.xs,
-      children: [
-        Flexible(
-          fit: expand ? FlexFit.tight : FlexFit.loose,
-          child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
-        ),
-        if (count != null) NdBadge(count),
-      ],
-    ),
-  );
-
-  Widget _deviceGroup(String title, Iterable<FileCenterDevice> devices) {
-    if (devices.isEmpty) return const SizedBox.shrink();
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      spacing: NdSpace.xs,
-      children: [
-        Text(
-          title,
-          style: NdTextStyle.caption.copyWith(color: context.nd.textMuted),
-        ),
-        for (final item in devices)
-          Row(
-            children: [
-              Expanded(child: _deviceLink(item)),
-              if (item.connected)
-                NdIconButton(
-                  glyph: NdGlyph.linkOff,
-                  size: NdButtonSize.sm,
-                  tooltip: '断开 ${item.label} 的文件连接',
-                  onPressed: _busy ? null : () => _disconnect(item),
-                ),
-            ],
-          ),
-        const SizedBox(height: NdSpace.sm),
-      ],
-    );
-  }
-
-  Widget _deviceLink(FileCenterDevice item) {
+  Widget _footer(double width, double height, bool split, int targetCount) {
     final p = context.nd;
-    return Tooltip(
-      message: '${item.label} · ${item.address} · 打开文件窗口',
-      child: NdTappable(
-        key: ValueKey(('file-center-open', item.target)),
-        onPressed: _busy
-            ? null
-            : () => unawaited(
-                widget.connectDevice(item.device, openWindow: true),
-              ),
-        builder: (_, states) => Container(
-          decoration: BoxDecoration(
-            color: states.contains(WidgetState.hovered) ? p.bgHover : null,
-            borderRadius: BorderRadius.circular(NdRadius.sm),
-            boxShadow: [
-              p.keyboardFocusShadow(states.contains(WidgetState.focused)),
-            ],
-          ),
-          padding: const EdgeInsets.all(NdSpace.xs),
-          child: Row(
-            spacing: NdSpace.xs,
-            children: [
-              NdStatusDot(
-                color: item.online == true || item.connected
-                    ? p.green
-                    : p.textMuted,
-              ),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      item.label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    Text(
-                      item.status,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: NdTextStyle.caption.copyWith(color: p.textMuted),
-                    ),
-                  ],
-                ),
-              ),
-              NdIcon(
-                NdGlyph.external,
-                size: NdSpace.lg,
-                color: p.textSecondary,
-              ),
-            ],
-          ),
+    final tasks = widget.transfers.tasks;
+    final active = tasks.where((task) => !task.terminal);
+    final bytes = active.fold(0, (total, task) => total + task.bytes);
+    final size = active.fold(0, (total, task) => total + task.size);
+    final progress = size > 0 ? (bytes / size).clamp(0.0, 1.0) : 0.0;
+    final chip = tasks.isEmpty
+        ? null
+        : _LiveTransfers(
+            tasks: tasks,
+            count: active.length,
+            progress: progress,
+            expanded: _queueOpen,
+            onPressed: () => setState(() => _queueOpen = !_queueOpen),
+          );
+    final showPolicyLabel = width >= (chip == null ? 500 : 700);
+    final policy = Tooltip(
+      message: '遇到同名项目 · ${transferConflictChoices[_conflict]}',
+      child: NdSelect<String>(
+        value: _conflict,
+        width: (width - 126).clamp(
+          86.0,
+          !split && chip != null && width < 680 ? 144.0 : 210.0,
         ),
+        options: transferConflictChoices,
+        onChanged: _busy
+            ? null
+            : (value) => setState(() => _conflict = value ?? 'keep_both'),
       ),
     );
-  }
-
-  Widget _compose(List<FileCenterDevice> devices) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    spacing: NdSpace.lg,
-    children: [
-      Wrap(
-        alignment: WrapAlignment.spaceBetween,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        spacing: NdSpace.sm,
-        runSpacing: NdSpace.sm,
+    final summary = Align(
+      alignment: Alignment.centerRight,
+      child: targetCount == 0
+          ? null
+          : Text(
+              '${_paths.length} 项 → $targetCount 台设备',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: NdTextStyle.caption
+                  .merge(NdTextStyle.tnum)
+                  .copyWith(color: p.textSecondary),
+            ),
+    );
+    final send = NdButton(
+      key: const ValueKey('file-center-confirm-send'),
+      variant: NdButtonVariant.accent,
+      size: NdButtonSize.lg,
+      height: split ? NdButtonSize.lg.height : 40,
+      padding: width >= 540
+          ? const EdgeInsets.symmetric(horizontal: NdSpace.xl)
+          : null,
+      glyph: NdGlyph.upload,
+      loading: _sending,
+      onPressed: _canSend ? _send : null,
+      child: const Text('确认发送'),
+    );
+    return SizedBox(
+      height: height,
+      child: Stack(
         children: [
-          const Text('发送文件', style: NdTextStyle.title),
-          NdButton(
-            size: NdButtonSize.sm,
-            variant: NdButtonVariant.ghost,
-            onPressed: () => _selectView(true),
-            child: const Text('查看发送记录'),
+          if (active.isNotEmpty)
+            LinearProgressIndicator(
+              key: const ValueKey('file-center-progress'),
+              minHeight: 2,
+              value: size > 0 ? progress : null,
+              color: p.accent,
+              backgroundColor: p.accentSoft,
+            )
+          else
+            Align(
+              alignment: Alignment.topCenter,
+              child: SizedBox(
+                width: width,
+                child: Divider(height: 1, thickness: 1, color: p.border),
+              ),
+            ),
+          Center(
+            child: SizedBox(
+              width: width,
+              child: split
+                  ? Column(
+                      mainAxisSize: MainAxisSize.min,
+                      spacing: NdSpace.sm,
+                      children: [
+                        Row(
+                          children: [
+                            if (chip != null)
+                              Expanded(
+                                flex: 3,
+                                child: Align(
+                                  alignment: Alignment.centerLeft,
+                                  child: chip,
+                                ),
+                              ),
+                            Expanded(flex: 2, child: summary),
+                          ],
+                        ),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [policy, send],
+                        ),
+                      ],
+                    )
+                  : Row(
+                      spacing: width < 390 ? NdSpace.sm : NdSpace.md,
+                      children: [
+                        ?chip,
+                        if (showPolicyLabel)
+                          Text(
+                            '同名时',
+                            style: NdTextStyle.caption.copyWith(
+                              color: p.textSecondary,
+                            ),
+                          ),
+                        policy,
+                        Expanded(child: summary),
+                        send,
+                      ],
+                    ),
+            ),
           ),
         ],
       ),
-      WindowFileDrop(
-        key: const ValueKey('file-center-drop'),
-        enabled: widget.active && !_busy,
-        onDrop: (paths) => unawaited(_drop(paths)),
-        builder: (_, hovering) => NdDropZone.inline(
-          label: '将文件或文件夹拖到这里',
-          highlighted: hovering,
-          actions: [
-            NdButton(
-              glyph: NdGlyph.add,
-              onPressed: _busy ? null : () => _pick(directory: false),
-              child: const Text('添加文件'),
-            ),
-            NdButton(
-              glyph: NdGlyph.folderPlus,
-              onPressed: _busy ? null : () => _pick(directory: true),
-              child: const Text('添加文件夹'),
-            ),
-          ],
-        ),
-      ),
-      if (_paths.isNotEmpty)
-        Wrap(
-          spacing: NdSpace.xs,
-          runSpacing: NdSpace.xs,
-          children: [
-            for (final MapEntry(key: path, value: directory) in _paths.entries)
-              NdButton(
-                key: ValueKey(('file-center-path', path)),
-                size: NdButtonSize.sm,
-                variant: NdButtonVariant.subtle,
-                glyph: directory ? NdGlyph.folder : NdGlyph.file,
-                trailing: const NdIcon(NdGlyph.close, size: NdSpace.md),
-                onPressed: _busy
-                    ? null
-                    : () => setState(() => _paths.remove(path)),
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 160),
-                  child: Tooltip(
-                    message: '移除 ${fileName(path)}',
-                    child: Text(
-                      fileName(path),
-                      overflow: TextOverflow.ellipsis,
-                      maxLines: 1,
-                    ),
-                  ),
-                ),
-              ),
-          ],
-        ),
-      Align(
-        alignment: Alignment.centerLeft,
-        child: NdSegmented<_SendMode>(
-          value: _mode,
-          options: const {
-            _SendMode.devices: '通过设备列表发送',
-            _SendMode.address: '通过设备代码/别名发送',
-          },
-          onChanged: _busy ? null : (value) => setState(() => _mode = value),
-        ),
-      ),
-      if (_mode == _SendMode.address)
-        NdInput(
-          controller: _address,
-          fieldKey: const ValueKey('file-center-target'),
-          label: '接收设备',
-          hint: '9 位设备代码、设备别名或局域网地址',
-          enabled: !_busy,
-          autocorrect: false,
-          onChanged: (_) => setState(() {}),
-          onSubmitted: (_) => unawaited(_send()),
-        )
-      else
-        _recipientCards(devices),
-      Align(
-        alignment: Alignment.centerLeft,
-        child: NdSelect<String>(
-          value: _conflict,
-          options: transferConflictChoices,
-          label: '遇到同名项目',
-          onChanged: _busy
-              ? null
-              : (value) => setState(() => _conflict = value ?? 'keep_both'),
-        ),
-      ),
-      Center(
-        child: NdButton(
-          key: const ValueKey('file-center-confirm-send'),
-          variant: NdButtonVariant.accent,
-          size: NdButtonSize.lg,
-          glyph: NdGlyph.upload,
-          loading: _sending,
-          onPressed: _canSend ? _send : null,
-          child: const Text('确认发送'),
-        ),
-      ),
-      ListenableBuilder(
-        listenable: widget.transfers,
-        builder: (_, _) => widget.transfers.tasks.isEmpty
-            ? const SizedBox.shrink()
-            : TransferQueueDrawer(transfers: widget.transfers),
-      ),
-    ],
-  );
-
-  Widget _recipientCards(List<FileCenterDevice> devices) {
-    final p = context.nd;
-    final selected = _recipients.toList();
-    final available = NdCard(
-      header: const Text('选择接收设备', style: NdTextStyle.heading),
-      padding: const EdgeInsets.all(NdSpace.md),
-      child: devices.isEmpty
-          ? Text(
-              '没有可选设备，可通过设备代码或局域网地址发送。',
-              style: NdTextStyle.caption.copyWith(color: p.textMuted),
-            )
-          : Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              spacing: NdSpace.xs,
-              children: [
-                for (final item in devices)
-                  NdCheckbox(
-                    key: ValueKey(('file-center-select', item.target)),
-                    label: item.label,
-                    subtitle: switch (item.writable) {
-                      false => '仅只读',
-                      _ when item.online == false => '离线',
-                      true => item.status,
-                      null => '连接后校验写入权限',
-                    },
-                    value: _selected.contains(item.target),
-                    onChanged: _busy || !item.canSelect
-                        ? null
-                        : (value) => setState(() {
-                            if (value) {
-                              _selected.add(item.target);
-                            } else {
-                              _selected.remove(item.target);
-                            }
-                          }),
-                  ),
-              ],
-            ),
-    );
-    final chosen = NdCard(
-      filled: true,
-      header: Text('已选中 ${selected.length} 项', style: NdTextStyle.heading),
-      padding: const EdgeInsets.all(NdSpace.md),
-      child: selected.isEmpty
-          ? Text(
-              '尚未选择设备',
-              style: NdTextStyle.caption.copyWith(color: p.textMuted),
-            )
-          : Column(
-              children: [
-                for (final item in selected)
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          item.label,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                      NdIconButton(
-                        size: NdButtonSize.sm,
-                        glyph: NdGlyph.close,
-                        tooltip: '移除接收设备 ${item.label}',
-                        onPressed: _busy
-                            ? null
-                            : () =>
-                                  setState(() => _selected.remove(item.target)),
-                      ),
-                    ],
-                  ),
-              ],
-            ),
-    );
-    return LayoutBuilder(
-      builder: (_, box) => box.maxWidth >= 428
-          ? Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              spacing: NdSpace.md,
-              children: [
-                Expanded(child: available),
-                Expanded(child: chosen),
-              ],
-            )
-          : Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              spacing: NdSpace.md,
-              children: [available, chosen],
-            ),
     );
   }
 }

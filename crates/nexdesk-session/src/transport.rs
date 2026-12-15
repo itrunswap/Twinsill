@@ -3,7 +3,7 @@
 //! Older peers reject unknown fields in the enclosing offer/answer. Unknown
 //! SDP attributes are ignored by the existing WebRTC engine.
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use nexdesk_core::TransportPreference;
+use nexdesk_core::{NativeVideoIssue, TransportPreference};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -25,6 +25,8 @@ pub struct TransportCapabilities {
     pub native_gather_failed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejection: Option<TransportRejection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_video_issue: Option<NativeVideoIssue>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -42,6 +44,10 @@ pub enum TransportRejection {
 pub enum NativeFallbackReason {
     #[error("the remote does not support Native UDP for this session")]
     RemoteUnsupported,
+    #[error("the remote cannot start native video ({0:?})")]
+    RemoteVideo(NativeVideoIssue),
+    #[error("invalid or incompatible Native UDP signaling response")]
+    NegotiationFailed,
     #[error("local UDP candidate gathering failed")]
     LocalGatherFailed,
     #[error("local UDP candidate gathering timed out")]
@@ -69,6 +75,16 @@ impl NativeFallbackReason {
     pub const fn code(self) -> &'static str {
         match self {
             Self::RemoteUnsupported => "remote_unsupported",
+            Self::RemoteVideo(issue) => match issue {
+                NativeVideoIssue::NoDisplay => "remote_no_display",
+                NativeVideoIssue::ScreenRecordingDenied => "remote_screen_recording_denied",
+                NativeVideoIssue::SystemPicker => "remote_system_picker",
+                NativeVideoIssue::MacosVersion => "remote_macos_version",
+                NativeVideoIssue::SoftwareEncoding => "remote_software_encoding",
+                NativeVideoIssue::Vp8 => "remote_vp8",
+                NativeVideoIssue::Unknown => "remote_unsupported",
+            },
+            Self::NegotiationFailed => "native_negotiation_failed",
             Self::LocalGatherFailed => "local_gather_failed",
             Self::LocalGatherTimeout => "local_gather_timeout",
             Self::RemoteGatherFailed => "remote_gather_failed",
@@ -107,6 +123,7 @@ impl TransportCapabilities {
             native_transport: Some(candidates),
             native_gather_failed: false,
             rejection: None,
+            native_video_issue: None,
         }
     }
 
@@ -117,15 +134,50 @@ impl TransportCapabilities {
             native_transport: None,
             native_gather_failed: true,
             rejection: None,
+            native_video_issue: None,
         }
     }
 
     pub fn rejected(reason: TransportRejection) -> Self {
+        // Old controllers understand the original rejection and ignore the
+        // optional detail. Keep the outer answer and rejection enum compatible.
+        let (reason, native_video_issue) = match reason {
+            TransportRejection::Native(NativeFallbackReason::RemoteVideo(issue)) => {
+                let legacy = if matches!(
+                    issue,
+                    NativeVideoIssue::NoDisplay | NativeVideoIssue::ScreenRecordingDenied
+                ) {
+                    TransportRejection::CaptureUnavailable
+                } else {
+                    TransportRejection::Native(NativeFallbackReason::RemoteUnsupported)
+                };
+                (legacy, Some(issue))
+            }
+            _ => (reason, None),
+        };
         Self {
             transport_engines: Vec::new(),
             native_transport: None,
             native_gather_failed: false,
             rejection: Some(reason),
+            native_video_issue,
+        }
+    }
+
+    pub fn rejection_reason(&self) -> Option<TransportRejection> {
+        use NativeFallbackReason::{RemoteUnsupported, RemoteVideo};
+        use TransportRejection::{CaptureUnavailable, Native};
+        match (self.rejection?, self.native_video_issue) {
+            (
+                CaptureUnavailable,
+                Some(
+                    issue @ (NativeVideoIssue::NoDisplay | NativeVideoIssue::ScreenRecordingDenied),
+                ),
+            ) => Some(Native(RemoteVideo(issue))),
+            (Native(RemoteUnsupported), Some(issue)) if issue != NativeVideoIssue::Unknown => {
+                Some(Native(RemoteVideo(issue)))
+            }
+            (reason, _) => Some(reason),
         }
     }
 
@@ -242,6 +294,45 @@ mod tests {
     const SDP: &str = "v=0\r\ns=-\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n";
 
     #[test]
+    fn video_rejections_preserve_the_v1_reason_and_round_trip_detail() {
+        use NativeFallbackReason::{RemoteUnsupported, RemoteVideo};
+        use TransportRejection::{CaptureUnavailable, Native};
+        for issue in [
+            NativeVideoIssue::NoDisplay,
+            NativeVideoIssue::ScreenRecordingDenied,
+            NativeVideoIssue::SystemPicker,
+            NativeVideoIssue::MacosVersion,
+            NativeVideoIssue::SoftwareEncoding,
+            NativeVideoIssue::Vp8,
+        ] {
+            let mut sdp = SDP.to_owned();
+            let rejection = Native(RemoteVideo(issue));
+            TransportCapabilities::rejected(rejection)
+                .advertise(&mut sdp)
+                .expect("advertise rejection");
+            let parsed = TransportCapabilities::from_sdp(&sdp).expect("decode rejection");
+            assert_eq!(parsed.rejection_reason(), Some(rejection));
+            let legacy = if matches!(
+                issue,
+                NativeVideoIssue::NoDisplay | NativeVideoIssue::ScreenRecordingDenied
+            ) {
+                CaptureUnavailable
+            } else {
+                Native(RemoteUnsupported)
+            };
+            assert_eq!(parsed.rejection, Some(legacy));
+            assert_eq!(
+                TransportCapabilities::rejected(legacy).rejection_reason(),
+                Some(legacy)
+            );
+        }
+        let future: TransportCapabilities = serde_json::from_str(
+            r#"{"transport_engines":[],"rejection":{"native":"remote_unsupported"},"native_video_issue":"future"}"#
+        ).expect("unknown detail");
+        assert_eq!(future.rejection_reason(), Some(Native(RemoteUnsupported)));
+    }
+
+    #[test]
     fn native_requires_both_an_engine_and_candidates() {
         let mut sdp = SDP.to_owned();
         assert!(TransportCapabilities::from_sdp(&sdp).is_none());
@@ -251,6 +342,7 @@ mod tests {
             native_transport: None,
             native_gather_failed: false,
             rejection: None,
+            native_video_issue: None,
         };
         browser.advertise(&mut sdp).unwrap();
         assert!(

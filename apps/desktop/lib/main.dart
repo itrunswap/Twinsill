@@ -21,6 +21,8 @@ import 'ui/brand.dart';
 import 'ui/components/nd_components.dart';
 import 'ui/theme/nd_theme.dart';
 import 'ui/theme/nd_theme_controller.dart';
+import 'wall/wall_window.dart';
+import 'wall/wall_window_screen.dart';
 
 Future<void> main(List<String> arguments) async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -35,6 +37,23 @@ Future<void> main(List<String> arguments) async {
     return;
   }
   final desktop = NativeDesktop.tryLoad(NativePreview.tryLoad());
+  if (arguments.length == 2 && arguments.first == WallWindow.argument) {
+    final launch = WallWindowLaunch.decode(arguments.last);
+    runApp(
+      _DesktopMaterial(
+        initialPreferences: launch.preferences,
+        followWindowTheme: true,
+        bundledFontFamily: bundledFontFamily,
+        downloadDirectories: desktop?.completedDownloadDirectories(),
+        home: (appearance) => WallWindowScreen(
+          native: desktop,
+          initial: launch,
+          appearance: appearance,
+        ),
+      ),
+    );
+    return;
+  }
   if (arguments.length == 2 &&
       arguments.first == FileTransferWindowLaunch.deckArgument) {
     final launch = FileTransferWindowLaunch.decode(arguments.last);

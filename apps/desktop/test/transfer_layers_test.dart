@@ -45,6 +45,7 @@ Future<void> _nativeEvent(WidgetTester tester, String method, Object? args) =>
 
 void main() {
   setUp(() {
+    useEmbeddedWall();
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(
           _texture,
@@ -196,7 +197,7 @@ void main() {
 
       await tester.tap(find.text('添加文件'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('通过设备代码/别名发送'));
+      await tester.tap(find.byKey(const ValueKey('file-center-mode-address')));
       await tester.pumpAndSettle();
       final input = find.byKey(const ValueKey('file-center-target'));
       final send = find.byKey(const ValueKey('file-center-confirm-send'));
@@ -224,6 +225,10 @@ void main() {
       expect(native.requestedVideo, isFalse);
       expect(native.connections, 1);
       expect(find.text('被控端尚未授权文件传输。'), findsOneWidget);
+      expect(
+        tester.getBottomRight(find.text('被控端尚未授权文件传输。')).dy,
+        lessThan(tester.getTopLeft(send).dy),
+      );
       expect(native.preview.stopped, [_target.viewer]);
       expect(files.sessions, isEmpty);
 
@@ -688,14 +693,19 @@ void main() {
         expect(find.text('sample.txt'), findsNothing);
         await tester.tap(find.text('添加文件'));
         await tester.pumpAndSettle();
-        await tester.tap(find.widgetWithText(NdCheckbox, '接收端 A'));
-        await tester.tap(find.widgetWithText(NdCheckbox, '接收端 B'));
+        final recipients = [
+          for (final device
+              in tester.widget<TransferPage>(find.byType(TransferPage)).devices)
+            find.byKey(ValueKey(('file-center-select', device.target))),
+        ];
+        await tester.tap(recipients.first);
+        await tester.tap(recipients.last);
         await tester.pumpAndSettle();
-        expect(find.text('已选中 2 项'), findsOneWidget);
-        await tester.tap(find.byTooltip('移除接收设备 接收端 A'));
+        expect(find.text('2 项 → 2 台设备'), findsOneWidget);
+        await tester.tap(recipients.first);
         await tester.pumpAndSettle();
-        expect(find.text('已选中 1 项'), findsOneWidget);
-        await tester.tap(find.widgetWithText(NdCheckbox, '接收端 A'));
+        expect(find.text('2 项 → 1 台设备'), findsOneWidget);
+        await tester.tap(recipients.first);
         final policy = find.widgetWithText(NdSelect<String>, '保留两份');
         await tester.ensureVisible(policy);
         await tester.tap(policy);

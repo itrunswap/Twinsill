@@ -6,6 +6,7 @@ import '../connection/desktop_settings.dart';
 import '../connection/device_id.dart';
 import '../connection/session_permissions.dart';
 import '../connection/transport_engine.dart';
+import '../connection/window_connection.dart';
 import '../settings/workspace_preferences.dart';
 import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
@@ -43,9 +44,162 @@ class ConnectDialog extends StatefulWidget {
   final bool joinWall;
   final ValueChanged<String>? onAllocationFailed;
 
+  int _startViewer(ConnectionPassword password) => native.connectTarget(
+    address,
+    port,
+    origin,
+    password,
+    forceRelay: settings.forceRelay,
+    transportEngine: preferences.configuredTransportEngine,
+    videoEnabled: videoEnabled,
+  );
+
+  String get _allocationIssue => native.viewerPoolFull
+      ? NativeDesktop.viewerLimitMessage
+      : videoEnabled
+      ? '无法发起连接，请核对连接信息。'
+      : '无法发起纯文件连接，请确认当前版本支持该模式。';
+
+  Future<SessionWindowLaunch> _launch(int id, bool remembered) async {
+    final info = native.inspect(id);
+    final identity = info.identity;
+    final transportEngine = switch (info.transportEngine) {
+      'native-udp-v1' => TransportEnginePreference.nativeUdp,
+      'webrtc' => TransportEnginePreference.webRtc,
+      _ => preferences.transportEngine,
+    };
+    var preset = const SavedSessionPreset();
+    if (videoEnabled && preferences.rememberPresets) {
+      try {
+        preset = await SavedSessionPreset.load(native, origin, identity);
+      } on StateError {
+        // A saved layout is optional, so a storage failure leaves the connection usable.
+      }
+    }
+    return SessionWindowLaunch(
+      viewer: id,
+      displayName: label,
+      address: address,
+      port: port,
+      origin: origin,
+      saved: remembered,
+      settings: settings,
+      preferences: preferences.withTransportEngine(transportEngine),
+      permissions: permissions,
+      identity: identity,
+      preset: preset,
+      videoEnabled: videoEnabled,
+    );
+  }
+
+  /// Child windows must not push a route in the home navigator. Only the
+  /// source window may answer an identity challenge for this attempt.
+  Future<SessionWindowLaunch?> connectSilently(WindowConnection source) async {
+    var rejectedStored = false;
+    final launch = await _attempt(
+      source,
+      password,
+      rejectedStored: () => rejectedStored = true,
+    );
+    if (!rejectedStored || !source.active()) return launch;
+    // The first viewer has already been stopped. One manual retry is allowed
+    // in the originating window, never for an identity mismatch.
+    final entered = await source.password(
+      target: label,
+      permissions: permissions ?? settings.permissions,
+      allowRemember: source.savePasswords?.call() ?? preferences.savePasswords,
+      collaboration: native.collaboration != null,
+    );
+    if (entered == null || !source.active()) return null;
+    return _attempt(source, entered);
+  }
+
+  Future<SessionWindowLaunch?> _attempt(
+    WindowConnection source,
+    ConnectionPassword credential, {
+    VoidCallback? rejectedStored,
+  }) async {
+    if (!source.active()) return null;
+    final id = _startViewer(credential);
+    if (id == 0) {
+      source.report(_allocationIssue);
+      return null;
+    }
+    var transferred = false;
+    var trusted = false;
+    var polls = 0;
+    try {
+      while (source.active()) {
+        // A silent attempt has no home dialog with a cancel button. Bound
+        // stalled native polling, excluding time spent reading a prompt.
+        if (++polls > 1200) {
+          source.report('连接超时，请重试。');
+          return null;
+        }
+        final frame = native.preview.inspect(id);
+        final issue = sessionError(frame.status, byId: origin != null);
+        if (issue != null) {
+          if (credential.stored &&
+              rejectedStored != null &&
+              _passwordIssue(frame.status)) {
+            rejectedStored();
+            return null;
+          }
+          source.report(issue);
+          return null;
+        }
+        if (frame.status == 12 && !trusted) {
+          final fingerprint = native.inspect(id).identity;
+          if (fingerprint != null && fingerprint.isNotEmpty) {
+            if (!await source.confirmIdentity(
+                  label,
+                  fingerprint,
+                  issue: () {
+                    final status = native.preview.inspect(id).status;
+                    if (status == 12 &&
+                        native.inspect(id).identity == fingerprint) {
+                      return null;
+                    }
+                    return sessionError(status, byId: origin != null) ??
+                        '设备身份已变化，请重新连接。';
+                  },
+                ) ||
+                !source.active()) {
+              return null;
+            }
+            if (native.preview.inspect(id).status != 12 ||
+                native.inspect(id).identity != fingerprint ||
+                !native.trust(id)) {
+              source.report('设备身份确认失败，请重新连接。');
+              return null;
+            }
+            trusted = true;
+          }
+        }
+        if (frame.status == 2 &&
+            (!videoEnabled || frame.width > 0 && frame.height > 0)) {
+          final launch = await _launch(
+            id,
+            native.inspect(id).savedCredentials ?? credential.stored,
+          );
+          if (source.active() && native.preview.inspect(id).status == 2) {
+            transferred = true;
+            return launch;
+          }
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      return null;
+    } finally {
+      if (!transferred) await native.preview.stop(id);
+    }
+  }
+
   @override
   State<ConnectDialog> createState() => _ConnectDialogState();
 }
+
+bool _passwordIssue(int status) => status == 4 || status == 14 || status == 21;
 
 class _ConnectDialogState extends State<ConnectDialog> {
   Timer? _timer;
@@ -69,21 +223,9 @@ class _ConnectDialogState extends State<ConnectDialog> {
   }
 
   void _start(ConnectionPassword password) {
-    final id = widget.native.connectTarget(
-      widget.address,
-      widget.port,
-      widget.origin,
-      password,
-      forceRelay: widget.settings.forceRelay,
-      transportEngine: widget.preferences.configuredTransportEngine,
-      videoEnabled: widget.videoEnabled,
-    );
+    final id = widget._startViewer(password);
     if (id == 0) {
-      final issue = widget.native.viewerPoolFull
-          ? NativeDesktop.viewerLimitMessage
-          : widget.videoEnabled
-          ? '无法发起连接，请核对连接信息。'
-          : '无法发起纯文件连接，请确认当前版本支持该模式。';
+      final issue = widget._allocationIssue;
       _fail(issue);
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) widget.onAllocationFailed?.call(issue);
@@ -105,7 +247,7 @@ class _ConnectDialogState extends State<ConnectDialog> {
     final status = frame.status;
     final issue = sessionError(status, byId: widget.origin != null);
     if (issue != null) {
-      _fail(issue, retryPassword: status == 4 || status == 14 || status == 21);
+      _fail(issue, retryPassword: _passwordIssue(status));
       return;
     }
     if (_status != status) {
@@ -127,40 +269,8 @@ class _ConnectDialogState extends State<ConnectDialog> {
     _timer?.cancel();
     final id = _viewer;
     setState(() => _opening = true);
-    final info = widget.native.inspect(id);
-    final identity = info.identity;
-    final transportEngine = switch (info.transportEngine) {
-      'native-udp-v1' => TransportEnginePreference.nativeUdp,
-      'webrtc' => TransportEnginePreference.webRtc,
-      _ => widget.preferences.transportEngine,
-    };
-    var preset = const SavedSessionPreset();
-    if (widget.videoEnabled && widget.preferences.rememberPresets) {
-      try {
-        preset = await SavedSessionPreset.load(
-          widget.native,
-          widget.origin,
-          identity,
-        );
-      } on StateError {
-        // A saved layout is optional, so a storage failure leaves the connection usable.
-      }
-      if (!mounted) return;
-    }
-    final launch = SessionWindowLaunch(
-      viewer: id,
-      displayName: widget.label,
-      address: widget.address,
-      port: widget.port,
-      origin: widget.origin,
-      saved: remembered,
-      settings: widget.settings,
-      preferences: widget.preferences.withTransportEngine(transportEngine),
-      permissions: widget.permissions,
-      identity: identity,
-      preset: preset,
-      videoEnabled: widget.videoEnabled,
-    );
+    final launch = await widget._launch(id, remembered);
+    if (!mounted || _viewer != id) return;
     if (widget.native.preview.inspect(id).status != 2) {
       _opening = false;
       _check();

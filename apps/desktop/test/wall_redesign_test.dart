@@ -122,7 +122,7 @@ void main() {
               child: child!,
             ),
             home: Scaffold(
-              body: WallPage(wall: wall, onConnect: () {}),
+              body: WallPage(wall: wall, onConnect: (_) {}),
             ),
           ),
         );
@@ -131,7 +131,7 @@ void main() {
         expect(actions.hitTestable(), findsOneWidget);
         await tester.tap(actions);
         await tester.pumpAndSettle();
-        expect(find.text('添加到屏幕墙').hitTestable(), findsOneWidget);
+        expect(find.text('添加设备').hitTestable(), findsOneWidget);
         expect(tester.takeException(), isNull);
         await tester.sendKeyEvent(LogicalKeyboardKey.escape);
         await tester.pumpAndSettle();
@@ -369,14 +369,14 @@ void main() {
       );
       await tester.tap(find.byKey(const ValueKey('workspace-nav-wall')));
       await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(NdButton, '添加设备到屏幕墙'));
+      await tester.tap(find.widgetWithText(NdButton, '从近期连接添加'));
       await tester.pumpAndSettle();
-      expect(find.text('批量选择已存设备'), findsOneWidget);
+      expect(find.text('待添加 0 / 4'), findsOneWidget);
       for (final label in ['连接失败工作站', '等待取消工作站', '先成功工作站', '最后一台']) {
-        await tester.tap(find.widgetWithText(NdCheckbox, label));
+        await tester.tap(find.text(label));
         await tester.pump();
       }
-      await tester.tap(find.widgetWithText(NdButton, '连接并加入屏幕墙 (4)'));
+      await tester.tap(find.widgetWithText(NdButton, '加入屏幕墙 (4)'));
       await tester.pumpAndSettle();
       expect(native.attempts.map((attempt) => attempt.$1), ['192.168.1.3']);
       expect(find.text('连接失败'), findsOneWidget);
@@ -403,12 +403,18 @@ void main() {
       expect(find.text('已开 2'), findsOneWidget);
       expect(calls.where((call) => call.method == 'open'), isEmpty);
 
-      await tester.tap(find.byTooltip('添加到屏幕墙'));
+      await tester.tap(find.byTooltip('添加设备'));
       await tester.pumpAndSettle();
-      expect(find.text('已加入'), findsNWidgets(2));
+      await tester.tap(find.text('从近期连接添加'));
+      await tester.pumpAndSettle();
+      expect(find.text('已在屏幕墙'), findsNWidgets(2));
       expect(
         tester
-            .widget<NdCheckbox>(find.widgetWithText(NdCheckbox, '先成功工作站'))
+            .widget<NdCheckbox>(
+              find.byWidgetPredicate(
+                (w) => w is NdCheckbox && w.label == '先成功工作站',
+              ),
+            )
             .onChanged,
         isNull,
       );
@@ -1415,6 +1421,81 @@ void main() {
   });
 
   testWidgets(
+    'focus view keeps its IME choice across control and focus changes',
+    (tester) async {
+      final native = MenuDesktopFixture(control: true);
+      native.collaboration.grant |= CollaborationCapability.text.bit;
+      final wall = WallController(native, onEnded: (_) {});
+      try {
+        final session = await _focusWall(tester, wall);
+        RemoteImeMode mode() =>
+            tester.widget<RemoteSurface>(find.byType(RemoteSurface)).imeMode;
+        expect(mode(), RemoteImeMode.remote);
+        await tester.tap(find.byTooltip('更多工具'));
+        await tester.pumpAndSettle();
+        await _tap(tester, '输入法模式');
+        await _tap(tester, '使用本机输入法直输', option: true);
+        expect(mode(), RemoteImeMode.local);
+        expect(tester.testTextInput.hasAnyClients, isTrue);
+        tester.testTextInput.enterText('屏幕墙');
+        await tester.pump();
+        expect(native.collaboration.textRequests, [(1, 1, '屏幕墙')]);
+        wall.setSyncEnabled(true);
+        await tester.pumpAndSettle();
+        expect(mode(), RemoteImeMode.remote);
+        expect(tester.testTextInput.hasAnyClients, isFalse);
+        expect(
+          tester.widget<RemoteSurface>(find.byType(RemoteSurface)).onCommitText,
+          isNull,
+        );
+        await tester.tap(find.byTooltip('更多工具'));
+        await tester.pumpAndSettle();
+        await _tap(tester, '输入法模式');
+        final local = tester.widget<NdMenuItem>(
+          find.widgetWithText(NdMenuItem, '使用本机输入法直输'),
+        );
+        expect(local.onPressed, isNull);
+        expect(local.hint, contains('群控'));
+        expect(
+          tester
+              .widget<NdMenuItem>(find.widgetWithText(NdMenuItem, '使用被控端输入法'))
+              .selected,
+          isTrue,
+        );
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+        wall.setSyncEnabled(false);
+        await tester.pumpAndSettle();
+        expect(mode(), RemoteImeMode.local);
+        session.toggleControl();
+        await tester.pump();
+        expect(mode(), RemoteImeMode.remote);
+        expect(tester.testTextInput.hasAnyClients, isFalse);
+        session.toggleControl();
+        await tester.pumpAndSettle();
+        expect(mode(), RemoteImeMode.local);
+        wall.back();
+        await tester.pumpAndSettle();
+        expect(tester.testTextInput.hasAnyClients, isFalse);
+        wall.focus(session);
+        await tester.pumpAndSettle();
+        expect(mode(), RemoteImeMode.local);
+        wall.applyPreferences(
+          const WorkspacePreferences({'unicode_input': false}),
+        );
+        await tester.pump();
+        expect(mode(), RemoteImeMode.remote);
+        wall.applyPreferences(const WorkspacePreferences());
+        await tester.pump();
+        expect(mode(), RemoteImeMode.local);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        wall.dispose();
+      }
+    },
+  );
+
+  testWidgets(
     'status disappears, tools update live and fit and follow indicate actual state',
     (tester) async {
       final native = MenuDesktopFixture(control: true);
@@ -1572,7 +1653,7 @@ void main() {
 
           final toolbar = find.byKey(const ValueKey('wall-toolbar'));
           const actions = [
-            '添加到屏幕墙',
+            '添加设备',
             '自动列数',
             '群控同步',
             '传文件',
@@ -1890,14 +1971,14 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byTooltip('自动列数'), findsOneWidget);
 
-    await tester.tap(find.widgetWithText(NdButton, '添加设备到屏幕墙'));
+    await tester.tap(find.widgetWithText(NdButton, '通过 ID / IP 添加'));
     await tester.pumpAndSettle();
-    expect(find.text('输入设备代码 / LAN 地址'), findsOneWidget);
-    await tester.enterText(find.byType(TextField).last, 'Ab12Cd');
-    await tester.tap(find.text('局域网直连'));
+    expect(find.text('← 从近期连接选择'), findsOneWidget);
+    await tester.enterText(find.byType(TextField).at(1), 'Ab12Cd');
+    await tester.tap(find.text('局域网 IP'));
     await tester.pumpAndSettle();
     expect(
-      tester.widget<TextField>(find.byType(TextField).last).controller!.text,
+      tester.widget<TextField>(find.byType(TextField).at(2)).controller!.text,
       isEmpty,
     );
     expect(find.text('53980'), findsOneWidget);
@@ -2119,6 +2200,7 @@ Future<void> _mountShell(
   MenuDesktopFixture? desktop,
   TargetValidator? validator,
 }) async {
+  useEmbeddedWall();
   await tester.binding.setSurfaceSize(size);
   addTearDown(() => tester.binding.setSurfaceSize(null));
   await tester.pumpWidget(

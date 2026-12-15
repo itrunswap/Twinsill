@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart' show ThemeMode;
 import 'package:flutter/services.dart';
 
+import '../connection/window_connection.dart';
 import '../connection/desktop_settings.dart';
 import '../connection/device_id.dart';
 import '../connection/session_permissions.dart';
@@ -134,11 +135,13 @@ abstract final class SessionWindow {
     SessionWindowLaunch launch,
     String title, {
     bool multiTab = true,
+    int? inDeck,
   }) => _operation('open', {
     'id': launch.viewer,
     'title': title,
     'launch': launch.encode(),
     'multiTab': multiTab,
+    'inDeck': ?inDeck,
   });
 
   static Future<bool> focus(int viewer) => _operation('focus', viewer);
@@ -157,9 +160,18 @@ abstract final class SessionWindow {
   static Future<bool> deckReady() => _operation('deckReady');
   static Future<bool> updateTabLabels(bool showDeviceCode) =>
       _operation('tabShowDeviceCode', showDeviceCode);
+  static Future<bool> updateSavePasswords(bool enabled) =>
+      _operation('savePasswords', enabled);
+  static Future<bool> updateImeSettings(WorkspacePreferences preferences) =>
+      _operation('imeSettings', preferences.imeSettings);
   static Future<bool> tabClosed(int tab) => _operation('tabClosed', tab);
   static Future<bool> dockTab(int tab, int viewer, bool controlPaused) =>
       _operation('dockTab', [tab, viewer, controlPaused]);
+  static Future<String?> quickConnectTarget(
+    int tab,
+    Map<String, Object?> request,
+  ) => sendConnectionRequest(_channel, 'quickConnect', [tab, request]);
+
   static Future<bool> quickConnect(int tab) => _operation('quickConnect', tab);
 
   static Future<Map<String, Object?>?> Function(Map<Object?, Object?>)?
@@ -193,6 +205,7 @@ abstract final class SessionWindow {
     Future<Map<String, Object?>?> Function(Map<Object?, Object?>)?
     displayPreferences,
     Future<void> Function(int)? onQuickConnect,
+    Future<String?> Function(int, Map<String, Object?>)? onQuickConnectTarget,
   }) {
     _displayHandler = displayPreferences;
     _channel.setMethodCallHandler(
@@ -214,27 +227,43 @@ abstract final class SessionWindow {
               }
               if ((call.method, call.arguments) case (
                 'quickConnect',
+                [final int tab, final Map request],
+              )) {
+                if (onQuickConnectTarget == null) return false;
+                return onQuickConnectTarget(
+                  tab,
+                  request.cast<String, Object?>(),
+                );
+              }
+              if ((call.method, call.arguments) case (
+                'quickConnect',
                 final int tab,
               )) {
                 await onQuickConnect?.call(tab);
+                return true;
               }
             },
     );
   }
 
   static void onDeckEvents({
+    ConnectionPrompt? prompt,
     void Function(SessionWindowLaunch)? addTab,
     void Function(int)? selectTab,
     Future<void> Function(int)? requestCloseTab,
     Future<void> Function()? requestCloseWindow,
     void Function(bool)? onFullscreenChanged,
     void Function(bool)? onTabLabelsChanged,
+    void Function(bool)? onSavePasswords,
+    void Function(WorkspacePreferences)? onImeSettings,
   }) {
     _channel.setMethodCallHandler(
       addTab == null
           ? null
           : (call) async {
               switch ((call.method, call.arguments)) {
+                case ('connectionPrompt', final Map data):
+                  return dispatchConnectionPrompt(prompt, data);
                 case ('addTab', final String launch):
                   addTab(SessionWindowLaunch.decode(launch));
                 case ('selectTab', final int id):
@@ -247,6 +276,10 @@ abstract final class SessionWindow {
                   onFullscreenChanged?.call(enabled);
                 case ('tabShowDeviceCode', final bool enabled):
                   onTabLabelsChanged?.call(enabled);
+                case ('savePasswords', final bool enabled):
+                  onSavePasswords?.call(enabled);
+                case ('imeSettings', final Map settings):
+                  onImeSettings?.call(WorkspacePreferences.fromJson(settings));
                 case ('themeMode', final String mode):
                   receiveThemeMode(mode);
               }
@@ -256,15 +289,24 @@ abstract final class SessionWindow {
 
   static void onCloseRequested(
     Future<void> Function()? callback, {
+    ConnectionPrompt? prompt,
+    void Function(bool)? onSavePasswords,
     void Function(bool)? onFullscreenChanged,
+    void Function(WorkspacePreferences)? onImeSettings,
   }) {
     _channel.setMethodCallHandler(
       callback == null
           ? null
           : (call) async {
               switch ((call.method, call.arguments)) {
+                case ('connectionPrompt', final Map data):
+                  return dispatchConnectionPrompt(prompt, data);
                 case ('requestClose', _):
                   await callback();
+                case ('savePasswords', final bool enabled):
+                  onSavePasswords?.call(enabled);
+                case ('imeSettings', final Map settings):
+                  onImeSettings?.call(WorkspacePreferences.fromJson(settings));
                 case ('fullscreenChanged', final bool enabled):
                   onFullscreenChanged?.call(enabled);
                 case ('themeMode', final String mode):

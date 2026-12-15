@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -46,7 +48,182 @@ FileTransferWindowLaunch _fileLaunch(int id) => FileTransferWindowLaunch(
   localDeviceCode: '262 065 167',
 );
 
+class _SlowFiles extends _Desktop {
+  _SlowFiles(super.backend);
+  final gate = Completer<void>();
+  bool pending = false;
+  @override
+  Future<Object?> local(Map<String, Object?> req) async {
+    if (req['operation'] == 'recent') {
+      pending = true;
+      await gate.future;
+    }
+    return super.local(req);
+  }
+}
+
+Future<void> _beginFileTest(
+  WidgetTester tester,
+  _Desktop native,
+  _Files backend,
+  List<MethodCall> calls,
+) async {
+  tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(_window, (
+    call,
+  ) async {
+    calls.add(call);
+    return true;
+  });
+  addTearDown(
+    () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      _window,
+      null,
+    ),
+  );
+  await tester.binding.setSurfaceSize(const Size(1060, 720));
+  addTearDown(() => tester.binding.setSurfaceSize(null));
+  final center = TransferCenter.withTransport(backend.request, backend.inspect);
+  addTearDown(center.dispose);
+  center.setDownloadRoot(r'C:\Downloads');
+  await tester.pumpWidget(
+    MaterialApp(
+      theme: buildNexDeskTheme(Brightness.light),
+      home: FileTransferDeckScreen(
+        native: native,
+        initial: _fileLaunch(7),
+        transfers: center,
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+  await tester.pump(TransferCenter.pollInterval);
+}
+
 void main() {
+  testWidgets('close all asks again if a file tab arrived while confirming', (
+    tester,
+  ) async {
+    final backend = _Files();
+    backend.jobs[7] = [
+      {'id': 7, 'label': 'test.txt', 'phase': 'transferring', 'size': 100},
+    ];
+    final calls = <MethodCall>[];
+    await _beginFileTest(tester, _Desktop(backend), backend, calls);
+    final close = _runner(tester, 'requestCloseWindow');
+    await tester.pumpAndSettle();
+    await _runner(tester, 'addTab', _fileLaunch(8).encode());
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认关闭'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('确认关闭当前 2 个标签'), findsOneWidget);
+    expect(calls.where((call) => call.method == 'tabClosed'), isEmpty);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    await close;
+    expect(calls.where((call) => call.method == 'tabClosed'), isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('file deck closing during history read', (tester) async {
+    final backend = _Files();
+    backend.jobs[7] = [
+      {'id': 7, 'label': 'test.txt', 'phase': 'transferring', 'size': 100},
+    ];
+    final native = _SlowFiles(backend);
+    final calls = <MethodCall>[];
+    await _beginFileTest(tester, native, backend, calls);
+    await tester.tap(find.byKey(const ValueKey('file-deck-add')));
+    await tester.pumpAndSettle();
+    expect(native.pending, isTrue);
+    final closing = _runner(tester, 'requestCloseWindow');
+    await tester.pumpAndSettle();
+    expect(find.text('关闭文件传输窗口？'), findsOneWidget);
+    native.gate.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('从近期设备新建文件标签'), findsNothing);
+    expect(find.text('确认关闭').hitTestable(), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    await closing;
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+  testWidgets('source switches while file form is open', (tester) async {
+    final backend = _Files();
+    final native = _Desktop(backend);
+    final calls = <MethodCall>[];
+    await _beginFileTest(tester, native, backend, calls);
+    await tester.tap(find.byKey(const ValueKey('file-deck-add')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('历史设备'));
+    await tester.pumpAndSettle();
+    await _runner(tester, 'addTab', _fileLaunch(8).encode());
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('打开文件标签'));
+    await tester.pumpAndSettle();
+    expect(calls.last.arguments, [7, '192.168.0.9', 53980, null]);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+  testWidgets('source removal cancels file form', (tester) async {
+    final backend = _Files();
+    final native = _Desktop(backend);
+    final calls = <MethodCall>[];
+    await _beginFileTest(tester, native, backend, calls);
+    await tester.tap(find.byKey(const ValueKey('file-deck-add')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('历史设备'));
+    await tester.pumpAndSettle();
+    await _runner(tester, 'addTab', _fileLaunch(8).encode());
+    await tester.pumpAndSettle();
+
+    await _runner(tester, 'requestCloseTab', 7);
+    await tester.pumpAndSettle();
+    expect(find.text('打开文件标签'), findsNothing);
+    expect(calls.where((c) => c.method == 'quickConnect'), isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+  testWidgets('picker follows opened and closed file tabs', (tester) async {
+    final backend = _Files();
+    final native = _Desktop(backend);
+    final calls = <MethodCall>[];
+    await _beginFileTest(tester, native, backend, calls);
+    await tester.tap(find.byKey(const ValueKey('file-deck-add')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('历史设备'));
+    await tester.pumpAndSettle();
+
+    bool canSubmit() =>
+        tester
+            .widget<NdButton>(find.widgetWithText(NdButton, '打开文件标签'))
+            .onPressed !=
+        null;
+    expect(canSubmit(), isTrue);
+    final recent = FileTransferWindowLaunch(
+      session: const SessionWindowLaunch(
+        viewer: 9,
+        address: '192.168.0.9',
+        port: 53980,
+        origin: null,
+        settings: DesktopSettings(),
+        saved: false,
+        videoEnabled: false,
+      ),
+      localName: '本机测试',
+    );
+    await _runner(tester, 'addTab', recent.encode());
+    await tester.pumpAndSettle();
+    expect(find.text('标签已开'), findsOneWidget);
+    expect(canSubmit(), isFalse);
+    await _runner(tester, 'requestCloseTab', 9);
+    await tester.pumpAndSettle();
+    expect(find.text('标签已开'), findsNothing);
+    expect(canSubmit(), isFalse);
+    await tester.tap(find.text('历史设备'));
+    await tester.pumpAndSettle();
+    expect(canSubmit(), isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   for (final brightness in Brightness.values) {
     testWidgets('file tabs meet the content edge in ${brightness.name}', (
       tester,
@@ -171,6 +348,18 @@ void main() {
         .target
         .viewer;
     expect(visibleViewer(), 7);
+    final prompt = _runner(tester, 'connectionPrompt', {
+      'target': '工作站',
+      'allowRemember': true,
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('记住密码'), findsOneWidget);
+    await _runner(tester, 'savePasswords', false);
+    await tester.pumpAndSettle();
+    expect(find.text('记住密码'), findsNothing);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    await prompt;
     expect(find.text('本机测试 (262 065 167)'), findsOneWidget);
     expect(find.text('共享目录 · 读写'), findsOneWidget);
     expect(
@@ -205,12 +394,27 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('file-deck-tab-7')));
     await tester.pumpAndSettle();
     expect(visibleViewer(), 7);
+    desktop.hasHistory = false;
     await tester.tap(find.byKey(const ValueKey('file-deck-add')));
     await tester.pumpAndSettle();
-    expect(find.text('新建文件传输标签页'), findsOneWidget);
-    await tester.tap(find.byType(NdSelect<RecentDevice?>));
+    expect(find.text('连接新设备（文件传输）'), findsOneWidget);
+    expect(find.text('9 位设备 ID（例如 731 048 295）'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    desktop.hasHistory = true;
+    await tester.tap(find.byKey(const ValueKey('file-deck-add')));
+    await tester.pumpAndSettle();
+    expect(find.text('从近期设备新建文件标签'), findsOneWidget);
+    await tester.tap(find.text('通过 ID / IP 添加 →'));
+    await tester.pumpAndSettle();
+    expect(find.text('连接新设备（文件传输）'), findsOneWidget);
+    expect(find.text('记住密码'), findsNothing);
+    expect(find.text('分组'), findsNothing);
+    await tester.tap(find.text('← 从近期连接选择'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('历史设备'));
+    await tester.pump();
+    await tester.tap(find.text('打开文件标签'));
     await tester.pumpAndSettle();
     expect(calls.last.method, 'quickConnect');
     expect(calls.last.arguments, [7, '192.168.0.9', 53980, null]);
@@ -297,6 +501,13 @@ void main() {
     final requested = _runner(tester, 'requestCloseWindow');
     await tester.pumpAndSettle();
     expect(find.text('关闭文件传输窗口？'), findsOneWidget);
+    final blocked = _runner(tester, 'connectionPrompt', {
+      'target': '工作站',
+      'fingerprint': '01-02',
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('核对设备指纹'), findsNothing);
+    await blocked;
     expect(find.textContaining('远程协助窗口继续运行'), findsOneWidget);
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
@@ -654,6 +865,7 @@ class _Desktop extends MenuDesktopFixture {
 
   final companionRequests = <int>[];
   bool full = false;
+  bool hasHistory = true;
   @override
   bool get viewerPoolFull => full;
 
@@ -663,13 +875,14 @@ class _Desktop extends MenuDesktopFixture {
   @override
   Future<Object?> local(Map<String, Object?> request) async =>
       request['operation'] == 'recent'
-      ? const [
-          {
-            'label': '历史设备',
-            'endpoint': '192.168.0.9:53980',
-            'address': '192.168.0.9',
-            'port': 53980,
-          },
+      ? [
+          if (hasHistory)
+            const {
+              'label': '历史设备',
+              'endpoint': '192.168.0.9:53980',
+              'address': '192.168.0.9',
+              'port': 53980,
+            },
         ]
       : super.local(request);
 

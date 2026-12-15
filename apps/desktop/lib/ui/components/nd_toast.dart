@@ -16,14 +16,18 @@ class NdToastOverlay extends StatefulWidget {
     BuildContext context,
     String message, {
     NdBadgeTone tone = NdBadgeTone.neutral,
-  }) => notifier(context, tone: tone)(message);
+    double bottomInset = 0,
+  }) => notifier(context, tone: tone, bottomInset: bottomInset)(message);
 
   static ValueChanged<String> notifier(
     BuildContext context, {
     NdBadgeTone tone = NdBadgeTone.neutral,
+    double bottomInset = 0,
   }) {
     final overlay = context.findAncestorStateOfType<_NdToastOverlayState>();
-    if (overlay != null) return (message) => overlay._push(message, tone);
+    if (overlay != null) {
+      return (message) => overlay._push(message, tone, bottomInset);
+    }
     final messenger = ScaffoldMessenger.maybeOf(context);
     return (message) {
       if (messenger != null && messenger.mounted) {
@@ -39,11 +43,11 @@ class NdToastOverlay extends StatefulWidget {
 class _NdToastOverlayState extends State<NdToastOverlay> {
   final _messages = <_ToastMessage>[];
 
-  void _push(String text, NdBadgeTone tone) {
+  void _push(String text, NdBadgeTone tone, double bottomInset) {
     if (!mounted) return;
     setState(() {
       if (_messages.length == 3) _messages.removeAt(0);
-      _messages.add(_ToastMessage(text, tone));
+      _messages.add(_ToastMessage(text, tone, bottomInset));
     });
   }
 
@@ -55,7 +59,13 @@ class _NdToastOverlayState extends State<NdToastOverlay> {
       if (_messages.isNotEmpty)
         PositionedDirectional(
           end: NdSpace.lg,
-          bottom: NdSpace.xxl,
+          bottom:
+              NdSpace.xxl +
+              _messages.fold<double>(
+                0,
+                (inset, message) =>
+                    message.bottomInset > inset ? message.bottomInset : inset,
+              ),
           child: SafeArea(
             child: ConstrainedBox(
               constraints: BoxConstraints(
@@ -84,10 +94,11 @@ class _NdToastOverlayState extends State<NdToastOverlay> {
 }
 
 class _ToastMessage {
-  _ToastMessage(this.text, this.tone);
+  _ToastMessage(this.text, this.tone, this.bottomInset);
 
   final String text;
   final NdBadgeTone tone;
+  final double bottomInset;
 }
 
 class _Toast extends StatefulWidget {

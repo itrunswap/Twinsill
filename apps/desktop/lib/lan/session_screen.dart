@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../connection/window_connection.dart';
 import '../connection/video_quality.dart';
 import '../preview/native_preview.dart';
 import '../settings/workspace_preferences.dart';
@@ -11,6 +12,7 @@ import '../transfer/transfer_center.dart';
 import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
 import 'connection_password.dart';
+import '../session/cascading_menu.dart';
 import '../session/display_preview_bar.dart';
 import '../session/floating_control_menu.dart';
 import '../session/session_controller.dart';
@@ -31,12 +33,16 @@ class LanSessionScreen extends StatefulWidget {
     super.key,
     required this.native,
     required this.launch,
+    this.imeSettings,
+    this.passwordPolicy,
     this.deckTab,
     this.transfers,
   });
 
   final NativeDesktop native;
   final SessionWindowLaunch launch;
+  final WorkspacePreferences? imeSettings;
+  final WindowPasswordPolicy? passwordPolicy;
   final SessionDeckTab? deckTab;
   final TransferCenter? transfers;
 
@@ -107,6 +113,9 @@ final class SessionDeckTab extends ChangeNotifier {
 
   void focusRemote() => _screen?._focus.requestFocus();
   void toggleControl() => _screen?._toggleControl();
+  Future<Object?> connectionPrompt(Map<Object?, Object?> data) async =>
+      _screen?._connectionPrompt(data);
+
   Future<void> close({required bool confirmed}) async {
     await _screen?._confirmClose(confirmed: confirmed);
   }
@@ -124,6 +133,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     with WidgetsBindingObserver
     implements SessionDisplayController {
   final _focus = FocusNode(debugLabel: 'remote desktop');
+  final _controlMenu = NdMenuController();
   late final _popovers =
       widget.deckTab?.popovers ??
       SessionPopoverController(focusRemote: _focus.requestFocus);
@@ -138,7 +148,13 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   String? _issue;
   PreviewState get _frames => _session.frames;
   DesktopInfo get _info => _session.info;
-  late bool _canUseSaved = widget.launch.saved && _preferences.savePasswords;
+  late final _passwords =
+      widget.passwordPolicy ??
+      WindowPasswordPolicy(
+        widget.native,
+        widget.launch.preferences.savePasswords,
+      );
+  late bool _canUseSaved = widget.launch.saved;
   bool _askingPassword = false;
   bool _qualityDefaultsDone = false;
   bool _qualityPending = false;
@@ -177,6 +193,8 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   bool get _full => widget.deckTab?.fullscreen.value ?? _windowFullscreen;
   late bool _scaleCursor = _preferences.scaleCursor;
   bool _menuOpen = false;
+  @override
+  RemoteImeMode? imeModeOverride;
   late bool _controlPaused = widget.launch.controlPaused;
   late bool _ownsViewer = !widget.launch.fromWall;
   bool _appVisible = true, _appFocused = true;
@@ -184,7 +202,25 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   bool get _videoVisible => _active && _appVisible;
   bool _confirmingClose = false;
   bool _closing = false;
-  WorkspacePreferences get _preferences => widget.launch.preferences;
+  WorkspacePreferences? _updatedPreferences;
+  WorkspacePreferences get _preferences =>
+      _updatedPreferences ?? widget.launch.preferences;
+
+  void _applyImeSettings(WorkspacePreferences? settings) {
+    _updatedPreferences = settings == null
+        ? null
+        : widget.launch.preferences.withImeSettings(settings);
+  }
+
+  @override
+  void didUpdateWidget(LanSessionScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.imeSettings != oldWidget.imeSettings ||
+        widget.launch.preferences != oldWidget.launch.preferences) {
+      _applyImeSettings(widget.imeSettings);
+    }
+  }
+
   bool get _canDock =>
       !_closing && widget.launch.fromWall && _ownsViewer && _texture != null;
 
@@ -192,12 +228,16 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _applyImeSettings(widget.imeSettings);
     if (widget.deckTab case final tab?) {
       tab._screen = this;
       WidgetsBinding.instance.addPostFrameCallback((_) => _notifyDeck());
     } else {
       SessionWindow.onCloseRequested(
         _confirmClose,
+        prompt: _connectionPrompt,
+        onSavePasswords: _passwords.update,
+        onImeSettings: (value) => setState(() => _applyImeSettings(value)),
         onFullscreenChanged: (enabled) {
           if (mounted && enabled != _full) {
             _setMenu(false);
@@ -276,20 +316,36 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     }
   }
 
+  bool get _canReconnect =>
+      _active && !_closing && !_confirmingClose && _viewer == null;
+
   Future<void> _reconnect() async {
-    if (_viewer != null || _askingPassword) return;
+    if (!_canReconnect || _askingPassword) return;
     _askingPassword = true;
-    final password = await askConnectionPassword(
-      context,
-      target: _targetLabel,
-      saved: _canUseSaved,
-      offersCollaboration: widget.native.collaboration != null,
-      permissions:
-          widget.launch.permissions ?? widget.launch.settings.permissions,
-      allowRemember: _preferences.savePasswords,
-    );
-    _askingPassword = false;
-    if (!mounted || password == null) return;
+    final ConnectionPassword? password;
+    try {
+      await _passwords.refresh();
+      if (!mounted || !_canReconnect) return;
+      final entered = await askConnectionPassword(
+        context,
+        target: _targetLabel,
+        saved: _canUseSaved,
+        offersCollaboration: widget.native.collaboration != null,
+        permissions:
+            widget.launch.permissions ?? widget.launch.settings.permissions,
+        passwordPolicy: _passwords,
+      );
+      if (!mounted || entered == null || !_canReconnect) return;
+      await _passwords.refresh();
+      if (!mounted || !_canReconnect) return;
+      password = entered.withSavePolicy(_passwords.value);
+    } finally {
+      _askingPassword = false;
+    }
+    if (password == null) {
+      setState(() => _issue = '已关闭保存密码，请重新连接并手动输入密码。');
+      return;
+    }
     final id = widget.native.connectTarget(
       widget.launch.address,
       widget.launch.port,
@@ -414,7 +470,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     }
     if (_session.ready) {
       if (_info.savedCredentials case final saved?) {
-        _canUseSaved = saved && _preferences.savePasswords;
+        _canUseSaved = saved;
       }
       if (!_qualityDefaultsDone || !_volumeApplied) {
         _applySessionDefaults(id, _toolbar);
@@ -535,6 +591,18 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   void _release() {
     _localShortcuts.clear();
     _session.release();
+  }
+
+  Future<Object?> _connectionPrompt(Map<Object?, Object?> data) async {
+    if (!mounted || !_active || _closing || _confirmingClose) return null;
+    _popovers.closeAll();
+    if (_controlMenu.isOpen) {
+      // Closing the floating menu synchronously releases input via _setMenu.
+      _controlMenu.close();
+    } else {
+      _release();
+    }
+    return showConnectionPrompt(context, data, passwordPolicy: _passwords);
   }
 
   Future<void> _stop([String? issue]) async {
@@ -727,6 +795,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   @override
   void dispose() {
     _resetQualityDefaults();
+    if (widget.passwordPolicy == null) _passwords.dispose();
     WidgetsBinding.instance.removeObserver(this);
     if (widget.deckTab case final tab?) {
       if (tab._screen == this) tab._screen = null;
@@ -799,6 +868,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
                                 preview: widget.native.preview,
                                 active: active,
                                 child: FloatingControlMenu(
+                                  controller: _controlMenu,
                                   session: this,
                                   modes: _modes,
                                   popovers: _popovers,
@@ -808,6 +878,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
                                   onOpenChanged: _setMenu,
                                   onFullscreen: _toggleFullscreen,
                                   onKeys: _shortcut,
+                                  onImeChanged: _changeIme,
                                   onEnd: _requestClose,
                                   onToggleControl: _toggleControl,
                                   onDockToWall: dock,
@@ -836,6 +907,13 @@ class _LanSessionScreenState extends State<LanSessionScreen>
           topInset: FloatingControlMenu.anchorClearance,
           child: child,
         );
+
+  void _changeIme(RemoteImeMode mode) {
+    if (mode == RemoteImeMode.local && !canLocalIme) return;
+    _release();
+    setState(() => imeModeOverride = mode);
+    if (_active && _appFocused && !_closing) _focus.requestFocus();
+  }
 
   void _toggleControl() {
     _release();
@@ -935,6 +1013,8 @@ class _LanSessionScreenState extends State<LanSessionScreen>
             frameHeight: _frames.height,
             generation: _info.generation,
             canInput: !_menuOpen && canControl,
+            imeMode: effectiveImeMode,
+            onCommitText: SessionToolActions(context, this).imeSender,
             scale: _scale,
             measurements: measurements,
             zoomPercent: _zoomPercent,

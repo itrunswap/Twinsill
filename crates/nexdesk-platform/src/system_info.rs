@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 #[serde(default)]
 pub struct SystemInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu: Option<String>,
@@ -21,9 +23,63 @@ pub const fn system_name() -> &'static str {
     platform::OS
 }
 
+pub fn host_name() -> Option<&'static str> {
+    static NAME: OnceLock<Option<String>> = OnceLock::new();
+    NAME.get_or_init(|| computer_name().as_deref().and_then(normalize_host_name))
+        .as_deref()
+}
+
+fn normalize_host_name(raw: &str) -> Option<String> {
+    let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let clean = clean.trim();
+    #[cfg(unix)]
+    let clean = clean
+        .strip_suffix(".local")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(clean)
+        .trim();
+    let mut short: String = clean.chars().take(64).collect();
+    short.truncate(short.trim_end().len());
+    (!short.is_empty()).then_some(short)
+}
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn computer_name() -> Option<String> {
+    use windows_sys::Win32::System::SystemInformation::{
+        ComputerNameDnsHostname, GetComputerNameExW,
+    };
+
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    // SAFETY: len is the number of writable UTF-16 units in buf. On success
+    // the API returns the length excluding the terminating NUL.
+    if unsafe { GetComputerNameExW(ComputerNameDnsHostname, buf.as_mut_ptr(), &mut len) } != 0
+        && let Some(units) = buf.get(..len as usize)
+        && let Ok(name) = String::from_utf16(units)
+        && !name.trim().is_empty()
+    {
+        return Some(name);
+    }
+    std::env::var("COMPUTERNAME").ok()
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn computer_name() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: buf remains writable for the full size passed to gethostname.
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    std::str::from_utf8(&buf[..end]).ok().map(str::to_owned)
+}
+
 pub fn system_info() -> &'static SystemInfo {
     static INFO: OnceLock<SystemInfo> = OnceLock::new();
     INFO.get_or_init(|| SystemInfo {
+        host_name: host_name().map(str::to_owned),
         cpu: platform::cpu(),
         gpu: platform::gpu(),
         memory_bytes: platform::memory(),
@@ -242,9 +298,27 @@ mod tests {
     }
 
     #[test]
+    fn computer_name_is_present_and_safe_for_display() {
+        let name = host_name().expect("local computer name");
+        assert!(!name.is_empty() && name.trim() == name);
+        assert!(!name.chars().any(char::is_control));
+        assert!(name.chars().count() <= 64);
+        assert_eq!(system_info().host_name.as_deref(), Some(name));
+    }
+
+    #[test]
+    fn computer_name_trims_whitespace_exposed_by_the_character_limit() {
+        let prefix = "机".repeat(63);
+        assert_eq!(normalize_host_name(&format!("{prefix} 后缀")), Some(prefix));
+        assert_eq!(normalize_host_name(&"机".repeat(65)), Some("机".repeat(64)));
+        assert_eq!(normalize_host_name(" \t\r\n "), None);
+    }
+
+    #[test]
     fn omitted_hardware_fields_stay_optional() {
         let info = serde_json::from_str::<SystemInfo>(r#"{"os":"Linux"}"#).unwrap();
         assert_eq!(info.os, "Linux");
+        assert_eq!(info.host_name, None);
         assert_eq!(info.cpu, None);
         assert_eq!(
             serde_json::to_value(info).unwrap(),

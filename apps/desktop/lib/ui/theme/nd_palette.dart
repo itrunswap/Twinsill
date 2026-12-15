@@ -63,6 +63,8 @@ final class NexDeskPalette extends ThemeExtension<NexDeskPalette> {
   final Color dangerText;
 
   bool get isDark => brightness == Brightness.dark;
+  Color get workspaceHighlight =>
+      isDark ? bgSubtle : Color.lerp(bgSubtle, accentSoft, .28)!;
   Color get fileTabStrip => isDark ? bgShell : const Color(0xFFE6ECF5);
   (Color, Color) get fileDrive => isDark
       ? const (Color(0xFF9BAABD), Color(0xFF617288))

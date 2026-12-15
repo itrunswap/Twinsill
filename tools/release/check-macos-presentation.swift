@@ -5,20 +5,51 @@ import CoreVideo
 enum CheckMacPresentation {
   static func main() {
     _ = NSApplication.shared
-    for screen in [NSRect(x: 0, y: 24, width: 1440, height: 850),
+    for screen in [NSRect(x: 0, y: 24, width: 1920, height: 1080),
+                   NSRect(x: 0, y: 24, width: 1440, height: 850),
                    NSRect(x: -1280, y: 140, width: 1280, height: 700),
                    NSRect(x: 100, y: 50, width: 600, height: 360)] {
-      let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .resizable],
+      let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
                             backing: .buffered, defer: false)
       let controller = NSViewController()
       controller.view = NSView(frame: .zero)
-      configureSessionContent(window, controller: controller, visibleFrame: screen)
+      configureWindowContent(window, controller: controller, role: .sessionDeck, visibleFrame: screen)
       let size = window.contentRect(forFrameRect: window.frame).size
       precondition(screen.contains(window.frame))
       precondition(size.width >= min(500, screen.width * 0.8))
       precondition(window.contentMinSize.width <= size.width && window.contentMinSize.height <= size.height)
-      precondition(controller.view.frame.size == size && abs(size.width - size.height * 16 / 9) < 2)
+      precondition(window.frame.width <= screen.width * 0.9 && window.frame.height <= screen.height * 0.9)
+      precondition(controller.view.frame.size == size && abs(size.width - (size.height - 38) * 16 / 9) < 2)
+      if screen.width == 1920 {
+        precondition(size == NSSize(width: 1280, height: 758))
+        precondition(window.contentMinSize == NSSize(width: 640, height: 400))
+      }
       print("usable screen \(screen), initial content \(size) points")
+    }
+
+    for role in [DesktopWindowRole.main, .fileDeck, .wall] {
+      let screen = NSRect(x: -1920, y: 0, width: 1920, height: 1080)
+      let window = NSWindow(contentRect: .zero, styleMask: [.titled, .resizable],
+                            backing: .buffered, defer: false)
+      let controller = NSViewController()
+      controller.view = NSView(frame: .zero)
+      configureWindowContent(window, controller: controller, role: role, visibleFrame: screen)
+      precondition(window.contentRect(forFrameRect: window.frame).size == role.initialSize)
+      precondition(window.contentMinSize == role.minimum)
+      if role == .wall {
+        precondition(role.initialSize == NSSize(width: 1280, height: 760))
+        precondition(role.minimum == NSSize(width: 720, height: 460))
+        precondition(!window.collectionBehavior.contains(.fullScreenNone))
+      }
+      if role == .main {
+        precondition(window.contentMaxSize == NSSize(width: 1160, height: 740))
+        precondition(window.collectionBehavior.contains(.fullScreenNone))
+        precondition(window.standardWindowButton(.zoomButton)?.isEnabled != true)
+      }
+      let oversized = NSRect(x: -2000, y: -100, width: 3000, height: 2000)
+      configureWindowContent(window, controller: controller, role: role, visibleFrame: screen,
+                             saved: oversized)
+      precondition(screen.contains(window.frame))
     }
 
     let width = 320, height = 48

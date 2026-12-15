@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nexdesk_core::{DeviceId, LanEndpoint, TransportPreference};
+use nexdesk_core::{DeviceId, LanEndpoint, NativeVideoIssue, TransportPreference};
 use nexdesk_directory::{DirectoryClient, ServerOrigin};
 use nexdesk_media::{MediaStats, PeerConnectionState, TransportEngine};
 use nexdesk_session::{
@@ -71,6 +71,13 @@ const NATIVE_FIRST_FRAME_TIMEOUT: u32 = 34;
 const NATIVE_STARTUP_FAILED: u32 = 35;
 const NATIVE_LINK_LOST: u32 = 36;
 const TRANSPORT_PREFERENCE_UNAVAILABLE: u32 = 37;
+const NATIVE_REMOTE_NO_DISPLAY: u32 = 38;
+const NATIVE_REMOTE_SYSTEM_PICKER: u32 = 39;
+const NATIVE_REMOTE_MACOS_VERSION: u32 = 40;
+const NATIVE_REMOTE_SOFTWARE_ENCODING: u32 = 41;
+const NATIVE_REMOTE_VP8: u32 = 42;
+const NATIVE_NEGOTIATION_FAILED: u32 = 43;
+const NATIVE_REMOTE_SCREEN_RECORDING_DENIED: u32 = 44;
 const MAX_OUTPUT: usize = 64 * 1024;
 const DEVICE_AUTHORIZATION: u32 = 8;
 const AUTO_CONFIRM_IDENTITY: u32 = 16;
@@ -218,6 +225,14 @@ pub(crate) enum Target {
     Directory(ServerOrigin, DeviceId),
 }
 
+fn history_label(id: &str, label: String, host_name: String) -> String {
+    if (label.is_empty() || label == id) && !host_name.is_empty() {
+        host_name
+    } else {
+        label
+    }
+}
+
 impl Target {
     pub(crate) fn history_device_id(&self) -> String {
         match self {
@@ -233,13 +248,13 @@ impl Target {
                 .ok()?
                 .into_iter()
                 .find(|device| device.endpoint == id)
-                .map(|device| device.label),
+                .map(|device| history_label(id, device.label, device.host_name)),
             Self::Directory(origin, _) => store
                 .directory_recent()
                 .ok()?
                 .into_iter()
                 .find(|device| device.origin == origin.as_str() && device.device == id)
-                .map(|device| device.label),
+                .map(|device| history_label(id, device.label, device.host_name)),
         }
     }
 
@@ -309,6 +324,7 @@ impl QueuedAction {
 }
 
 struct Commands {
+    metadata: watch::Sender<RecentMetadata>,
     actions: mpsc::Receiver<QueuedAction>,
     trusted: watch::Receiver<bool>,
     release: watch::Receiver<u64>,
@@ -519,6 +535,7 @@ fn spawn_viewer(options: ConnectOptions) -> u64 {
         return 0;
     };
     let commands = Commands {
+        metadata: watch::Sender::new(RecentMetadata::default()),
         actions: receive_actions,
         trusted: trust,
         release: release_requests,
@@ -709,12 +726,26 @@ struct PreparedConnection {
 
 // Includes the credential lock, OS key store and preset reads. The SQLite
 // connection is opened and dropped on the blocking pool.
-fn prepare_connection(mut options: ConnectOptions) -> Result<PreparedConnection, u32> {
-    let stored = Store::open();
+fn prepare_connection(
+    mut options: ConnectOptions,
+    stored: Result<Store, StoreError>,
+) -> Result<PreparedConnection, u32> {
     let workspace = stored
         .as_ref()
         .ok()
         .and_then(|store| store.workspace_preferences().ok());
+    // A long-lived window can submit a request built under an old preference.
+    // Manual credentials remain usable even when the preference cannot be read.
+    if !workspace.as_ref().is_some_and(|prefs| prefs.save_passwords) {
+        options.remember = false;
+        if options.code.is_none() {
+            return Err(if workspace.is_some() {
+                CREDENTIALS
+            } else {
+                SAVED_CREDENTIAL_UNAVAILABLE
+            });
+        }
+    }
     // A session uses the same engine through every reconnect and control upgrade.
     let transport_engine = match options.transport_engine.or_else(|| {
         workspace
@@ -800,8 +831,8 @@ async fn run(viewer: &Viewer, options: ConnectOptions, commands: Commands) -> u3
     let mode = options.target.mode();
     let mut connected = None;
     let status = run_session(viewer, options, commands, &mut connected).await;
-    // Only wait for the first-frame write after media has stopped. Preserve
-    // connected -> ended ordering even for a very short session.
+    // Drain the first-frame write and any last identity update after media
+    // stops, preserving connected -> ended ordering even for short sessions.
     if let Some(write) = connected {
         let _ = write.await;
     }
@@ -827,6 +858,62 @@ async fn run(viewer: &Viewer, options: ConnectOptions, commands: Commands) -> u3
     status
 }
 
+#[derive(Clone, Default, PartialEq, Eq)]
+struct RecentMetadata {
+    name: Option<String>,
+    os: Option<String>,
+}
+
+impl RecentMetadata {
+    // Older peers and transient states may only carry part of the identity.
+    fn observe(&mut self, state: &DesktopState) -> bool {
+        let name = state
+            .host_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let os = [state.host_os.as_deref(), Some(&state.os)]
+            .into_iter()
+            .flatten()
+            .find_map(|raw| {
+                ["windows", "macos", "linux"]
+                    .into_iter()
+                    .find(|os| os.eq_ignore_ascii_case(raw.trim()))
+            });
+        let mut changed = false;
+        for (field, value) in [(&mut self.name, name), (&mut self.os, os)] {
+            if let Some(value) = value
+                && field.as_deref() != Some(value)
+            {
+                *field = Some(value.to_owned());
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn save(
+        &self,
+        target: &Target,
+        store: &Store,
+        identity: HostIdentity,
+        token: u64,
+    ) -> Result<(), StoreError> {
+        let origin = match target {
+            Target::Lan(_) => "",
+            Target::Directory(origin, _) => origin.as_str(),
+        };
+        store.update_connection_metadata(
+            origin,
+            &target.history_device_id(),
+            identity,
+            token,
+            self.name.as_deref(),
+            self.os.as_deref(),
+        )
+    }
+}
+
 fn record_connected(
     info: Arc<Mutex<DesktopInfo>>,
     target: Target,
@@ -834,8 +921,9 @@ fn record_connected(
     remember: Option<ConnectionSecret>,
     token: u64,
     open_store: impl FnOnce() -> Result<Store, StoreError> + Send + 'static,
-) -> tokio::task::JoinHandle<()> {
+) -> tokio::task::JoinHandle<Option<(HostIdentity, u64, RecentMetadata)>> {
     tokio::task::spawn_blocking(move || {
+        let mut recorded = None;
         let result = open_store().map(|store| {
             let logged = store
                 .record_session("outgoing", target.mode(), "connected")
@@ -843,8 +931,29 @@ fn record_connected(
             let saved = target.connected_if_current(&store, identity, remember.as_ref(), token);
             // A temporarily unavailable OS key store need not
             // hide a successful connection from recent devices.
-            if remember.is_some() && matches!(&saved, Err(StoreError::Credentials(_))) {
-                let _ = target.connected_if_current(&store, identity, None, token);
+            let inserted =
+                if remember.is_some() && matches!(&saved, Err(StoreError::Credentials(_))) {
+                    matches!(
+                        target.connected_if_current(&store, identity, None, token),
+                        Ok(Some(_))
+                    )
+                } else {
+                    matches!(&saved, Ok(Some(_)))
+                };
+            if inserted {
+                let mut metadata = RecentMetadata::default();
+                if let Ok(info) = info.lock() {
+                    metadata.observe(&info.desktop);
+                }
+                recorded = Some((
+                    identity,
+                    token,
+                    if metadata.save(&target, &store, identity, token).is_ok() {
+                        metadata
+                    } else {
+                        RecentMetadata::default()
+                    },
+                ));
             }
             // Superseded callbacks did not fail to access storage.
             (saved.ok().map(Option::unwrap_or_default), logged)
@@ -854,7 +963,39 @@ fn record_connected(
             info.saved_credentials = saved;
             info.storage_failed = !logged || saved.is_none();
         }
+        recorded
     })
+}
+
+// One consumer per viewer. A watch channel coalesces changes during a slow
+// SQLite write, and no update can race the initial INSERT or revive a removal.
+async fn persist_metadata(
+    initial: tokio::task::JoinHandle<Option<(HostIdentity, u64, RecentMetadata)>>,
+    target: Target,
+    mut updates: watch::Receiver<RecentMetadata>,
+    open_store: impl Fn() -> Result<Store, StoreError> + Send + Clone + 'static,
+) {
+    let Ok(Some((identity, token, mut saved))) = initial.await else {
+        return;
+    };
+    loop {
+        let latest = updates.borrow_and_update().clone();
+        if latest != saved && latest != RecentMetadata::default() {
+            let target = target.clone();
+            let open = open_store.clone();
+            if let Ok(Ok(value)) = tokio::task::spawn_blocking(move || {
+                latest.save(&target, &open()?, identity, token)?;
+                Ok::<_, StoreError>(latest)
+            })
+            .await
+            {
+                saved = value;
+            }
+        }
+        if updates.changed().await.is_err() {
+            break;
+        }
+    }
 }
 
 async fn run_session(
@@ -866,6 +1007,7 @@ async fn run_session(
     let Some(context) = &viewer.desktop else {
         return MEDIA_FAILED;
     };
+    let updates = commands.metadata.subscribe();
     let _collaboration = context
         .collaboration
         .as_ref()
@@ -874,7 +1016,7 @@ async fn run_session(
     let loaded = tokio::select! {
         biased;
         _ = &mut commands.cancel => return STOPPED,
-        result = tokio::task::spawn_blocking(move || prepare_connection(options)) => result,
+        result = tokio::task::spawn_blocking(move || prepare_connection(options, Store::open())) => result,
     };
     let PreparedConnection {
         options,
@@ -1021,14 +1163,20 @@ async fn run_session(
                         if initial_write.is_some() {
                             return;
                         }
-                        *initial_write = Some(record_connected(
+                        let initial = record_connected(
                             context.info.clone(),
                             options.target.clone(),
                             identity,
                             options.remember.then(|| code.clone()),
                             options.credential_token,
                             Store::open,
-                        ));
+                        );
+                        *initial_write = Some(tokio::spawn(persist_metadata(
+                            initial,
+                            options.target.clone(),
+                            updates.clone(),
+                            Store::open,
+                        )));
                     },
                 )
                 .await;
@@ -1313,6 +1461,7 @@ async fn drive(
                         if let Some(feature) = feature {
                             feature.note_session_security(next.security);
                         }
+                        commands.metadata.send_if_modified(|metadata| metadata.observe(&next));
                         if let Ok(mut info) = context.info.lock() { info.desktop = next.clone(); }
                         state = next;
                     }
@@ -1471,6 +1620,16 @@ fn status(error: SessionError) -> u32 {
         SessionError::NativeUnavailable => NATIVE_UNAVAILABLE,
         SessionError::Native(reason) => match reason {
             NativeFallbackReason::RemoteUnsupported => NATIVE_REMOTE_UNSUPPORTED,
+            NativeFallbackReason::RemoteVideo(issue) => match issue {
+                NativeVideoIssue::NoDisplay => NATIVE_REMOTE_NO_DISPLAY,
+                NativeVideoIssue::ScreenRecordingDenied => NATIVE_REMOTE_SCREEN_RECORDING_DENIED,
+                NativeVideoIssue::SystemPicker => NATIVE_REMOTE_SYSTEM_PICKER,
+                NativeVideoIssue::MacosVersion => NATIVE_REMOTE_MACOS_VERSION,
+                NativeVideoIssue::SoftwareEncoding => NATIVE_REMOTE_SOFTWARE_ENCODING,
+                NativeVideoIssue::Vp8 => NATIVE_REMOTE_VP8,
+                NativeVideoIssue::Unknown => NATIVE_REMOTE_UNSUPPORTED,
+            },
+            NativeFallbackReason::NegotiationFailed => NATIVE_NEGOTIATION_FAILED,
             NativeFallbackReason::LocalGatherFailed => NATIVE_LOCAL_GATHER_FAILED,
             NativeFallbackReason::LocalGatherTimeout => NATIVE_LOCAL_GATHER_TIMEOUT,
             NativeFallbackReason::RemoteGatherFailed => NATIVE_REMOTE_GATHER_FAILED,
@@ -1865,6 +2024,149 @@ pub(crate) unsafe fn write_json(value: &impl Serialize, output: *mut u8, capacit
 mod tests {
     use super::*;
 
+    #[cfg(feature = "webrtc")]
+    #[test]
+    fn a_stale_viewer_cannot_reuse_or_save_a_password_after_opt_out()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let addr = "127.0.0.1:54013".parse()?;
+        let pin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".parse()?;
+        let code = ConnectionSecret::parse(b"test01", CredentialKind::Temporary)?;
+        let request = |code| ConnectOptions {
+            credential_token: credential_write_token(),
+            target: Target::Lan(addr),
+            code,
+            remember: true,
+            control: false,
+            capabilities: None,
+            device_authorization: false,
+            auto_confirm_identity: false,
+            renders_system_cursor: false,
+            force_relay: false,
+            transport_engine: Some(TransportPreference::WebRtc),
+            video_enabled: true,
+            approved_host: None,
+        };
+        let profile = |enabled| -> Result<Store, StoreError> {
+            let store = Store::open_in_memory()?;
+            store.connected_secret(addr, pin, Some(&code))?;
+            let mut prefs = store.workspace_preferences()?;
+            prefs.save_passwords = enabled;
+            store.save_workspace_preferences(prefs)?;
+            Ok(store)
+        };
+        assert!(prepare_connection(request(None), profile(true)).is_ok());
+        assert!(matches!(
+            prepare_connection(request(None), profile(false)),
+            Err(CREDENTIALS)
+        ));
+        assert!(matches!(
+            prepare_connection(request(Some(code.clone())), profile(false)),
+            Ok(prepared) if !prepared.options.remember && prepared.pin == Some(pin)
+        ));
+        assert!(matches!(
+            prepare_connection(request(None), Err(StoreError::DataDirectory)),
+            Err(SAVED_CREDENTIAL_UNAVAILABLE)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn history_uses_the_host_name_for_empty_and_default_labels_only() {
+        let id = "123456782";
+        for label in ["", id] {
+            assert_eq!(history_label(id, label.into(), "Office".into()), "Office");
+            assert_eq!(history_label(id, label.into(), String::new()), label);
+        }
+        assert_eq!(history_label(id, "Alias".into(), "Office".into()), "Alias");
+    }
+
+    #[tokio::test]
+    async fn identity_before_and_after_the_first_frame_keeps_the_manual_label()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".parse()?;
+        for target in [
+            Target::Lan("127.0.0.1:54006".parse()?),
+            Target::Directory("https://metadata.test".parse()?, "123456782".parse()?),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().to_owned();
+            let open = move || Store::open_in(&path);
+            let info = Arc::new(Mutex::new(DesktopInfo::default()));
+            let first = DesktopState {
+                host_name: Some("Workstation".to_owned()),
+                os: "Windows".to_owned(),
+                ..DesktopState::default()
+            };
+            info.lock().unwrap().desktop = first.clone();
+            let initial = record_connected(
+                info.clone(),
+                target.clone(),
+                pin,
+                None,
+                credential_write_token(),
+                open.clone(),
+            );
+            let (_, _, saved) = initial.await?.unwrap();
+            assert_eq!(saved.os.as_deref(), Some("windows"));
+            let store = open()?;
+            let id = target.history_device_id();
+            assert_eq!(
+                target.history_device_label(&store, &id).as_deref(),
+                Some("Workstation")
+            );
+            match &target {
+                Target::Lan(addr) => store.rename(*addr, "我的备注")?,
+                Target::Directory(origin, device) => {
+                    store.directory_rename(origin, device, "我的备注")?
+                }
+            }
+
+            info.lock().unwrap().desktop = DesktopState::default();
+            let (tx, rx) = watch::channel(RecentMetadata::default());
+            let (start, wait) = oneshot::channel();
+            let delayed = open.clone();
+            let initial = record_connected(
+                info.clone(),
+                target.clone(),
+                pin,
+                None,
+                credential_write_token(),
+                move || {
+                    wait.blocking_recv()
+                        .map_err(|_| StoreError::DataDirectory)?;
+                    delayed()
+                },
+            );
+            let task = tokio::spawn(persist_metadata(initial, target.clone(), rx, open));
+            let next = DesktopState {
+                host_name: Some("Studio".into()),
+                host_os: Some("macOS".into()),
+                ..first
+            };
+            assert!(tx.send_if_modified(|m| m.observe(&next)));
+            assert!(!tx.send_if_modified(|m| m.observe(&next)));
+            start.send(()).unwrap();
+            drop(tx);
+            task.await?;
+            assert_eq!(
+                target.history_device_label(&store, &id).as_deref(),
+                Some("我的备注")
+            );
+            let (name, os) = match &target {
+                Target::Lan(_) => {
+                    let device = store.recent()?.remove(0);
+                    (device.host_name, device.host_os)
+                }
+                Target::Directory(..) => {
+                    let device = store.directory_recent()?.remove(0);
+                    (device.host_name, device.host_os)
+                }
+            };
+            assert_eq!((name.as_str(), os.as_str()), ("Studio", "macos"));
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn delayed_first_frame_cannot_undo_forget_or_remove()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -2146,6 +2448,21 @@ mod tests {
             0
         );
         assert_eq!(status(SessionError::TransportMismatch), TRANSPORT_MISMATCH);
+        for (issue, expected) in [
+            (NativeVideoIssue::NoDisplay, 38),
+            (NativeVideoIssue::ScreenRecordingDenied, 44),
+            (NativeVideoIssue::SystemPicker, 39),
+            (NativeVideoIssue::MacosVersion, 40),
+            (NativeVideoIssue::SoftwareEncoding, 41),
+            (NativeVideoIssue::Vp8, 42),
+            (NativeVideoIssue::Unknown, 26),
+        ] {
+            assert_eq!(
+                status(NativeFallbackReason::RemoteVideo(issue).into()),
+                expected
+            );
+        }
+        assert_eq!(status(NativeFallbackReason::NegotiationFailed.into()), 43);
         assert_eq!(status(SessionError::WebRtcUnavailable), WEBRTC_UNAVAILABLE);
         assert_eq!(
             status(NativeFallbackReason::LocalGatherFailed.into()),

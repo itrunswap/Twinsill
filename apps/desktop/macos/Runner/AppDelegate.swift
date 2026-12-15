@@ -61,7 +61,18 @@ class AppDelegate: FlutterAppDelegate {
     return false
   }
 
+  override func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    if let home = mainFlutterWindow as? MainFlutterWindow,
+       home.confirmWallExit({ approved in
+         DispatchQueue.main.async { sender.reply(toApplicationShouldTerminate: approved) }
+       }) {
+      return .terminateLater
+    }
+    return super.applicationShouldTerminate?(sender) ?? .terminateNow
+  }
+
   override func applicationWillTerminate(_ notification: Notification) {
+    (mainFlutterWindow as? MainFlutterWindow)?.savePlacement()
     (mainFlutterWindow as? MainFlutterWindow)?.closeHostNotices()
     DistributedNotificationCenter.default().removeObserver(
       self, name: Self.activateNotification, object: activationTarget)

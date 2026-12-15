@@ -1,5 +1,6 @@
 #include "flutter_window.h"
 
+#include <imm.h>
 #include <shellapi.h>
 #include <winver.h>
 
@@ -16,6 +17,8 @@
 #include "flutter/generated_plugin_registrant.h"
 #include "resource.h"
 
+// The preview build invokes MSVC directly, without the CMake link list.
+#pragma comment(lib, "imm32.lib")
 #pragma comment(lib, "version.lib")
 
 namespace {
@@ -25,9 +28,11 @@ constexpr UINT kTrayId = 1;
 constexpr UINT kTrayEvent = WM_APP + 61;
 constexpr UINT kCloseEmptyDeck = WM_APP + 62;
 constexpr UINT kDeckClosed = WM_APP + 63;
+constexpr UINT kExitAfterWall = WM_APP + 64;
 constexpr size_t kMaxTabs = 16;
 constexpr char kSessionChannel[] = "dev.nexdesk/session_window";
 constexpr char kFileChannel[] = "dev.nexdesk/file_transfer_window";
+constexpr char kWallChannel[] = "dev.nexdesk/wall_window";
 constexpr char kHostNoticeChannel[] = "dev.nexdesk/host_notice_window";
 constexpr UINT kOpen = 1;
 constexpr UINT kExit = 2;
@@ -148,22 +153,6 @@ std::wstring SessionTitle(const std::string& text) {
   return output;
 }
 
-bool CreateSessionDeck(FlutterWindow& deck, HWND home, const std::wstring& title) {
-  MONITORINFO monitor = {sizeof(MONITORINFO)};
-  if (!GetMonitorInfoW(MonitorFromWindow(home, MONITOR_DEFAULTTONEAREST), &monitor)) {
-    return deck.Create(title, {40, 40}, {1060, 720});
-  }
-  const auto& work = monitor.rcWork;
-  const int dpi = static_cast<int>(GetDpiForWindow(home));
-  const LONG width = (std::min<LONG>)(MulDiv(1060, dpi ? dpi : 96, 96),
-                                     (work.right - work.left) * 9 / 10);
-  const LONG height = (std::min<LONG>)(MulDiv(720, dpi ? dpi : 96, 96),
-                                      (work.bottom - work.top) * 9 / 10);
-  const LONG left = work.left + (work.right - work.left - width) / 2;
-  const LONG top = work.top + (work.bottom - work.top - height) / 2;
-  return deck.CreateAtPixelBounds(title, {left, top, left + width, top + height});
-}
-
 bool FitSessionFrame(HWND window, const flutter::EncodableValue* arguments) {
   const auto* dims = arguments ? std::get_if<flutter::EncodableList>(arguments) : nullptr;
   if (!dims || dims->size() != 2) return false;
@@ -194,7 +183,7 @@ class HostNoticeWindow final : public Win32Window {
   using Channel = flutter::MethodChannel<Value>;
 
   HostNoticeWindow(const flutter::DartProject& project, Channel& home)
-      : Win32Window(false, true), project_(project), home_(home) {
+      : Win32Window(WindowRole::HostNotice), project_(project), home_(home) {
     project_.set_dart_entrypoint_arguments({"--nexdesk-host-transfer-notice"});
   }
 
@@ -301,7 +290,7 @@ class HostNoticeWindow final : public Win32Window {
     return dpi ? dpi : 96;
   }
 
-  static RECT Bounds(int height) {
+  RECT Bounds(int height) const {
     RECT work{};
     if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0)) {
       work.right = GetSystemMetrics(SM_CXSCREEN);
@@ -311,7 +300,7 @@ class HostNoticeWindow final : public Win32Window {
     const LONG margin = MulDiv(16, dpi, 96);
     const LONG right = work.right - margin;
     const LONG bottom = work.bottom - margin;
-    return {(std::max)(work.left, right - MulDiv(356, dpi, 96)),
+    return {(std::max)(work.left, right - MulDiv(spec_.width, dpi, 96)),
             (std::max)(work.top, bottom - MulDiv(height, dpi, 96)),
             right, bottom};
   }
@@ -350,8 +339,9 @@ class HostNoticeWindow final : public Win32Window {
 };
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project,
-                             FlutterWindow* home, int64_t initial_tab, bool file_deck)
-    : Win32Window(true), project_(project), home_(home), file_deck_(file_deck) {
+                             WindowRole role, FlutterWindow* home, int64_t initial_tab)
+    : Win32Window(role), project_(project), home_(home),
+      file_deck_(role == WindowRole::FileDeck) {
   if (initial_tab > 0) deck_tabs_.insert(initial_tab);
 }
 
@@ -387,6 +377,7 @@ bool FlutterWindow::OnCreate() {
   }
   RegisterWindowChannel();
   RegisterSessionChannel();
+  if (!home_ || role_ == WindowRole::Wall) RegisterWallChannel();
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([this]() {
@@ -402,11 +393,15 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  remote_ime_requested_ = false;
+  SetRemoteImeSuppressed(false);
   if (!home_) ConfigureTray(false);
   host_notice_window_.reset();
   if (host_notice_channel_) host_notice_channel_->SetMethodCallHandler(nullptr);
   host_notice_channel_.reset();
   const HWND home_window = home_ && session_channel_ ? home_->GetHandle() : nullptr;
+  if (wall_channel_) wall_channel_->SetMethodCallHandler(nullptr);
+  wall_channel_.reset();
   if (session_channel_) session_channel_->SetMethodCallHandler(nullptr);
   session_channel_.reset();
   if (file_channel_) file_channel_->SetMethodCallHandler(nullptr);
@@ -415,7 +410,11 @@ void FlutterWindow::OnDestroy() {
   window_channel_.reset();
   session_deck_.reset();
   file_deck_window_.reset();
+  wall_window_.reset();
   standalone_windows_.clear();
+  for (auto& pending : pending_deck_calls_) {
+    if (pending.reply) pending.reply->Success(flutter::EncodableValue(false));
+  }
   pending_deck_calls_.clear();
   background_channel_.reset();
   preview_texture_.reset();
@@ -423,6 +422,9 @@ void FlutterWindow::OnDestroy() {
     flutter_controller_ = nullptr;
   }
   if (home_window) {
+    if (role_ == WindowRole::Wall && home_->wall_channel_) {
+      home_->wall_channel_->InvokeMethod("wallClosed", nullptr);
+    }
     for (const auto id : deck_tabs_) NotifyTabEnded(id);
     deck_tabs_.clear();
     PostMessageW(home_window, kDeckClosed, 0, 0);
@@ -446,7 +448,33 @@ void FlutterWindow::RegisterHostNoticeChannel() {
   });
 }
 
+void FlutterWindow::SetRemoteImeSuppressed(bool suppressed) {
+  if (remote_ime_suppressed_ == suppressed) return;
+
+  const auto update = [suppressed](HWND hwnd) {
+    if (!hwnd) return;
+    if (suppressed) {
+      if (HIMC context = ImmGetContext(hwnd)) {
+        ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+        ImmReleaseContext(hwnd, context);
+      }
+      ImmAssociateContextEx(hwnd, nullptr, 0);
+    } else {
+      ImmAssociateContextEx(hwnd, nullptr, IACE_DEFAULT);
+    }
+  };
+
+  // FLUTTERVIEW receives keyboard input. Only touch this engine's two HWNDs.
+  auto* view = flutter_controller_ ? flutter_controller_->view() : nullptr;
+  const HWND view_hwnd = view ? view->GetNativeWindow() : nullptr;
+  const HWND window = GetHandle();
+  update(view_hwnd);
+  if (window != view_hwnd) update(window);
+  remote_ime_suppressed_ = suppressed;
+}
+
 void FlutterWindow::RegisterWindowChannel() {
+  maximized_ = IsZoomed(GetHandle()) != 0;
   window_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
       flutter_controller_->engine()->messenger(), "dev.nexdesk/window",
       &flutter::StandardMethodCodec::GetInstance());
@@ -458,7 +486,15 @@ void FlutterWindow::RegisterWindowChannel() {
     }
     const auto& method = call.method_name();
     bool success = true;
-    if (method == "startDrag") {
+    if (method == "setRemoteImeSuppressed") {
+      const auto* suppressed = call.arguments() ? std::get_if<bool>(call.arguments()) : nullptr;
+      if (!suppressed) {
+        result->Success(flutter::EncodableValue(false));
+        return;
+      }
+      remote_ime_requested_ = *suppressed;
+      SetRemoteImeSuppressed(remote_ime_requested_ && GetActiveWindow() == window);
+    } else if (method == "startDrag") {
       POINT cursor{};
       success = (GetKeyState(VK_LBUTTON) & 0x8000) && GetCursorPos(&cursor);
       if (success) {
@@ -469,6 +505,10 @@ void FlutterWindow::RegisterWindowChannel() {
     } else if (method == "minimize") {
       ShowWindow(window, SW_MINIMIZE);
     } else if (method == "toggleMaximize") {
+      if (!spec_.allow_maximize) {
+        result->Success(flutter::EncodableValue(false));
+        return;
+      }
       ShowWindow(window, IsZoomed(window) ? SW_RESTORE : SW_MAXIMIZE);
     } else if (method == "isMaximized") {
       success = IsZoomed(window) != 0;
@@ -479,6 +519,103 @@ void FlutterWindow::RegisterWindowChannel() {
       return;
     }
     result->Success(flutter::EncodableValue(success));
+  });
+}
+
+bool FlutterWindow::OpenWall(const std::string& launch,
+                             const flutter::EncodableList& sessions) {
+  using Value = flutter::EncodableValue;
+  if (launch.empty() || launch.size() > 16384 * (kMaxTabs + 1) ||
+      sessions.size() > kMaxTabs) return false;
+  for (const auto& item : sessions) {
+    const auto* json = std::get_if<std::string>(&item);
+    if (!json || json->empty() || json->size() > 16384) return false;
+  }
+  if (wall_window_ && wall_window_->GetHandle()) {
+    if (wall_window_->closing_wall_) return false;
+    for (const auto& item : sessions) {
+      wall_window_->SendDeckCall("addSession", std::make_unique<Value>(item));
+    }
+    ActivateWindow(wall_window_->GetHandle());
+    return true;
+  }
+  flutter::DartProject project(project_);
+  project.set_dart_entrypoint_arguments({"--nexdesk-wall-window", launch});
+  auto window = std::make_unique<FlutterWindow>(project, WindowRole::Wall, this);
+  if (!window->Create(L"邻窗 Twinsill · 屏幕墙", GetHandle())) return false;
+  if (!theme_mode_.empty()) {
+    window->SendDeckCall("themeMode", std::make_unique<Value>(theme_mode_));
+  }
+  window->SendDeckCall("tabShowDeviceCode", std::make_unique<Value>(tab_show_device_code_));
+  wall_window_ = std::move(window);
+  return true;
+}
+
+void FlutterWindow::RegisterWallChannel() {
+  using Value = flutter::EncodableValue;
+  wall_channel_ = std::make_unique<flutter::MethodChannel<Value>>(
+      flutter_controller_->engine()->messenger(), kWallChannel,
+      &flutter::StandardMethodCodec::GetInstance());
+  wall_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    const auto& method = call.method_name();
+    const auto* args = call.arguments();
+    auto copy = [&]() { return args ? std::make_unique<Value>(*args) : nullptr; };
+    bool success = false;
+    if (!home_) {
+      if (method == "open") {
+        const auto* map = args ? std::get_if<flutter::EncodableMap>(args) : nullptr;
+        if (map && map->count(Value("launch")) && map->count(Value("sessions"))) {
+          const auto* launch = std::get_if<std::string>(&map->at(Value("launch")));
+          const auto* sessions = std::get_if<flutter::EncodableList>(&map->at(Value("sessions")));
+          success = launch && sessions && OpenWall(*launch, *sessions);
+        }
+      } else if (method == "addSession") {
+        const auto* launch = args ? std::get_if<std::string>(args) : nullptr;
+        if (launch && launch->size() <= 16384 && OpenWall(*launch, {})) {
+          // Ownership transfers only when the wall isolate accepts the viewer.
+          wall_window_->SendDeckCall(method, copy(), std::move(result));
+          return;
+        }
+      } else if (method == "selectSession" || method == "disconnect" || method == "close") {
+        if (!wall_window_ || !wall_window_->GetHandle() || wall_window_->closing_wall_) {
+          result->Success(Value(false));
+          return;
+        }
+        if (method != "close") {
+          if (method == "selectSession") ActivateWindow(wall_window_->GetHandle());
+          wall_window_->SendDeckCall(method, copy(), std::move(result));
+          return;
+        }
+        success = wall_window_->SendDeckCall("requestCloseWindow");
+      } else {
+        result->NotImplemented();
+        return;
+      }
+    } else if (method == "wallReady") {
+      FlushDeckCalls();
+      success = true;
+    } else if (method == "close") {
+      const HWND handle = GetHandle();
+      success = closing_wall_ || (handle && PostMessageW(handle, kCloseEmptyDeck, 0, 0) != 0);
+      closing_wall_ = success;
+    } else if (method == "wallCountChanged" || method == "requestConnect" ||
+               method == "connectTargets" ||
+               method == "popOutSession" || method == "requestFiles" ||
+               method == "sessionEnded") {
+      if (home_->wall_channel_ && home_->GetHandle()) {
+        if (method == "requestConnect") ActivateWindow(home_->GetHandle());
+        home_->wall_channel_->InvokeMethod(method, copy(), std::move(result));
+        return;
+      }
+      if (method == "requestFiles") {
+        result->Success();
+        return;
+      }
+    } else {
+      result->NotImplemented();
+      return;
+    }
+    result->Success(Value(success));
   });
 }
 
@@ -507,12 +644,32 @@ void FlutterWindow::RegisterSessionChannel() {
     bool success = false;
     if (!home_ && method == "open") {
       success = OpenSession(call.arguments());
+    } else if (!home_ && method == "connectionPrompt") {
+      const auto* args = call.arguments()
+          ? std::get_if<flutter::EncodableList>(call.arguments()) : nullptr;
+      if (args && args->size() == 3 && std::get_if<bool>(&(*args)[1]) &&
+          (std::get_if<int32_t>(&args->front()) || std::get_if<int64_t>(&args->front()))) {
+        const auto tab = SessionId(&args->front());
+        const bool files = std::get<bool>((*args)[1]);
+        auto* source = tab == 0 ? wall_window_.get() : SessionFor(tab, files);
+        if (source && source->GetHandle() && (tab != 0 || (!files && !source->closing_wall_))) {
+          source->SendDeckCall(method, std::make_unique<flutter::EncodableValue>(args->back()),
+                               std::move(result));
+          return;
+        }
+      }
     } else if (!home_ && (method == "focus" || method == "requestClose")) {
       success = FocusSession(SessionId(call.arguments()), method == "requestClose");
-    } else if (!home_ && method == "tabShowDeviceCode") {
+    } else if (!home_ && method == "imeSettings") {
+      if (call.arguments() && std::get_if<flutter::EncodableMap>(call.arguments())) {
+        BroadcastSessionSetting(method, *call.arguments());
+        success = true;
+      }
+    } else if (!home_ && (method == "tabShowDeviceCode" || method == "savePasswords")) {
       const auto* enabled = call.arguments() ? std::get_if<bool>(call.arguments()) : nullptr;
       if (enabled) {
-        BroadcastSessionSetting(method, flutter::EncodableValue(*enabled));
+        if (method == "tabShowDeviceCode") tab_show_device_code_ = *enabled;
+        BroadcastSessionSetting(method, *call.arguments());
         success = true;
       }
     } else if (!home_ && method == "themeMode") {
@@ -561,22 +718,23 @@ void FlutterWindow::RegisterSessionChannel() {
               [reply]() { reply->NotImplemented(); }));
       return;
     } else if (home_ && method == "deckReady") {
-      deck_ready_ = true;
-      for (auto& pending : pending_deck_calls_) {
-        session_channel_->InvokeMethod(pending.method, std::move(pending.arguments));
-      }
-      pending_deck_calls_.clear();
+      FlushDeckCalls();
       success = true;
     } else if (home_ && ((!file_deck_ && method == "dockTab") || method == "tabClosed")) {
       success = EndTab(call.arguments(), method == "dockTab");
     } else if (home_ && method == "quickConnect") {
-      const auto* file_target = file_deck_ && call.arguments()
+      const auto* target = call.arguments()
           ? std::get_if<flutter::EncodableList>(call.arguments()) : nullptr;
-      const auto tab = file_deck_
-          ? (file_target && file_target->size() == 4 ? SessionId(&file_target->front()) : 0)
-          : SessionId(call.arguments());
+      const auto tab = target
+          ? (target->size() == (file_deck_ ? 4u : 2u) ? SessionId(&target->front()) : 0)
+          : (file_deck_ ? 0 : SessionId(call.arguments()));
       auto* channel = file_deck_ ? home_->file_channel_.get() : home_->session_channel_.get();
       if (deck_tabs_.count(tab) && channel && home_->GetHandle()) {
+        if (target) {
+          channel->InvokeMethod(method, std::make_unique<flutter::EncodableValue>(*call.arguments()),
+                                std::move(result));
+          return;
+        }
         ActivateWindow(home_->GetHandle());
         channel->InvokeMethod(
             method, std::make_unique<flutter::EncodableValue>(*call.arguments()));
@@ -612,8 +770,12 @@ bool FlutterWindow::OpenSession(const flutter::EncodableValue* arguments, bool f
   const auto name = SessionTitle(*title);
   if (name.empty()) return false;
   auto& slot = files ? file_deck_window_ : session_deck_;
-  if (*multi_tab && slot && slot->GetHandle()) {
-    auto& deck = *slot;
+  const auto deck_entry = map->find(flutter::EncodableValue("inDeck"));
+  const auto* requested = deck_entry == map->end() ? nullptr : &deck_entry->second;
+  auto* destination = requested ? SessionFor(SessionId(requested), files) : slot.get();
+  if (requested && !destination) return false;
+  if ((requested || *multi_tab) && destination && destination->GetHandle()) {
+    auto& deck = *destination;
     if (deck.deck_tabs_.size() >= kMaxTabs) return false;
     if (!deck.SendDeckCall("addTab", std::make_unique<flutter::EncodableValue>(*launch))) {
       return false;
@@ -625,12 +787,15 @@ bool FlutterWindow::OpenSession(const flutter::EncodableValue* arguments, bool f
   flutter::DartProject project(project_);
   project.set_dart_entrypoint_arguments(
       {files ? "--nexdesk-file-transfer-deck" : "--nexdesk-session-deck", *launch});
-  auto window = std::make_unique<FlutterWindow>(project, this, id, files);
-  if (!CreateSessionDeck(*window, GetHandle(), name)) return false;
+  const auto role = files ? WindowRole::FileDeck : WindowRole::SessionDeck;
+  auto window = std::make_unique<FlutterWindow>(project, role, this, id);
+  if (!window->Create(name, GetHandle())) return false;
   if (!theme_mode_.empty()) {
     window->SendDeckCall("themeMode",
         std::make_unique<flutter::EncodableValue>(theme_mode_));
   }
+  window->SendDeckCall("tabShowDeviceCode",
+      std::make_unique<flutter::EncodableValue>(tab_show_device_code_));
   if (*multi_tab) {
     slot = std::move(window);
   } else {
@@ -653,9 +818,9 @@ FlutterWindow* FlutterWindow::SessionFor(int64_t id, bool files) const {
     return file_deck_window_ && file_deck_window_->GetHandle() &&
         file_deck_window_->deck_tabs_.count(id) ? file_deck_window_.get() : nullptr;
   }
-  const auto entry = standalone_windows_.find(id);
-  if (entry != standalone_windows_.end() && entry->second->GetHandle() &&
-      entry->second->deck_tabs_.count(id)) return entry->second.get();
+  for (const auto& entry : standalone_windows_) {
+    if (entry.second->GetHandle() && entry.second->deck_tabs_.count(id)) return entry.second.get();
+  }
   if (session_deck_ && session_deck_->GetHandle() && session_deck_->deck_tabs_.count(id)) {
     return session_deck_.get();
   }
@@ -663,6 +828,7 @@ FlutterWindow* FlutterWindow::SessionFor(int64_t id, bool files) const {
 }
 
 bool FlutterWindow::HasSessionWindows() const {
+  if (wall_window_ && wall_window_->GetHandle()) return true;
   if (session_deck_ && session_deck_->GetHandle()) return true;
   if (file_deck_window_ && file_deck_window_->GetHandle()) return true;
   return std::any_of(standalone_windows_.begin(), standalone_windows_.end(),
@@ -678,29 +844,43 @@ void FlutterWindow::BroadcastSessionSetting(
   };
   update(session_deck_.get());
   update(file_deck_window_.get());
+  update(wall_window_.get());
   for (const auto& entry : standalone_windows_) update(entry.second.get());
 }
 
+void FlutterWindow::FlushDeckCalls() {
+  deck_ready_ = true;
+  auto pending = std::move(pending_deck_calls_);
+  for (auto& call : pending) {
+    SendDeckCall(std::move(call.method), std::move(call.arguments), std::move(call.reply));
+  }
+}
+
 bool FlutterWindow::SendDeckCall(
-    std::string method, std::unique_ptr<flutter::EncodableValue> arguments) {
-  if (!session_channel_) return false;
+    std::string method, std::unique_ptr<flutter::EncodableValue> arguments, Reply reply) {
+  auto* channel = role_ == WindowRole::Wall ? wall_channel_.get() : session_channel_.get();
+  if (!channel || closing_wall_) {
+    if (reply) reply->Success(flutter::EncodableValue(false));
+    return false;
+  }
   if (deck_ready_) {
-    session_channel_->InvokeMethod(method, std::move(arguments));
+    channel->InvokeMethod(method, std::move(arguments), std::move(reply));
     return true;
   }
   // The child isolate loads fonts before it installs its handler. Keep the
   // initial tab commands in order and coalesce repeated settings and actions.
   auto duplicate = [&](const DeckCall& call) {
-    return call.method == method &&
+    return !call.reply && call.method == method &&
            (method == "selectTab" || method == "requestCloseWindow" ||
-            method == "tabShowDeviceCode" || method == "themeMode" ||
+            method == "tabShowDeviceCode" || method == "themeMode" || method == "imeSettings" ||
+            method == "savePasswords" ||
             (method == "requestCloseTab" &&
              SessionId(call.arguments.get()) == SessionId(arguments.get())));
   };
   pending_deck_calls_.erase(
       std::remove_if(pending_deck_calls_.begin(), pending_deck_calls_.end(), duplicate),
       pending_deck_calls_.end());
-  pending_deck_calls_.push_back({std::move(method), std::move(arguments)});
+  pending_deck_calls_.push_back({std::move(method), std::move(arguments), std::move(reply)});
   return true;
 }
 
@@ -721,7 +901,8 @@ bool FlutterWindow::EndTab(const flutter::EncodableValue* arguments, bool dock) 
   }
   if (!deck_tabs_.count(id)) return false;
   // Reply while the engine is alive. A new tab can arrive before destruction.
-  if (deck_tabs_.size() == 1 && !PostMessageW(GetHandle(), kCloseEmptyDeck, 0, 0)) {
+  const HWND handle = GetHandle();
+  if (deck_tabs_.size() == 1 && (!handle || !PostMessageW(handle, kCloseEmptyDeck, 0, 0))) {
     return false;
   }
   deck_tabs_.erase(id);
@@ -735,7 +916,6 @@ void FlutterWindow::NotifyTabEnded(int64_t id, int64_t returned_viewer, bool pau
   if (!channel) return;
   using Value = flutter::EncodableValue;
   if (returned_viewer > 0) {
-    if (home_->GetHandle()) ActivateWindow(home_->GetHandle());
     channel->InvokeMethod("docked", std::make_unique<Value>(
         flutter::EncodableList{Value(id), Value(returned_viewer), Value(paused)}));
   } else {
@@ -779,6 +959,17 @@ void FlutterWindow::ShowTrayMenu(HWND window) {
   if (chosen == kOpen) {
     ActivateWindow(window);
   } else if (chosen == kExit) {
+    if (wall_window_ && wall_window_->GetHandle() && !wall_window_->closing_wall_) {
+      using Value = flutter::EncodableValue;
+      ActivateWindow(wall_window_->GetHandle());
+      wall_window_->SendDeckCall("requestCloseWindow", std::make_unique<Value>(true),
+          std::make_unique<flutter::MethodResultFunctions<Value>>(
+              [window](const Value* reply) {
+                const auto* approved = reply ? std::get_if<bool>(reply) : nullptr;
+                if (approved && *approved) PostMessageW(window, kExitAfterWall, 0, 0);
+              }, nullptr, nullptr));
+      return;
+    }
     DestroyWindow(window);
   }
 }
@@ -832,18 +1023,25 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
-  if (file_deck_ && message == WM_GETMINMAXINFO) {
-    const auto result = Win32Window::MessageHandler(hwnd, message, wparam, lparam);
-    auto* limits = reinterpret_cast<MINMAXINFO*>(lparam);
-    const auto dpi = static_cast<int>(GetDpiForWindow(hwnd));
-    limits->ptMinTrackSize.x = (std::max<LONG>)(
-        limits->ptMinTrackSize.x, MulDiv(480, dpi ? dpi : 96, 96));
-    limits->ptMinTrackSize.y = (std::max<LONG>)(
-        limits->ptMinTrackSize.y, MulDiv(320, dpi ? dpi : 96, 96));
-    return result;
+  if (message == WM_ACTIVATE) {
+    // Window activation can precede Dart's lifecycle notification.
+    SetRemoteImeSuppressed(remote_ime_requested_ && LOWORD(wparam) != WA_INACTIVE &&
+                           !HIWORD(wparam));
+  } else if (message == WM_DESTROY) {
+    // Win32Window clears its HWND before OnDestroy.
+    remote_ime_requested_ = false;
+    SetRemoteImeSuppressed(false);
+  }
+  if (message == WM_GETMINMAXINFO ||
+      (message == WM_SYSCOMMAND && (wparam & 0xfff0) == SC_MAXIMIZE)) {
+    return Win32Window::MessageHandler(hwnd, message, wparam, lparam);
   }
   if (!home_ && message != 0 && message == TwinsillActivateMessage()) {
     ActivateWindow(hwnd);
+    return 0;
+  }
+  if (message == kExitAfterWall && !home_) {
+    DestroyWindow(hwnd);
     return 0;
   }
   if (message == kCloseEmptyDeck && home_) {
@@ -851,6 +1049,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     return 0;
   }
   if (message == kDeckClosed && !home_) {
+    if (wall_window_ && !wall_window_->GetHandle()) wall_window_.reset();
     if (session_deck_ && !session_deck_->GetHandle()) session_deck_.reset();
     if (file_deck_window_ && !file_deck_window_->GetHandle()) file_deck_window_.reset();
     for (auto it = standalone_windows_.begin(); it != standalone_windows_.end();) {
@@ -860,7 +1059,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     return 0;
   }
   if (message == WM_CLOSE) {
-    if (home_ && session_channel_ && !deck_tabs_.empty()) {
+    if (home_ && session_channel_ && (!deck_tabs_.empty() || role_ == WindowRole::Wall)) {
       SendDeckCall("requestCloseWindow");
       return 0;
     }
@@ -896,7 +1095,8 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     else DragFinish(reinterpret_cast<HDROP>(wparam));
     return 0;
   }
-  if (message == WM_SIZE && window_channel_ && wparam != SIZE_MINIMIZED) {
+  if (spec_.allow_maximize && message == WM_SIZE && window_channel_ &&
+      wparam != SIZE_MINIMIZED) {
     const bool maximized = IsZoomed(hwnd) != 0;
     if (maximized_ != maximized) {
       maximized_ = maximized;

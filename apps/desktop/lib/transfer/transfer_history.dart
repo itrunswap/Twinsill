@@ -8,6 +8,7 @@ import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
 import 'local_directories.dart';
 import 'transfer_center.dart';
+import 'transfer_list.dart';
 
 final class TransferHistory extends ChangeNotifier {
   TransferHistory(this._native) {
@@ -112,15 +113,35 @@ final class TransferHistory extends ChangeNotifier {
   }
 }
 
-class TransferHistoryView extends StatelessWidget {
-  const TransferHistoryView({
-    super.key,
-    required this.history,
-    required this.transfers,
-  });
+enum _HistoryFilter {
+  all('全部'),
+  upload('上传'),
+  download('下载'),
+  errors('异常');
+
+  const _HistoryFilter(this.label);
+  final String label;
+}
+
+class TransferHistoryView extends StatefulWidget {
+  const TransferHistoryView({super.key, required this.history});
 
   final TransferHistory history;
-  final TransferCenter transfers;
+
+  @override
+  State<TransferHistoryView> createState() => _TransferHistoryViewState();
+}
+
+class _TransferHistoryViewState extends State<TransferHistoryView> {
+  final _search = TextEditingController();
+  _HistoryFilter _filter = _HistoryFilter.all;
+  TransferHistory get history => widget.history;
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
 
   Future<void> _clear(BuildContext context) async {
     final confirm = await NdModal.show<bool>(
@@ -155,13 +176,6 @@ class TransferHistoryView extends StatelessWidget {
     }
   }
 
-  Future<void> _openDownloads(BuildContext context) async {
-    await transfers.refreshDownloadRoot();
-    if (context.mounted) {
-      await openDownloadDirectory(context, transfers.downloadRoot.value ?? '');
-    }
-  }
-
   Future<void> _openRecordDirectory(
     BuildContext context,
     String directory, {
@@ -174,7 +188,7 @@ class TransferHistoryView extends StatelessWidget {
     }
   }
 
-  NdTableRow _row(BuildContext context, Map<String, Object?> entry) {
+  Widget _row(BuildContext context, Map<String, Object?> entry) {
     final download = entry['direction'] == 'download';
     final name = entry['file_name'] as String;
     final label = entry['device_label'] as String;
@@ -190,116 +204,220 @@ class TransferHistoryView extends StatelessWidget {
       _ => ('状态未知', NdBadgeTone.neutral),
     };
     final directory = entry['local_path'] as String;
-    return NdTableRow(
-      key: ValueKey(entry['id']),
-      cells: [
-        Row(
-          mainAxisSize: MainAxisSize.min,
-          spacing: NdSpace.xs,
-          children: [
-            Tooltip(
-              message: download ? '下载' : '上传',
-              child: NdIcon(
-                download ? NdGlyph.download : NdGlyph.upload,
-                size: NdSpace.lg,
-                color: context.nd.accentText,
-              ),
-            ),
-            _historyText(name, 164),
-          ],
+    final p = context.nd;
+    final details = '$device · ${formatByteSize(entry['size_bytes'] as int)}';
+    final direction = Tooltip(
+      message: download ? '下载' : '上传',
+      child: Container(
+        width: 32,
+        height: 32,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: download ? p.green.withValues(alpha: .09) : p.accentSoft,
         ),
-        _historyText(device, 138),
-        Text(formatByteSize(entry['size_bytes'] as int)),
-        NdBadge(status, tone: tone),
+        alignment: Alignment.center,
+        child: NdIcon(
+          download ? NdGlyph.download : NdGlyph.upload,
+          size: NdSpace.lg,
+          color: download ? p.greenText : p.accentText,
+        ),
+      ),
+    );
+    final info = Expanded(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: 2,
+        children: [
+          Tooltip(
+            message: name,
+            child: Text(
+              name,
+              style: NdTextStyle.button,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          Text(
+            details,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: NdTextStyle.caption
+                .merge(NdTextStyle.tnum)
+                .copyWith(color: p.textSecondary),
+          ),
+        ],
+      ),
+    );
+    final badge = NdBadge(status, tone: tone);
+    final open = NdButton(
+      size: NdButtonSize.sm,
+      variant: NdButtonVariant.ghost,
+      glyph: NdGlyph.folder,
+      onPressed: directory.isEmpty || entry['status'] == 'skipped'
+          ? null
+          : () => _openRecordDirectory(context, directory, download: download),
+      child: const Text('打开目录'),
+    );
+    return Padding(
+      key: ValueKey(entry['id']),
+      padding: const EdgeInsets.symmetric(
+        horizontal: NdSpace.lg,
+        vertical: NdSpace.md,
+      ),
+      child: LayoutBuilder(
+        builder: (context, size) => size.maxWidth >= 320
+            ? Row(spacing: NdSpace.md, children: [direction, info, badge, open])
+            : Column(
+                spacing: NdSpace.sm,
+                children: [
+                  Row(spacing: NdSpace.sm, children: [direction, info]),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [badge, open],
+                  ),
+                ],
+              ),
+      ),
+    );
+  }
+
+  Widget _toolbar(double width) {
+    final filters = Wrap(
+      spacing: NdSpace.xs,
+      runSpacing: NdSpace.xs,
+      children: [
+        for (final filter in _HistoryFilter.values)
+          NdFilterPill(
+            label: filter.label,
+            selected: _filter == filter,
+            onPressed: () => setState(() => _filter = filter),
+          ),
+      ],
+    );
+    final search = NdInput(
+      controller: _search,
+      fieldKey: const ValueKey('file-history-search'),
+      hint: '搜索已加载的记录',
+      prefixGlyph: NdGlyph.search,
+      onChanged: (_) => setState(() {}),
+    );
+    final actions = Row(
+      spacing: NdSpace.sm,
+      children: [
+        Expanded(child: search),
         NdButton(
+          key: const ValueKey('file-history-clear'),
           size: NdButtonSize.sm,
           variant: NdButtonVariant.ghost,
-          glyph: NdGlyph.folder,
-          onPressed: directory.isEmpty || entry['status'] == 'skipped'
-              ? null
-              : () => _openRecordDirectory(
-                  context,
-                  directory,
-                  download: download,
-                ),
-          child: const Text('打开目录'),
+          glyph: NdGlyph.delete,
+          onPressed: history.hasEntries && !history.clearing
+              ? () => _clear(context)
+              : null,
+          child: const Text('清空记录'),
         ),
+      ],
+    );
+    if (width < 540) {
+      return Column(
+        spacing: NdSpace.sm,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [filters, actions],
+      );
+    }
+    return Row(
+      spacing: NdSpace.sm,
+      children: [
+        Expanded(child: filters),
+        SizedBox(width: width < 640 ? 264 : 296, child: actions),
       ],
     );
   }
 
-  Widget _historyText(String value, double width) => ConstrainedBox(
-    constraints: BoxConstraints(maxWidth: width),
-    child: Tooltip(
-      message: value,
-      child: Text(value, maxLines: 1, overflow: TextOverflow.ellipsis),
-    ),
-  );
+  bool _matches(Map<String, Object?> entry, String query) {
+    final matches = switch (_filter) {
+      _HistoryFilter.all => true,
+      _HistoryFilter.upload => entry['direction'] == 'upload',
+      _HistoryFilter.download => entry['direction'] == 'download',
+      _HistoryFilter.errors => const {
+        'partial',
+        'failed',
+        'canceled',
+      }.contains(entry['status']),
+    };
+    return matches &&
+        (query.isEmpty ||
+            [
+              entry['file_name'] as String,
+              entry['device_label'] as String,
+              entry['device_id'] as String,
+              formatDeviceId(entry['device_id'] as String),
+            ].any((value) => value.toLowerCase().contains(query)));
+  }
+
+  Widget _records(List<Map<String, Object?>> entries) {
+    if (entries.isNotEmpty) {
+      return TransferList(
+        itemCount: entries.length,
+        itemBuilder: (context, index) => _row(context, entries[index]),
+      );
+    }
+    if (history.loading) return const Center(child: Text('正在读取传输记录…'));
+    if (history.loadFailed) return const SizedBox.shrink();
+    final title = history.hasEntries
+        ? '没有匹配的记录'
+        : history.available
+        ? '暂无传输记录'
+        : '传输记录不可用';
+    return Center(
+      child: SingleChildScrollView(
+        child: NdEmptyState(
+          glyph: NdGlyph.transfer,
+          title: title,
+          description: !history.hasEntries && history.available
+              ? '已完成的上传和下载将显示在这里。'
+              : null,
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: history,
-    builder: (context, _) => Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: NdSpace.lg,
-      children: [
-        Wrap(
-          alignment: WrapAlignment.spaceBetween,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          spacing: NdSpace.sm,
-          runSpacing: NdSpace.sm,
-          children: [
-            const Text('传输记录', style: NdTextStyle.title),
-            Wrap(
-              spacing: NdSpace.sm,
-              runSpacing: NdSpace.xs,
+    builder: (context, _) {
+      final query = _search.text.trim().toLowerCase();
+      final entries = history._entries
+          .where((entry) => _matches(entry, query))
+          .toList();
+      return LayoutBuilder(
+        builder: (context, size) {
+          final inset = fileCenterInset(size.maxWidth);
+          return Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: inset,
+              vertical: NdSpace.lg,
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: NdSpace.md,
               children: [
-                NdButton(
-                  size: NdButtonSize.sm,
-                  glyph: NdGlyph.folder,
-                  onPressed: () => _openDownloads(context),
-                  child: const Text('打开本地下载目录'),
-                ),
-                NdButton(
-                  key: const ValueKey('file-history-clear'),
-                  size: NdButtonSize.sm,
-                  variant: NdButtonVariant.danger,
-                  glyph: NdGlyph.delete,
-                  onPressed: history.hasEntries && !history.clearing
-                      ? () => _clear(context)
-                      : null,
-                  child: const Text('清空记录'),
-                ),
+                _toolbar(size.maxWidth - 2 * inset),
+                Expanded(child: _records(entries)),
+                if (history.loadFailed || history.hasMore)
+                  Center(
+                    child: NdButton(
+                      size: NdButtonSize.sm,
+                      loading: history.loading,
+                      onPressed: () =>
+                          history.refresh(nextPage: !history.loadFailed),
+                      child: Text(history.loadFailed ? '读取失败，重试' : '加载更多'),
+                    ),
+                  ),
               ],
             ),
-          ],
-        ),
-        if (history.hasEntries)
-          NdDataTable(
-            headings: const ['文件名', '设备', '大小', '状态', '操作'],
-            numericColumns: const {2},
-            rows: history._entries
-                .map((entry) => _row(context, entry))
-                .toList(),
-          )
-        else if (history.loading)
-          const Center(child: Text('正在读取传输记录…'))
-        else if (!history.loadFailed)
-          NdEmptyState(
-            glyph: NdGlyph.transfer,
-            title: history.available ? '暂无传输记录' : '传输记录不可用',
-            description: history.available ? '已完成的上传和下载将显示在这里。' : null,
-          ),
-        if (history.loadFailed || history.hasMore)
-          Center(
-            child: NdButton(
-              size: NdButtonSize.sm,
-              loading: history.loading,
-              onPressed: () => history.refresh(nextPage: !history.loadFailed),
-              child: Text(history.loadFailed ? '读取失败，重试' : '加载更多'),
-            ),
-          ),
-      ],
-    ),
+          );
+        },
+      );
+    },
   );
 }

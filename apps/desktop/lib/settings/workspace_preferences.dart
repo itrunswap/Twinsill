@@ -46,6 +46,50 @@ final class SessionHotkey {
   Map<String, int> toJson() => {'key': key, 'modifiers': modifiers};
 }
 
+enum DeviceCoverStyle {
+  soft,
+  slate;
+
+  static DeviceCoverStyle? tryParse(Object? value) => switch (value) {
+    'soft' => soft,
+    'slate' => slate,
+    _ => null,
+  };
+}
+
+enum AssistLayout {
+  stacked,
+  split;
+
+  static AssistLayout? tryParse(Object? value) => switch (value) {
+    'stacked' => stacked,
+    'split' => split,
+    _ => null,
+  };
+}
+
+enum DevicesLayout {
+  split,
+  list;
+
+  static DevicesLayout? tryParse(Object? value) => switch (value) {
+    'split' => split,
+    'list' => list,
+    _ => null,
+  };
+}
+
+enum RemoteImeMode {
+  remote,
+  local;
+
+  static RemoteImeMode? tryParse(Object? value) => switch (value) {
+    'remote' => remote,
+    'local' => local,
+    _ => null,
+  };
+}
+
 enum SessionWindowChrome {
   floating('floating'),
   topBar('top_bar');
@@ -85,6 +129,9 @@ final class WorkspacePreferences {
   bool get forwardShortcuts => enabled('forward_shortcuts', defaultValue: true);
   bool get rememberPresets => enabled('remember_presets', defaultValue: true);
   bool get savePasswords => enabled('save_passwords', defaultValue: true);
+  static const deviceCoverStyleKey = 'device_cover_style';
+  static const assistLayoutKey = 'assist_layout';
+  static const devicesLayoutKey = 'devices_layout';
   static const lockRemoteOnDisconnectKey = 'lock_remote_on_disconnect';
   static const preventSleepKey = 'prevent_sleep';
   static const autoOpenDownloadDirKey = 'auto_open_download_dir';
@@ -94,6 +141,8 @@ final class WorkspacePreferences {
   static const multiTabWindowKey = 'multi_tab_window';
   static const tabShowDeviceCodeKey = 'tab_show_device_code';
   static const mapModifiersKey = 'map_modifiers';
+  static const remoteImeModeKey = 'remote_ime_mode';
+  static const unicodeInputKey = 'unicode_input';
   static const macCtrlKey = 'mac_ctrl_key';
   static const macMetaKey = 'mac_meta_key';
   static const macAltKey = 'mac_alt_key';
@@ -108,6 +157,23 @@ final class WorkspacePreferences {
   bool get multiTabWindow => enabled(multiTabWindowKey, defaultValue: true);
   bool get tabShowDeviceCode => enabled(tabShowDeviceCodeKey);
   bool get mapModifiers => enabled(mapModifiersKey);
+  bool get unicodeInput => enabled(unicodeInputKey, defaultValue: true);
+  DeviceCoverStyle get deviceCoverStyle =>
+      DeviceCoverStyle.tryParse(_values[deviceCoverStyleKey]) ??
+      DeviceCoverStyle.soft;
+  AssistLayout get assistLayout =>
+      AssistLayout.tryParse(_values[assistLayoutKey]) ?? AssistLayout.stacked;
+  DevicesLayout get devicesLayout =>
+      DevicesLayout.tryParse(_values[devicesLayoutKey]) ?? DevicesLayout.split;
+  RemoteImeMode get remoteImeMode =>
+      RemoteImeMode.tryParse(_values[remoteImeModeKey]) ?? RemoteImeMode.remote;
+
+  Map<String, Object> get imeSettings => {
+    remoteImeModeKey: remoteImeMode.name,
+    unicodeInputKey: unicodeInput,
+  };
+  WorkspacePreferences withImeSettings(WorkspacePreferences input) =>
+      WorkspacePreferences({..._values, ...input.imeSettings});
   bool get keepScreenAwakeWhenControlled => enabled(keepScreenAwakeKey);
   MacModifierKey _macKey(String key, MacModifierKey fallback) =>
       MacModifierKey.values
@@ -148,8 +214,12 @@ final class WorkspacePreferences {
       {
           ..._values,
           'theme_mode': themeMode.name,
+          deviceCoverStyleKey: deviceCoverStyle.name,
+          assistLayoutKey: assistLayout.name,
+          devicesLayoutKey: devicesLayout.name,
           'transport_engine': transportEngine.value,
           sessionWindowChromeKey: sessionWindowChrome.value,
+          remoteImeModeKey: remoteImeMode.name,
         }
         ..remove('theme_preset')
         ..removeWhere(

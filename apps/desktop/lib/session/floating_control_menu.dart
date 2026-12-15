@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../lan/native_collaboration.dart';
 import '../lan/session_tools.dart';
 import '../lan/session_window.dart';
+import '../settings/workspace_preferences.dart';
 import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
 import 'session_display_modes.dart';
@@ -15,6 +16,7 @@ import 'session_popovers.dart';
 class FloatingControlMenu extends StatefulWidget {
   const FloatingControlMenu({
     super.key,
+    this.controller,
     required this.session,
     required this.modes,
     required this.popovers,
@@ -26,10 +28,12 @@ class FloatingControlMenu extends StatefulWidget {
     required this.onToggleControl,
     required this.onFullscreen,
     required this.onKeys,
+    required this.onImeChanged,
     required this.onEnd,
     this.onDockToWall,
   });
   final SessionDisplayController session;
+  final NdMenuController? controller;
   final SessionDisplayModes modes;
   final SessionPopoverController popovers;
   static const anchorClearance = 28.0 + NdSpace.sm;
@@ -39,12 +43,13 @@ class FloatingControlMenu extends StatefulWidget {
   final VoidCallback onToggleControl, onFullscreen, onEnd;
   final VoidCallback? onDockToWall;
   final ValueChanged<List<int>> onKeys;
+  final ValueChanged<RemoteImeMode> onImeChanged;
   @override
   State<FloatingControlMenu> createState() => _FloatingControlMenuState();
 }
 
 class _FloatingControlMenuState extends State<FloatingControlMenu> {
-  final _root = NdMenuController();
+  late final _root = widget.controller ?? NdMenuController();
   Offset _position = const Offset(NdSpace.md, NdSpace.md);
   static const _size = 28.0;
   static const _menuGap = NdSpace.sm;
@@ -179,6 +184,7 @@ class _FloatingControlMenuState extends State<FloatingControlMenu> {
               onPressed: canInput ? () => widget.onKeys(keys) : null,
               hint: hint,
             ),
+          tools.imeMenu(widget.onImeChanged),
           NdMenuItem(
             '输入文本',
             onPressed: canInput && tools.canType ? tools.text : null,

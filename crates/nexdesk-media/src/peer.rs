@@ -404,35 +404,43 @@ impl HostMedia {
         false
     }
 
+    pub fn native_video_issue(
+        &self,
+        settings: &DesktopMediaSettings,
+    ) -> Option<nexdesk_core::NativeVideoIssue> {
+        use nexdesk_core::NativeVideoIssue;
+        if !settings.video_enabled {
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        match settings.capture {
+            CaptureTarget::SystemPicker => return Some(NativeVideoIssue::SystemPicker),
+            CaptureTarget::Source { .. } if !crate::event_capture::macos_capture::available() => {
+                return Some(NativeVideoIssue::MacosVersion);
+            }
+            _ => {}
+        }
+        if cfg!(any(target_os = "macos", feature = "webrtc"))
+            && settings.encoding.is_some_and(|encoding| encoding.software)
+        {
+            return Some(NativeVideoIssue::SoftwareEncoding);
+        }
+        let codec = settings
+            .encoding
+            .and_then(|value| value.codec)
+            .unwrap_or(self.cfg.codec);
+        (codec == Codec::Vp8).then_some(NativeVideoIssue::Vp8)
+    }
+
     pub fn supports_native(
         &self,
         settings: &DesktopMediaSettings,
         engine: nexdesk_core::TransportPreference,
     ) -> bool {
         use nexdesk_core::TransportPreference;
-        if engine != TransportPreference::NativeUdp {
-            return false;
-        }
-        if !settings.video_enabled {
-            return TransportPreference::NATIVE_SUPPORTED;
-        }
-        #[cfg(target_os = "macos")]
-        if match settings.capture {
-            CaptureTarget::SystemPicker => true,
-            CaptureTarget::Source { .. } => !crate::event_capture::macos_capture::available(),
-            CaptureTarget::Pattern => false,
-        } || settings.encoding.is_some_and(|encoding| encoding.software)
-        {
-            return false;
-        }
-        TransportPreference::NATIVE_SUPPORTED
-            && (!cfg!(feature = "webrtc")
-                || settings.encoding.is_none_or(|encoding| !encoding.software))
-            && settings
-                .encoding
-                .and_then(|encoding| encoding.codec)
-                .unwrap_or(self.cfg.codec)
-                != Codec::Vp8
+        engine == TransportPreference::NativeUdp
+            && TransportPreference::NATIVE_SUPPORTED
+            && self.native_video_issue(settings).is_none()
     }
 
     pub async fn native_encode_codecs(
@@ -2629,6 +2637,53 @@ fn packet_loss_permille(received: u64, lost: i64) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_video_constraints_do_not_block_file_only_sessions() -> Result<(), MediaError> {
+        use nexdesk_core::NativeVideoIssue;
+        let media = HostMedia::new(MediaConfig {
+            capture: CaptureTarget::Pattern,
+            codec: Codec::H264,
+            fps: 30,
+            audio_probe: false,
+            #[cfg(target_os = "windows")]
+            prefer_mf_h264: false,
+        })?;
+        let mut settings = DesktopMediaSettings {
+            capture: CaptureTarget::Pattern,
+            extended: true,
+            audio: false,
+            video_enabled: true,
+            encoding: Some(EncodingPreference {
+                codec: Some(Codec::Vp8),
+                software: false,
+            }),
+            start_paused: false,
+        };
+        assert_eq!(
+            media.native_video_issue(&settings),
+            Some(NativeVideoIssue::Vp8)
+        );
+        settings.encoding = Some(EncodingPreference {
+            codec: None,
+            software: true,
+        });
+        assert_eq!(
+            media.native_video_issue(&settings),
+            Some(NativeVideoIssue::SoftwareEncoding)
+        );
+        #[cfg(target_os = "macos")]
+        {
+            settings.capture = CaptureTarget::SystemPicker;
+            assert_eq!(
+                media.native_video_issue(&settings),
+                Some(NativeVideoIssue::SystemPicker)
+            );
+        }
+        settings.video_enabled = false;
+        assert_eq!(media.native_video_issue(&settings), None);
+        Ok(())
+    }
 
     #[test]
     fn webrtc_loss_uses_real_packet_counts() {

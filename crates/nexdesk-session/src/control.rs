@@ -132,6 +132,10 @@ pub struct DesktopState {
     #[prost(string, optional, tag = "15")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_os: Option<String>,
+    /// Host computer name for display in recent devices and active sessions.
+    #[prost(string, optional, tag = "16")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Message, Serialize)]
@@ -231,6 +235,9 @@ impl DesktopState {
             && self.notice.len() <= 96
             && self.os.len() <= 24
             && self.host_os.as_ref().is_none_or(|os| os.len() <= 24)
+            && self.host_name.as_ref().is_none_or(|name| {
+                name.chars().count() <= 64 && !name.chars().any(char::is_control)
+            })
             && self.app_version.len() <= 48
             && self.displays.len() <= 32
             && self.width <= MAX_DESKTOP_DIMENSION
@@ -320,7 +327,7 @@ mod tests {
     }
 
     #[test]
-    fn host_os_travels_in_control_state_and_is_optional_for_old_peers() {
+    fn host_identity_travels_in_control_state_and_is_optional_for_old_peers() {
         #[derive(Clone, PartialEq, Message)]
         struct LegacyState {
             #[prost(string, tag = "8")]
@@ -329,6 +336,13 @@ mod tests {
         let old = LegacyState { os: "macos".into() };
         let mut state = DesktopState::decode(old.encode_to_vec().as_slice()).unwrap();
         assert_eq!(state.host_os, None);
+        assert_eq!(state.host_name, None);
+        assert!(
+            serde_json::to_value(&state)
+                .unwrap()
+                .get("host_name")
+                .is_none()
+        );
         assert!(
             serde_json::to_value(&state)
                 .unwrap()
@@ -337,13 +351,22 @@ mod tests {
         );
 
         state.host_os = Some("macOS".into());
+        state.host_name = Some("机".repeat(64));
         let packet = ControlMessage::State(state.clone());
         assert_eq!(ControlMessage::unpack(&packet.clone().pack()), Some(packet));
         assert_eq!(serde_json::to_value(&state).unwrap()["host_os"], "macOS");
         assert_eq!(
+            serde_json::to_value(&state).unwrap()["host_name"],
+            "机".repeat(64)
+        );
+        assert_eq!(
             LegacyState::decode(state.encode_to_vec().as_slice()).unwrap(),
             old
         );
+        for invalid in ["机".repeat(65), "work\nstation".to_owned()] {
+            state.host_name = Some(invalid);
+            assert!(ControlMessage::unpack(&ControlMessage::State(state.clone()).pack()).is_none());
+        }
     }
 
     #[test]

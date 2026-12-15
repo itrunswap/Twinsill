@@ -52,7 +52,21 @@ final class WallSession extends ChangeNotifier
   SessionTarget get target =>
       sessionTarget(launch.origin, launch.address, launch.port);
   @override
-  WorkspacePreferences get preferences => launch.preferences;
+  WorkspacePreferences get preferences =>
+      _updatedPreferences ?? launch.preferences;
+  WorkspacePreferences? _updatedPreferences;
+  @override
+  RemoteImeMode? imeModeOverride;
+
+  void applyImeSettings(WorkspacePreferences value) {
+    if (preferences.remoteImeMode == value.remoteImeMode &&
+        preferences.unicodeInput == value.unicodeInput) {
+      return;
+    }
+    _updatedPreferences = launch.preferences.withImeSettings(value);
+    notifyListeners();
+  }
+
   @override
   NativeCollaboration? get collaboration => native.collaboration;
 
@@ -516,6 +530,7 @@ final class WallSession extends ChangeNotifier
   Future<bool> openWindow({
     ThemeMode Function()? appearance,
     WorkspacePreferences? Function()? workspace,
+    Future<bool> Function(SessionWindowLaunch)? open,
   }) async {
     if (!launch.videoEnabled || _disposed || !ready || inWindow || handoff) {
       return false;
@@ -534,51 +549,17 @@ final class WallSession extends ChangeNotifier
     await _syncTexture();
     if (_disposed) return false;
     _setVisible(true);
-    final theme = appearance?.call();
-    var windowPreferences = preferences.withValue(
-      WorkspacePreferences.scaleCursorKey,
-      scaleCursor,
+    final detached = windowLaunch(
+      theme: appearance?.call(),
+      workspace: workspace?.call(),
     );
-    if (workspace?.call() case final current?) {
-      final keys = current.macModifierKeys;
-      windowPreferences = windowPreferences
-          .withValue(
-            WorkspacePreferences.multiTabWindowKey,
-            current.multiTabWindow,
-          )
-          .withValue(
-            WorkspacePreferences.tabShowDeviceCodeKey,
-            current.tabShowDeviceCode,
-          )
-          .withValue(WorkspacePreferences.mapModifiersKey, current.mapModifiers)
-          .withValue(WorkspacePreferences.macCtrlKey, keys.ctrl.name)
-          .withValue(WorkspacePreferences.macMetaKey, keys.meta.name)
-          .withValue(WorkspacePreferences.macAltKey, keys.alt.name);
-    }
-    if (theme != null) {
-      windowPreferences = windowPreferences.withThemeMode(theme);
-    }
-    final detached = SessionWindowLaunch(
-      viewer: viewer,
-      address: launch.address,
-      port: launch.port,
-      origin: launch.origin,
-      settings: launch.settings,
-      preferences: windowPreferences,
-      permissions: launch.permissions,
-      saved: launch.saved,
-      identity: launch.identity ?? info.identity,
-      displayName: label,
-      preset: _preset,
-      fromWall: true,
-      controlPaused: controlPaused,
-      connectedAt: connectedAt,
-    );
-    final opened = await SessionWindow.open(
-      detached,
-      '邻窗 Twinsill · $label',
-      multiTab: windowPreferences.multiTabWindow,
-    );
+    final opened = open != null
+        ? await open(detached)
+        : await SessionWindow.open(
+            detached,
+            '邻窗 Twinsill · $label',
+            multiTab: detached.preferences.multiTabWindow,
+          );
     if (_disposed) return opened;
     handoff = false;
     inWindow = opened && !_closedDuringHandoff;
@@ -592,6 +573,54 @@ final class WallSession extends ChangeNotifier
     }
     notifyListeners();
     return inWindow;
+  }
+
+  SessionWindowLaunch windowLaunch({
+    int? returnedViewer,
+    bool? paused,
+    ThemeMode? theme,
+    WorkspacePreferences? workspace,
+  }) {
+    var windowPreferences = preferences.withValue(
+      WorkspacePreferences.scaleCursorKey,
+      scaleCursor,
+    );
+    if (workspace case final current?) {
+      final keys = current.macModifierKeys;
+      windowPreferences = windowPreferences
+          .withValue(
+            WorkspacePreferences.multiTabWindowKey,
+            current.multiTabWindow,
+          )
+          .withValue(
+            WorkspacePreferences.tabShowDeviceCodeKey,
+            current.tabShowDeviceCode,
+          )
+          .withValue(WorkspacePreferences.mapModifiersKey, current.mapModifiers)
+          .withValue('save_passwords', current.savePasswords)
+          .withValue(WorkspacePreferences.macCtrlKey, keys.ctrl.name)
+          .withValue(WorkspacePreferences.macMetaKey, keys.meta.name)
+          .withValue(WorkspacePreferences.macAltKey, keys.alt.name);
+    }
+    if (theme != null) {
+      windowPreferences = windowPreferences.withThemeMode(theme);
+    }
+    return SessionWindowLaunch(
+      viewer: returnedViewer ?? viewer,
+      address: launch.address,
+      port: launch.port,
+      origin: launch.origin,
+      settings: launch.settings,
+      preferences: windowPreferences,
+      permissions: launch.permissions,
+      saved: launch.saved,
+      identity: launch.identity ?? info.identity,
+      displayName: label,
+      preset: _preset,
+      fromWall: true,
+      controlPaused: paused ?? controlPaused,
+      connectedAt: connectedAt,
+    );
   }
 
   void reclaimWindow({int? returnedViewer, bool? paused}) {
@@ -619,13 +648,16 @@ final class WallSession extends ChangeNotifier
     notifyListeners();
   }
 
+  Future<void>? _stopping;
+  Future<void> get stopped => _stopping ?? Future<void>.value();
+
   @override
   void dispose() {
     _disposed = true;
     _displayModes?.dispose();
     if (!inWindow) {
       release();
-      unawaited(native.preview.stop(viewer));
+      _stopping = native.preview.stop(viewer);
     }
     _session.clear();
     super.dispose();

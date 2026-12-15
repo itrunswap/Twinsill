@@ -51,7 +51,7 @@ Future<void> main(List<String> arguments) async {
       home: Scaffold(
         body: ListenableBuilder(
           listenable: wall,
-          builder: (_, _) => WallPage(wall: wall, onConnect: () {}),
+          builder: (_, _) => WallPage(wall: wall, onConnect: (_) {}),
         ),
       ),
     ),

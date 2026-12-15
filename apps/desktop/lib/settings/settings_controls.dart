@@ -14,7 +14,7 @@ class _SettingsGroup extends StatelessWidget {
     padding: const EdgeInsets.only(bottom: NdSpace.lg),
     child: NdSectionCard(
       title: title,
-      description: description,
+      description: description.isEmpty ? null : description,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -26,6 +26,87 @@ class _SettingsGroup extends StatelessWidget {
       ),
     ),
   );
+}
+
+class _CoverPreview extends StatelessWidget {
+  const _CoverPreview({
+    required this.style,
+    required this.selected,
+    required this.onPressed,
+  });
+
+  final DeviceCoverStyle style;
+  final bool selected;
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.nd;
+    final radius = BorderRadius.circular(NdRadius.md);
+    final label = style == DeviceCoverStyle.soft ? '柔光微景（推荐）' : '深邃石板（高对比）';
+    return NdTappable(
+      key: ValueKey('settings-cover-preview-${style.name}'),
+      selected: selected,
+      onPressed: onPressed,
+      builder: (context, states) {
+        final focused = states.contains(WidgetState.focused);
+        final hovered = states.contains(WidgetState.hovered);
+        return Container(
+          clipBehavior: Clip.antiAlias,
+          decoration: BoxDecoration(
+            color: selected ? p.accentSoft : p.bgCard,
+            borderRadius: radius,
+            boxShadow: [p.keyboardFocusShadow(focused)],
+          ),
+          foregroundDecoration: BoxDecoration(
+            borderRadius: radius,
+            border: Border.all(
+              color: selected || focused
+                  ? p.accent
+                  : hovered
+                  ? p.borderStrong
+                  : p.border,
+              width: selected ? 1.5 : 1,
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              NdDeviceCover(
+                style: style,
+                height: 52,
+                os: 'windows',
+                isLan: false,
+                online: true,
+                statusLabel: '在线',
+                statusTone: NdBadgeTone.green,
+              ),
+              Padding(
+                padding: const EdgeInsets.all(NdSpace.sm),
+                child: Row(
+                  spacing: NdSpace.xs,
+                  children: [
+                    Expanded(
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: NdTextStyle.caption.copyWith(
+                          color: selected ? p.accentText : p.textSecondary,
+                        ),
+                      ),
+                    ),
+                    if (selected)
+                      NdIcon(NdGlyph.check, size: 14, color: p.accentText),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
 }
 
 class _SettingRow extends StatelessWidget {

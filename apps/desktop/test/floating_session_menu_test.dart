@@ -70,7 +70,150 @@ Future<void> _tap(WidgetTester tester, Finder target) async {
   await tester.pumpAndSettle();
 }
 
+Future<void> _openImeMenu(WidgetTester tester) async {
+  await _tap(tester, _ball);
+  await _tap(tester, _branch('控制'));
+  await _tap(tester, _branch('输入法模式'));
+}
+
 void main() {
+  testWidgets(
+    'standalone verification releases controls and respects close confirmation',
+    (tester) async {
+      Future<void> command(String method, [Object? data]) =>
+          tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+            _channel.name,
+            const StandardMethodCodec().encodeMethodCall(
+              MethodCall(method, data),
+            ),
+            (_) {},
+          );
+      const prompt = {'target': '工作站', 'fingerprint': '01-02'};
+      final native = MenuDesktopFixture(control: true);
+      await _open(tester, native);
+      await _tap(tester, _ball);
+      expect(_rootPanel, findsOneWidget);
+      native.actions.clear();
+      final pending = command('connectionPrompt', prompt);
+      await tester.pumpAndSettle();
+      expect(_rootPanel, findsNothing);
+      expect(find.text('核对设备指纹'), findsOneWidget);
+      expect(
+        native.actions.any(
+          (a) => a.viewer == 7 && a.action == DesktopAction.release,
+        ),
+        isTrue,
+      );
+      await _tap(tester, find.text('取消'));
+      await pending;
+
+      final closing = command('requestClose');
+      await tester.pumpAndSettle();
+      expect(find.text('继续会话'), findsOneWidget);
+      final blocked = command('connectionPrompt', prompt);
+      await tester.pumpAndSettle();
+      expect(find.text('核对设备指纹'), findsNothing);
+      await blocked;
+      await _tap(tester, find.text('继续会话'));
+      await closing;
+    },
+  );
+
+  testWidgets(
+    'IME settings follow the workspace until overridden in this session',
+    (tester) async {
+      final native = MenuDesktopFixture(control: true);
+      native.collaboration.grant |= CollaborationCapability.text.bit;
+      await _open(tester, native);
+      final surface = find.byType(RemoteSurface);
+      RemoteImeMode mode() => tester.widget<RemoteSurface>(surface).imeMode;
+      Future<void> settings(String value, {bool unicode = true}) async {
+        await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+          _channel.name,
+          const StandardMethodCodec().encodeMethodCall(
+            MethodCall('imeSettings', {
+              'remote_ime_mode': value,
+              'unicode_input': unicode,
+            }),
+          ),
+          (_) {},
+        );
+        await tester.pumpAndSettle();
+      }
+
+      expect(mode(), RemoteImeMode.remote);
+      await settings('local');
+      expect(mode(), RemoteImeMode.local);
+      await settings('remote');
+      expect(mode(), RemoteImeMode.remote);
+      await _openImeMenu(tester);
+      final remote = find.widgetWithText(NdMenuItem, '使用被控端输入法');
+      final local = find.widgetWithText(NdMenuItem, '使用本机输入法直输');
+      expect(tester.widget<NdMenuItem>(remote).selected, isTrue);
+      expect(tester.widget<NdMenuItem>(local).onPressed, isNotNull);
+      await _tap(tester, local);
+      expect(mode(), RemoteImeMode.local);
+      expect(tester.testTextInput.hasAnyClients, isTrue);
+      tester.testTextInput.enterText('远程输入。');
+      await tester.pump();
+      expect(native.collaboration.textRequests, [(7, 1, '远程输入。')]);
+      final phrase = '文' * 1365;
+      tester.testTextInput.enterText('远程输入。$phrase𠀀。');
+      await tester.pump();
+      expect(native.collaboration.textRequests.skip(1), [
+        (7, 1, phrase),
+        (7, 1, '𠀀。'),
+      ]);
+      await settings('remote', unicode: false);
+      expect(mode(), RemoteImeMode.remote);
+      expect(tester.testTextInput.hasAnyClients, isFalse);
+      await settings('remote');
+      expect(mode(), RemoteImeMode.local);
+      await _openImeMenu(tester);
+      expect(tester.testTextInput.hasAnyClients, isFalse);
+      expect(tester.widget<NdMenuItem>(local).selected, isTrue);
+      await _tap(tester, remote);
+      expect(mode(), RemoteImeMode.remote);
+      expect(tester.testTextInput.hasAnyClients, isFalse);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.windows,
+      TargetPlatform.linux,
+    }),
+  );
+
+  for (final unicode in [true, false]) {
+    final hint = unicode ? '远端不支持' : '未启用 Unicode';
+    testWidgets('local IME falls back to physical keys when $hint', (
+      tester,
+    ) async {
+      final native = MenuDesktopFixture(control: true);
+      if (!unicode) {
+        native.collaboration.grant |= CollaborationCapability.text.bit;
+      }
+      await _open(
+        tester,
+        native,
+        preferences: WorkspacePreferences({
+          'remote_ime_mode': 'local',
+          'unicode_input': unicode,
+        }),
+      );
+      final surface = tester.widget<RemoteSurface>(find.byType(RemoteSurface));
+      expect(surface.imeMode, RemoteImeMode.remote);
+      expect(surface.onCommitText, isNull);
+      await _openImeMenu(tester);
+      final local = tester.widget<NdMenuItem>(
+        find.widgetWithText(NdMenuItem, '使用本机输入法直输'),
+      );
+      expect(local.onPressed, isNull);
+      expect(local.selected, isFalse);
+      expect(local.hint, hint);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
   testWidgets('the floating controls open nonmodal diagnostics and security', (
     tester,
   ) async {

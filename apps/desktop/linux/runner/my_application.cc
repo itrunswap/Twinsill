@@ -7,7 +7,9 @@
 
 #include <cstring>
 #include <map>
+#include <memory>
 
+#include "../../native/window_geometry.h"
 #include "flutter/generated_plugin_registrant.h"
 #include "background.h"
 #include "preview_texture.h"
@@ -19,6 +21,157 @@ struct _MyApplication {
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
 
+namespace {
+using nexdesk::WindowBounds;
+using nexdesk::WindowRole;
+
+struct WindowState {
+  nexdesk::WindowSpec spec;
+  WindowBounds normal;
+  int native_title_height;
+  GtkWindow* window;  // Owns this state.
+  guint pending_configure = 0;
+};
+
+gchar* bounds_path() {
+  return g_build_filename(g_get_user_config_dir(), "nexdesk", "window-bounds.ini", nullptr);
+}
+
+// X11 can deliver configure before the corresponding window-state event.
+// Coalesce the geometry changes and check the final state at idle.
+gboolean remember_normal(gpointer data) {
+  auto* state = static_cast<WindowState*>(data);
+  state->pending_configure = 0;
+  auto* window = state->window;
+  auto* native = gtk_widget_get_window(GTK_WIDGET(window));
+  if (!native || state->normal.maximized || (gdk_window_get_state(native) &
+      (GDK_WINDOW_STATE_MAXIMIZED | GDK_WINDOW_STATE_FULLSCREEN | GDK_WINDOW_STATE_ICONIFIED))) {
+    return G_SOURCE_REMOVE;
+  }
+  auto& normal = state->normal;
+  gtk_window_get_position(window, &normal.x, &normal.y);
+  gtk_window_get_size(window, &normal.width, &normal.height);
+  normal.height += state->native_title_height;
+  return G_SOURCE_REMOVE;
+}
+
+gboolean queue_configure(GtkWindow*, GdkEventConfigure*, gpointer data) {
+  auto* state = static_cast<WindowState*>(data);
+  if (!state->pending_configure) {
+    state->pending_configure = g_idle_add(remember_normal, state);
+  }
+  return FALSE;
+}
+
+gboolean remember_state(GtkWindow* window, GdkEventWindowState* event, gpointer data) {
+  auto* state = static_cast<WindowState*>(data);
+  if (!(event->changed_mask & GDK_WINDOW_STATE_MAXIMIZED) ||
+      (event->new_window_state & GDK_WINDOW_STATE_FULLSCREEN)) return FALSE;
+  const bool maximized = event->new_window_state & GDK_WINDOW_STATE_MAXIMIZED;
+  if (maximized && !state->spec.allow_maximize) gtk_window_unmaximize(window);
+  state->normal.maximized = state->spec.allow_maximize && maximized;
+  return FALSE;
+}
+
+void save_bounds(GtkWidget*, gpointer data) {
+  auto& state = *static_cast<WindowState*>(data);
+  if (state.pending_configure) {
+    g_source_remove(state.pending_configure);
+    state.pending_configure = 0;
+  }
+  const auto& rect = state.normal;
+  if (rect.width <= 0 || rect.height <= 0) return;
+  g_autofree gchar* path = bounds_path();
+  g_autofree gchar* directory = g_path_get_dirname(path);
+  if (g_mkdir_with_parents(directory, 0700) != 0) return;
+  g_autoptr(GKeyFile) file = g_key_file_new();
+  g_key_file_load_from_file(file, path, G_KEY_FILE_KEEP_COMMENTS, nullptr);
+  gint values[] = {rect.x, rect.y, rect.width, rect.height};
+  g_key_file_set_integer_list(file, state.spec.name, "normal", values, G_N_ELEMENTS(values));
+  if (state.spec.allow_maximize) {
+    g_key_file_set_boolean(file, state.spec.name, "maximized", rect.maximized);
+  }
+  g_key_file_save_to_file(file, path, nullptr);
+}
+
+void configure_bounds(GtkWindow* window, WindowRole role, GtkWindow* home) {
+  const auto spec = nexdesk::SpecFor(role);
+  auto* display = gtk_widget_get_display(GTK_WIDGET(window));
+  const int monitor_count = display ? gdk_display_get_n_monitors(display) : 0;
+  auto* monitor = monitor_count ? gdk_display_get_primary_monitor(display) : nullptr;
+  if (!monitor && monitor_count) monitor = gdk_display_get_monitor(display, 0);
+  g_autofree gchar* path = bounds_path();
+  g_autoptr(GKeyFile) file = g_key_file_new();
+  g_key_file_load_from_file(file, path, G_KEY_FILE_NONE, nullptr);
+  gsize count = 0;
+  g_autofree gint* saved = g_key_file_get_integer_list(file, spec.name, "normal", &count, nullptr);
+  WindowBounds previous{};
+  if (saved && count == 4 && saved[2] > 0 && saved[3] > 0) {
+    // get_monitor_at_point returns the nearest monitor even after unplugging.
+    // Check for actual overlap before reusing a saved position.
+    gint64 largest = 0;
+    for (int i = 0; i < monitor_count; ++i) {
+      auto* candidate = gdk_display_get_monitor(display, i);
+      if (!candidate) continue;
+      GdkRectangle area{};
+      gdk_monitor_get_workarea(candidate, &area);
+      const auto w = std::min<gint64>(gint64(saved[0]) + saved[2], area.x + area.width) -
+                     std::max(area.x, saved[0]);
+      const auto h = std::min<gint64>(gint64(saved[1]) + saved[3], area.y + area.height) -
+                     std::max(area.y, saved[1]);
+      if (w <= 0 || h <= 0 || w * h <= largest) continue;
+      largest = w * h;
+      monitor = candidate;
+      previous = {saved[0] - area.x, saved[1] - area.y, saved[2], saved[3],
+                  g_key_file_get_boolean(file, spec.name, "maximized", nullptr) != FALSE};
+    }
+  } else if (home && monitor_count) {
+    auto* parent = gtk_widget_get_window(GTK_WIDGET(home));
+    if (parent) {
+      auto* current = gdk_display_get_monitor_at_window(display, parent);
+      if (current) monitor = current;
+    }
+  }
+  WindowBounds rect{0, 0, spec.width, spec.height, false};
+  auto effective = spec;
+  if (monitor) {
+    GdkRectangle work{};
+    gdk_monitor_get_workarea(monitor, &work);
+    rect = nexdesk::InitialBounds(role, work.width, work.height, &previous);
+    rect.x += work.x;
+    rect.y += work.y;
+    effective = nexdesk::LimitsFor(role, work.width, work.height);
+  }
+  // Standalone uses a native title bar instead of Flutter's deck strip.
+  // GTK size APIs exclude decorations. Keep the same logical budget on disk.
+  const int title = role == WindowRole::SessionDeck ? nexdesk::kSessionTitleHeight : 0;
+  GdkGeometry limits{};
+  limits.min_width = effective.min_width;
+  limits.min_height = std::max(1, effective.min_height - title);
+  limits.max_width = spec.max_width;
+  limits.max_height = spec.max_height;
+  auto hints = GDK_HINT_MIN_SIZE;
+  if (spec.max_width) hints = static_cast<GdkWindowHints>(hints | GDK_HINT_MAX_SIZE);
+  gtk_window_set_geometry_hints(window, nullptr, &limits, hints);
+  gtk_window_set_default_size(window, rect.width, std::max(1, rect.height - title));
+  if (monitor) gtk_window_move(window, rect.x, rect.y);
+  else gtk_window_set_position(window, GTK_WIN_POS_CENTER);
+  if (rect.maximized) gtk_window_maximize(window);
+  auto* state = new WindowState{spec, rect, title, window};
+  g_object_set_data_full(G_OBJECT(window), "nexdesk-bounds", state,
+                         [](gpointer data) { delete static_cast<WindowState*>(data); });
+  g_signal_connect(window, "configure-event", G_CALLBACK(queue_configure), state);
+  g_signal_connect(window, "window-state-event", G_CALLBACK(remember_state), state);
+  g_signal_connect(window, "destroy", G_CALLBACK(save_bounds), state);
+  if (!spec.allow_maximize) {
+    g_signal_connect(window, "realize", G_CALLBACK(+[](GtkWidget* widget, gpointer) {
+      gdk_window_set_functions(gtk_widget_get_window(widget), static_cast<GdkWMFunction>(
+          GDK_FUNC_RESIZE | GDK_FUNC_MOVE | GDK_FUNC_MINIMIZE | GDK_FUNC_CLOSE));
+    }), nullptr);
+  }
+}
+}  // namespace
+
 // Called when first Flutter frame received.
 static void first_frame_cb(FlView* view, gpointer) {
   auto* window = GTK_WINDOW(gtk_widget_get_toplevel(GTK_WIDGET(view)));
@@ -26,7 +179,7 @@ static void first_frame_cb(FlView* view, gpointer) {
 }
 
 static GtkWindow* create_window(GtkApplication* application, const gchar* title,
-                                int width, int height) {
+                                WindowRole role, GtkWindow* home = nullptr) {
   auto* window = GTK_WINDOW(gtk_application_window_new(application));
   // Use a header bar when running in GNOME as this is the common style used
   // by applications and is the setup most users will be using (e.g. Ubuntu
@@ -50,10 +203,13 @@ static GtkWindow* create_window(GtkApplication* application, const gchar* title,
     gtk_widget_show(GTK_WIDGET(header_bar));
     gtk_header_bar_set_title(header_bar, title);
     gtk_header_bar_set_show_close_button(header_bar, TRUE);
+    if (!nexdesk::SpecFor(role).allow_maximize) {
+      gtk_header_bar_set_decoration_layout(header_bar, "menu:minimize,close");
+    }
     gtk_window_set_titlebar(window, GTK_WIDGET(header_bar));
   }
   gtk_window_set_title(window, title);
-  gtk_window_set_default_size(window, width, height);
+  configure_bounds(window, role, home);
   return window;
 }
 
@@ -131,7 +287,29 @@ class SessionWindows {
     FlMethodChannel* channel;
     gint64 returned_viewer = 0;
     bool returned_paused = false;
+    bool ready = false;
   };
+
+  static void SendSetting(Child* child, const char* name, FlValue* value) {
+    if (!child->ready || !value) return;
+    fl_method_channel_invoke_method(child->channel, name, value, nullptr, nullptr, nullptr);
+  }
+
+  bool UpdateSetting(const char* name, FlValue* settings) {
+    const bool ime = g_strcmp0(name, "imeSettings") == 0;
+    const auto type = ime ? FL_VALUE_TYPE_MAP : FL_VALUE_TYPE_BOOL;
+    if (!settings || fl_value_get_type(settings) != type) return false;
+    // Method call arguments are borrowed. Keep only the latest settings for
+    // windows still loading their Dart handler and windows opened later.
+    auto& cached = ime ? ime_settings_ : save_passwords_;
+    cached.reset(fl_value_ref(settings));
+    for (const auto& entry : windows_) {
+      auto* child = static_cast<Child*>(
+          g_object_get_data(G_OBJECT(entry.second), "nexdesk-session-child"));
+      SendSetting(child, name, settings);
+    }
+    return true;
+  }
 
   bool Open(FlValue* args) {
     if (!args || fl_value_get_type(args) != FL_VALUE_TYPE_MAP) return false;
@@ -140,8 +318,8 @@ class SessionWindows {
     const auto* launch = bounded_string(fl_value_lookup_string(args, "launch"), 16384);
     if (id <= 0 || !title || !launch || windows_.count(id)) return false;
 
-    auto* window = create_window(gtk_window_get_application(home_), title, 1060, 720);
-    gtk_window_set_position(window, GTK_WIN_POS_CENTER);
+    auto* window = create_window(gtk_window_get_application(home_), title,
+                                 WindowRole::SessionDeck, home_);
     gchar kind[] = "--nexdesk-session-window";
     g_autofree gchar* descriptor = g_strdup(launch);
     gchar* arguments[] = {kind, descriptor, nullptr};
@@ -167,12 +345,47 @@ class SessionWindows {
     return true;
   }
 
+  static void Forward(FlMethodChannel* channel, FlMethodCall* call, FlValue* arguments) {
+    fl_method_channel_invoke_method(channel, fl_method_call_get_name(call), arguments,
+        nullptr, [](GObject* source, GAsyncResult* result, gpointer original) {
+          g_autoptr(FlMethodResponse) response = fl_method_channel_invoke_method_finish(
+              FL_METHOD_CHANNEL(source), result, nullptr);
+          if (response) fl_method_call_respond(FL_METHOD_CALL(original), response, nullptr);
+          else fl_method_call_respond_error(FL_METHOD_CALL(original), "unavailable", nullptr, nullptr, nullptr);
+          g_object_unref(original);
+        }, g_object_ref(call));
+  }
+
   static void Handle(FlMethodChannel*, FlMethodCall* call, gpointer data) {
     auto* self = static_cast<SessionWindows*>(data);
     const auto* name = fl_method_call_get_name(call);
     auto* args = fl_method_call_get_args(call);
     if (g_strcmp0(name, "open") == 0) {
       respond(call, self->Open(args));
+    } else if (g_strcmp0(name, "connectionPrompt") == 0) {
+      if (!args || fl_value_get_type(args) != FL_VALUE_TYPE_LIST ||
+          fl_value_get_length(args) != 3 || self->closing_) {
+        respond(call, false);
+        return;
+      }
+      const auto tab = session_id(fl_value_get_list_value(args, 0));
+      auto* files = fl_value_get_list_value(args, 1);
+      // Linux only has standalone remote sessions. Never route file or
+      // wall prompts to a remote window with a matching numeric handle.
+      if (tab <= 0 || fl_value_get_type(files) != FL_VALUE_TYPE_BOOL || fl_value_get_bool(files)) {
+        respond(call, false);
+        return;
+      }
+      const auto window = self->windows_.find(tab);
+      if (window == self->windows_.end()) {
+        respond(call, false);
+        return;
+      }
+      auto* child = static_cast<Child*>(
+          g_object_get_data(G_OBJECT(window->second), "nexdesk-session-child"));
+      Forward(child->channel, call, fl_value_get_list_value(args, 2));
+    } else if (g_strcmp0(name, "imeSettings") == 0 || g_strcmp0(name, "savePasswords") == 0) {
+      respond(call, self->UpdateSetting(name, args));
     } else if (g_strcmp0(name, "focus") == 0 ||
                g_strcmp0(name, "requestClose") == 0) {
       respond(call, self->Focus(session_id(args), g_strcmp0(name, "requestClose") == 0));
@@ -183,6 +396,17 @@ class SessionWindows {
 
   static void HandleChild(FlMethodChannel*, FlMethodCall* call, gpointer data) {
     const auto* name = fl_method_call_get_name(call);
+    auto* child = static_cast<Child*>(
+        g_object_get_data(G_OBJECT(data), "nexdesk-session-child"));
+    if (g_strcmp0(name, "deckReady") == 0) {
+      if (!child->ready) {
+        child->ready = true;
+        SendSetting(child, "imeSettings", child->owner->ime_settings_.get());
+        SendSetting(child, "savePasswords", child->owner->save_passwords_.get());
+      }
+      respond(call, true);
+      return;
+    }
     if (g_strcmp0(name, "fitFrame") == 0) {
       GtkWindow* window = GTK_WINDOW(data);
       FlValue* dims = fl_method_call_get_args(call);
@@ -219,21 +443,25 @@ class SessionWindows {
       respond(call, true);
       return;
     }
+    if (g_strcmp0(name, "quickConnect") == 0) {
+      auto* args = fl_method_call_get_args(call);
+      const bool legacy = session_id(args) == child->id;
+      if (child->owner->closing_ ||
+          (!legacy && (!args || fl_value_get_type(args) != FL_VALUE_TYPE_LIST ||
+                       fl_value_get_length(args) != 2 ||
+                       session_id(fl_value_get_list_value(args, 0)) != child->id))) {
+        respond(call, false);
+        return;
+      }
+      if (legacy) gtk_window_present(child->owner->home_);
+      Forward(child->owner->channel_, call, args);
+      return;
+    }
     if (g_strcmp0(name, "displayPreferences") == 0) {
-      auto* child = static_cast<Child*>(g_object_get_data(G_OBJECT(data), "nexdesk-session-child"));
-      fl_method_channel_invoke_method(child->owner->channel_, name, fl_method_call_get_args(call),
-          nullptr, [](GObject* source, GAsyncResult* result, gpointer original) {
-            g_autoptr(FlMethodResponse) response = fl_method_channel_invoke_method_finish(
-                FL_METHOD_CHANNEL(source), result, nullptr);
-            if (response) fl_method_call_respond(FL_METHOD_CALL(original), response, nullptr);
-            else fl_method_call_respond_error(FL_METHOD_CALL(original), "unavailable", nullptr, nullptr, nullptr);
-            g_object_unref(original);
-          }, g_object_ref(call));
+      Forward(child->owner->channel_, call, fl_method_call_get_args(call));
       return;
     }
     if (g_strcmp0(name, "dock") == 0) {
-      auto* child = static_cast<Child*>(
-          g_object_get_data(G_OBJECT(data), "nexdesk-session-child"));
       auto* args = fl_method_call_get_args(call);
       if (!args || fl_value_get_type(args) != FL_VALUE_TYPE_LIST ||
           fl_value_get_length(args) != 2 || child->owner->closing_) {
@@ -300,6 +528,8 @@ class SessionWindows {
 
   GtkWindow* home_;
   FlMethodChannel* channel_;
+  std::unique_ptr<FlValue, decltype(&fl_value_unref)> ime_settings_{nullptr, fl_value_unref};
+  std::unique_ptr<FlValue, decltype(&fl_value_unref)> save_passwords_{nullptr, fl_value_unref};
   std::map<gint64, GtkWindow*> windows_;
   bool closing_ = false;
 };
@@ -309,7 +539,7 @@ class SessionWindows {
 // Implements GApplication::activate.
 static void my_application_activate(GApplication* application) {
   MyApplication* self = MY_APPLICATION(application);
-  auto* window = create_window(GTK_APPLICATION(application), "邻窗 Twinsill", 1060, 680);
+  auto* window = create_window(GTK_APPLICATION(application), "邻窗 Twinsill", WindowRole::Main);
   auto* view = install_view(window, self->dart_entrypoint_arguments);
   nexdesk_register_background(view, window);
   g_object_set_data_full(G_OBJECT(window), "nexdesk-session-windows",
@@ -350,9 +580,12 @@ static void my_application_startup(GApplication* application) {
 
 // Implements GApplication::shutdown.
 static void my_application_shutdown(GApplication* application) {
-  // MyApplication* self = MY_APPLICATION(object);
-
-  // Perform any actions required at application shutdown.
+  // Tray Quit calls g_application_quit without first destroying the windows.
+  for (auto* item = gtk_application_get_windows(GTK_APPLICATION(application));
+       item; item = item->next) {
+    auto* state = g_object_get_data(G_OBJECT(item->data), "nexdesk-bounds");
+    if (state) save_bounds(GTK_WIDGET(item->data), state);
+  }
 
   G_APPLICATION_CLASS(my_application_parent_class)->shutdown(application);
 }

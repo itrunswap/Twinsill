@@ -7,13 +7,89 @@ import 'package:twinsill_desktop/connection/desktop_settings.dart';
 import 'package:twinsill_desktop/ui/components/nd_components.dart';
 import 'package:twinsill_desktop/connection/directory_origin.dart';
 import 'package:twinsill_desktop/connection/session_permissions.dart';
+import 'package:twinsill_desktop/connection/transport_engine.dart';
 import 'package:twinsill_desktop/connection/video_quality.dart';
 import 'package:twinsill_desktop/lan/connection_approval_dialog.dart';
 import 'package:twinsill_desktop/lan/connection_password.dart';
 import 'package:twinsill_desktop/lan/host_controller.dart';
+import 'package:twinsill_desktop/lan/media_diagnostics.dart';
+import 'package:twinsill_desktop/lan/session_status.dart';
 import 'package:twinsill_desktop/ui/theme/nd_theme.dart';
 
 void main() {
+  test('Native UDP auto selects an actual screen and never substitutes a pinned target', () {
+    const native = DesktopSettings(
+      transportEngine: TransportEnginePreference.nativeUdp,
+    );
+    const webRtc = DesktopSettings(
+      transportEngine: TransportEnginePreference.webRtc,
+    );
+    const picker = HostSource('picker', '使用系统选屏窗口');
+    const display = HostSource('screen:7', '显示器 1');
+    expect(HostSource.resolve(native, const []), isEmpty);
+    expect(HostSource.resolve(native, const [picker]), isEmpty);
+    expect(HostSource.resolve(native, const [picker, display]), display.id);
+    expect(
+      HostSource.resolve(native.withLanListener(source: 'screen:8'), const [
+        display,
+        picker,
+      ]),
+      isEmpty,
+    );
+    expect(
+      HostSource.resolve(native.withLanListener(source: picker.id), const [
+        display,
+        picker,
+      ]),
+      picker.id,
+    );
+    expect(HostSource.resolve(webRtc, const [picker]), picker.id);
+    expect(
+      HostSource.resolve(webRtc.withLanListener(source: picker.id), const [
+        display,
+        picker,
+      ]),
+      picker.id,
+    );
+  });
+
+  test('new Native UDP statuses give distinct, actionable diagnostics', () {
+    const issues = {
+      38: ('remote_no_display', '显示器'),
+      39: ('remote_system_picker', '系统选屏'),
+      40: ('remote_macos_version', '12.3'),
+      41: ('remote_software_encoding', '硬编优先'),
+      42: ('remote_vp8', 'VP8'),
+      43: ('native_negotiation_failed', '协商'),
+      44: ('remote_screen_recording_denied', '录屏'),
+    };
+    for (final entry in issues.entries) {
+      final (code, hint) = entry.value;
+      expect(nativeFallbackLabel(code), isNotNull);
+      for (final byId in [true, false]) {
+        expect(sessionError(entry.key, byId: byId), contains(hint));
+      }
+    }
+    expect(sessionError(26, byId: true), contains('更新两端版本'));
+  });
+
+  test(
+    'Native UDP keeps legacy WebRTC choices for subsequent engine changes',
+    () {
+      const native = DesktopSettings(
+        transportEngine: TransportEnginePreference.nativeUdp,
+        videoCodec: DesktopVideoCodec.vp8,
+        softwareEncoding: true,
+      );
+      expect(native.effectiveVideoCodec, DesktopVideoCodec.auto);
+      expect(native.effectiveSoftwareEncoding, isFalse);
+      final restored = DesktopSettings.fromJson(native.toJson())
+          .withLanListener(transportEngine: TransportEnginePreference.webRtc);
+      expect(restored.effectiveVideoCodec, DesktopVideoCodec.vp8);
+      expect(restored.effectiveSoftwareEncoding, isTrue);
+    },
+  );
+
   test(
     'uses the external HTTPS origin and accepts loopback for development',
     () {

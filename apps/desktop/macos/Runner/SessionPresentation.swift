@@ -3,22 +3,72 @@ import CoreImage
 import CoreVideo
 import Metal
 
-func configureSessionContent(_ window: NSWindow, controller: NSViewController, visibleFrame: NSRect?) {
-  // AppKit resizes the window to the controller's view when this property is set.
+enum DesktopWindowRole: String {
+  case main = "Main", sessionDeck = "SessionDeck", fileDeck = "FileDeck", wall = "wall"
+
+  var initialSize: NSSize {
+    switch self {
+    case .main: return NSSize(width: 1000, height: 650)
+    case .fileDeck: return NSSize(width: 1040, height: 680)
+    case .sessionDeck: return NSSize(width: 1280, height: 758)
+    case .wall: return NSSize(width: 1280, height: 760)
+    }
+  }
+
+  var minimum: NSSize {
+    switch self {
+    case .main: return NSSize(width: 880, height: 580)
+    case .fileDeck: return NSSize(width: 740, height: 500)
+    case .sessionDeck: return NSSize(width: 640, height: 400)
+    case .wall: return NSSize(width: 720, height: 460)
+    }
+  }
+}
+
+func configureWindowContent(_ window: NSWindow, controller: NSViewController,
+                            role: DesktopWindowRole, visibleFrame: NSRect?, saved: NSRect? = nil) {
+  // Assigning the controller can resize the window. Apply the final geometry afterwards.
   window.contentViewController = controller
+  window.isRestorable = false
+  if role == .main {
+    window.contentMaxSize = NSSize(width: 1160, height: 740)
+    window.collectionBehavior.insert(.fullScreenNone)
+    window.standardWindowButton(.zoomButton)?.isEnabled = false
+  }
   guard let visible = visibleFrame, !visible.isEmpty else {
-    window.contentMinSize = NSSize(width: 640, height: 360)
-    window.setContentSize(NSSize(width: 1060, height: 600))
+    window.contentMinSize = role.minimum
+    window.setContentSize(role.initialSize)
     window.center()
     return
   }
-  let available = window.contentRect(forFrameRect: visible).size
-  let width = floor(min(1440, available.width * 0.92, available.height * 0.92 * 16 / 9))
-  let size = NSSize(width: max(1, width), height: max(1, floor(width * 9 / 16)))
-  window.contentMinSize = NSSize(width: min(640, size.width), height: min(360, size.height))
-  window.setContentSize(size)
-  window.setFrameOrigin(NSPoint(x: floor(visible.midX - window.frame.width / 2),
-                                y: floor(visible.midY - window.frame.height / 2)))
+  let area = NSRect(x: 0, y: 0, width: floor(visible.width * 0.9), height: floor(visible.height * 0.9))
+  let available = window.contentRect(forFrameRect: area).size
+  let maxWidth = max(1, role == .main ? min(available.width, window.contentMaxSize.width) : available.width)
+  let maxHeight = max(1, role == .main ? min(available.height, window.contentMaxSize.height) : available.height)
+  var minimum = NSSize(width: min(role.minimum.width, maxWidth),
+                       height: min(role.minimum.height, maxHeight))
+  var size = role.initialSize
+  if role == .sessionDeck {
+    let unit = max(1, floor(min(size.width / 16, maxWidth / 16, (maxHeight - 38) / 9)))
+    size = NSSize(width: 16 * unit, height: 9 * unit + 38)
+    // On a very small display even the normal minimum can exceed the usable area.
+    if maxWidth < role.minimum.width || maxHeight < role.minimum.height {
+      minimum.width = min(minimum.width, size.width)
+      minimum.height = min(minimum.height, size.height)
+    } else if size.height < minimum.height {
+      size.width = floor((minimum.height - 38) * 16 / 9)
+    }
+  }
+  if let saved { size = window.contentRect(forFrameRect: saved).size }
+  window.contentMinSize = minimum
+  size.width = min(maxWidth, max(size.width, minimum.width))
+  size.height = min(maxHeight, max(size.height, minimum.height))
+  var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
+  let x = saved?.minX ?? floor(visible.midX - frame.width / 2)
+  let y = saved?.minY ?? floor(visible.midY - frame.height / 2)
+  frame.origin.x = max(visible.minX, min(x, visible.maxX - frame.width))
+  frame.origin.y = max(visible.minY, min(y, visible.maxY - frame.height))
+  window.setFrame(frame, display: false)
 }
 
 /// Widths and heights here are backing pixels, independent of AppKit points.

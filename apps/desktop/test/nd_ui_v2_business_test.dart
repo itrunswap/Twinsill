@@ -78,6 +78,7 @@ void main() {
     testWidgets(
       '${brightness.name} renders the business pages at both widths',
       (tester) async {
+        useEmbeddedWall();
         final appearance = NdThemeController(
           const WorkspacePreferences().withThemeMode(
             brightness == Brightness.dark ? ThemeMode.dark : ThemeMode.light,
@@ -201,7 +202,7 @@ void main() {
           MaterialApp(
             theme: buildNexDeskTheme(Brightness.dark),
             home: Scaffold(
-              body: WallPage(wall: wall, onConnect: () {}),
+              body: WallPage(wall: wall, onConnect: (_) {}),
             ),
           ),
         );
@@ -315,7 +316,7 @@ void main() {
         ),
       );
       final list = find.byKey(const PageStorageKey('device-list'));
-      expect(tester.getSize(list).width, 300);
+      expect(tester.getSize(list).width, 248);
       expect(find.text('正在访问本机'), findsOneWidget);
       expect(find.text('刷新'), findsNothing);
       expect(find.text('暂未发现设备'), findsNothing);
@@ -391,7 +392,7 @@ void main() {
       await tester.tap(find.widgetWithText(NdButton, '加入屏幕墙'));
       expect(opened?.$1.address, discovered.address);
       expect(opened?.$2, DeviceConnectionMode.wall);
-      expect(tester.getSize(list).width, 300);
+      expect(tester.getSize(list).width, 248);
 
       await tester.enterText(find.byType(TextField), '192.168.2.25');
       await tester.pumpAndSettle();
@@ -448,23 +449,12 @@ void main() {
             (widget) => widget is NdIcon && widget.glyph == NdGlyph.mouse,
           ),
         );
-        final fill = p.accentFg.withValues(alpha: .16);
+        expect(tester.getSize(button).height, 40);
+        expect(tester.widget<NdButton>(button).variant, NdButtonVariant.accent);
         expect(tester.widget<NdIcon>(icon).color, p.accentFg);
         expect(
-          find.ancestor(
-            of: icon,
-            matching: find.byWidgetPredicate(
-              (widget) =>
-                  widget is DecoratedBox &&
-                  widget.decoration is BoxDecoration &&
-                  (widget.decoration as BoxDecoration).color == fill,
-            ),
-          ),
-          findsOneWidget,
-        );
-        final bg = Color.alphaBlend(fill, p.accent);
-        expect(
-          (p.accentFg.computeLuminance() + .05) / (bg.computeLuminance() + .05),
+          (p.accentFg.computeLuminance() + .05) /
+              (p.accent.computeLuminance() + .05),
           greaterThanOrEqualTo(3),
         );
       },

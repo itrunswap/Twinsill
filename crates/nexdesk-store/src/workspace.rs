@@ -20,10 +20,42 @@ pub enum WorkspaceThemeMode {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
+pub enum DeviceCoverStyle {
+    #[default]
+    Soft,
+    Slate,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistLayout {
+    #[default]
+    Stacked,
+    Split,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DevicesLayout {
+    #[default]
+    Split,
+    List,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SessionWindowChrome {
     #[default]
     Floating,
     TopBar,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteImeMode {
+    #[default]
+    Remote,
+    Local,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -33,6 +65,9 @@ pub struct WorkspacePreferences {
     #[serde(rename = "theme_preset", skip_serializing)]
     _legacy_theme_preset: IgnoredAny,
     pub theme_mode: WorkspaceThemeMode,
+    pub device_cover_style: DeviceCoverStyle,
+    pub assist_layout: AssistLayout,
+    pub devices_layout: DevicesLayout,
     pub transport_engine: TransportPreference,
     pub session_window_chrome: SessionWindowChrome,
     pub multi_tab_window: bool,
@@ -66,6 +101,7 @@ pub struct WorkspacePreferences {
     pub mac_meta_key: String,
     pub mac_alt_key: String,
     pub unicode_input: bool,
+    pub remote_ime_mode: RemoteImeMode,
     pub wheel_speed: u16,
     pub invert_wheel: bool,
     pub swap_buttons: bool,
@@ -82,6 +118,9 @@ impl Default for WorkspacePreferences {
         Self {
             _legacy_theme_preset: IgnoredAny,
             theme_mode: WorkspaceThemeMode::default(),
+            device_cover_style: Default::default(),
+            assist_layout: Default::default(),
+            devices_layout: Default::default(),
             transport_engine: TransportPreference::default(),
             session_window_chrome: SessionWindowChrome::default(),
             multi_tab_window: true,
@@ -112,6 +151,7 @@ impl Default for WorkspacePreferences {
             mac_meta_key: "control".into(),
             mac_alt_key: "option".into(),
             unicode_input: true,
+            remote_ime_mode: RemoteImeMode::Remote,
             wheel_speed: 100,
             invert_wheel: false,
             swap_buttons: false,
@@ -263,7 +303,9 @@ impl Store {
         if let Some(password) = password {
             settings.proxy.validate_password(password)?;
         }
-        let previous = self.workspace_preferences()?.proxy;
+        let previous = self.workspace_preferences()?;
+        let saving_changed = previous.save_passwords != settings.save_passwords;
+        let previous = previous.proxy;
         let next_account = settings.proxy.account();
         let old_account = previous.account();
         let retire = !previous.username.is_empty()
@@ -282,6 +324,12 @@ impl Store {
             write_proxy_password(&vault, &next_account, password)?;
         }
         write.commit()?;
+        if saving_changed {
+            self.credential_orders
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .save_after = super::credential_write_token();
+        }
         if retire {
             vault.retire_legacy_secret(&old_account);
         }
@@ -565,6 +613,55 @@ mod tests {
             Store::open_in(scratch.path())?.transport_engine()?,
             TransportPreference::NativeUdp
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ime_mode_defaults_to_remote_and_roundtrips_independently_of_unicode_input()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let legacy: WorkspacePreferences = serde_json::from_str(r#"{"unicode_input":false}"#)?;
+        assert_eq!(legacy.remote_ime_mode, RemoteImeMode::Remote);
+        assert_eq!(serde_json::to_value(&legacy)?["remote_ime_mode"], "remote");
+        assert!(!legacy.unicode_input);
+        let scratch = tempfile::tempdir()?;
+        let path = scratch.path().join("workspace.sqlite3");
+        Store::open_at(&path)?.save_workspace_preferences(WorkspacePreferences {
+            remote_ime_mode: RemoteImeMode::Local,
+            ..legacy
+        })?;
+        let restored = Store::open_at(&path)?.workspace_preferences()?;
+        assert_eq!(restored.remote_ime_mode, RemoteImeMode::Local);
+        assert_eq!(serde_json::to_value(&restored)?["remote_ime_mode"], "local");
+        assert!(!restored.unicode_input);
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_layout_preferences_upgrade_and_roundtrip() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let legacy: WorkspacePreferences = serde_json::from_str(r#"{"theme_mode":"dark"}"#)?;
+        for settings in [&WorkspacePreferences::default(), &legacy] {
+            assert_eq!(settings.device_cover_style, DeviceCoverStyle::Soft);
+            assert_eq!(settings.assist_layout, AssistLayout::Stacked);
+            assert_eq!(settings.devices_layout, DevicesLayout::Split);
+        }
+        let scratch = tempfile::tempdir()?;
+        let path = scratch.path().join("workspace.sqlite3");
+        Store::open_at(&path)?.save_workspace_preferences(WorkspacePreferences {
+            device_cover_style: DeviceCoverStyle::Slate,
+            assist_layout: AssistLayout::Split,
+            devices_layout: DevicesLayout::List,
+            ..legacy
+        })?;
+        let restored = Store::open_at(&path)?.workspace_preferences()?;
+        assert_eq!(restored.theme_mode, WorkspaceThemeMode::Dark);
+        assert_eq!(restored.device_cover_style, DeviceCoverStyle::Slate);
+        assert_eq!(restored.assist_layout, AssistLayout::Split);
+        assert_eq!(restored.devices_layout, DevicesLayout::List);
+        let json = serde_json::to_value(restored)?;
+        assert_eq!(json["device_cover_style"], "slate");
+        assert_eq!(json["assist_layout"], "split");
+        assert_eq!(json["devices_layout"], "list");
         Ok(())
     }
 
