@@ -1,13 +1,22 @@
 //! Bounded, versioned requests for desktop collaboration and file data channels.
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use nexdesk_media::MediaStats;
-use nexdesk_platform::{AudioStatus, DisplayMode};
+use nexdesk_platform::{AudioStatus, ClipboardFormat, DisplayMode};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 pub use crate::envelope::{decode, encode};
 pub use nexdesk_media::{Codec, EncodingPreference, Quality, ResolutionLimit};
 
 pub const TEXT_LIMIT: usize = 4096;
+/// Per authorized session. Each individual message still uses TEXT_LIMIT.
+pub const CLIPBOARD_LIMIT: usize = 1024 * 1024;
+pub const CLIPBOARD_PNG_LIMIT: usize = 8 * 1024 * 1024;
+/// Raw byte counts. Five JSON envelopes of 12 KiB of base64 plus metadata
+/// fit in the 64 KiB send window, each below the 16 KiB control packet cap.
+pub const CLIPBOARD_PNG_CHUNK: usize = 9 * 1024;
+pub const CLIPBOARD_PNG_WINDOW: usize = 5;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(transparent)]
@@ -77,6 +86,37 @@ pub enum Request {
     ClipboardWrite {
         text: String,
     },
+    /// Probe sends only a session-scoped revision and a byte count.
+    ClipboardProbe,
+    ClipboardFetch {
+        version: u64,
+        offset: usize,
+    },
+    ClipboardPush {
+        version: u64,
+        transfer: u64,
+        offset: usize,
+        text: String,
+        finish: bool,
+    },
+    ClipboardMediaProbe,
+    ClipboardTextProbe {
+        version: u64,
+    },
+    ClipboardFiles {
+        version: u64,
+    },
+    ClipboardPngFetch {
+        version: u64,
+        offset: usize,
+    },
+    ClipboardPngPush {
+        version: u64,
+        transfer: u64,
+        offset: usize,
+        data: String,
+        finish: bool,
+    },
     Text {
         generation: u64,
         text: String,
@@ -94,6 +134,24 @@ pub enum Request {
     Rollback {
         token: u64,
     },
+}
+
+impl Request {
+    pub fn clipboard_png(&self) -> bool {
+        matches!(
+            self,
+            Self::ClipboardPngFetch { .. } | Self::ClipboardPngPush { .. }
+        )
+    }
+
+    pub fn clipboard_media(&self) -> bool {
+        matches!(
+            self,
+            Self::ClipboardMediaProbe
+                | Self::ClipboardTextProbe { .. }
+                | Self::ClipboardFiles { .. }
+        ) || self.clipboard_png()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -123,6 +181,33 @@ pub enum Reply {
     Clipboard {
         text: String,
     },
+    ClipboardState {
+        version: u64,
+        /// UTF-8 bytes, zero for no text, -1 for oversized or invalid text.
+        size: i32,
+    },
+    ClipboardChunk {
+        version: u64,
+        text: String,
+    },
+    ClipboardMediaState {
+        version: u64,
+        format: ClipboardFormat,
+        /// Text uses the existing UTF-8 count. PNG size is unknown (0)
+        /// until explicitly read. Files and other formats never carry data.
+        size: i32,
+    },
+    ClipboardPngChunk {
+        version: u64,
+        /// Total PNG byte count before base64 encoding.
+        size: usize,
+        data: String,
+    },
+    ClipboardFiles {
+        version: u64,
+        source: Vec<String>,
+        items: Vec<String>,
+    },
     Modes {
         display: String,
         current: DisplayMode,
@@ -150,6 +235,10 @@ pub enum Problem {
     Unsupported,
     Unavailable,
     Invalid,
+    /// Returned only to peers using the opt-in PNG protocol.
+    ImageLimit,
+    ClipboardScope,
+    ClipboardLimit,
     Changed,
     Busy,
     Expired,
@@ -158,7 +247,25 @@ pub enum Problem {
 }
 
 pub fn valid_text(text: &str) -> bool {
-    text.len() <= TEXT_LIMIT
+    text.len() <= TEXT_LIMIT && valid_clipboard_text(text)
+}
+
+pub fn encode_png_chunk(bytes: &[u8]) -> String {
+    STANDARD.encode(bytes)
+}
+
+pub fn decode_png_chunk(data: &str) -> Result<Zeroizing<Vec<u8>>, Problem> {
+    if data.is_empty() || data.len() > CLIPBOARD_PNG_CHUNK / 3 * 4 {
+        return Err(Problem::Invalid);
+    }
+    STANDARD
+        .decode(data)
+        .map(Zeroizing::new)
+        .map_err(|_| Problem::Invalid)
+}
+
+pub fn valid_clipboard_text(text: &str) -> bool {
+    text.len() <= CLIPBOARD_LIMIT
         && !text
             .chars()
             .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
@@ -168,6 +275,51 @@ pub fn valid_text(text: &str) -> bool {
 mod tests {
     use super::*;
     use nexdesk_platform::{RemoteDevices, SystemInfo};
+
+    #[test]
+    fn clipboard_png_windows_fit_the_channel_and_preserve_byte_offsets() {
+        let data = encode_png_chunk(&vec![255; CLIPBOARD_PNG_CHUNK]);
+        assert_eq!(decode_png_chunk(&data).unwrap().len(), CLIPBOARD_PNG_CHUNK);
+        for invalid in ["", "!", "YQ", "a=a=", &format!("{data}AAAA")] {
+            assert_eq!(decode_png_chunk(invalid), Err(Problem::Invalid));
+        }
+        let offset = CLIPBOARD_PNG_LIMIT - CLIPBOARD_PNG_CHUNK;
+        let request = Request::ClipboardPngPush {
+            version: u64::MAX,
+            transfer: u64::MAX,
+            offset,
+            data: data.clone(),
+            finish: false,
+        };
+        let reply = Ok::<_, Problem>(Reply::ClipboardPngChunk {
+            version: u64::MAX,
+            size: CLIPBOARD_PNG_LIMIT,
+            data,
+        });
+        let sent = encode(u64::MAX, &request, vec![]).unwrap();
+        let received = encode(u64::MAX, &reply, vec![]).unwrap();
+        for packet in [&sent, &received] {
+            assert!(packet.len() * CLIPBOARD_PNG_WINDOW <= 64 * 1024);
+        }
+        assert!(matches!(decode::<Request>(&sent),
+            Some((u64::MAX, Request::ClipboardPngPush { offset: o, .. }, body)) if o == offset && body.is_empty()));
+        for (format, name) in [
+            (ClipboardFormat::Text, "text"),
+            (ClipboardFormat::Png, "png"),
+            (ClipboardFormat::Files, "files"),
+            (ClipboardFormat::Other, "other"),
+        ] {
+            let state = Reply::ClipboardMediaState {
+                version: 1,
+                format,
+                size: 0,
+            };
+            assert_eq!(
+                serde_json::to_value(state).unwrap(),
+                serde_json::json!({"kind":"clipboard_media_state","version":1,"format":name,"size":0})
+            );
+        }
+    }
 
     #[test]
     fn power_actions_have_explicit_wire_values() {

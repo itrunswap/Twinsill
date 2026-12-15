@@ -17,10 +17,10 @@ use nexdesk_session::{
     connect_desktop, connect_via_directory,
     control::{
         Action, ActionKind, ControlMessage, DesktopState, EndReason, Grant, INPUT_SILENCE,
-        RECOVERY_GRACE,
+        RECOVERY_GRACE, RESUME_TIME,
     },
     controller::{ControllerIdentity, ControllerKey},
-    native_ice::{NativeDiagnostic, NativeDiagnostics},
+    native_ice::{NativeDiagnostic, NativeDiagnostics, NativeStartupStage},
     pairing::{ConnectionSecret, CredentialKind, HostIdentity, PairingError},
     transport::NativeFallbackReason,
 };
@@ -131,10 +131,44 @@ struct DesktopInfo {
     transport_engine: Option<TransportEngine>,
     #[serde(skip_serializing_if = "Option::is_none")]
     native_fallback_reason: Option<NativeFallbackReason>,
+    // Only the current attempt's terminal code is needed by the connection
+    // dialog. Do not copy detail text or a previous attempt into this field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_diagnostic_code: Option<&'static str>,
     #[serde(skip)]
     native_attempt: Option<NativeDiagnostics>,
     #[serde(skip)]
     previous_native_diagnostic: Option<NativeDiagnostic>,
+}
+
+impl DesktopInfo {
+    fn native_startup_stage(&self, status: u32) -> Option<NativeStartupStage> {
+        if status != WAITING_CONSENT {
+            return None;
+        }
+        self.native_attempt.as_ref()?.startup_stage()
+    }
+
+    fn begin_attempt(&mut self, diagnostics: Option<NativeDiagnostics>) {
+        self.native_diagnostic_code = None;
+        if let Some(previous) = std::mem::replace(&mut self.native_attempt, diagnostics)
+            && let Some(previous) = previous.latest()
+        {
+            self.previous_native_diagnostic = Some(previous);
+        }
+    }
+
+    fn native_failure(&mut self, reason: NativeFallbackReason) {
+        let Some(diagnostics) = &self.native_attempt else {
+            return;
+        };
+        if let Some(diagnostic) = diagnostics.latest() {
+            self.native_diagnostic_code = Some(diagnostic.code);
+        } else {
+            diagnostics.fail_if_empty(reason.code(), reason.to_string());
+            self.native_diagnostic_code = Some(reason.code());
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -143,6 +177,8 @@ struct DesktopSnapshot<'a> {
     info: &'a DesktopInfo,
     #[serde(flatten)]
     metrics: DesktopMetrics,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_startup_stage: Option<NativeStartupStage>,
     os: &'a str,
     app_version: &'a str,
     render_backend: Option<&'static str>,
@@ -706,6 +742,7 @@ fn desktop_snapshot<T>(id: u64, read: impl FnOnce(&DesktopSnapshot<'_>) -> T) ->
     Some(read(&DesktopSnapshot {
         info: &info,
         metrics,
+        native_startup_stage: info.native_startup_stage(viewer.status()),
         os: &info.desktop.os,
         app_version: &info.desktop.app_version,
         render_backend,
@@ -1035,18 +1072,17 @@ async fn run_session(
     let file_transfer_peer = FILE_TRANSFER_PEER.lock().ok().and_then(|peer| peer.clone());
     let mut resume = None;
     let mut retries = ReconnectBudget::default();
+    let mut resume_since = None;
     let mut control = options.control;
     let mut capabilities = options.capabilities;
     loop {
         let next_code = code.clone();
         let renewing = resume.is_some();
+        let mut finish_sent = false;
         let diagnostics =
             (transport_engine == TransportPreference::NativeUdp).then(NativeDiagnostics::default);
-        if let Ok(mut info) = context.info.lock()
-            && let Some(previous) = std::mem::replace(&mut info.native_attempt, diagnostics.clone())
-            && let Some(previous) = previous.latest()
-        {
-            info.previous_native_diagnostic = Some(previous);
+        if let Ok(mut info) = context.info.lock() {
+            info.begin_attempt(diagnostics.clone());
         }
         let trusted = &mut commands.trusted;
         let connection = async {
@@ -1082,6 +1118,9 @@ async fn run_session(
                 .is_ok_and(|result| result.is_ok())
             };
             let waiting = || {
+                // LAN and directory both notify immediately before Finish,
+                // the first request that could consume the resume token.
+                finish_sent = true;
                 if !renewing {
                     viewer.set_status(WAITING_CONSENT);
                 }
@@ -1115,8 +1154,10 @@ async fn run_session(
             _ = &mut commands.cancel => return STOPPED,
             result = connection => result,
         };
-        if let (Err(SessionError::Native(reason)), Some(diagnostics)) = (&connected, &diagnostics) {
-            diagnostics.fail_if_empty(reason.code(), reason.to_string());
+        if let Err(SessionError::Native(reason)) = &connected
+            && let Ok(mut info) = context.info.lock()
+        {
+            info.native_failure(*reason);
         }
         let retry_failure = match connected {
             Ok(mut session) => {
@@ -1201,10 +1242,12 @@ async fn run_session(
                     Outcome::Done(status) => return status,
                     Outcome::Upgrade => {
                         resume = None;
+                        resume_since = None;
                         control = true;
                         retries = ReconnectBudget::default();
                     }
                     Outcome::Lost(reason) => {
+                        resume_since = Some(Instant::now());
                         if matches!(reason, RecoveryStage::SoftwareDecoderRetry) {
                             prefer_hardware_decode = false;
                         }
@@ -1219,19 +1262,15 @@ async fn run_session(
                     UNREACHABLE
                 }
             }
-            Err(
-                error @ (SessionError::Busy
-                | SessionError::Unreachable
-                | SessionError::DeviceOffline
-                | SessionError::DirectoryUnavailable
-                | SessionError::RelayUnavailable
-                | SessionError::Media(_)),
-            ) if renewing => status(error),
+            Err(error) if renewing && retryable_resume_error(&error, finish_sent) => status(error),
             Err(error) => return status(error),
         };
         let Some(delay) = retries.next_delay() else {
             return retry_failure;
         };
+        if resume_since.is_some_and(|start| start.elapsed() + delay >= RESUME_TIME) {
+            return retry_failure;
+        }
         if let Some(feature) = &context.collaboration {
             feature.record_recovery(RecoveryStage::Reconnecting);
         }
@@ -1288,6 +1327,23 @@ impl VideoLiveness {
         }
         idle
     }
+}
+
+fn retryable_resume_error(error: &SessionError, finish_sent: bool) -> bool {
+    // A lost Finish reply can hide a successful token consumption. Never
+    // resubmit the token, even if the underlying error looks transient.
+    !finish_sent
+        && matches!(
+            error,
+            SessionError::Native(
+                NativeFallbackReason::LocalGatherFailed | NativeFallbackReason::LocalGatherTimeout,
+            ) | SessionError::Busy
+                | SessionError::Unreachable
+                | SessionError::DeviceOffline
+                | SessionError::DirectoryUnavailable
+                | SessionError::RelayUnavailable
+                | SessionError::Media(nexdesk_media::MediaError::IceTimeout)
+        )
 }
 
 #[derive(Default)]
@@ -1701,7 +1757,7 @@ enum LocalOperation {
         code: String,
     },
     SaveWorkspacePreferences {
-        settings: WorkspacePreferences,
+        settings: Box<WorkspacePreferences>,
         #[serde(default)]
         proxy_password: Option<String>,
     },
@@ -1936,7 +1992,7 @@ fn local_operation(operation: LocalOperation) -> Result<Value, StoreError> {
         } => {
             let password = proxy_password.map(Zeroizing::new);
             Ok(json!(store.save_workspace_with_proxy(
-                settings,
+                *settings,
                 password.as_ref().map(|value| value.as_str())
             )?))
         }
@@ -2410,6 +2466,35 @@ mod tests {
     }
 
     #[test]
+    fn resume_retries_local_gather_only_before_finish() {
+        for error in [
+            SessionError::Native(NativeFallbackReason::LocalGatherFailed),
+            SessionError::Native(NativeFallbackReason::LocalGatherTimeout),
+            SessionError::Busy,
+            SessionError::Unreachable,
+            SessionError::DeviceOffline,
+            SessionError::DirectoryUnavailable,
+            SessionError::RelayUnavailable,
+            SessionError::Media(nexdesk_media::MediaError::IceTimeout),
+        ] {
+            assert!(retryable_resume_error(&error, false));
+            assert!(!retryable_resume_error(&error, true));
+        }
+        for error in [
+            SessionError::Rejected,
+            SessionError::Declined,
+            SessionError::Unconfirmed,
+            SessionError::Media(nexdesk_media::MediaError::CodecUnavailable),
+            SessionError::ResumeExpired,
+            SessionError::Native(NativeFallbackReason::RemoteGatherFailed),
+            SessionError::Native(NativeFallbackReason::IceTimeout),
+        ] {
+            assert!(!retryable_resume_error(&error, false));
+            assert!(!retryable_resume_error(&error, true));
+        }
+    }
+
+    #[test]
     fn stable_video_renews_the_retry_budget_for_independent_outages() {
         let mut budget = ReconnectBudget::default();
         let start = Instant::now();
@@ -2433,6 +2518,59 @@ mod tests {
             }
         }
         assert_eq!(budget.next_delay(), None);
+    }
+
+    #[test]
+    fn consent_progress_is_scoped_to_the_current_pending_native_attempt() {
+        let mut info = DesktopInfo::default();
+        let native = NativeDiagnostics::default();
+        info.begin_attempt(Some(native.clone()));
+        assert_eq!(info.native_startup_stage(WAITING_CONSENT), None);
+        for (stage, expected) in [
+            (NativeStartupStage::Accepted, "accepted"),
+            (NativeStartupStage::IceSelected, "ice_selected"),
+            (NativeStartupStage::FirstFrameWait, "first_frame_wait"),
+            (NativeStartupStage::FirstFrameDecoded, "first_frame_decoded"),
+        ] {
+            native.advance_startup(stage);
+            assert_eq!(
+                serde_json::to_value(info.native_startup_stage(WAITING_CONSENT)).unwrap(),
+                expected
+            );
+            assert_eq!(info.native_startup_stage(preview::STREAMING), None);
+            assert_eq!(info.native_startup_stage(RECONNECTING), None);
+        }
+        info.begin_attempt(Some(NativeDiagnostics::default()));
+        assert_eq!(info.native_startup_stage(WAITING_CONSENT), None);
+        info.begin_attempt(None);
+        assert_eq!(info.native_startup_stage(WAITING_CONSENT), None);
+    }
+
+    #[test]
+    fn connection_snapshot_only_reports_the_current_attempt_code() {
+        let mut info = DesktopInfo::default();
+        let native = NativeDiagnostics::default();
+        info.begin_attempt(Some(native.clone()));
+        native.fail_terminal("first_frame_decode_error", "private details");
+        native.fail("ice_receive_closed", "closing");
+        info.native_failure(NativeFallbackReason::FirstFrameTimeout);
+        let snapshot = serde_json::to_value(&info).unwrap();
+        assert_eq!(
+            snapshot["native_diagnostic_code"],
+            "first_frame_decode_error"
+        );
+        assert!(!snapshot.to_string().contains("private details"));
+        info.begin_attempt(Some(NativeDiagnostics::default()));
+        assert!(
+            serde_json::to_value(&info)
+                .unwrap()
+                .get("native_diagnostic_code")
+                .is_none()
+        );
+        info.native_failure(NativeFallbackReason::FirstFrameTimeout);
+        assert_eq!(info.native_diagnostic_code, Some("first_frame_timeout"));
+        info.begin_attempt(None);
+        assert_eq!(info.native_diagnostic_code, None);
     }
 
     #[test]

@@ -200,6 +200,8 @@ macOS 预览包使用 ad hoc 签名。遇到辅助功能或录屏授权失效时
 
 ## GitHub 发行
 
-更新 Rust 工作区、Flutter、Web 和 Pi 的版本及锁文件。Flutter 构建号须递增。确认待发布提交后打版本标签，创建同名 GitHub 草稿发行，再运行 `Package Twinsill release` 并传入对应标签（如 `v1.0.2`）。工作流按标签检出源码，构建 Web、Pi、Windows x64、Linux x64、两种 macOS 架构、Android ARM64 预览及 iOS 未签名版本。Windows 和 Linux 各有桌面与自托管两个包。桌面包附带对应平台的 CLI。
+更新 Rust 工作区、Flutter、Web 和 Pi 的版本及锁文件。Flutter 构建号须递增。创建 GitHub 草稿发行后，运行 `Package Twinsill release` 并传入对应标签（如 `v1.0.3`）。默认构建已有标签的提交。若先验证草稿再创建公开标签，请用完整提交 SHA 作为草稿的 `--target`，从指向该提交的分支运行工作流并启用 `draft_commit`。工作流会核对草稿状态和提交，所有平台共用同一 SHA。
 
-发布前逐项核对[发行资产清单](releases/1.0.2.md#发行资产)和工作流结果，为十个包附上 `SHA256SUMS.txt`。macOS 脚本另外生成逐个资产的校验文件。Windows 用户可用 `Get-FileHash -Algorithm SHA256 -LiteralPath <下载文件>` 核对所下载的归档。发布后从公开发行页复查下载地址和校验文件。
+四种桌面目标各提供便携包和安装包。Windows 使用 Inno Setup 6 打包并在临时目录静默安装、逐文件校验和卸载。macOS 使用 `pkgbuild`，Linux 使用 `dpkg-deb`，两者都解开安装包与原始便携版比对并运行 CLI 检查。Windows 和 Linux 另有自托管包。
+
+发布前逐项核对[发行资产清单](releases/1.0.3.md#发行资产)和工作流结果，为十四个包附上 `SHA256SUMS.txt`。macOS 脚本另外生成两个 ZIP 的校验文件。Windows 用户可用 `Get-FileHash -Algorithm SHA256 -LiteralPath <下载文件>` 核对所下载的归档。发布后从公开发行页复查下载地址和校验文件。

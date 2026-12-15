@@ -31,7 +31,10 @@ use crate::{
     rpc::{CallError, Rpc},
 };
 
+mod png;
+
 const REQUEST_LIMIT: usize = 12 * 1024;
+const PNG_REQUEST_LIMIT: usize = 64 * 1024;
 const RESULT_LIMIT: usize = 64;
 const REPLY_LIMIT: usize = 64 * 1024;
 
@@ -66,6 +69,10 @@ pub(crate) struct Link {
     identity: HostIdentity,
     session_security: Arc<AtomicBool>,
     power_actions: Arc<AtomicBool>,
+    clipboard_sync: Arc<AtomicBool>,
+    clipboard_media: Arc<AtomicBool>,
+    clipboard_text_variant: Arc<AtomicBool>,
+    clipboard_png: Arc<png::Transfer>,
 }
 
 impl Link {
@@ -155,6 +162,11 @@ pub(crate) enum Operation {
         remote: bool,
         path: RelativePath,
         after: Option<String>,
+    },
+    TargetConflicts {
+        remote: bool,
+        path: RelativePath,
+        items: Vec<String>,
     },
     Directory {
         remote: Option<bool>,
@@ -318,6 +330,10 @@ impl Context {
                 .expect("valid test host identity"),
             session_security: Arc::new(AtomicBool::new(false)),
             power_actions: Arc::new(AtomicBool::new(false)),
+            clipboard_sync: Arc::new(AtomicBool::new(false)),
+            clipboard_media: Arc::default(),
+            clipboard_text_variant: Arc::default(),
+            clipboard_png: Arc::default(),
         });
     }
 
@@ -326,6 +342,18 @@ impl Context {
             link.session_security.store(security.is_some(), Relaxed);
             link.power_actions.store(
                 security.and_then(|value| value.power_actions) == Some(true),
+                Relaxed,
+            );
+            link.clipboard_sync.store(
+                security.and_then(|value| value.clipboard_sync) == Some(true),
+                Relaxed,
+            );
+            link.clipboard_media.store(
+                security.and_then(|value| value.clipboard_media) == Some(true),
+                Relaxed,
+            );
+            link.clipboard_text_variant.store(
+                security.and_then(|value| value.clipboard_text_variant) == Some(true),
                 Relaxed,
             );
         }
@@ -469,6 +497,10 @@ impl Context {
                         identity,
                         session_security: Arc::new(AtomicBool::new(false)),
                         power_actions: Arc::new(AtomicBool::new(false)),
+                        clipboard_sync: Arc::new(AtomicBool::new(false)),
+                        clipboard_media: Arc::default(),
+                        clipboard_text_variant: Arc::default(),
+                        clipboard_png: Arc::default(),
                     });
                     if let Ok(mut info) = self.info.lock() {
                         info.capabilities = Some(capabilities);
@@ -500,6 +532,15 @@ impl Context {
                 .list(self, remote, path, after)
                 .await
                 .map(|page| json!(page)),
+            Operation::TargetConflicts {
+                remote,
+                path,
+                items,
+            } => self
+                .files
+                .target_conflicts(self, remote, path, items)
+                .await
+                .map(|indices| json!(indices)),
             Operation::Directory {
                 remote,
                 path,
@@ -589,6 +630,45 @@ impl Context {
         if matches!(request, Request::PowerAction { .. }) && !link.power_actions.load(Relaxed) {
             return json!({"error":Problem::Unsupported});
         }
+        if request.clipboard_media() {
+            if !link.capabilities.includes(Capabilities::CLIPBOARD) {
+                return json!({"error":Problem::Denied});
+            }
+            if matches!(request, Request::ClipboardFiles { .. })
+                && (!link.capabilities.includes(Capabilities::FILE_READ) || link.files.is_none())
+            {
+                return json!({"error":Problem::Denied});
+            }
+            if !link.clipboard_media.load(Relaxed) {
+                return json!({"error":Problem::Unsupported});
+            }
+            if matches!(request, Request::ClipboardTextProbe { .. })
+                && !link.clipboard_text_variant.load(Relaxed)
+            {
+                return json!({"error":Problem::Unsupported});
+            }
+            if request.clipboard_png() {
+                return link.clipboard_png.run(self, &link, request).await;
+            }
+        } else if matches!(
+            request,
+            Request::ClipboardRead
+                | Request::ClipboardWrite { .. }
+                | Request::ClipboardProbe
+                | Request::ClipboardFetch { .. }
+                | Request::ClipboardPush { .. }
+        ) {
+            if !link.capabilities.includes(Capabilities::CLIPBOARD) {
+                return json!({"error":Problem::Denied});
+            }
+            if !matches!(
+                request,
+                Request::ClipboardRead | Request::ClipboardWrite { .. }
+            ) && !link.clipboard_sync.load(Relaxed)
+            {
+                return json!({"error":Problem::Unsupported});
+            }
+        }
         let needs_session_security = matches!(
             request,
             Request::SetLockOnDisconnect { .. }
@@ -620,7 +700,30 @@ impl Context {
             .await;
         match response {
             Ok((Ok(reply), body)) if body.is_empty() => {
+                if let Request::ClipboardFiles { version } = request {
+                    let Reply::ClipboardFiles {
+                        version: sent,
+                        source,
+                        items,
+                    } = reply
+                    else {
+                        return json!({"error":Problem::ClipboardScope});
+                    };
+                    if version == 0 || sent != version || !link.clipboard_media.load(Relaxed) {
+                        return json!({"error":Problem::Changed});
+                    }
+                    let source = RelativePath(source);
+                    if let Err(problem) = source.validate_clipboard_items(&items) {
+                        return json!({"error": if problem == FileError::Limit {
+                            Problem::ClipboardLimit
+                        } else {
+                            Problem::ClipboardScope
+                        }});
+                    }
+                    return json!({"ok":Reply::ClipboardFiles { version, source:source.0, items }});
+                }
                 match &reply {
+                    Reply::ClipboardFiles { .. } => return json!({"error":Problem::Denied}),
                     Reply::Confirmed { display, mode } if remember => {
                         let (display, mode) = (display.clone(), *mode);
                         let result = tokio::task::spawn_blocking(move || {
@@ -781,17 +884,32 @@ pub unsafe extern "C" fn nexdesk_m3_request_notify(
     unsafe { submit(id, input, length, Some((port, post))) }
 }
 
+fn parse_operation(bytes: &[u8]) -> Option<Operation> {
+    if !(1..=PNG_REQUEST_LIMIT).contains(&bytes.len()) {
+        return None;
+    }
+    let operation = serde_json::from_slice(bytes).ok()?;
+    (bytes.len() <= REQUEST_LIMIT
+        || matches!(
+            operation,
+            Operation::Remote {
+                request: Request::ClipboardPngPush { .. },
+                ..
+            }
+        ))
+    .then_some(operation)
+}
+
 unsafe fn submit(id: u64, input: *const u8, length: usize, notify: Option<(i64, Post)>) -> u64 {
     crate::ffi_guard(0, || {
-        if input.is_null() || !(1..=REQUEST_LIMIT).contains(&length) {
+        if input.is_null() || !(1..=PNG_REQUEST_LIMIT).contains(&length) {
             return 0;
         }
         let Some(context) = viewer_context(id) else {
             return 0;
         };
         // SAFETY: The caller retains its buffer for the bounded parse.
-        let Ok(operation) =
-            serde_json::from_slice(unsafe { std::slice::from_raw_parts(input, length) })
+        let Some(operation) = parse_operation(unsafe { std::slice::from_raw_parts(input, length) })
         else {
             return 0;
         };
@@ -933,6 +1051,139 @@ pub extern "C" fn nexdesk_m3_toolbar_state(id: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn clipboard_files_require_both_grants_and_validate_returned_relative_names() {
+        let (context, _commands) = Context::new(None);
+        let request = || {
+            context.remote(
+                context.next(),
+                context.link().unwrap(),
+                Request::ClipboardFiles { version: 6 },
+                false,
+                0,
+            )
+        };
+        for grant in [
+            Capabilities::FILE_READ,
+            Capabilities::CLIPBOARD,
+            Capabilities::CLIPBOARD.with(Capabilities::FILE_WRITE),
+        ] {
+            let (rpc, mut peer) = crate::rpc::test_pipe::pair(1);
+            context.set_test_files(rpc, grant);
+            context.note_session_security(Some(SessionSecurity {
+                clipboard_media: Some(true),
+                ..Default::default()
+            }));
+            assert_eq!(request().await, json!({"error":"denied"}));
+            assert!(peer.requests.try_recv().is_err());
+        }
+        let (rpc, mut peer) = crate::rpc::test_pipe::pair(1);
+        context.set_test_files(rpc, Capabilities::CLIPBOARD.with(Capabilities::FILE_READ));
+        assert_eq!(request().await, json!({"error":"unsupported"}));
+        assert!(peer.requests.try_recv().is_err());
+        context.note_session_security(Some(SessionSecurity {
+            clipboard_media: Some(true),
+            ..Default::default()
+        }));
+        for (source, name, valid) in [
+            ("folder", "ok", true),
+            ("..", "ok", false),
+            ("folder", "/secret", false),
+        ] {
+            let (result, ()) = tokio::join!(request(), async {
+                let (id, request, _) = peer.request::<Request>().await;
+                assert!(matches!(request, Request::ClipboardFiles { version: 6 }));
+                let reply = Reply::ClipboardFiles {
+                    version: 6,
+                    source: vec![source.into()],
+                    items: vec![name.into()],
+                };
+                peer.respond(id, &Ok::<_, Problem>(reply), vec![]).await;
+            });
+            if valid {
+                assert_eq!(result["ok"]["items"], json!(["ok"]));
+            } else {
+                assert_eq!(result, json!({"error":"clipboard_scope"}));
+            }
+        }
+        assert!(
+            serde_json::from_value::<Request>(
+                json!({"kind":"clipboard_files","version":6,"path":"/private"})
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn clipboard_sync_requires_negotiation_and_a_grant() {
+        let (context, _commands) = Context::new(None);
+        let (rpc, mut peer) = crate::rpc::test_pipe::pair(1);
+        context.set_test_files(rpc, Capabilities::CLIPBOARD);
+        let probe = || {
+            context.remote(
+                context.next(),
+                context.link().unwrap(),
+                Request::ClipboardProbe,
+                false,
+                0,
+            )
+        };
+        for security in [None, Some(SessionSecurity::default())] {
+            context.note_session_security(security);
+            assert_eq!(probe().await, json!({"error": "unsupported"}));
+            assert!(peer.requests.try_recv().is_err());
+        }
+        context.note_session_security(Some(SessionSecurity {
+            clipboard_sync: Some(true),
+            ..SessionSecurity::default()
+        }));
+        let (reply, ()) = tokio::join!(probe(), async {
+            let (id, request, _) = peer.request::<Request>().await;
+            assert!(matches!(request, Request::ClipboardProbe));
+            let reply = Ok::<_, Problem>(Reply::ClipboardState {
+                version: 12,
+                size: 9,
+            });
+            peer.respond(id, &reply, Vec::new()).await;
+        });
+        assert_eq!(
+            reply,
+            json!({"ok":{"kind":"clipboard_state","version":12,"size":9}})
+        );
+        let (rpc, mut peer) = crate::rpc::test_pipe::pair(1);
+        context.set_test_files(rpc, Capabilities::default());
+        assert_eq!(probe().await, json!({"error": "denied"}));
+        assert!(peer.requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn clipboard_maximal_escaped_chunks_fit_both_ffi_and_transport_budgets() {
+        use nexdesk_session::collaboration::{CLIPBOARD_LIMIT, TEXT_LIMIT, encode, valid_text};
+        let text = "\t\n\r\\\""
+            .chars()
+            .cycle()
+            .take(TEXT_LIMIT)
+            .collect::<String>();
+        assert!(valid_text(&text));
+        let request = Request::ClipboardPush {
+            version: u64::MAX,
+            transfer: u64::MAX,
+            offset: CLIPBOARD_LIMIT - TEXT_LIMIT,
+            text: text.clone(),
+            finish: true,
+        };
+        let payload = serde_json::to_vec(&json!({"operation":"remote","request":request})).unwrap();
+        assert!(payload.len() <= REQUEST_LIMIT);
+        assert!(serde_json::from_slice::<Operation>(&payload).is_ok());
+        assert!(encode(u64::MAX, &request, Vec::new()).is_some());
+        let reply = Reply::ClipboardChunk {
+            version: u64::MAX,
+            text,
+        };
+        assert!(serde_json::to_vec(&json!({"ok": reply})).unwrap().len() <= REPLY_LIMIT);
+        assert!(encode(u64::MAX, &Ok::<_, Problem>(reply), Vec::new()).is_some());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn metadata_deadline_covers_queue_time_and_ignores_late_replies() -> Result<(), FileError>

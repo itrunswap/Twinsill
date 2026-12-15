@@ -28,6 +28,29 @@ pub const MAX_DIRECTORY_ENTRIES: usize = 200_000;
 pub struct RelativePath(pub Vec<String>);
 
 impl RelativePath {
+    pub const MAX_CLIPBOARD_ITEMS: usize = 32;
+
+    /// Both peers validate clipboard metadata before offering a transfer.
+    pub fn validate_clipboard_items(&self, items: &[String]) -> Result<(), FileError> {
+        if items.is_empty() {
+            return Err(FileError::Invalid);
+        }
+        if items.len() > Self::MAX_CLIPBOARD_ITEMS {
+            return Err(FileError::Limit);
+        }
+        self.validate()?;
+        for (index, name) in items.iter().enumerate() {
+            self.child(name.clone())?;
+            if items[..index].contains(name) {
+                return Err(FileError::Invalid);
+            }
+        }
+        if json_len(&(self, items), &mut Vec::new())? > PAGE_JSON_LIMIT {
+            return Err(FileError::Limit);
+        }
+        Ok(())
+    }
+
     pub fn child(&self, name: String) -> Result<Self, FileError> {
         let mut path = self.clone();
         path.0.push(name);
@@ -204,7 +227,83 @@ enum Scope {
 /// The host builds the roots. All remote path resolution uses pinned directory handles.
 pub struct Root(Scope);
 
+// Only the configured root may have another spelling. Never follow the
+// clipboard's absolute path or rely on case folding to grant access. Open a
+// candidate relative to the trusted common ancestor, rejecting redirects, and
+// require its handle to identify the same directory as the original root.
+fn clipboard_suffix<'a>(absolute: &'a Path, base: &Path, pinned: &Dir) -> Option<&'a Path> {
+    if let Ok(rest) = absolute.strip_prefix(base) {
+        return Some(rest);
+    }
+    let mut actual = absolute.components();
+    let mut common = PathBuf::new();
+    let mut variant = Vec::new();
+    for configured in base.components() {
+        let candidate = actual.next()?;
+        if variant.is_empty() && configured == candidate {
+            common.push(configured);
+            continue;
+        }
+        let (Component::Normal(left), Component::Normal(right)) = (configured, candidate) else {
+            return None;
+        };
+        let right = right.to_str()?;
+        if !valid_name(right) || left.to_str()?.to_lowercase() != right.to_lowercase() {
+            return None;
+        }
+        variant.push(right);
+    }
+    let mut directory = Dir::open_ambient_dir(common, ambient_authority()).ok()?;
+    for name in variant {
+        directory = open_child(&directory, name).ok()?;
+    }
+    (file_identity(&directory.dir_metadata().ok()?) == file_identity(&pinned.dir_metadata().ok()?))
+        .then_some(actual.as_path())
+}
+
 impl Root {
+    /// Map an OS clipboard selection to a name under this session's pinned
+    /// root. Only the final relative name is used for file operations.
+    pub fn clipboard_path(&self, absolute: &Path) -> Result<RelativePath, FileError> {
+        if !absolute.is_absolute() {
+            return Err(FileError::Invalid);
+        }
+        let (mut path, rest) = match &self.0 {
+            Scope::Shared { path, directory } => (
+                RelativePath::default(),
+                clipboard_suffix(absolute, path, directory).ok_or(FileError::Denied)?,
+            ),
+            Scope::System(mounts) => {
+                // Prefer the closest existing shortcut to exposing parent
+                // names through the volume alias.
+                let (id, _, rest) = mounts
+                    .iter()
+                    .filter_map(|(id, mount)| {
+                        let rest = clipboard_suffix(absolute, &mount.path, &mount.directory)?;
+                        Some((id, mount.path.components().count(), rest))
+                    })
+                    .max_by_key(|(_, depth, _)| *depth)
+                    .ok_or(FileError::Denied)?;
+                (RelativePath(vec![id.clone()]), rest)
+            }
+        };
+        if rest.as_os_str().is_empty() {
+            return Err(FileError::Denied);
+        }
+        for part in rest.components() {
+            let Component::Normal(name) = part else {
+                return Err(FileError::Invalid);
+            };
+            path.0
+                .push(name.to_str().ok_or(FileError::Invalid)?.to_owned());
+            path.validate()?;
+        }
+        // stat traverses pinned handles without following symlinks, junctions
+        // or reparse points and rejects non-regular and hard-linked files.
+        self.stat(&path)?;
+        Ok(path)
+    }
+
     pub fn open(path: &Path) -> Result<Self, FileError> {
         if !path.is_absolute() {
             return Err(FileError::Invalid);
@@ -682,6 +781,87 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_case_variants_require_the_pinned_identity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let folder = temp.path().join("Work");
+        let alternate = temp.path().join("work");
+        std::fs::create_dir(&folder)?;
+        std::fs::write(folder.join("one.txt"), [])?;
+        if alternate.is_dir() {
+            let root = Root::open(&alternate)?;
+            assert_eq!(
+                root.clipboard_path(&folder.join("one.txt"))?,
+                path(&["one.txt"])
+            );
+        } else {
+            std::fs::create_dir(&alternate)?;
+            std::fs::write(alternate.join("one.txt"), [])?;
+            let root = Root::open(&alternate)?;
+            assert_eq!(
+                root.clipboard_path(&folder.join("one.txt")),
+                Err(FileError::Denied)
+            );
+        }
+        let unrelated = Root::open(temp.path())?;
+        let Scope::Shared { directory, .. } = &unrelated.0 else {
+            return Err(FileError::Invalid.into());
+        };
+        assert!(clipboard_suffix(&folder.join("one.txt"), &alternate, directory).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn clipboard_selection_uses_pinned_roots_and_existing_shortcuts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().join("share");
+        let folder = base.join("private folder");
+        std::fs::create_dir_all(&folder)?;
+        let file = folder.join("report.txt");
+        std::fs::write(&file, [])?;
+        let shared = Root::open(&base)?;
+        assert_eq!(
+            shared.clipboard_path(&file)?,
+            path(&["private folder", "report.txt"])
+        );
+        assert_eq!(shared.clipboard_path(&folder)?, path(&["private folder"]));
+        let system = Root::full_system_with_shortcuts(
+            vec![base.clone()],
+            [("downloads", "下载", Some(folder.as_path()))],
+        )?;
+        assert_eq!(
+            system.clipboard_path(&file)?,
+            path(&["downloads", "report.txt"])
+        );
+        assert!(system.clipboard_path(&folder).is_err());
+        for invalid in [
+            base.clone(),
+            temp.path().join("share2").join("report.txt"),
+            folder.join("..").join("private folder").join("report.txt"),
+            folder.join("missing"),
+            folder.join(".nexdesk-secret"),
+            PathBuf::from("report.txt"),
+            folder.join("a".repeat(256)),
+        ] {
+            assert!(shared.clipboard_path(&invalid).is_err());
+            assert!(system.clipboard_path(&invalid).is_err());
+        }
+        assert!(
+            path(&[])
+                .validate_clipboard_items(&["x".into(), "x".into()])
+                .is_err()
+        );
+        assert_eq!(
+            path(&[]).validate_clipboard_items(&vec!["x".into(); 33]),
+            Err(FileError::Limit)
+        );
+        std::fs::hard_link(&file, folder.join("another"))?;
+        assert!(shared.clipboard_path(&file).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn stat_only_resolves_a_valid_selected_entry() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let root = Root::open(dir.path())?;
@@ -1118,6 +1298,8 @@ mod tests {
         assert!(root.page(&path(&["link"]), None).is_err());
         assert!(root.stat(&path(&["link"])).is_err());
         assert!(root.stat(&path(&["link", "outside.txt"])).is_err());
+        assert!(root.clipboard_path(&link).is_err());
+        assert!(root.clipboard_path(&link.join("outside.txt")).is_err());
         assert!(
             root.delete(&path(&["link", "outside.txt"]), || false)
                 .is_err()

@@ -1,7 +1,30 @@
 const mediaRecoveryNotice = '画面暂未更新，正在等待原连接恢复…';
 const _switchToWebRtc = '可在两端的「设置 → 网络与代理」手动切换为 WebRTC。';
 
-String? sessionError(int status, {required bool byId}) => switch (status) {
+String _networkHint(bool byId) =>
+    byId ? '请检查两端的 UDP 网络和 ID 服务的 TURN 中继。' : '请检查两端的局域网连接和 UDP 防火墙规则。';
+
+// Codes come from this viewer's local decoder. Never display arbitrary native
+// error text, and don't infer a remote crash from packet counts.
+String? _firstFrameIssue(String? code) => switch (code) {
+  'first_frame_no_packets' =>
+    'Native UDP 已选定线路，但未收到通过验证的数据包。请确认被控端仍在运行，并检查两端网络。',
+  'first_frame_incomplete' => 'Native UDP 已收到数据包，尚未收到完整视频帧。请检查被控端的屏幕共享和网络连接。',
+  'first_frame_rejected' => '收到的视频帧格式不可用。请核对两端版本和编码设置。',
+  'first_frame_needs_keyframe' => '未收到可用的视频关键帧。请检查网络后重新连接。',
+  'first_frame_no_output' => '已收到视频帧，但本机未能及时解出可用首帧。请检查本机解码设置后重试。',
+  'first_frame_decode_error' => '本机解码首帧时出错。可在「设置 → 连接设置」关闭「硬解优先」后重试。',
+  'first_frame_decoder_unavailable' => '本机视频解码器不可用。请检查系统解码支持，或关闭「硬解优先」后重试。',
+  'first_frame_closed' => '获取首帧前 Native UDP 接收通道已关闭。请检查被控端接收状态及两端网络。',
+  'first_frame_activation_failed' => '已解码首帧，但控制通道未能发送启动确认。请重新连接。',
+  _ => null,
+};
+
+String? sessionError(
+  int status, {
+  required bool byId,
+  String? nativeCode,
+}) => switch (status) {
   1 || 2 || 9 || 11 || 12 => null,
   3 => '会话已结束。',
   4 => '配对失败，请核对连接密码。',
@@ -23,15 +46,17 @@ String? sessionError(int status, {required bool byId}) => switch (status) {
   24 => '本机或被控端的当前版本未启用 WebRTC。请安装支持 WebRTC 的版本，或在两端选择 Native UDP。',
   25 => '本机平台不支持 Native UDP。$_switchToWebRtc',
   26 => '被控端未能启用 Native UDP。请更新两端版本，检查被控端的共享显示器和编码设置。$_switchToWebRtc',
-  27 => '本机收集 Native UDP 候选失败。$_switchToWebRtc',
-  28 => '本机收集 Native UDP 候选超时。$_switchToWebRtc',
-  29 => '被控端未能收集 Native UDP 候选。$_switchToWebRtc',
-  30 => '被控端未提供可用的 Native UDP 候选地址。$_switchToWebRtc',
+  27 => '本机收集 Native UDP 候选失败。${_networkHint(byId)}',
+  28 => '本机收集 Native UDP 候选超时。${_networkHint(byId)}',
+  29 => '被控端未能收集 Native UDP 候选。${_networkHint(byId)}',
+  30 => '被控端未提供可用的 Native UDP 候选地址。${_networkHint(byId)}',
   31 => '两端没有可用的共同 Native UDP 编解码器。$_switchToWebRtc',
-  32 => 'Native UDP 的 ICE 建连超时。$_switchToWebRtc',
-  33 => 'Native UDP 的 ICE 建连失败。$_switchToWebRtc',
-  34 => 'Native UDP 等待首帧超时。$_switchToWebRtc',
-  35 => 'Native UDP 媒体通道启动失败。$_switchToWebRtc',
+  32 => 'Native UDP 的 ICE 建连超时。${_networkHint(byId)}',
+  33 => 'Native UDP 的 ICE 建连失败。${_networkHint(byId)}',
+  34 =>
+    _firstFrameIssue(nativeCode) ??
+        'Native UDP 等待首帧超时。请确认被控端仍在运行、屏幕可共享，并检查两端网络。',
+  35 => _firstFrameIssue(nativeCode) ?? 'Native UDP 媒体通道启动失败。请检查两端的连接状态和诊断记录。',
   36 => 'Native UDP 会话断开，重连未能恢复。$_switchToWebRtc',
   37 => '无法读取本机传输引擎设置。请打开「设置 → 网络与代理」检查保存状态。',
   38 => '被控端没有可共享的显示器。请检查录屏权限，在「设置 → 安全与授权」刷新并选择显示器。',
@@ -44,9 +69,22 @@ String? sessionError(int status, {required bool byId}) => switch (status) {
   _ => '视频或控制通道未能建立。',
 };
 
-String sessionProgress(int status) => switch (status) {
+String sessionProgress(
+  int status, {
+  String? nativeStage,
+  bool videoEnabled = true,
+}) => switch (status) {
   2 => '正在打开远程桌面窗口…',
-  9 => '等待被控端授权…',
+  9 => switch (nativeStage) {
+    'accepted' => '被控端已允许连接，正在选择 Native UDP 线路…',
+    'ice_selected' ||
+    'first_frame_wait' ||
+    'first_frame_decoded' when !videoEnabled => '已选定 Native UDP 线路，正在建立文件通道…',
+    'ice_selected' => '已选定 Native UDP 线路，正在启动视频通道…',
+    'first_frame_wait' => '已选定 Native UDP 线路，等待解码首帧…',
+    'first_frame_decoded' => '首帧已解码，正在启动远程桌面…',
+    _ => '等待被控端授权…',
+  },
   11 => '连接已中断，正在恢复…',
   12 => '等待确认设备身份',
   _ => '正在验证密码并建立连接…',

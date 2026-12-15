@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../lan/local_clipboard_media.dart';
 import '../lan/native_collaboration.dart';
 import '../lan/session_status.dart';
 import '../preview/native_preview.dart';
@@ -27,6 +28,99 @@ class RemoteFileTransferScope extends InheritedWidget {
 }
 
 const fileConnectionFailure = '未能建立独立文件连接，请检查被控权限或尝试从文件中心连接。';
+
+/// Explorer/Finder copies go through the exact same companion viewer as a
+/// drop. Never send an OS path through the peer clipboard or replay a V key.
+Future<void> pasteSessionFiles(
+  BuildContext context,
+  SessionDisplayController session,
+  int stamp,
+  bool Function() focused,
+) async {
+  final viewer = session.viewer;
+  final generation = session.info.generation;
+  final board = LocalClipboardMedia.port;
+  bool active() =>
+      context.mounted &&
+      session.viewer == viewer &&
+      session.info.generation == generation &&
+      session.displayAvailable &&
+      session.canControl &&
+      session.clipboard.enabled &&
+      session.preferences.syncClipboard &&
+      session.allows(CollaborationCapability.clipboard) &&
+      session.allows(CollaborationCapability.fileWrite);
+  if (!active() || board == null) {
+    if (context.mounted) NdToastOverlay.show(context, '本次会话未授权上传，请使用文件中心。');
+    return;
+  }
+  final paths = await board.files(stamp);
+  if (!context.mounted ||
+      !active() ||
+      !focused() ||
+      paths.isEmpty ||
+      board.sequence() != stamp) {
+    return;
+  }
+  if (paths.length > TransferCenter.maxFiles) {
+    throw const CollaborationIssue('limit');
+  }
+  session.release();
+  final label = session.launch.label;
+  final accepted = await confirmClipboardFiles(
+    context,
+    paths,
+    '目标为「$label」的共享目录。',
+    upload: true,
+  );
+  if (!context.mounted || !active() || accepted != true) return;
+  if (board.sequence() != stamp) {
+    NdToastOverlay.show(context, '剪贴板已变化，请重新粘贴。');
+    return;
+  }
+  final area = context.findAncestorStateOfType<_SessionFileAreaState>();
+  if (area != null && identical(area.widget.session, session)) {
+    await area._upload(paths);
+  } else {
+    await requestSessionFiles(context, session, paths: paths);
+  }
+}
+
+Future<bool?> confirmClipboardFiles(
+  BuildContext context,
+  List<String> paths,
+  String location, {
+  required bool upload,
+}) {
+  final action = upload ? '上传' : '下载';
+  return NdModal.show<bool>(
+    context,
+    builder: (dialog) => NdModal(
+      title: '$action剪贴板中的 ${paths.length} 项？',
+      actions: [
+        NdButton(
+          variant: NdButtonVariant.ghost,
+          onPressed: () => Navigator.pop(dialog),
+          child: const Text('取消'),
+        ),
+        NdButton(
+          variant: NdButtonVariant.accent,
+          onPressed: () => Navigator.pop(dialog, true),
+          child: Text('开始$action'),
+        ),
+      ],
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('$location与已有文件重名时保留两份。'),
+          for (final path in paths)
+            Text(path, maxLines: 2, overflow: TextOverflow.ellipsis),
+        ],
+      ),
+    ),
+  );
+}
 
 Future<int?> requestSessionFiles(
   BuildContext context,

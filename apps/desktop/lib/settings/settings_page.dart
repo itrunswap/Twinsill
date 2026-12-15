@@ -347,7 +347,7 @@ class SettingsPage extends StatelessWidget {
           _upcoming('隐私屏', '连接时保护您的隐私，防止被控端本地窥屏。'),
           _toggle(
             '同步剪贴板',
-            '获得授权后，本机与远程设备可同步文本剪贴板。',
+            '聚焦时自动同步新文本（最多 1 MiB）。在 Windows 和 macOS 间可按需复制粘贴图片（最多 8 MiB）。',
             'clipboard',
             fallback:
                 (config?.permissions.outgoing.capabilities ?? 0) &
@@ -487,6 +487,9 @@ class SettingsPage extends StatelessWidget {
         if (defaultTargetPlatform == TargetPlatform.windows ||
             defaultTargetPlatform == TargetPlatform.linux)
           _macModifierSettings(),
+        if (defaultTargetPlatform == TargetPlatform.macOS)
+          _windowsModifierSettings(),
+        _ignoredShortcutSettings(context),
         _group('鼠标设置', '调整发送给远端的鼠标事件', [
           _slider('滚轮滚动速度', '设置远端滚动倍率。', 'wheel_speed', 50, 200, 100),
           _toggle('反转滚轮方向', '在自然滚动与传统滚动之间切换。', 'invert_wheel'),
@@ -620,7 +623,7 @@ class SettingsPage extends StatelessWidget {
         ),
         _receiverToggle(
           '允许同步剪贴板',
-          '允许已连接的远控会话与本机双向同步剪贴板文本。',
+          '允许获授权的会话双向同步文本、按需传输图片。文件读写需另行授权。',
           value: incoming.capabilities & clipboard != 0,
           onChanged: enabled
               ? (allow) => setCapability(clipboard, allow)
@@ -1070,6 +1073,7 @@ class SettingsPage extends StatelessWidget {
           '启用跨平台修饰键映射',
           '仅在连接 macOS 时生效。',
           WorkspacePreferences.mapModifiersKey,
+          fallback: true,
         ),
         if (preferences.mapModifiers) ...[
           _select(
@@ -1098,6 +1102,88 @@ class SettingsPage extends StatelessWidget {
     );
   }
 
+  Widget _windowsModifierSettings() {
+    final keys = preferences.windowsModifierKeys;
+    final labels = {
+      for (final key in WindowsModifierKey.values) key.name: key.label,
+    };
+    return _group(
+      '远控 Windows / Linux 按键映射',
+      '连接 Windows / Linux 时，默认用 Command 代替 Ctrl 执行复制、粘贴等操作。',
+      [
+        _toggle(
+          '启用跨平台按键映射',
+          '连接其他 Mac 时保留原按键。',
+          WorkspacePreferences.mapWindowsModifiersKey,
+          fallback: true,
+        ),
+        if (preferences.mapWindowsModifiers) ...[
+          _select(
+            'Command 键',
+            '',
+            WorkspacePreferences.windowsCommandKey,
+            keys.command.name,
+            labels,
+          ),
+          _select(
+            'Control 键',
+            '',
+            WorkspacePreferences.windowsControlKey,
+            keys.control.name,
+            labels,
+          ),
+          _select(
+            'Option 键',
+            '',
+            WorkspacePreferences.windowsOptionKey,
+            keys.option.name,
+            labels,
+          ),
+          _select(
+            '退格键 (⌫)',
+            '选择删除光标前或光标后的字符。',
+            WorkspacePreferences.windowsBackspaceKey,
+            keys.backspace,
+            const {'backspace': 'Backspace', 'delete': 'Delete'},
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _ignoredShortcutSettings(BuildContext context) {
+    final ignored = preferences.ignoredShortcuts;
+    return _group('忽略快捷键', '按本机键盘录制。下列组合键仅在本机使用，不转发给远端。', [
+      _row(
+        '本机快捷键',
+        '最多添加 ${WorkspacePreferences.maxIgnoredShortcuts} 个组合键。',
+        NdButton(
+          onPressed:
+              saving ||
+                  ignored.length >= WorkspacePreferences.maxIgnoredShortcuts
+              ? null
+              : () => _record(context, null),
+          child: const Text('添加忽略快捷键'),
+        ),
+      ),
+      for (final binding in ignored)
+        _row(
+          binding.label,
+          '',
+          NdButton(
+            onPressed: saving
+                ? null
+                : () => onSave(
+                    preferences.withIgnoredShortcuts(
+                      ignored.where((item) => item != binding),
+                    ),
+                  ),
+            child: const Text('移除'),
+          ),
+        ),
+    ]);
+  }
+
   Future<void> _restore(BuildContext context) async {
     final choice = await NdModal.show<bool>(
       context,
@@ -1121,7 +1207,7 @@ class SettingsPage extends StatelessWidget {
     if (choice == true) await onSave(const WorkspacePreferences());
   }
 
-  Future<void> _record(BuildContext context, SessionShortcut action) async {
+  Future<void> _record(BuildContext context, SessionShortcut? action) async {
     final value = await NdModal.show<SessionHotkey>(
       context,
       builder: (context) => _RecordShortcut(
@@ -1129,10 +1215,20 @@ class SettingsPage extends StatelessWidget {
         unavailable: [
           for (final other in SessionShortcut.values)
             if (other != action) preferences.shortcut(other),
+          ...preferences.ignoredShortcuts,
         ],
       ),
     );
-    if (value != null) await onSave(preferences.withShortcut(action, value));
+    if (value != null) {
+      await onSave(
+        action == null
+            ? preferences.withIgnoredShortcuts([
+                ...preferences.ignoredShortcuts,
+                value,
+              ])
+            : preferences.withShortcut(action, value),
+      );
+    }
   }
 
   void _set(String field, Object value) =>

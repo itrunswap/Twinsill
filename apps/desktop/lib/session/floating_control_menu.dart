@@ -184,21 +184,12 @@ class _FloatingControlMenuState extends State<FloatingControlMenu> {
               onPressed: canInput ? () => widget.onKeys(keys) : null,
               hint: hint,
             ),
-          tools.imeMenu(widget.onImeChanged),
+          tools.imeMenu(widget.onImeChanged, widget.onKeys, canInput: canInput),
           NdMenuItem(
             '输入文本',
             onPressed: canInput && tools.canType ? tools.text : null,
           ),
-          NdSubmenu('同步剪贴板', [
-            NdMenuItem(
-              '发送本机剪贴板文本',
-              onPressed: clipboard ? () => tools.clipboard(send: true) : null,
-            ),
-            NdMenuItem(
-              '取回远端剪贴板文本',
-              onPressed: clipboard ? () => tools.clipboard(send: false) : null,
-            ),
-          ]),
+          tools.clipboardMenu(clipboard),
           menuDivider,
           ...tools.powerItems(canInput: canInput),
         ],

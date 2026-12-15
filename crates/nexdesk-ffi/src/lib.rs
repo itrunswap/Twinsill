@@ -7,6 +7,7 @@ use std::{
 
 use nexdesk_core::{DEFAULT_LAN_PORT, DeviceId, LanEndpoint, TargetError};
 
+mod clipboard_media;
 mod collaboration;
 mod cursor;
 mod desktop;

@@ -38,7 +38,11 @@ final class SessionController {
   bool get ready => frames.status == 2;
   DateTime? get connectedAt => _connectedAt;
   int get lastAudibleVolume => _lastAudibleVolume;
-  String? get issue => sessionError(frames.status, byId: byId);
+  String? get issue => sessionError(
+    frames.status,
+    byId: byId,
+    nativeCode: info.nativeDiagnosticCode,
+  );
   bool get switchingDisplay => _selectTimeout != null;
   bool? get lockOnDisconnect => _acknowledgedLock ?? info.lockOnDisconnect;
   bool get settingLockOnDisconnect => _settingLock;
@@ -69,7 +73,9 @@ final class SessionController {
     final previousToolbar = toolbar;
     frames = native.preview.inspect(viewer);
     if (ready) _connectedAt ??= DateTime.now();
-    if (details) info = native.inspect(viewer);
+    if (details || frames.status == 34 || frames.status == 35) {
+      info = native.inspect(viewer);
+    }
     if (_acknowledgedLock == info.lockOnDisconnect) _acknowledgedLock = null;
     if (!ready) {
       toolbar = (grant: null, volume: toolbar.volume);

@@ -8,6 +8,7 @@ import '../lan/remote_surface.dart';
 import '../lan/session_status.dart';
 import '../lan/session_tools.dart';
 import '../session/session_control_bar.dart';
+import '../session/session_clipboard.dart';
 import '../session/session_display_controller.dart';
 import '../session/display_preview_bar.dart';
 import '../session/session_display_menu.dart';
@@ -37,7 +38,7 @@ class FocusSessionView extends StatefulWidget {
 class _FocusSessionViewState extends State<FocusSessionView> {
   final _focus = FocusNode(debugLabel: 'focused remote desktop');
   late final _popovers = SessionPopoverController(
-    focusRemote: _focus.requestFocus,
+    focusRemote: _requestRemoteFocus,
   );
   late final _modes = session.displayModes;
   late final _updates = Listenable.merge([session, _modes, widget.wall]);
@@ -51,7 +52,7 @@ class _FocusSessionViewState extends State<FocusSessionView> {
   void initState() {
     super.initState();
     _focus.addListener(_surfaceFocusChanged);
-    _focus.requestFocus();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _requestRemoteFocus());
     _updates.addListener(_refreshLocalMode);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
@@ -81,6 +82,12 @@ class _FocusSessionViewState extends State<FocusSessionView> {
     });
   }
 
+  void _requestRemoteFocus() {
+    if (mounted && !_menuOpen && ModalRoute.isCurrentOf(context) != false) {
+      _focus.requestFocus();
+    }
+  }
+
   void _surfaceFocusChanged() {
     if (!_focus.hasFocus) _shortcuts.clear();
   }
@@ -102,7 +109,7 @@ class _FocusSessionViewState extends State<FocusSessionView> {
     if (mode == RemoteImeMode.local && !session.canLocalIme) return;
     _release();
     setState(() => session.imeModeOverride = mode);
-    _focus.requestFocus();
+    _requestRemoteFocus();
   }
 
   void _back() {
@@ -144,13 +151,19 @@ class _FocusSessionViewState extends State<FocusSessionView> {
   void _notice(String issue) => NdToastOverlay.show(context, issue);
 
   bool _shortcut(KeyEvent event) {
-    if (_menuOpen) return false;
-    if (_popovers.handleEscape(event)) return true;
+    if (_menuOpen || ModalRoute.isCurrentOf(context) == false) return false;
+    if (_popovers.handleEscape(event)) {
+      if (event is KeyDownEvent) _release();
+      return true;
+    }
     if (event is KeyUpEvent) return _shortcuts.remove(event.physicalKey);
     if (event is! KeyDownEvent) return _shortcuts.contains(event.physicalKey);
     // A key released while another view had focus can arrive as a fresh down.
     _shortcuts.remove(event.physicalKey);
     final modifiers = SessionHotkey.activeModifiers();
+    if (session.preferences.ignoresShortcut(event.logicalKey, modifiers)) {
+      return false;
+    }
     for (final action in const [
       SessionShortcut.wall,
       SessionShortcut.fullscreen,
@@ -190,19 +203,7 @@ class _FocusSessionViewState extends State<FocusSessionView> {
 
   void _sendKeys(List<int> keys) {
     if (!session.canControl || _modes.busy || _modes.preview != null) return;
-    void send(int key, bool down) => widget.wall.sendInput(
-      session.viewer,
-      DesktopAction.key,
-      generation: session.info.generation,
-      code: key,
-      down: down,
-    );
-    for (final key in keys) {
-      send(key, true);
-    }
-    for (final key in keys.reversed) {
-      send(key, false);
-    }
+    widget.wall.sendRemoteKeys(session.viewer, keys);
   }
 
   Future<void> _disconnect() async {
@@ -336,6 +337,7 @@ class _FocusSessionViewState extends State<FocusSessionView> {
       );
     }
     final preferences = session.preferences;
+    final current = ModalRoute.isCurrentOf(context) != false;
     final tools = SessionToolActions(
       context,
       session,
@@ -344,35 +346,56 @@ class _FocusSessionViewState extends State<FocusSessionView> {
     return Stack(
       fit: StackFit.expand,
       children: [
-        RemoteSurface(
-          send: widget.wall.sendInput,
-          cursorChanges: session.native.cursorChanges,
-          viewer: session.viewer,
-          texture: texture,
+        SessionClipboardBinding(
+          session: session,
           focus: _focus,
-          frameWidth: frames.width,
-          frameHeight: frames.height,
-          generation: session.info.generation,
-          imeMode: tools.effectiveImeMode,
-          onCommitText: tools.imeSender,
-          canInput:
+          active:
+              current &&
               !_menuOpen &&
-              session.canControl &&
               !_modes.busy &&
-              _modes.preview == null,
-          scale: session.scale,
-          measurements: session.measurements,
-          zoomPercent: session.zoomPercent,
-          liftShadows: session.liftShadows,
-          wheelSpeed: preferences.wheelSpeed,
-          invertWheel: preferences.enabled('invert_wheel'),
-          swapButtons: preferences.enabled('swap_buttons'),
-          scaleCursor: session.scaleCursor,
-          forwardShortcuts: preferences.enabled(
-            'forward_shortcuts',
-            defaultValue: true,
+              _modes.preview == null &&
+              !widget.wall.syncEnabled,
+          child: RemoteSurface(
+            send: widget.wall.sendInput,
+            cursorChanges: session.native.cursorChanges,
+            viewer: session.viewer,
+            texture: texture,
+            focus: _focus,
+            frameWidth: frames.width,
+            frameHeight: frames.height,
+            generation: session.info.generation,
+            remoteOs: session.info.remoteOs,
+            modifierMapping: preferences.modifierMapping,
+            ignoredShortcuts: preferences.ignoredShortcuts,
+            mapAtDestination: true,
+            beforePaste: widget.wall.syncEnabled
+                ? null
+                : session.clipboard.beforePaste,
+            afterCopy: widget.wall.syncEnabled
+                ? null
+                : session.clipboard.afterCopy,
+            imeMode: tools.effectiveImeMode,
+            onCommitText: tools.imeSender(),
+            canInput:
+                current &&
+                !_menuOpen &&
+                session.canControl &&
+                !_modes.busy &&
+                _modes.preview == null,
+            scale: session.scale,
+            measurements: session.measurements,
+            zoomPercent: session.zoomPercent,
+            liftShadows: session.liftShadows,
+            wheelSpeed: preferences.wheelSpeed,
+            invertWheel: preferences.enabled('invert_wheel'),
+            swapButtons: preferences.enabled('swap_buttons'),
+            scaleCursor: session.scaleCursor,
+            forwardShortcuts: preferences.enabled(
+              'forward_shortcuts',
+              defaultValue: true,
+            ),
+            onShortcut: _shortcut,
           ),
-          onShortcut: _shortcut,
         ),
         Positioned(
           top: NdSpace.md,

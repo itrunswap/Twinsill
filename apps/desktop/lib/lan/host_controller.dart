@@ -12,6 +12,7 @@ import '../connection/transport_engine.dart';
 import '../transfer/host_transfer_notice.dart';
 import '../ui/brand.dart';
 import 'native_desktop.dart';
+import 'receiver_diagnostics.dart';
 
 final class HostRequest {
   const HostRequest(
@@ -36,6 +37,8 @@ final class HostRequest {
   final bool videoEnabled;
 }
 
+typedef HostSourceProbe = ({List<HostSource> sources, bool recordingDenied});
+
 final class HostSource {
   const HostSource(this.id, this.label);
   final String id, label;
@@ -44,18 +47,13 @@ final class HostSource {
     // An explicit system-picker choice is a consent boundary. Never replace
     // it with an unattended screen share, even if a display is available.
     if (config.source == 'picker') return 'picker';
-    if (config.usesNativeUdp) {
-      final screens = sources.where(
-        (source) => source.id.startsWith('screen:'),
-      );
-      if (config.source.isEmpty) return screens.firstOrNull?.id ?? '';
-      return screens.any((source) => source.id == config.source)
-          ? config.source
-          : '';
-    }
-    return sources.any((source) => source.id == config.source)
+    final choices = config.usesNativeUdp
+        ? sources.where((source) => source.id.startsWith('screen:'))
+        : sources;
+    if (config.source.isEmpty) return choices.firstOrNull?.id ?? '';
+    return choices.any((source) => source.id == config.source)
         ? config.source
-        : sources.firstOrNull?.id ?? '';
+        : '';
   }
 }
 
@@ -66,6 +64,7 @@ typedef _IncomingSession = ({
   bool directory,
   bool unattended,
   bool videoEnabled,
+  bool starting,
 });
 
 final class HostController extends ChangeNotifier {
@@ -74,10 +73,37 @@ final class HostController extends ChangeNotifier {
     required this.defaultDirectory,
     this.onFileTransfer,
     this.onFileSessionEnded,
-  });
+  }) : _platform = Platform.operatingSystem,
+       _startReceiver = _startManaged,
+       _interfaces = _listInterfaces,
+       _sources = _listSources;
+
+  @visibleForTesting
+  HostController.withReceiver(
+    this.native, {
+    this.defaultDirectory = '',
+    this.onFileTransfer,
+    this.onFileSessionEnded,
+    required this._platform,
+    required this._startReceiver,
+    Future<List<String>> Function()? interfaces,
+    Future<HostSourceProbe?> Function()? listSources,
+  }) : _interfaces = interfaces ?? (() async => const ['127.0.0.1']),
+       _sources =
+           listSources ??
+           (() async => (
+             sources: const [HostSource('screen:1', '显示器 1')],
+             recordingDenied: false,
+           ));
 
   static const _receiverCrashLimit = 2;
   static const _receiverStableAfter = Duration(minutes: 2);
+  static const _macRetryDelay = Duration(seconds: 5);
+
+  final String _platform;
+  final Future<Process> Function() _startReceiver;
+  final Future<List<String>> Function() _interfaces;
+  final Future<HostSourceProbe?> Function() _sources;
 
   final NativeDesktop native;
   final String defaultDirectory;
@@ -98,23 +124,35 @@ final class HostController extends ChangeNotifier {
 
   bool unattendedSession = false;
   bool loading = true;
-  bool applying = false;
+  bool _saving = false;
+  bool get applying => _saving || _unconfirmed != null;
+  bool get confirmingSettings => _unconfirmed != null;
+  ({int id, bool save, String? address, String source})? _unconfirmed;
+  static const _confirmingSettings = '更新接收设置超时，正在确认实际接收状态。';
+  bool _reloadAfterExit = false;
   bool _settingsLoaded = false;
   bool _disposed = false;
   bool _rechecking = false;
   int _nextRequest = 0;
   int _receiverCrashes = 0;
   String? _receiverExitStatus;
+  bool _receiverStopped = false;
+  Timer? _retryTimer, _stableTimer;
   final _requests = <int, HostRequest>{};
   final _incoming = <int, _IncomingSession>{};
+  final _diagnostics = ReceiverDiagnostics();
+  bool _incomingStarting = false;
   final _approvals = <int, ({bool directory, Timer timer})>{};
   int? _directoryGeneration;
   bool? _activeDirectory;
   Timer? _networkTimer;
+  _HostProcess? _starting;
   _HostProcess? _current;
   String? _resolvedAddress;
   String? _resolvedSource;
   String? _sourceError;
+  bool _discoveryFailed = false;
+  bool _recordingDenied = false;
   int _refreshRevision = 0;
   bool _sourcePending = false;
   bool _syncingSource = false;
@@ -125,11 +163,16 @@ final class HostController extends ChangeNotifier {
     if (config.usesNativeUdp && config.source == 'picker') {
       return 'Native UDP 无法使用系统选屏窗口。请改选自动或具体显示器，或切换至 WebRTC。';
     }
+    if (_discoveryFailed) return _settingsError('discovery');
+    if (_recordingDenied && config.source != 'picker') {
+      return _settingsError('recording_denied');
+    }
     if (_sourceError != null) return _sourceError;
-    if (config.usesNativeUdp && !loading && _sourceFor(config).isEmpty) {
-      return defaultTargetPlatform == TargetPlatform.macOS
-          ? '没有可共享的显示器。请允许屏幕录制，再刷新显示器列表。'
-          : '没有可共享的显示器。请刷新列表或选择其他显示器。';
+    if (config.source.isNotEmpty && _sourceFor(config).isEmpty) {
+      return '指定的显示器不可用。请重新连接显示器或选择其他共享来源。';
+    }
+    if (!loading && _sourceFor(config).isEmpty) {
+      return '没有可共享的显示器。请刷新列表或选择其他显示器。';
     }
     return null;
   }
@@ -139,6 +182,16 @@ final class HostController extends ChangeNotifier {
       : null;
   bool get hasDeferredSettings => _deferred != null;
   String? get receiverExitStatus => _receiverExitStatus;
+  List<ReceiverStage> get receiverStages => _diagnostics.stages;
+  Listenable get receiverStageUpdates => _diagnostics;
+  bool get incomingStarting => _incomingStarting;
+
+  void clearReceiverDiagnostics() {
+    _diagnostics.clear();
+    _receiverExitStatus = null;
+    _notify();
+  }
+
   DesktopSettings get settingsDraft => _deferred ?? settings;
   void syncTransportEngine(TransportEnginePreference engine) {
     final changed = settings.transportEngine != engine;
@@ -182,6 +235,9 @@ final class HostController extends ChangeNotifier {
         : current;
   }
 
+  static Future<Process> _startManaged() =>
+      Process.start(_executable, ['host', '--managed']);
+
   Future<void> initialize() async {
     _publishFilePeer();
     try {
@@ -196,7 +252,7 @@ final class HostController extends ChangeNotifier {
     } on StateError catch (error) {
       issue = error.message.toString();
     } on TimeoutException {
-      issue = '准备本机连接超时。';
+      issue = _unconfirmed == null ? '准备本机连接超时。' : _confirmingSettings;
     } on Exception {
       issue = '无法加载本机设置。';
     } finally {
@@ -207,7 +263,8 @@ final class HostController extends ChangeNotifier {
           _lifecycle = AppLifecycleListener(
             onResume: () {
               if (_settingsLoaded &&
-                  (_resolvedSource == null ||
+                  (_discoveryFailed ||
+                      _resolvedSource == null ||
                       _resolvedSource == '' ||
                       sources.every((s) => s.id == 'picker'))) {
                 unawaited(refreshDevices());
@@ -229,10 +286,23 @@ final class HostController extends ChangeNotifier {
     final (addresses, displays) = await (_interfaces(), _sources()).wait;
     if (_disposed || revision != _refreshRevision) return;
     interfaces = addresses;
-    sources = displays;
-    _sourcePending = true;
+    _recordSources(displays);
     _notify();
     await _syncSource();
+  }
+
+  void _recordSources(HostSourceProbe? displays) {
+    final retrying = _discoveryFailed;
+    _discoveryFailed = displays == null;
+    if (displays == null) {
+      // A discovery failure doesn't establish that a screen disappeared.
+      // The Agent still validates the original source before capture.
+      return;
+    }
+    sources = displays.sources;
+    _recordingDenied = displays.recordingDenied;
+    if (retrying) _resolvedSource = null;
+    _sourcePending = true;
   }
 
   // The Agent validates the actual screen again, independently of the
@@ -265,8 +335,7 @@ final class HostController extends ChangeNotifier {
         _sourcePending = true;
         _sourceError = '正在共享屏幕。会话结束后将更新显示器。';
       } else {
-        _sourceError = _receiverIssue(response['error']);
-        _resolvedSource = _sourceError == null ? source : null;
+        _recordSourceResult(source, response['error']);
       }
     } on StateError {
       _sourceError = '显示器更新失败，请刷新显示器列表。';
@@ -282,26 +351,61 @@ final class HostController extends ChangeNotifier {
     }
   }
 
+  void _recordSourceResult(String source, Object? error) {
+    if (error == 'discovery') _discoveryFailed = true;
+    if (error == 'recording_denied') _recordingDenied = true;
+    _sourceError = _receiverIssue(error);
+    _resolvedSource = _sourceError == null ? source : null;
+  }
+
+  bool _receiving(DesktopSettings config) =>
+      config.lanAllowed ||
+      (!config.idReceiveDisabled &&
+          native.supportsDirectory &&
+          config.activeDirectory(defaultDirectory) != null);
+
+  bool get _restartBlocked =>
+      _receiverStopped ||
+      _retryTimer != null ||
+      _receiverCrashes >= _receiverCrashLimit;
+
   Future<void> _refreshNetwork() async {
+    if (_disposed) return;
+    if (_unconfirmed != null) {
+      _requestSettingsStatus();
+      return;
+    }
     if (loading ||
         _syncingSource ||
         applying ||
-        _disposed ||
         _rechecking ||
         !_settingsLoaded ||
-        (_current == null && _receiverCrashes >= _receiverCrashLimit) ||
-        (!settings.lanAllowed &&
-            (directoryOrigin == null || settings.idReceiveDisabled))) {
+        (_current == null && _restartBlocked) ||
+        (!_reloadAfterExit && !_receiving(settings))) {
       return;
     }
     _rechecking = true;
+    final receiver = _current;
     try {
+      if (_reloadAfterExit) {
+        // A crashed Agent may have persisted a change without replying.
+        // Never restart a listener from a potentially obsolete setting.
+        final saved = await native.local({'operation': 'desktop_preferences'});
+        if (_disposed || !identical(receiver, _current)) return;
+        settings = DesktopSettings.fromJson(
+          (saved as Map).cast<String, Object?>(),
+        );
+        _reloadAfterExit = false;
+        if (!_receiving(settings)) return;
+      }
       final addresses = await _interfaces();
-      if (applying || _disposed) return;
+      if (applying || _disposed || !identical(receiver, _current)) return;
       interfaces = addresses;
-      if (_current == null && sources.isEmpty) {
-        sources = await _sources();
-        if (_disposed) return;
+      if (_discoveryFailed || _current == null && sources.isEmpty) {
+        final revision = _refreshRevision;
+        final displays = await _sources();
+        if (_disposed || !identical(receiver, _current)) return;
+        if (revision == _refreshRevision) _recordSources(displays);
       }
       final address = _addressFor(settings);
       if (_current != null &&
@@ -321,7 +425,7 @@ final class HostController extends ChangeNotifier {
     }
   }
 
-  static Future<List<String>> _interfaces() async {
+  static Future<List<String>> _listInterfaces() async {
     try {
       final adapters = await NetworkInterface.list(
         includeLoopback: true,
@@ -359,8 +463,9 @@ final class HostController extends ChangeNotifier {
     }
   }
 
-  static Future<List<HostSource>> _sources() async {
+  static Future<HostSourceProbe?> _listSources() async {
     final sources = <HostSource>[];
+    final bool denied;
     try {
       final result = await Process.run(
         _executable,
@@ -368,33 +473,34 @@ final class HostController extends ChangeNotifier {
         stdoutEncoding: utf8,
         stderrEncoding: utf8,
       ).timeout(const Duration(seconds: 6));
-      if (result.exitCode == 0) {
-        final options = (jsonDecode(result.stdout as String) as List)
-            .whereType<Map>();
-        for (final (index, source) in options.indexed) {
-          final title = source['title'] as String;
-          final id = source['id'];
-          sources.add(
-            HostSource(
-              'screen:$id',
-              title.isEmpty ? '显示器 ${index + 1}' : title,
-            ),
-          );
-        }
+      if (result.exitCode != 0) return null;
+      denied = const LineSplitter()
+          .convert(result.stderr as String)
+          .contains('screen_recording_denied');
+      final options = jsonDecode(result.stdout as String);
+      if (options is! List) return null;
+      for (final (index, source) in options.indexed) {
+        if (source is! Map) return null;
+        final title = source['title'];
+        final id = source['id'];
+        if (title is! String || id is! int) return null;
+        sources.add(
+          HostSource('screen:$id', title.isEmpty ? '显示器 ${index + 1}' : title),
+        );
       }
     } on ProcessException {
-      return const [];
+      return null;
     } on TimeoutException {
-      return const [];
+      return null;
     } on FormatException {
-      return const [];
+      return null;
     }
     if (Platform.isMacOS ||
         Platform.isLinux &&
             Platform.environment.containsKey('WAYLAND_DISPLAY')) {
       sources.add(const HostSource('picker', '使用系统选屏窗口'));
     }
-    return sources;
+    return (sources: sources, recordingDenied: denied);
   }
 
   String? _addressFor(DesktopSettings config) {
@@ -404,7 +510,9 @@ final class HostController extends ChangeNotifier {
   }
 
   String _sourceFor(DesktopSettings config) =>
-      HostSource.resolve(config, sources);
+      _recordingDenied && config.source != 'picker'
+      ? ''
+      : HostSource.resolve(config, sources);
 
   Future<String?> checkDirectory(String origin) async {
     try {
@@ -461,7 +569,7 @@ final class HostController extends ChangeNotifier {
     if (loading || applying || _rechecking || _syncingSource || _disposed) {
       return '正在处理其他设置，请稍后再试。';
     }
-    applying = true;
+    _saving = true;
     _notify();
     try {
       final origin = config.activeDirectory(defaultDirectory);
@@ -474,15 +582,19 @@ final class HostController extends ChangeNotifier {
         _deferred = config;
         return null;
       }
-      await _apply(config, save: true);
+      final enabling =
+          !afterSession &&
+          ((!settings.lanAllowed && config.lanAllowed) ||
+              (settings.idReceiveDisabled && !config.idReceiveDisabled));
+      await _apply(config, save: true, enabling: enabling);
       _deferred = null;
       return null;
     } on StateError catch (error) {
       return error.message.toString();
     } on TimeoutException {
-      return '更新接收设置超时，请重试。';
+      return _unconfirmed == null ? '更新接收设置超时，请重试。' : _confirmingSettings;
     } finally {
-      applying = false;
+      _saving = false;
       _notify();
       unawaited(_syncSource());
     }
@@ -493,7 +605,30 @@ final class HostController extends ChangeNotifier {
     _notify();
   }
 
-  Future<void> _apply(DesktopSettings config, {required bool save}) async {
+  Future<void> _apply(
+    DesktopSettings config, {
+    required bool save,
+    bool enabling = false,
+  }) async {
+    if (_platform == 'macos' && _current == null && save) {
+      // Saving a deferred change after a crash must not revive the receiver.
+      // The Assist page can re-enable ID or LAN independently.
+      if (!_receiving(config) || (!enabling && _restartBlocked)) {
+        await _saveWithoutReceiver(config);
+        if (!_disposed && !_receiving(settings)) {
+          _retryTimer?.cancel();
+          _retryTimer = null;
+          issue = null;
+        }
+        return;
+      }
+      if (enabling) {
+        _retryTimer?.cancel();
+        _retryTimer = null;
+        _receiverCrashes = 0;
+        _receiverStopped = false;
+      }
+    }
     final source =
         _sourcePending && config.source == settings.source && _current != null
         ? _resolvedSource ?? _sourceFor(config)
@@ -501,37 +636,87 @@ final class HostController extends ChangeNotifier {
     final address = _addressFor(config);
     final _HostProcess receiver;
     try {
-      if (save && _current == null) _receiverCrashes = 0;
+      if (save && _current == null && _platform != 'macos') {
+        _receiverCrashes = 0;
+      }
       receiver = await _launch();
     } on StateError catch (error) {
-      if (!save || _current != null) rethrow;
+      if (!save || _disposed || _current != null) rethrow;
       await _saveWithoutReceiver(config);
       issue = error.message.toString();
       return;
     }
-    if (_disposed) return;
-    final id = ++_nextRequest;
-    final response = await receiver.apply(id, {
-      'settings': config.toJson(),
-      'default_directory': native.supportsDirectory
-          ? normalizeDirectoryOrigin(defaultDirectory) ?? ''
-          : '',
-      'lan_address': address,
-      'source': source,
-      'save': save,
-    });
     if (_disposed || !identical(receiver, _current)) return;
+    final id = ++_nextRequest;
+    final Map<String, Object?> response;
+    try {
+      response = await receiver.apply(id, {
+        'settings': config.toJson(),
+        'default_directory': native.supportsDirectory
+            ? normalizeDirectoryOrigin(defaultDirectory) ?? ''
+            : '',
+        'lan_address': address,
+        'source': source,
+        'save': save,
+      });
+    } on TimeoutException {
+      if (!_disposed && identical(receiver, _current)) {
+        _unconfirmed = (id: id, save: save, address: address, source: source);
+        issue = _confirmingSettings;
+        _requestSettingsStatus();
+      }
+      rethrow;
+    } on StateError {
+      if (save && receiver.closed) _reloadAfterExit = true;
+      rethrow;
+    }
+    if (_disposed || !identical(receiver, _current)) return;
+    _acceptSettings(receiver, response, address, source, save);
+  }
+
+  // The Agent serializes commands. Ask for the outcome of this exact write
+  // rather than retrying it or reapplying the last known listener state.
+  void _requestSettingsStatus() {
+    if (_unconfirmed case final pending?) {
+      try {
+        _current?.send({'command': 'settings_status', 'request': pending.id});
+      } on StateError {
+        // The exit callback clears the pending result and reports the fault.
+      } on IOException {
+        // The receiver closed the pipe before reporting its exit.
+      }
+    }
+  }
+
+  void _acceptSettings(
+    _HostProcess receiver,
+    Map<String, Object?> response,
+    String? address,
+    String source,
+    bool save,
+  ) {
     if (response['error'] case final String error) {
       throw StateError(_settingsError(error));
+    }
+    // A managed process can report ready and then crash on the first call.
+    // Require a stable, configured lifetime before forgetting a previous crash.
+    if (_platform == 'macos' && _receiverCrashes > 0) {
+      _stableTimer ??= Timer(_receiverStableAfter, () {
+        _stableTimer = null;
+        if (identical(receiver, _current) && !receiver.closed) {
+          _receiverCrashes = 0;
+        }
+      });
     }
     if (save) {
       final value = response['settings'] as Map;
       settings = DesktopSettings.fromJson(value.cast<String, Object?>());
       _settingsLoaded = true;
+      _reloadAfterExit = false;
+      _deferred = null;
     }
     _resolvedAddress = address;
-    _sourceError = _receiverIssue(response['source_issue']);
-    _resolvedSource = _sourceError == null ? source : null;
+    _recordSourceResult(source, response['source_issue']);
     final generation = response['generation'] as int?;
     if (_directoryGeneration != generation) {
       directoryDevice = null;
@@ -550,23 +735,33 @@ final class HostController extends ChangeNotifier {
       'operation': 'save_desktop_preferences',
       'settings': config.toJson(),
     });
+    if (_disposed) return;
     settings = DesktopSettings.fromJson((saved as Map).cast<String, Object?>());
     _settingsLoaded = true;
+    _reloadAfterExit = false;
   }
 
   Future<_HostProcess> _launch() async {
     if (_current case final receiver?) return receiver;
     final Process process;
     try {
-      process = await Process.start(_executable, ['host', '--managed']);
+      process = await _startReceiver();
     } on ProcessException {
-      throw StateError('无法启动本机接收。请检查 邻窗 Twinsill 安装。');
+      throw StateError(_launchFailure('无法启动本机接收。请检查 邻窗 Twinsill 安装。'));
     }
-    final receiver = _HostProcess(process, _event, _exited);
+    final receiver = _HostProcess(
+      process,
+      _event,
+      _exited,
+      windows: _platform == 'windows',
+    );
+    _starting = receiver;
+    if (_disposed) unawaited(receiver.stop());
     try {
       final ready = await receiver.ready.future.timeout(
         const Duration(seconds: 9),
       );
+      if (receiver.closed) await receiver.exited.future;
       if (_disposed || receiver.closed || ready['managed'] != true) {
         throw StateError('本机接收程序不可用。请检查 邻窗 Twinsill 安装。');
       }
@@ -589,13 +784,17 @@ final class HostController extends ChangeNotifier {
       return receiver;
     } on TimeoutException {
       unawaited(receiver.stop());
-      throw StateError('本机接收程序启动超时。');
-    } on StateError {
+      throw StateError(_launchFailure('本机接收程序启动超时。'));
+    } on StateError catch (error) {
       unawaited(receiver.stop());
-      if (!_disposed && receiver.windowsFault != null) {
+      if (!_disposed &&
+          receiver.closed &&
+          (_platform == 'macos' || receiver.windowsFault != null)) {
         throw StateError(_receiverFailure(receiver));
       }
-      rethrow;
+      throw StateError(_launchFailure(error.message.toString()));
+    } finally {
+      _starting = null;
     }
   }
 
@@ -621,18 +820,21 @@ final class HostController extends ChangeNotifier {
     // Screen recording may already be granted even when input is denied.
     await refreshDevices();
     if (_disposed) return;
-    issue = error;
+    if (_current != null || !_restartBlocked) issue = error;
     _notify();
   }
 
   void decide(
-    int id,
+    HostRequest pending,
     String decision, {
     int capabilities = 0,
     bool rememberController = false,
   }) {
-    if (request case final pending?
-        when pending.id == id && decision != 'deny') {
+    // Request IDs are local to the receiver process and restart from one.
+    // A closing dialog from an older receiver must never authorize a new peer.
+    if (_disposed || !identical(request, pending)) return;
+    final id = pending.id;
+    if (decision != 'deny') {
       _approvals[id]?.timer.cancel();
       _approvals[id] = (
         directory: pending.directory,
@@ -773,6 +975,7 @@ final class HostController extends ChangeNotifier {
         _incoming.values.where((item) => item.videoEnabled).firstOrNull ??
         _incoming.values.lastOrNull;
     _activeDirectory = active?.directory;
+    _incomingStarting = active?.starting ?? false;
     peer = active?.peer;
     grant = active?.grant;
     activeCapabilities = active?.capabilities ?? 0;
@@ -794,7 +997,7 @@ final class HostController extends ChangeNotifier {
     }
     _deferred = null;
     unawaited(
-      saveSettings(deferred).then((error) {
+      saveSettings(deferred, afterSession: true).then((error) {
         if (error != null && !_disposed) {
           issue = error;
           _notify();
@@ -825,6 +1028,22 @@ final class HostController extends ChangeNotifier {
   void _event(_HostProcess process, Map<String, Object?> event) {
     if (_disposed || !identical(process, _current)) return;
     switch (event['event']) {
+      case 'settings_result':
+        final pending = _unconfirmed;
+        if (pending == null || pending.id != event['request']) return;
+        _unconfirmed = null;
+        try {
+          _acceptSettings(
+            process,
+            event,
+            pending.address,
+            pending.source,
+            pending.save,
+          );
+        } on StateError catch (error) {
+          issue = error.message;
+        }
+        _applyDeferredWhenIdle();
       case 'request':
         final requestedControl = event['request_input'] == true;
         final canControl = requestedControl && event['can_input'] == true;
@@ -848,6 +1067,11 @@ final class HostController extends ChangeNotifier {
         _requests.remove(event['request']);
         request = _requests.values.firstOrNull;
         _applyDeferredWhenIdle();
+      case 'session_stage':
+        _diagnostics.add(event);
+        // Only the feedback timeline listens to these fine-grained updates.
+        return;
+      case 'starting':
       case 'active':
         final id = event['request'] as int;
         _incoming[id] = (
@@ -857,10 +1081,12 @@ final class HostController extends ChangeNotifier {
           directory: event['mode'] == 'id',
           unattended: event['unattended'] == true,
           videoEnabled: event['video_enabled'] != false,
+          starting: event['event'] == 'starting',
         );
         _updateIncoming();
         _approvalFinished(id);
       case 'ended':
+        if (event['request'] case final int id) _diagnostics.finish(id);
         if (_incoming.remove(event['request']) != null) {
           onFileSessionEnded?.call(event['request'] as int);
           _updateIncoming();
@@ -900,8 +1126,13 @@ final class HostController extends ChangeNotifier {
   }
 
   void _exited(_HostProcess process) {
-    if (!identical(process, _current)) return;
+    if (_disposed || !identical(process, _current)) return;
+    _diagnostics.exited(abnormal: process.exitCode != 0);
+    _stableTimer?.cancel();
+    _stableTimer = null;
     _current = null;
+    if (_unconfirmed?.save == true) _reloadAfterExit = true;
+    _unconfirmed = null;
     _requests.clear();
     request = null;
     code = identity = endpoint = null;
@@ -920,7 +1151,41 @@ final class HostController extends ChangeNotifier {
     _notify();
   }
 
+  String _launchFailure(String message) {
+    if (_disposed || _platform != 'macos') return message;
+    _receiverCrashes++;
+    if (_receiverCrashes >= _receiverCrashLimit) {
+      return '自动重试已暂停。请关闭再开启「允许连接本机」。$message';
+    }
+    _retryTimer = Timer(_macRetryDelay, () {
+      _retryTimer = null;
+      unawaited(_refreshNetwork());
+    });
+    return '$message${_macRetryDelay.inSeconds} 秒后自动重试。';
+  }
+
   String _receiverFailure(_HostProcess process) {
+    if (_platform == 'macos') {
+      final code = process.exitCode;
+      _receiverExitStatus = switch (code) {
+        final int n when n < 0 && n >= -31 => 'signal ${-n}',
+        final int n when n > 0 && n <= 255 => 'exit $n',
+        _ => null,
+      };
+      if (code == 0) {
+        _receiverStopped = true;
+        return process.failure = '本机接收程序已退出。请关闭再开启「允许连接本机」。';
+      }
+      final message = switch (code) {
+        -6 => '本机接收程序异常退出（SIGABRT）。',
+        -11 => '本机接收程序异常退出（SIGSEGV）。',
+        final int n when n < 0 => '本机接收程序异常退出（信号 ${-n}）。',
+        _ => process.failure ?? '本机接收程序异常退出。',
+      };
+      final failure = _launchFailure(message);
+      process.failure = failure;
+      return failure;
+    }
     final fault = process.windowsFault;
     if (fault == null) {
       return process.failure ?? '本机接收程序已退出。保存设置可重新应用配置。';
@@ -970,6 +1235,8 @@ final class HostController extends ChangeNotifier {
     'port_in_use' => '该 IP 和端口已被占用，请选择其他端口。',
     'address' || 'listen' => '无法监听所选地址，请检查网卡和端口。',
     'source' => '无法使用所选显示器，请刷新并选择可共享的来源。',
+    'discovery' => '无法获取显示器列表，请稍后刷新。',
+    'recording_denied' => '系统未授权屏幕录制，请在“隐私与安全性”中允许录屏后刷新显示器列表。',
     'share_root' => '无法打开被控端共享目录，请检查路径和权限。',
     'file_access_scope' => '无法打开本机磁盘，请检查系统文件访问权限。',
     'download_root' => '无法打开本机接收文件的目录。',
@@ -984,9 +1251,13 @@ final class HostController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _diagnostics.dispose();
     _lifecycle?.dispose();
     _networkTimer?.cancel();
+    _retryTimer?.cancel();
+    _stableTimer?.cancel();
     _clearApprovals();
+    if (_starting case final receiver?) unawaited(receiver.stop());
     if (_current case final receiver?) unawaited(receiver.stop());
     super.dispose();
   }
@@ -996,8 +1267,9 @@ final class _HostProcess {
   _HostProcess(
     this.process,
     void Function(_HostProcess, Map<String, Object?>) onEvent,
-    void Function(_HostProcess) onExit,
-  ) {
+    void Function(_HostProcess) onExit, {
+    required bool windows,
+  }) {
     // Retain only diagnostic metadata. Agent stderr can contain local paths.
     var reportedError = false;
     final stderrDone = process.stderr
@@ -1016,7 +1288,8 @@ final class _HostProcess {
       final code = await process.exitCode
           .then<int?>((value) => value, onError: (Object _) => null)
           .timeout(const Duration(milliseconds: 300), onTimeout: () => null);
-      if (Platform.isWindows && !_stopping && !streamFailed && code != null) {
+      if (!_stopping && !streamFailed) exitCode = code;
+      if (windows && !_stopping && !streamFailed && code != null) {
         final status = code.toUnsigned(32);
         if ((status >= 0xc0000000 &&
                 status <= 0xc000ffff &&
@@ -1039,6 +1312,7 @@ final class _HostProcess {
         }
       }
       onExit(this);
+      exited.complete();
       final error = StateError(failure ?? '本机接收程序已退出。');
       if (!ready.isCompleted) ready.completeError(error);
       for (final request in _settings.values) {
@@ -1089,9 +1363,11 @@ final class _HostProcess {
   final Process process;
   final uptime = Stopwatch()..start();
   final ready = Completer<Map<String, Object?>>();
+  final exited = Completer<void>();
   final _settings = <int, Completer<Map<String, Object?>>>{};
   Map<String, Object?>? presence;
   String? failure;
+  int? exitCode;
   int? windowsFault;
   bool closed = false;
   bool _stopping = false;
@@ -1123,15 +1399,28 @@ final class _HostProcess {
 
   Future<void> stop() async {
     if (_stopping || closed) return;
-    send({'command': 'stop'});
     _stopping = true;
+    unawaited(_closeInput());
     try {
-      unawaited(
-        process.stdin.close().then<void>((_) {}).catchError((Object _) {}),
-      );
       await process.exitCode.timeout(const Duration(seconds: 3));
     } on TimeoutException {
       process.kill();
+    }
+  }
+
+  Future<void> _closeInput() async {
+    // A crash can close the pipe before stdout reports EOF. Always attempt
+    // to signal EOF too, without delaying the bounded wait for process exit.
+    try {
+      try {
+        process.stdin.writeln(jsonEncode({'command': 'stop'}));
+      } finally {
+        await process.stdin.close();
+      }
+    } on StateError {
+      // The input sink has already closed.
+    } on IOException {
+      // The receiver exited before the stop command was flushed.
     }
   }
 }

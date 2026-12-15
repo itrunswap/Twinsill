@@ -839,6 +839,9 @@ impl Store {
              CREATE TABLE IF NOT EXISTS workspace_preferences (
                 id INTEGER PRIMARY KEY CHECK (id=1), json TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS workspace_keyboard_preferences (
+                id INTEGER PRIMARY KEY CHECK (id=1), json TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS device_session_presets (
                 mode TEXT NOT NULL, identity TEXT NOT NULL, json TEXT NOT NULL,
                 updated_at INTEGER NOT NULL,
@@ -889,6 +892,7 @@ impl Store {
                 ensure_column(&db, table, column, "TEXT NOT NULL DEFAULT ''")?;
             }
         }
+        workspace::split_inline_keyboard_preferences(&db)?;
         let credential_lock_path =
             (path != Path::new(":memory:")).then(|| path.with_file_name("credentials.lock"));
         let credential_orders = match &credential_lock_path {

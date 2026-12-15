@@ -77,6 +77,56 @@ Future<void> _openImeMenu(WidgetTester tester) async {
 }
 
 void main() {
+  for (final (os, modifier) in [('macOS', 0x700e0), ('Windows', 0x700e3)]) {
+    testWidgets(
+      'switch input source sends raw $os keys and releases in reverse order',
+      (tester) async {
+        final native = MenuDesktopFixture(control: true);
+        native.info = DesktopInfo(
+          canInput: true,
+          selected: 'first',
+          generation: 1,
+          displays: native.info.displays,
+          sourceWidth: 1920,
+          sourceHeight: 1080,
+          remoteOs: os,
+        );
+        await _open(tester, native);
+        await _openImeMenu(tester);
+        await _tap(tester, find.text('切换远端输入法'));
+        expect(
+          native.actions
+              .where((item) => item.action == DesktopAction.key)
+              .map((item) => (item.code, item.down)),
+          [
+            (modifier, true),
+            (0x7002c, true),
+            (0x7002c, false),
+            (modifier, false),
+          ],
+        );
+      },
+    );
+  }
+
+  testWidgets(
+    'legacy clipboard menu keeps manual actions without starting a watcher',
+    (tester) async {
+      final native = MenuDesktopFixture(control: true);
+      native.collaboration.grant |= CollaborationCapability.clipboard.bit;
+      await _open(tester, native);
+      await _tap(tester, _ball);
+      await _tap(tester, _branch('控制'));
+      await _tap(tester, _branch('同步剪贴板'));
+      NdMenuItem item(String label) =>
+          tester.widget<NdMenuItem>(find.widgetWithText(NdMenuItem, label));
+      expect(item('自动同步文本').onPressed, isNull);
+      expect(item('发送本机剪贴板文本').onPressed, isNotNull);
+      expect(item('取回远端剪贴板文本').onPressed, isNotNull);
+      expect(native.collaboration.calls, isNot(contains('clipboard_probe')));
+    },
+  );
+
   testWidgets(
     'standalone verification releases controls and respects close confirmation',
     (tester) async {
@@ -254,7 +304,11 @@ void main() {
           .map((event) => event.down),
       [true, false],
     );
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    expect(native.actions.last.code, PhysicalKeyboardKey.shiftLeft.usbHidUsage);
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    expect(native.actions.last.action, DesktopAction.release);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
     await tester.pumpAndSettle();
     expect(find.text('网络诊断'), findsNothing);
     await _tap(tester, _ball);
@@ -284,8 +338,14 @@ void main() {
     expect(
       native.actions
           .where((event) => event.action == DesktopAction.key)
-          .map((event) => event.down),
-      [true, false, true, false],
+          .map((event) => (event.code, event.down)),
+      [
+        (PhysicalKeyboardKey.keyA.usbHidUsage, true),
+        (PhysicalKeyboardKey.keyA.usbHidUsage, false),
+        (PhysicalKeyboardKey.shiftLeft.usbHidUsage, true),
+        (PhysicalKeyboardKey.keyB.usbHidUsage, true),
+        (PhysicalKeyboardKey.keyB.usbHidUsage, false),
+      ],
     );
     final lock = find.byKey(const ValueKey('session-lock-on-disconnect'));
     final pending = native.collaboration.pendingLock = Completer<void>();

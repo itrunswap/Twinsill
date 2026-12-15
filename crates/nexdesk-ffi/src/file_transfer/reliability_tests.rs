@@ -86,6 +86,7 @@ impl Fixture {
                 destination: RelativePath::default(),
                 items: names.iter().map(|name| (*name).to_owned()).collect(),
                 conflict,
+                replace_indices: None,
             },
         )
     }
@@ -802,6 +803,77 @@ async fn canceling_a_paused_download_does_not_close_the_next_reader() -> TestRes
     f.drive(b, Phase::Complete).await?;
     assert_eq!(fs::read(f.local.path().join("b"))?, b"second");
     assert_eq!(fs::read_dir(f.local.path())?.count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn replacement_stays_scoped_to_confirmed_items_in_both_directions() -> TestResult {
+    for direction in [Direction::Upload, Direction::Download] {
+        let mut f = Fixture::new(true).await?;
+        let (from, to) = if direction.is_download() {
+            (f.remote.path().to_owned(), f.local.path().to_owned())
+        } else {
+            (f.local.path().to_owned(), f.remote.path().to_owned())
+        };
+        fs::write(from.join("one"), b"new")?;
+        fs::write(from.join("two"), b"next")?;
+        fs::write(to.join("one"), b"old")?;
+        let context = f.context.clone();
+        let names = vec!["one".to_owned(), "two".to_owned()];
+        let check = context.files.target_conflicts(
+            &context,
+            !direction.is_download(),
+            RelativePath::default(),
+            names.clone(),
+        );
+        let serve = async {
+            if !direction.is_download() {
+                for _ in 0..2 {
+                    let packet = f.peer.request::<FileRequest>().await;
+                    assert!(matches!(packet.1, FileRequest::Stat { .. }));
+                    let seq = packet.0;
+                    if let Err(error) = f.respond(packet).await {
+                        f.peer
+                            .respond(seq, &Err::<FileReply, _>(error), vec![])
+                            .await;
+                    }
+                }
+            }
+            Ok::<(), FileError>(())
+        };
+        let (indices, ()) = tokio::try_join!(check, serve)?;
+        assert_eq!(indices, Some(vec![0]));
+        fs::write(to.join("two"), b"created during confirmation")?;
+        let id = context.files.start(
+            context.clone(),
+            TransferSpec {
+                direction,
+                source: RelativePath::default(),
+                destination: RelativePath::default(),
+                items: names,
+                conflict: Conflict::Replace,
+                replace_indices: indices.map(|v| v.into_iter().collect()),
+            },
+        )?;
+        f.drive(id, Phase::Complete).await?;
+        assert_eq!(fs::read(to.join("one"))?, b"new");
+        assert_eq!(fs::read(to.join("two"))?, b"created during confirmation");
+        assert_eq!(fs::read(to.join("two (2)"))?, b"next");
+    }
+    let mut old = Fixture::new(false).await?;
+    assert_eq!(
+        old.context
+            .files
+            .target_conflicts(
+                &old.context,
+                true,
+                RelativePath::default(),
+                vec!["one".into()]
+            )
+            .await?,
+        None
+    );
+    assert!(old.peer.requests.try_recv().is_err());
     Ok(())
 }
 

@@ -393,6 +393,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  engine_lifetime_.reset();
   remote_ime_requested_ = false;
   SetRemoteImeSuppressed(false);
   if (!home_) ConfigureTray(false);
@@ -486,7 +487,13 @@ void FlutterWindow::RegisterWindowChannel() {
     }
     const auto& method = call.method_name();
     bool success = true;
-    if (method == "setRemoteImeSuppressed") {
+    if (method == "clipboardStamp") {
+      const int64_t stamp = GetForegroundWindow() == window
+                                ? static_cast<int64_t>(GetClipboardSequenceNumber())
+                                : -1;
+      result->Success(flutter::EncodableValue(stamp));
+      return;
+    } else if (method == "setRemoteImeSuppressed") {
       const auto* suppressed = call.arguments() ? std::get_if<bool>(call.arguments()) : nullptr;
       if (!suppressed) {
         result->Success(flutter::EncodableValue(false));
@@ -720,8 +727,11 @@ void FlutterWindow::RegisterSessionChannel() {
     } else if (home_ && method == "deckReady") {
       FlushDeckCalls();
       success = true;
-    } else if (home_ && ((!file_deck_ && method == "dockTab") || method == "tabClosed")) {
-      success = EndTab(call.arguments(), method == "dockTab");
+    } else if (home_ && !file_deck_ && (method == "dockTab" || method == "dockStatus")) {
+      DockTab(call.arguments(), std::move(result), method == "dockStatus");
+      return;
+    } else if (home_ && method == "tabClosed") {
+      success = EndTab(SessionId(call.arguments()));
     } else if (home_ && method == "quickConnect") {
       const auto* target = call.arguments()
           ? std::get_if<flutter::EncodableList>(call.arguments()) : nullptr;
@@ -884,43 +894,70 @@ bool FlutterWindow::SendDeckCall(
   return true;
 }
 
-bool FlutterWindow::EndTab(const flutter::EncodableValue* arguments, bool dock) {
-  int64_t id = 0, returned = 0;
-  bool paused = false;
-  if (dock) {
-    const auto* args = arguments
-        ? std::get_if<flutter::EncodableList>(arguments) : nullptr;
-    if (!args || args->size() != 3) return false;
-    id = SessionId(&(*args)[0]);
-    returned = SessionId(&(*args)[1]);
-    const auto* flag = std::get_if<bool>(&(*args)[2]);
-    if (returned <= 0 || !flag || !home_->session_channel_) return false;
-    paused = *flag;
-  } else {
-    id = SessionId(arguments);
+void FlutterWindow::DockTab(const flutter::EncodableValue* arguments, Reply reply, bool query) {
+  using Value = flutter::EncodableValue;
+  const auto* args = arguments ? std::get_if<flutter::EncodableList>(arguments) : nullptr;
+  const auto id = args && !args->empty() ? SessionId(&args->front()) : 0;
+  if (!args || args->size() < 3 || args->size() > 5 || id <= 0 || !home_->session_channel_) {
+    reply->Success(Value(false));
+    return;
   }
-  if (!deck_tabs_.count(id)) return false;
+  if (query && !docking_.count(id)) {
+    reply->Success(Value(!deck_tabs_.count(id)));
+    return;
+  }
+  if (!query && (!deck_tabs_.count(id) || docking_.count(id))) {
+    reply->Success(Value(false));
+    return;
+  }
+  const auto serial = ++next_dock_;
+  docking_[id] = serial;
+  // The window can be destroyed while another engine is starting. Keep the
+  // source tab registered until ownership is acknowledged by the wall.
+  std::weak_ptr<bool> lifetime = engine_lifetime_;
+  std::shared_ptr<flutter::MethodResult<Value>> result(std::move(reply));
+  auto finish = [this, lifetime, id, serial, result](bool accepted) {
+    if (lifetime.expired()) return;
+    const auto pending = docking_.find(id);
+    if (pending == docking_.end() || pending->second != serial) {
+      result->Success(Value(false));
+      return;
+    }
+    docking_.erase(pending);
+    if (accepted) {
+      deck_tabs_.erase(id);
+      if (deck_tabs_.empty()) PostMessageW(GetHandle(), kCloseEmptyDeck, 0, 0);
+    }
+    result->Success(Value(accepted));
+  };
+  home_->session_channel_->InvokeMethod(query ? "dockStatus" : "acceptDock", std::make_unique<Value>(*arguments),
+      std::make_unique<flutter::MethodResultFunctions<Value>>(
+          [finish](const Value* response) {
+            const auto* accepted = response ? std::get_if<bool>(response) : nullptr;
+            finish(accepted && *accepted);
+          },
+          [finish](const std::string&, const std::string&, const Value*) { finish(false); },
+          [finish]() { finish(false); }));
+}
+
+bool FlutterWindow::EndTab(int64_t id) {
+  if (!deck_tabs_.count(id) || docking_.count(id)) return false;
   // Reply while the engine is alive. A new tab can arrive before destruction.
   const HWND handle = GetHandle();
   if (deck_tabs_.size() == 1 && (!handle || !PostMessageW(handle, kCloseEmptyDeck, 0, 0))) {
     return false;
   }
   deck_tabs_.erase(id);
-  NotifyTabEnded(id, returned, paused);
+  NotifyTabEnded(id);
   return true;
 }
 
-void FlutterWindow::NotifyTabEnded(int64_t id, int64_t returned_viewer, bool paused) {
+void FlutterWindow::NotifyTabEnded(int64_t id) {
   if (!home_) return;
   auto* channel = file_deck_ ? home_->file_channel_.get() : home_->session_channel_.get();
   if (!channel) return;
   using Value = flutter::EncodableValue;
-  if (returned_viewer > 0) {
-    channel->InvokeMethod("docked", std::make_unique<Value>(
-        flutter::EncodableList{Value(id), Value(returned_viewer), Value(paused)}));
-  } else {
-    channel->InvokeMethod("closed", std::make_unique<Value>(id));
-  }
+  channel->InvokeMethod("closed", std::make_unique<Value>(id));
 }
 
 bool FlutterWindow::ConfigureTray(bool enabled) {

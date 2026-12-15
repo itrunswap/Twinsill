@@ -441,7 +441,10 @@ class _AssistPageState extends State<AssistPage> {
               ),
             ],
     );
-    final issue = !enabled && host != null
+    final confirming = host?.confirmingSettings == true;
+    final issue = confirming
+        ? host?.issue
+        : !enabled && host != null
         ? '本机接收已关闭'
         : _lan
         ? host?.lanIssue ?? host?.issue
@@ -459,7 +462,9 @@ class _AssistPageState extends State<AssistPage> {
       sideBySide: sideBySide,
       inlineCredentials: width >= 568,
       status: NdBadge(
-        ready
+        confirming
+            ? '确认中'
+            : ready
             ? '可连接'
             : host != null && !enabled
             ? '已关闭'

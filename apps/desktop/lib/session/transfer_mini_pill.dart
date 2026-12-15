@@ -2,6 +2,7 @@ import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
 
+import '../lan/native_collaboration.dart';
 import '../transfer/local_directories.dart';
 import '../transfer/transfer_center.dart';
 import '../ui/components/nd_components.dart';
@@ -14,12 +15,14 @@ class TransferMiniPill extends StatelessWidget {
     required this.viewer,
     required this.onExpand,
     this.onDismiss,
+    this.allowCancel = false,
   });
 
   final TransferCenter transfers;
   final int viewer;
   final VoidCallback onExpand;
   final VoidCallback? onDismiss;
+  final bool allowCancel;
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
@@ -112,6 +115,28 @@ class TransferMiniPill extends StatelessWidget {
                                     .merge(NdTextStyle.tnum)
                                     .copyWith(color: NexDeskPalette.glassText),
                               ),
+                              if (allowCancel)
+                                NdIconButton(
+                                  size: NdButtonSize.sm,
+                                  glyph: NdGlyph.close,
+                                  tooltip: '取消下载 ${task.name}',
+                                  onPressed: task.canceling
+                                      ? null
+                                      : () async {
+                                          try {
+                                            await transfers.cancelTask(task);
+                                          } on CollaborationIssue catch (
+                                            error
+                                          ) {
+                                            if (context.mounted) {
+                                              NdToastOverlay.show(
+                                                context,
+                                                error.message,
+                                              );
+                                            }
+                                          }
+                                        },
+                                ),
                             ],
                           ),
                           if (task.size > 0)

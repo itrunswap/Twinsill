@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:ui' show IsolateNameServer;
@@ -144,6 +145,8 @@ final class TransferCenter extends ChangeNotifier {
   }
 
   static const maxFiles = 32;
+  static const maxSelection = 128;
+  static const _commandBytes = 12 * 1024;
   static const maxJobs = 128;
   static const parallelSends = 3;
   // Mirrors nexdesk_files::MAX_TRANSFER_TASKS, including parked transfers.
@@ -381,6 +384,9 @@ final class TransferCenter extends ChangeNotifier {
     Iterable<TransferTarget> targets, {
     List<String> destination = const [],
     String conflict = 'keep_both',
+    // The file center explicitly chooses one policy for the entire batch.
+    // A pane confirmation instead supplies the exact destinations shown.
+    Set<String>? replaceNames,
   }) {
     final files = paths.toSet();
     final folder = List<String>.unmodifiable(destination);
@@ -405,11 +411,19 @@ final class TransferCenter extends ChangeNotifier {
               fileName(file),
               uploadPath: file,
               destination: folder,
-              conflict: conflict,
+              conflict:
+                  conflict == 'replace' &&
+                      replaceNames != null &&
+                      !replaceNames.contains(fileName(file))
+                  ? 'keep_both'
+                  : conflict,
             ),
     ];
     if (_activeUploads + added.length > maxJobs) {
       throw const CollaborationIssue('limit');
+    }
+    for (final task in added) {
+      _checkSize(_uploadCommand(task));
     }
     _tasks.addAll(added);
     _advance();
@@ -421,7 +435,16 @@ final class TransferCenter extends ChangeNotifier {
     required List<String> destination,
     required List<String> items,
     required String conflict,
-  }) => _selection(target, 'upload', source, destination, items, conflict);
+    Set<String> replaceNames = const {},
+  }) => _selection(
+    target,
+    'upload',
+    source,
+    destination,
+    items,
+    conflict,
+    replaceNames,
+  );
 
   Future<void> downloadSelection(
     TransferTarget target, {
@@ -429,7 +452,29 @@ final class TransferCenter extends ChangeNotifier {
     required List<String> destination,
     required List<String> items,
     required String conflict,
-  }) => _selection(target, 'download', source, destination, items, conflict);
+    Set<String> replaceNames = const {},
+  }) => _selection(
+    target,
+    'download',
+    source,
+    destination,
+    items,
+    conflict,
+    replaceNames,
+  );
+
+  static void _checkSize(Map<String, Object?> command) {
+    if (utf8.encode(jsonEncode(command)).length > _commandBytes) {
+      throw const CollaborationIssue('limit');
+    }
+  }
+
+  static Map<String, Object?> _uploadCommand(TransferTask task) => {
+    'operation': 'upload_path',
+    'path': task.uploadPath,
+    if (task.destination.isNotEmpty) 'destination': task.destination,
+    if (task.conflict != 'keep_both') 'conflict': task.conflict,
+  };
 
   Future<void> _selection(
     TransferTarget target,
@@ -438,9 +483,12 @@ final class TransferCenter extends ChangeNotifier {
     List<String> destination,
     List<String> items,
     String conflict,
+    Set<String> replaceNames,
   ) async {
+    if (items.length > maxSelection) throw const CollaborationIssue('limit');
+    if (items.isEmpty) throw const CollaborationIssue('invalid');
     final epoch = _epoch(target.viewer);
-    final id = await _submit(target.viewer, {
+    final command = {
       'operation': 'transfer',
       'transfer': {
         'direction': direction,
@@ -448,8 +496,15 @@ final class TransferCenter extends ChangeNotifier {
         'destination': destination,
         'items': items,
         'conflict': conflict,
+        if (conflict == 'replace')
+          'replace_indices': [
+            for (var i = 0; i < items.length; i++)
+              if (replaceNames.contains(items[i])) i,
+          ],
       },
-    });
+    };
+    _checkSize(command);
+    final id = await _submit(target.viewer, command);
     if (!_current(target.viewer, epoch) ||
         _hidden.contains((target.viewer, id)) ||
         _find(target.viewer, id) != null) {
@@ -559,13 +614,7 @@ final class TransferCenter extends ChangeNotifier {
       final id = await _submit(
         viewer,
         previous == null
-            ? {
-                'operation': 'upload_path',
-                'path': task.uploadPath,
-                if (task.destination.isNotEmpty)
-                  'destination': task.destination,
-                if (task.conflict != 'keep_both') 'conflict': task.conflict,
-              }
+            ? _uploadCommand(task)
             : {'operation': 'retry', 'task': previous},
       );
       if (!_current(viewer, epoch) || task.terminal) return;

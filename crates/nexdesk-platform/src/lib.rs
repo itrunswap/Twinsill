@@ -18,14 +18,14 @@ mod display;
 mod remote_devices;
 pub use cursor::SystemCursor;
 #[cfg(target_os = "macos")]
-pub use cursor::{run_agent_loop, stop_agent_loop};
+pub use cursor::{prepare_agent_app, run_agent_loop, stop_agent_loop};
 pub mod network;
 mod system_info;
 
 pub use audio::{
     AUDIO_CHANNELS, AUDIO_RATE, AUDIO_SAMPLES, AudioCapture, AudioOutput, AudioStatus,
 };
-pub use clipboard::Clipboard;
+pub use clipboard::{Clipboard, ClipboardFormat};
 pub use display::{DisplayMode, Monitor};
 pub use remote_devices::{RemoteDevices, probe_devices};
 pub use system_info::{SystemInfo, host_name, system_info, system_name};

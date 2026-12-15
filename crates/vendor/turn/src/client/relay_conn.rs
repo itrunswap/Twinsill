@@ -414,7 +414,7 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
                 self.set_nonce_from_msg(&res);
                 return Err(Error::ErrTryAgain);
             } else {
-                return Err(Error::Other(format!("{} (error {})", res.typ, code)));
+                return Err(super::rejection(&res, code.code));
             }
         }
 
@@ -487,7 +487,7 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
                 self.set_nonce_from_msg(&res);
                 return Err(Error::ErrTryAgain);
             } else {
-                return Err(Error::Other(format!("{} (error {})", res.typ, code)));
+                return Err(super::rejection(&res, code.code));
             }
         }
 
@@ -550,7 +550,7 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
                 continue;
             }
 
-            return Err(Error::Other(format!("{} (error {})", res.typ, code)));
+            return Err(super::rejection(&res, code.code));
         }
         Err(Error::Other(
             "ChannelBind exhausted stale nonce retries".into(),

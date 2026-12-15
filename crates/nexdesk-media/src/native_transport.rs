@@ -85,6 +85,11 @@ impl NativeLink {
 pub const NATIVE_ACTIVATE: &[u8] = b"NexDesk native-udp-v1 ready";
 pub const NATIVE_FALLBACK_H264: &[u8] = b"NexDesk native-udp-v1 h264";
 
+/// Starts after ICE selects a route. ScreenCaptureKit can spend up to two
+/// seconds each on discovery, stream startup and its first capture. Leave a
+/// further two seconds for codec startup, transport and decode.
+pub const NATIVE_FIRST_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
 pub async fn native_decode_capabilities() -> (Vec<Codec>, bool) {
     native_decode_capabilities_for(true).await
 }

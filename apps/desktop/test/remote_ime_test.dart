@@ -1113,7 +1113,7 @@ RemoteSurface _surface(
   generation: 1,
   canInput: canInput,
   imeMode: mode,
-  onCommitText: commit,
+  onCommitText: commit == null ? null : (text, _) => commit(text),
   suppressLocalIme: suppress,
   onSelectPreview: select,
   onOpenPreview: select == null ? null : () {},

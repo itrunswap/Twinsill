@@ -6,6 +6,10 @@ on:
       tag:
         required: true
         type: string
+      source_sha:
+        description: Commit verified by the parent release workflow
+        type: string
+        default: ''
       architecture:
         type: string
         default: all
@@ -64,7 +68,7 @@ jobs:
       - name: Check out the release tag
         uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          ref: ${{ inputs.source_sha || inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
           path: source
           persist-credentials: false
 
@@ -117,6 +121,16 @@ jobs:
           ditto -x -k "$work/$archive" "$work"
           codesign --verify --deep --strict "$work/$PRODUCT_NAME.app"
           python3 packaging/tools/release/check-macos-runtime.py "$work/$PRODUCT_NAME.app"
+
+      - name: Check headless cursor fallback before packaging
+        if: ${{ !inputs.verify_download && hashFiles('source/native/macos/system_cursor_test.m') != '' }}
+        working-directory: source
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        run: |
+          xcrun clang -O2 -fobjc-arc -fblocks native/macos/system_cursor_test.m \
+            -framework AppKit -framework ApplicationServices -framework Foundation -o "$RUNNER_TEMP/check-cursor"
+          "$RUNNER_TEMP/check-cursor"
 
       - name: Check session window geometry and Retina video presentation
         if: ${{ !inputs.verify_download && hashFiles('source/apps/desktop/macos/Runner/SessionPresentation.swift') != '' }}
@@ -181,13 +195,25 @@ jobs:
           ditto -x -k "$archives/$archive" "$unpacked"
           codesign --verify --deep --strict "$unpacked/$PRODUCT_NAME.app"
           python3 packaging/tools/release/check-macos-runtime.py "$unpacked/$PRODUCT_NAME.app"
+          if [[ -f source/tools/release/check-macos-agent.swift ]]; then
+            xcrun swift source/tools/release/check-macos-agent.swift "$unpacked/$PRODUCT_NAME.app/Contents/MacOS/twinsill-agent"
+          fi
+
+      - name: Build and verify macOS installer
+        if: ${{ !inputs.verify_download && hashFiles('source/tools/release/package-installer.py') != '' }}
+        run: |
+          set -euo pipefail
+          archive="$PRODUCT_NAME-$NEXDESK_VERSION-Desktop-macOS-${{ matrix.arch }}.zip"
+          unpacked=$(mktemp -d "$RUNNER_TEMP/twinsill-installer.XXXXXX")
+          ditto -x -k "source/target/release-$NEXDESK_VERSION/$archive" "$unpacked"
+          python3 source/tools/release/package-installer.py "$unpacked/$PRODUCT_NAME.app" "$NEXDESK_VERSION"
 
       - name: Save verified archive
-        if: ${{ !inputs.verify_download }}
+        if: ${{ !inputs.verify_download && (!inputs.tag || inputs.archive_only) }}
         uses: actions/upload-artifact@v4
         with:
           name: macOS-${{ matrix.arch }}-preview
-          path: source/target/release-*/*-Desktop-macOS-${{ matrix.arch }}.zip*
+          path: source/target/release-*/*-Desktop-macOS-${{ matrix.arch }}.*
           if-no-files-found: error
           retention-days: 3
           compression-level: 0
@@ -203,4 +229,8 @@ jobs:
           archive="source/target/release-$NEXDESK_VERSION/$PRODUCT_NAME-$NEXDESK_VERSION-Desktop-macOS-$NEXDESK_ARCH.zip"
           draft=$(gh release view "$NEXDESK_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')
           [[ $draft == true ]]
-          gh release upload "$NEXDESK_TAG" "$archive" "$archive.sha256" --repo "$GITHUB_REPOSITORY" --clobber
+          files=("$archive" "$archive.sha256")
+          if [[ -f source/tools/release/package-installer.py ]]; then
+            files+=("${archive%.zip}.pkg")
+          fi
+          gh release upload "$NEXDESK_TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber

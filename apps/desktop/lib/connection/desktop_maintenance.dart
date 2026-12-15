@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../lan/host_controller.dart';
+import '../lan/native_collaboration.dart';
 import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
 
@@ -248,6 +249,12 @@ class _TrustedDevicesDialogState extends State<TrustedDevicesDialog> {
     );
     final date = '${expires.year}-${expires.month}-${expires.day}';
     final expiry = expires.isAfter(DateTime.now()) ? '$date 到期' : '已于 $date 到期';
-    return '$scope · $grant · $expiry';
+    final permissions = device['capabilities'] as int? ?? 0;
+    final clipboard = permissions & CollaborationCapability.clipboard.bit == 0
+        ? ''
+        : device['clipboard_media'] == true
+        ? ' · 剪贴板文本及图片'
+        : ' · 仅剪贴板文本';
+    return '$scope · $grant$clipboard · $expiry';
   }
 }

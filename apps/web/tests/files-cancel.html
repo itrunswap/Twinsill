@@ -173,6 +173,12 @@
       ["empty", "目录已创建。"],
       ["enumerate", "已取消。"],
       ["partial", "已保存 1 个文件，其余已取消。"],
+      ["bad-hash", "文件校验失败。"],
+      ["open-failed", "远端项目已移动或删除。"],
+      [
+        "opening-local",
+        "已保存 0 个文件。已取消。 请检查“a”，可能留下空文件。",
+      ],
       ["omitted", "已保存 0 个文件，遗漏 1 项。"],
     ]) {
       let resume, second;
@@ -203,7 +209,11 @@
         },
         async getFileHandle(name) {
           created.push(name);
+          if (scenario === "opening-local") await pause();
           return handle;
+        },
+        async removeEntry() {
+          throw Error("must never delete an unowned path");
         },
       };
       window.showSaveFilePicker =
@@ -224,7 +234,11 @@
                   ]
                 : scenario === "partial"
                   ? ["a", "b"].map((name) => ({ name, kind: "file", size: 0 }))
-                  : [];
+                  : ["open-failed", "bad-hash", "opening-local"].includes(
+                        scenario,
+                      )
+                    ? [{ name: "a", kind: "file", size: 0 }]
+                    : [];
             return {
               value: {
                 page: {
@@ -236,6 +250,11 @@
             };
           }
           if (message.kind === "read_open") {
+            if (scenario === "open-failed") throw Error("missing");
+            if (scenario === "bad-hash")
+              return {
+                value: { stamp: { size: 0, sha256: Array(32).fill(0) } },
+              };
             if (scenario === "partial" && closed) {
               second = signal;
               return wait(signal);
@@ -255,7 +274,9 @@
         ),
       );
       await act(() => button(single ? "下载" : "下载文件夹").click());
-      if (["close", "enumerate", "partial"].includes(scenario)) {
+      if (
+        ["close", "enumerate", "partial", "opening-local"].includes(scenario)
+      ) {
         if (!resume && !second) throw Error("did not reach " + scenario);
         await act(() => button("取消传输").click());
         if (resume) await act(async () => resume());
@@ -268,8 +289,67 @@
         throw Error("created a canceled directory");
       if (scenario === "partial" && (!second?.aborted || closed !== 1))
         throw Error("incorrect saved count");
+      if (scenario === "partial" && created.join(",") !== "save,a")
+        throw Error("created a placeholder before read_open");
+      if (
+        ["bad-hash", "open-failed"].includes(scenario) &&
+        created.join(",") !== "save"
+      )
+        throw Error("created an unverified item");
       await act(() => root.render(null));
     }
+    let resumeA;
+    const slowFolder = {
+      name: "A",
+      kind: "directory",
+      async *values() {
+        await new Promise((resolve) => {
+          resumeA = resolve;
+        });
+      },
+    };
+    const fastFolder = { name: "B", kind: "directory", async *values() {} };
+    window.showDirectoryPicker = async () => ({
+      name: "local",
+      async *values() {
+        yield slowFolder;
+        yield fastFolder;
+      },
+    });
+    const localSession = {
+      capabilities: Capability.FileWrite,
+      files: {
+        request: async () => ({ value: { page: { entries: [], next: null } } }),
+      },
+    };
+    await act(() =>
+      root.render(
+        createElement(Files, {
+          session: localSession,
+          pendingCancels: new Set(),
+        }),
+      ),
+    );
+    await act(() => button("选本机目录").click());
+    const openButtons = () =>
+      [...document.querySelectorAll("button")].filter(
+        (b) => b.textContent === "打开",
+      );
+    const current = () =>
+      document.querySelector(".files section .bar p").textContent;
+    await act(() => openButtons()[0].click());
+    if (!button("上传此目录").disabled) throw Error("stale transfer enabled");
+    await act(() => openButtons()[1].click());
+    if (current() !== "local / B") throw Error("did not reach B");
+    await act(async () => resumeA());
+    if (current() !== "local / B" || button("上传此目录").disabled)
+      throw Error("slow navigation replaced the current folder");
+    await act(() => button("上一级").click());
+    await act(() => openButtons()[0].click());
+    window.showDirectoryPicker = async () => fastFolder;
+    await act(() => button("选本机目录").click());
+    await act(async () => resumeA());
+    if (current() !== "B") throw Error("old root restored after reselect");
     await act(() => root.unmount());
     document.body.textContent = "PASS upload refresh and download cancellation";
   } catch (error) {

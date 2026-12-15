@@ -6,6 +6,8 @@ import '../lan/native_collaboration.dart';
 import '../lan/remote_surface.dart';
 import '../lan/session_status.dart';
 import '../session/session_display_controller.dart';
+import '../session/session_clipboard.dart';
+import '../lan/session_tools.dart';
 import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
 import 'wall_controller.dart';
@@ -195,27 +197,50 @@ class _ScreenTileState extends State<ScreenTile> {
         frames.width > 0 &&
         frames.height > 0) {
       final preferences = session.preferences;
-      return RemoteSurface(
-        send: widget.wall.sendInput,
-        cursorChanges: session.native.cursorChanges,
-        viewer: session.viewer,
-        measurements: session.measurements,
-        texture: texture,
+      final current = ModalRoute.isCurrentOf(context) != false;
+      final tools = SessionToolActions(
+        context,
+        session,
+        syncEnabled: () => widget.wall.syncEnabled,
+      );
+      return SessionClipboardBinding(
+        session: session,
         focus: _focus,
-        frameWidth: frames.width,
-        frameHeight: frames.height,
-        generation: session.info.generation,
-        canInput: widget.selected && session.canControl,
-        wheelSpeed: preferences.wheelSpeed,
-        invertWheel: preferences.enabled('invert_wheel'),
-        swapButtons: preferences.enabled('swap_buttons'),
-        scaleCursor: session.scaleCursor,
-        forwardShortcuts: preferences.enabled(
-          'forward_shortcuts',
-          defaultValue: true,
+        active: current && widget.selected && !widget.wall.syncEnabled,
+        child: RemoteSurface(
+          send: widget.wall.sendInput,
+          cursorChanges: session.native.cursorChanges,
+          viewer: session.viewer,
+          measurements: session.measurements,
+          texture: texture,
+          focus: _focus,
+          frameWidth: frames.width,
+          frameHeight: frames.height,
+          generation: session.info.generation,
+          remoteOs: session.info.remoteOs,
+          modifierMapping: preferences.modifierMapping,
+          ignoredShortcuts: preferences.ignoredShortcuts,
+          mapAtDestination: true,
+          imeMode: tools.effectiveImeMode,
+          onCommitText: tools.imeSender(),
+          beforePaste: widget.wall.syncEnabled
+              ? null
+              : session.clipboard.beforePaste,
+          afterCopy: widget.wall.syncEnabled
+              ? null
+              : session.clipboard.afterCopy,
+          canInput: current && widget.selected && session.canControl,
+          wheelSpeed: preferences.wheelSpeed,
+          invertWheel: preferences.enabled('invert_wheel'),
+          swapButtons: preferences.enabled('swap_buttons'),
+          scaleCursor: session.scaleCursor,
+          forwardShortcuts: preferences.enabled(
+            'forward_shortcuts',
+            defaultValue: true,
+          ),
+          onSelectPreview: () => widget.wall.select(session),
+          onOpenPreview: _openRemoteWindow,
         ),
-        onSelectPreview: () => widget.wall.select(session),
-        onOpenPreview: _openRemoteWindow,
       );
     }
     return Center(

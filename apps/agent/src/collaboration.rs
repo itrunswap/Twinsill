@@ -8,10 +8,11 @@ use std::{
 };
 
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
-use nexdesk_media::{CaptureTarget, ControlPipe, HostPeer};
+use nexdesk_media::{CaptureTarget, ControlPipe, HostPeer, PeerConnectionState};
 use nexdesk_platform::{Clipboard, DisplayMode, InputLease, NativeInput};
 use nexdesk_session::collaboration::{
-    Capabilities, PowerAction, Problem, Reply, Request, decode, encode, valid_text,
+    CLIPBOARD_PNG_WINDOW, Capabilities, PowerAction, Problem, Reply, Request, decode, encode,
+    valid_text,
 };
 use tokio::sync::watch;
 
@@ -24,6 +25,8 @@ const MAX_JOBS: usize = 12;
 const MAX_REPLIES: usize = 16;
 const DIAGNOSTICS_TIMEOUT: Duration = Duration::from_millis(350);
 const POWER_ACK_DELAY: Duration = Duration::from_millis(100);
+
+mod clipboard;
 
 #[derive(Clone)]
 pub(crate) struct SessionAlive {
@@ -67,12 +70,15 @@ pub(crate) struct Collaboration {
     pipe: Option<ControlPipe>,
     pending: VecDeque<(Vec<u8>, Instant)>,
     capabilities: Capabilities,
+    clipboard_media: bool,
+    file_root: Option<Arc<nexdesk_files::Root>>,
     resolution: Arc<ResolutionWorker>,
-    clipboard: Arc<Mutex<Option<Clipboard>>>,
+    clipboard: Arc<Mutex<Option<clipboard::ClipboardSession>>>,
     jobs: FuturesUnordered<BoxFuture<'static, Completed>>,
     display_busy: bool,
     quality_busy: bool,
     clipboard_busy: bool,
+    clipboard_queue: VecDeque<(u64, Request, Instant)>,
     alive: SessionAlive,
 }
 
@@ -93,7 +99,7 @@ enum Update {
     Quality,
     Clipboard,
     Display(Option<(Choice, &'static str)>),
-    Text(InputLease<NativeInput>),
+    Text(Option<InputLease<NativeInput>>),
 }
 
 enum DisplayWork {
@@ -105,17 +111,26 @@ enum DisplayWork {
 }
 
 impl Collaboration {
-    pub fn new(pipe: Option<ControlPipe>, capabilities: Capabilities, alive: SessionAlive) -> Self {
+    pub fn new(
+        pipe: Option<ControlPipe>,
+        capabilities: Capabilities,
+        clipboard_media: bool,
+        file_root: Option<Arc<nexdesk_files::Root>>,
+        alive: SessionAlive,
+    ) -> Self {
         Self {
             pipe,
             pending: VecDeque::new(),
             capabilities,
+            clipboard_media,
+            file_root,
             resolution: Arc::default(),
             clipboard: Arc::new(Mutex::new(None)),
             jobs: FuturesUnordered::new(),
             display_busy: false,
             quality_busy: false,
             clipboard_busy: false,
+            clipboard_queue: VecDeque::new(),
             alive,
         }
     }
@@ -136,6 +151,11 @@ impl Collaboration {
 
     pub fn tick(&mut self, peer: &Arc<HostPeer>, desktop: &mut RemoteDesktop) {
         self.flush();
+        if let Ok(mut session) = self.clipboard.try_lock()
+            && let Some(clipboard) = session.as_mut()
+        {
+            clipboard.expire();
+        }
         if !self.display_busy && self.resolution.expired() && self.alive.check().is_ok() {
             self.display(
                 None,
@@ -183,12 +203,21 @@ impl Collaboration {
                 match update {
                     Update::None => {}
                     Update::Quality => self.quality_busy = false,
-                    Update::Clipboard => self.clipboard_busy = false,
+                    Update::Clipboard => {
+                        self.clipboard_busy = false;
+                        if let Some((id, request, deadline)) = self.clipboard_queue.pop_front() {
+                            self.start_clipboard(id, request, Arc::downgrade(peer), deadline);
+                        }
+                    }
                     Update::Display(selected) => {
                         self.display_busy = false;
                         desktop.end_mode_change(selected, reply.is_ok());
                     }
-                    Update::Text(input) => desktop.return_text_input(input),
+                    Update::Text(input) => desktop.return_text_input(input, || {
+                        !matches!(reply, Err(Problem::Disconnected))
+                            && self.alive.check().is_ok()
+                            && peer.connection_state() == PeerConnectionState::Connected
+                    }),
                 }
                 if let Some(id) = id {
                     self.reply(id, reply);
@@ -197,6 +226,8 @@ impl Collaboration {
             Event::Closed => {
                 self.pipe = None;
                 self.pending.clear();
+                self.clipboard_queue.clear();
+                self.clipboard = Arc::default();
             }
         }
     }
@@ -204,6 +235,8 @@ impl Collaboration {
     pub fn cancel(&mut self) {
         self.alive.stopped.store(true, Ordering::Release);
         self.jobs.clear();
+        self.clipboard_queue.clear();
+        self.clipboard = Arc::default();
     }
 
     pub async fn restore(&mut self) {
@@ -309,32 +342,43 @@ impl Collaboration {
                     execute_power_action,
                 )?;
             }
-            Request::ClipboardRead => self.clipboard(id, None)?,
-            Request::ClipboardWrite { text } => self.clipboard(id, Some(text))?,
+            Request::ClipboardRead
+            | Request::ClipboardWrite { .. }
+            | Request::ClipboardProbe
+            | Request::ClipboardFetch { .. }
+            | Request::ClipboardPush { .. }
+            | Request::ClipboardMediaProbe
+            | Request::ClipboardTextProbe { .. }
+            | Request::ClipboardFiles { .. }
+            | Request::ClipboardPngFetch { .. }
+            | Request::ClipboardPngPush { .. } => {
+                self.clipboard(id, request, Arc::downgrade(peer))?
+            }
             Request::Text { generation, text } => {
                 self.require(Capabilities::TEXT)?;
                 if !valid_text(&text) {
                     return Err(Problem::Invalid);
                 }
-                let mut input = desktop
-                    .take_text_input(generation)
-                    .ok_or(Problem::Unavailable)?;
+                let input = desktop.take_text_input(generation)?;
                 let alive = self.alive.clone();
+                let peer = Arc::downgrade(peer);
                 self.jobs.push(
                     async move {
                         let work = tokio::task::spawn_blocking(move || {
-                            let reply = alive.check().and_then(|()| {
-                                input
-                                    .insert_text(&text)
-                                    .map(|()| Reply::Ok)
-                                    .map_err(|_| Problem::Unavailable)
-                            });
-                            (input, reply)
+                            input.write(&text, || {
+                                alive.check()?;
+                                peer.upgrade()
+                                    .is_some_and(|peer| {
+                                        peer.connection_state() == PeerConnectionState::Connected
+                                    })
+                                    .then_some(())
+                                    .ok_or(Problem::Disconnected)
+                            })
                         })
                         .await;
                         let (update, reply) = match work {
-                            Ok((input, reply)) => (Update::Text(input), reply),
-                            Err(_) => (Update::None, Err(Problem::Unavailable)),
+                            Ok((input, reply)) => (Update::Text(input), reply.map(|()| Reply::Ok)),
+                            Err(_) => (Update::Text(None), Err(Problem::Unavailable)),
                         };
                         Completed {
                             id: Some(id),
@@ -492,41 +536,83 @@ impl Collaboration {
         }
     }
 
-    fn clipboard(&mut self, id: u64, text: Option<String>) -> Result<(), Problem> {
+    fn clipboard(
+        &mut self,
+        id: u64,
+        request: Request,
+        peer: std::sync::Weak<HostPeer>,
+    ) -> Result<(), Problem> {
         self.require(Capabilities::CLIPBOARD)?;
-        if text.as_deref().is_some_and(|text| !valid_text(text)) {
-            return Err(Problem::Invalid);
+        if request.clipboard_media() && !self.clipboard_media {
+            return Err(Problem::Denied);
         }
+        if matches!(request, Request::ClipboardFiles { .. }) {
+            self.require(Capabilities::FILE_READ)?;
+            if self.file_root.is_none() {
+                return Err(Problem::Denied);
+            }
+        }
+        if request.clipboard_media() && !Clipboard::media_supported() {
+            return Err(Problem::Unsupported);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
         if self.clipboard_busy {
-            return Err(Problem::Busy);
+            // Accept one bounded window in channel order. Never race two OS
+            // calls or let queueing extend a pending write's deadline.
+            if !request.clipboard_png() || self.clipboard_queue.len() >= CLIPBOARD_PNG_WINDOW - 1 {
+                return Err(Problem::Busy);
+            }
+            self.clipboard_queue.push_back((id, request, deadline));
+        } else {
+            self.start_clipboard(id, request, peer, deadline);
         }
+        Ok(())
+    }
+
+    fn start_clipboard(
+        &mut self,
+        id: u64,
+        request: Request,
+        peer: std::sync::Weak<HostPeer>,
+        deadline: Instant,
+    ) {
         self.clipboard_busy = true;
-        let active = self.clipboard.clone();
+        let session = self.clipboard.clone();
+        let file_root = self.file_root.clone();
         let alive = self.alive.clone();
         self.job(
             id,
             Update::Clipboard,
             blocking(move || {
-                let mut active = active.lock().map_err(|_| Problem::Unavailable)?;
+                let mut active = session.lock().map_err(|_| Problem::Unavailable)?;
                 alive.check()?;
                 if active.is_none() {
-                    *active = Some(Clipboard::open().map_err(|_| Problem::Unavailable)?);
+                    if request.clipboard_png() || matches!(request, Request::ClipboardFiles { .. })
+                    {
+                        // No revision was ever issued on this attachment.
+                        return Err(Problem::Changed);
+                    }
+                    *active = Some(clipboard::ClipboardSession::open(file_root)?);
                 }
                 let clipboard = active.as_mut().ok_or(Problem::Unavailable)?;
-                if let Some(text) = text {
+                clipboard.execute(request, || {
                     alive.check()?;
-                    clipboard.write(text).map_err(|_| Problem::Unavailable)?;
-                    Ok(Reply::Ok)
-                } else {
-                    let text = clipboard.read().map_err(|_| Problem::Unavailable)?;
-                    if !valid_text(&text) {
-                        return Err(Problem::Invalid);
+                    // When the channel closes the worker loses the session's
+                    // only other reference, including during a blocked OS call.
+                    if Arc::strong_count(&session) == 1
+                        || !peer.upgrade().is_some_and(|peer| {
+                            peer.connection_state() == nexdesk_media::PeerConnectionState::Connected
+                        })
+                    {
+                        return Err(Problem::Disconnected);
                     }
-                    Ok(Reply::Clipboard { text })
-                }
+                    if Instant::now() >= deadline {
+                        return Err(Problem::Expired);
+                    }
+                    Ok(())
+                })
             }),
         );
-        Ok(())
     }
 }
 
@@ -625,6 +711,102 @@ fn execute_power_action(action: PowerAction) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn clipboard_requires_grant_and_serializes_os_access() {
+        let (_revoke, revoked) = watch::channel(0);
+        let (_shutdown, shutdown) = watch::channel(false);
+        let alive = SessionAlive::new(revoked, shutdown, None);
+        let mut handler = Collaboration::new(None, Capabilities::default(), false, None, alive);
+        for request in [
+            Request::ClipboardProbe,
+            Request::ClipboardMediaProbe,
+            Request::ClipboardPngFetch {
+                version: 1,
+                offset: 0,
+            },
+            Request::ClipboardPngPush {
+                version: 1,
+                transfer: 1,
+                offset: 0,
+                data: "YQ==".into(),
+                finish: true,
+            },
+            Request::ClipboardFetch {
+                version: 1,
+                offset: 0,
+            },
+            Request::ClipboardPush {
+                version: 1,
+                transfer: 1,
+                offset: 0,
+                text: "a".into(),
+                finish: true,
+            },
+        ] {
+            assert_eq!(
+                handler.clipboard(1, request, std::sync::Weak::new()),
+                Err(Problem::Denied)
+            );
+        }
+        handler.capabilities = Capabilities::CLIPBOARD;
+        for request in [
+            Request::ClipboardMediaProbe,
+            Request::ClipboardTextProbe { version: 1 },
+            Request::ClipboardPngFetch {
+                version: 1,
+                offset: 0,
+            },
+            Request::ClipboardPngPush {
+                version: 1,
+                transfer: 1,
+                offset: 0,
+                data: "YQ==".into(),
+                finish: true,
+            },
+        ] {
+            assert_eq!(
+                handler.clipboard(1, request, std::sync::Weak::new()),
+                Err(Problem::Denied)
+            );
+        }
+        handler.clipboard_media = true;
+        assert_eq!(
+            handler.clipboard(
+                1,
+                Request::ClipboardFiles { version: 1 },
+                std::sync::Weak::new()
+            ),
+            Err(Problem::Denied)
+        );
+        handler.clipboard_busy = true;
+        assert_eq!(
+            handler.clipboard(2, Request::ClipboardProbe, std::sync::Weak::new()),
+            Err(Problem::Busy)
+        );
+        assert!(handler.jobs.is_empty());
+        let png = || Request::ClipboardPngFetch {
+            version: 1,
+            offset: 0,
+        };
+        if Clipboard::media_supported() {
+            for id in 1..CLIPBOARD_PNG_WINDOW as u64 {
+                assert_eq!(handler.clipboard(id, png(), std::sync::Weak::new()), Ok(()));
+            }
+            assert_eq!(
+                handler.clipboard(9, png(), std::sync::Weak::new()),
+                Err(Problem::Busy)
+            );
+            assert_eq!(handler.clipboard_queue.pop_front().unwrap().0, 1);
+            handler.cancel();
+            assert!(handler.clipboard_queue.is_empty());
+        } else {
+            assert_eq!(
+                handler.clipboard(9, png(), std::sync::Weak::new()),
+                Err(Problem::Unsupported)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn power_requires_control_and_ack_capacity() {
         let (_revoke, revoked) = watch::channel(0);
@@ -703,7 +885,7 @@ mod tests {
         let (_revoke, revoked) = watch::channel(0);
         let (_shutdown, shutdown) = watch::channel(false);
         let alive = SessionAlive::new(revoked, shutdown, None);
-        let session = Collaboration::new(None, Capabilities::default(), alive.clone());
+        let session = Collaboration::new(None, Capabilities::default(), false, None, alive.clone());
         let (executed, result) = tokio::sync::oneshot::channel();
         schedule_power_action(
             true,
@@ -722,7 +904,8 @@ mod tests {
         let (revoke, revoked) = watch::channel(0);
         let (_shutdown, shutdown) = watch::channel(false);
         let alive = SessionAlive::new(revoked, shutdown, None);
-        let mut collaboration = Collaboration::new(None, Capabilities::default(), alive.clone());
+        let mut collaboration =
+            Collaboration::new(None, Capabilities::default(), false, None, alive.clone());
         collaboration.job(1, Update::None, std::future::pending());
         collaboration.job(2, Update::None, async { Ok(Reply::Ok) });
         let ready = tokio::time::timeout(Duration::from_secs(1), collaboration.next()).await;

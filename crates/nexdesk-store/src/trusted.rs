@@ -11,6 +11,9 @@ use crate::{ApprovalPolicy, Store, StoreError};
 const CONTROLLER_ACCOUNT: &str = "desktop-controller-ed25519-v1";
 const APPROVAL_DAYS: i64 = 30;
 const MAX_DEVICES: i64 = 32;
+// Local consent marker only. Never serialize it as a protocol capability.
+// Grants written before image support have bit 2 for text and no marker.
+const CLIPBOARD_MEDIA_CONSENT: u32 = 1 << 30;
 
 #[derive(Debug, Serialize)]
 pub struct TrustedDevice {
@@ -18,6 +21,7 @@ pub struct TrustedDevice {
     pub identity: String,
     pub input: bool,
     pub capabilities: u32,
+    pub clipboard_media: bool,
     pub expires_at: i64,
 }
 
@@ -55,8 +59,23 @@ impl Store {
         input: bool,
         capabilities: Capabilities,
     ) -> Result<(), StoreError> {
+        self.trust_controller_with_media(scope, identity, input, capabilities, false)
+    }
+
+    pub fn trust_controller_with_media(
+        &self,
+        scope: &str,
+        identity: &ControllerIdentity,
+        input: bool,
+        capabilities: Capabilities,
+        clipboard_media: bool,
+    ) -> Result<(), StoreError> {
         if !valid_scope(scope) || capabilities.includes(Capabilities::SHELL) {
             return Err(StoreError::Invalid);
+        }
+        let mut bits = capabilities.bits();
+        if clipboard_media && capabilities.includes(Capabilities::CLIPBOARD) {
+            bits |= CLIPBOARD_MEDIA_CONSENT;
         }
         let transaction = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         transaction.execute(
@@ -75,7 +94,7 @@ impl Store {
                 scope,
                 identity.encoded(),
                 input,
-                capabilities.bits(),
+                bits,
                 APPROVAL_DAYS,
                 MAX_DEVICES,
                 ApprovalPolicy::TrustedDevices as u8,
@@ -93,6 +112,16 @@ impl Store {
         scope: &str,
         identity: &ControllerIdentity,
     ) -> Result<Option<(bool, Capabilities)>, StoreError> {
+        Ok(self
+            .controller_grant_with_media(scope, identity)?
+            .map(|(input, permissions, _)| (input, permissions)))
+    }
+
+    pub fn controller_grant_with_media(
+        &self,
+        scope: &str,
+        identity: &ControllerIdentity,
+    ) -> Result<Option<(bool, Capabilities, bool)>, StoreError> {
         let raw: Option<(bool, u32)> = self.db.query_row(
             "SELECT input,capabilities FROM trusted_controller WHERE scope=?1 AND identity=?2
                 AND expires_at>unixepoch() AND EXISTS(SELECT 1 FROM desktop_access_policy WHERE id=1 AND unattended IN (?3,?4))",
@@ -100,7 +129,10 @@ impl Store {
             |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?;
         Ok(raw.and_then(|(input, bits)| {
-            Capabilities::from_bits(bits).map(|caps| (input, caps.without(Capabilities::SHELL)))
+            let caps = Capabilities::from_bits(bits & !CLIPBOARD_MEDIA_CONSENT)?;
+            let media =
+                bits & CLIPBOARD_MEDIA_CONSENT != 0 && caps.includes(Capabilities::CLIPBOARD);
+            Some((input, caps.without(Capabilities::SHELL), media))
         }))
     }
 
@@ -111,11 +143,14 @@ impl Store {
              ORDER BY expires_at DESC LIMIT 32",
         )?;
         let devices = statement.query_map([], |row| {
+            let bits: u32 = row.get(3)?;
             Ok(TrustedDevice {
                 scope: row.get(0)?,
                 identity: row.get(1)?,
                 input: row.get(2)?,
-                capabilities: row.get(3)?,
+                capabilities: bits & !CLIPBOARD_MEDIA_CONSENT,
+                clipboard_media: bits & CLIPBOARD_MEDIA_CONSENT != 0
+                    && bits & Capabilities::CLIPBOARD.bits() != 0,
                 expires_at: row.get(4)?,
             })
         })?;

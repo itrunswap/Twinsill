@@ -64,9 +64,13 @@ final class RemoteLocalIme with TextInputClient {
   void reset() {
     // Focus loss, viewer changes and permission revocation must never wait
     // for a previous session's text acknowledgement.
+    cancelPending();
+    close();
+  }
+
+  void cancelPending() {
     _epoch++;
     _tail = null;
-    close();
   }
 
   void close() {
@@ -176,18 +180,18 @@ final class RemoteLocalIme with TextInputClient {
         .substring(previous.length)
         .replaceAll(RegExp(r'[\x00-\x1f\x7f-\x9f]'), '');
     if (text.isEmpty) return;
-    _enqueue(() => commit(text));
+    enqueue(() => commit(text));
   }
 
-  // Ordinary keys stay synchronous on an idle connection. Once a text RPC
+  // Ordinary keys stay synchronous on an idle connection. Once a text or paste RPC
   // is outstanding, subsequent key edges and commits share the same queue.
   bool deferKey(VoidCallback send) {
     if (_tail == null) return false;
-    _enqueue(send);
+    enqueue(send);
     return true;
   }
 
-  void _enqueue(FutureOr<void> Function() action) {
+  void enqueue(FutureOr<void> Function() action) {
     final epoch = _epoch;
     late final Future<void> tail;
     tail = (_tail ?? Future<void>.value()).then((_) async {

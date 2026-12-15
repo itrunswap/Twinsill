@@ -5,6 +5,7 @@ import { browserCore, Capability, type RemoteSession } from "./protocol";
 type Stamp = { size: number; sha256: number[] };
 type Entry = { name: string; kind: "directory" | "file"; size: number };
 type Page = { entries: Entry[]; next: string | null; omitted?: number };
+type SaveTarget = FileSystemFileHandle | (() => Promise<FileSystemFileHandle>);
 type Destination =
   | { state: "writing"; offset: number }
   | { state: "complete"; name: string | null };
@@ -148,15 +149,32 @@ async function downloadFolder(
           if (++items > itemLimit)
             throw new Error("目录文件数超过单次传输上限。");
           signal.throwIfAborted();
-          const file = await folder.getFileHandle(localName, { create: true });
-          const outcome = await pullFile(
-            session,
-            nextPath,
-            file,
-            signal,
-            (done, total) => report(name, done, total),
-          );
-          if (outcome.kind === "saved") result.savedFiles++;
+          let opened = false;
+          try {
+            const outcome = await pullFile(
+              session,
+              nextPath,
+              async () => {
+                const file = await folder.getFileHandle(localName, {
+                  create: true,
+                });
+                opened = true;
+                return file;
+              },
+              signal,
+              (done, total) => report(name, done, total),
+            );
+            if (outcome.kind === "saved") result.savedFiles++;
+          } catch (error) {
+            // create:true can also return an existing file. Never remove it
+            // based on an abort, which could discard another writer's data.
+            if (opened) {
+              throw new Error(
+                `已保存 ${result.savedFiles} 个文件。${announceError(error)} 请检查“${localName}”，可能留下空文件。`,
+              );
+            }
+            throw error;
+          }
         }
       }
       if (next && next === after) throw new Error("远端目录页码无效。");
@@ -375,7 +393,7 @@ async function pushFile(
 async function pullFile(
   session: RemoteSession,
   path: string[],
-  handle: FileSystemFileHandle | undefined,
+  handle: SaveTarget | undefined,
   signal: AbortSignal,
   report: (bytes: number, total: number) => void,
 ) {
@@ -396,7 +414,7 @@ async function pullFile(
 async function receiveFile(
   session: RemoteSession,
   path: string[],
-  handle: FileSystemFileHandle | undefined,
+  handle: SaveTarget | undefined,
   signal: AbortSignal,
   report: (bytes: number, total: number) => void,
 ) {
@@ -422,7 +440,15 @@ async function receiveFile(
   signal.throwIfAborted();
   const { FileHash } = await browserCore();
   signal.throwIfAborted();
-  const writer = await handle?.createWritable();
+  let writer: FileSystemWritableFileStream | undefined;
+  const openWriter = async (target: SaveTarget) => {
+    signal.throwIfAborted();
+    const file = typeof target === "function" ? await target() : target;
+    signal.throwIfAborted();
+    writer = await file.createWritable();
+    signal.throwIfAborted();
+    return writer;
+  };
   const hash = new FileHash();
   const chunks: Uint8Array<ArrayBuffer>[] = [];
   try {
@@ -437,15 +463,24 @@ async function receiveFile(
       if (reply.value.offset !== offset || data.length !== length)
         throw new Error("远端返回的文件块不完整。");
       hash.update(data);
-      if (writer) await writer.write(data);
-      else chunks.push(data);
+      // Stream large files only after the first valid block. For small
+      // folder items, defer creation until even the checksum has passed.
+      if (
+        handle &&
+        (typeof handle !== "function" || expected.size > blobLimit)
+      ) {
+        await (writer ?? (await openWriter(handle))).write(data);
+      } else chunks.push(data);
       report(offset + length, expected.size);
     }
     signal.throwIfAborted();
     if (!hash.digest().every((byte, index) => byte === expected.sha256[index]))
       throw new Error("文件校验失败。");
-    if (writer) {
-      await writer.close();
+    if (handle) {
+      const output = writer ?? (await openWriter(handle));
+      if (chunks.length) await output.write(new Blob(chunks));
+      signal.throwIfAborted();
+      await output.close();
       return { kind: "saved" } as const;
     }
     return {
@@ -505,6 +540,8 @@ export function Files({
   const [download, setDownload] = useState<{ name: string; url: string }>();
   const task = useRef<AbortController | undefined>(undefined);
   const listRevision = useRef(0);
+  const localRevision = useRef(0);
+  const [browsingLocal, setBrowsingLocal] = useState(false);
   const selection = useRef<number | undefined>(undefined);
   const blocked = pending || navigating || location?.session !== session;
 
@@ -554,11 +591,15 @@ export function Files({
   useEffect(() => {
     setPage(null);
     setLocation(undefined);
+    setLocal([]);
+    setPicked([]);
+    setBrowsingLocal(false);
     setPending(false);
     setDownload(undefined);
     void list([]);
     return () => {
       listRevision.current++;
+      localRevision.current++;
       task.current?.abort();
       task.current = undefined;
     };
@@ -570,17 +611,30 @@ export function Files({
     };
   }, [download]);
 
-  const browseLocal = async (folders: Folder[]) => {
-    const folder = folders.at(-1);
-    if (!folder) return;
-    const items: (FileSystemFileHandle | FileSystemDirectoryHandle)[] = [];
-    for await (const item of folder.values()) {
-      items.push(item);
-      if (items.length >= 4096) break;
+  const browseLocal = async (next?: Folder[]) => {
+    const revision = ++localRevision.current;
+    setBrowsingLocal(true);
+    try {
+      const folders = next ?? [
+        await pickers.showDirectoryPicker?.({ mode: "read" }),
+      ];
+      const folder = folders.at(-1);
+      if (!folder || revision !== localRevision.current) return;
+      const items: (FileSystemFileHandle | FileSystemDirectoryHandle)[] = [];
+      for await (const item of folder.values()) {
+        if (revision !== localRevision.current) return;
+        items.push(item);
+        if (items.length >= 4096) break;
+      }
+      if (revision !== localRevision.current) return;
+      items.sort((a, b) => a.name.localeCompare(b.name));
+      setLocal(items);
+      setPicked(next ?? [folder]);
+    } catch (error) {
+      if (revision === localRevision.current) setMessage(announceError(error));
+    } finally {
+      if (revision === localRevision.current) setBrowsingLocal(false);
     }
-    items.sort((a, b) => a.name.localeCompare(b.name));
-    setLocal(items);
-    setPicked(folders);
   };
 
   const start = async (operation: (signal: AbortSignal) => Promise<string>) => {
@@ -753,26 +807,15 @@ export function Files({
             </label>
           )}
           {write && pickers.showDirectoryPicker && (
-            <button
-              disabled={blocked}
-              onClick={() => {
-                void pickers
-                  .showDirectoryPicker?.({ mode: "read" })
-                  .then((folder) => browseLocal([folder]))
-                  .catch((error: unknown) => setMessage(announceError(error)));
-              }}
-            >
+            <button disabled={blocked} onClick={() => void browseLocal()}>
               选本机目录
             </button>
           )}
         </div>
         {picked.length > 1 && (
           <button
-            onClick={() => {
-              void browseLocal(picked.slice(0, -1)).catch((error: unknown) =>
-                setMessage(announceError(error)),
-              );
-            }}
+            disabled={blocked}
+            onClick={() => void browseLocal(picked.slice(0, -1))}
           >
             上一级
           </button>
@@ -781,7 +824,7 @@ export function Files({
           <div className="bar">
             <p>{picked.map(({ name }) => name).join(" / ")}</p>
             <button
-              disabled={blocked}
+              disabled={blocked || browsingLocal}
               onClick={() => {
                 const folder = picked.at(-1);
                 if (folder) transferFolder(folder);
@@ -795,16 +838,21 @@ export function Files({
           <div className="entry" key={item.name}>
             <span>{item.name}</span>
             <button
-              disabled={blocked}
+              disabled={blocked || (browsingLocal && item.kind === "file")}
               onClick={() => {
-                const operation =
-                  item.kind === "directory"
-                    ? browseLocal([...picked, item as Folder])
-                    : (item as FileSystemFileHandle)
-                        .getFile()
-                        .then((file) => upload([file]));
-                void operation.catch((error: unknown) =>
-                  setMessage(announceError(error)),
+                if (item.kind === "directory") {
+                  void browseLocal([...picked, item as Folder]);
+                  return;
+                }
+                const revision = localRevision.current;
+                void (item as FileSystemFileHandle).getFile().then(
+                  (file) => {
+                    if (revision === localRevision.current) upload([file]);
+                  },
+                  (error: unknown) => {
+                    if (revision === localRevision.current)
+                      setMessage(announceError(error));
+                  },
                 );
               }}
             >

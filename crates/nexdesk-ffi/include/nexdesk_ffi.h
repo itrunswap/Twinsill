@@ -23,6 +23,22 @@ enum NexDeskValidationStatus {
 uint32_t nexdesk_abi_version(void);
 uint16_t nexdesk_default_lan_port(void);
 
+/* Local desktop only. A nonzero sequence must match throughout a read.
+ * Format: 1 text, 2 PNG, 3 files, 4 other. Read returns byte count (PNG
+ * or a JSON array of absolute UTF-8 paths for the LOCAL file picker).
+ * Errors: -1 unavailable, -2 changed, -3 too large, -4 invalid.
+ * A new writer ticket supersedes any pending write across Flutter engines.
+ * Call cancel on loss of focus or completion. PNG writes return 1 on success.
+ * Caller owns each buffer for the duration of the call. */
+uint64_t nexdesk_clipboard_sequence(void);
+int32_t nexdesk_clipboard_format(uint64_t sequence);
+int32_t nexdesk_clipboard_read(uint64_t sequence, int32_t format,
+                               uint8_t *output, size_t capacity);
+uint64_t nexdesk_clipboard_writer(void);
+void nexdesk_clipboard_cancel(uint64_t ticket);
+int32_t nexdesk_clipboard_write_png(uint64_t sequence, uint64_t ticket,
+                                    const uint8_t *data, size_t length);
+
 /* Text is UTF-8, at most 128 bytes, and need not be NUL-terminated.
  * A null pointer is valid with a zero length. Buffers remain owned by the caller.
  */

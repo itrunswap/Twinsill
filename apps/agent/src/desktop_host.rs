@@ -17,7 +17,7 @@ use nexdesk_files::{Root, TransferStore};
 use nexdesk_media::{CaptureKind, CaptureTarget, EncodingPreference, capture_sources};
 use nexdesk_session::{
     collaboration::Capabilities,
-    control::Grant,
+    control::{Grant, RESUME_TIME},
     controller::ControllerIdentity,
     pairing::{AccessCode, ConnectionSecret, CredentialKind, HostPairing},
 };
@@ -43,7 +43,6 @@ pub(crate) mod events;
 pub(crate) use events::report;
 
 const CONSENT_TIME: Duration = Duration::from_secs(24);
-const RESUME_TIME: Duration = Duration::from_secs(20);
 const MAX_RESUMES: usize = 8;
 
 pub(crate) struct DesktopHost {
@@ -74,6 +73,35 @@ struct LocalState {
 pub(crate) struct SessionSlot {
     permit: OwnedSemaphorePermit,
     video_enabled: bool,
+    history: SessionHistory,
+}
+
+// The slot outlives revocation and cleanup of the active/resume maps. Keep
+// history separate from the live grant for companion file connections.
+enum SessionHistory {
+    Starting,
+    Revoked,
+    Connected(Option<tokio::task::JoinHandle<()>>),
+}
+
+impl SessionSlot {
+    pub(crate) fn connected(&self) -> bool {
+        matches!(self.history, SessionHistory::Connected(_))
+    }
+
+    pub(crate) fn activate(&mut self, owner: &DesktopHost, id: u64, directory: bool) -> bool {
+        if !matches!(self.history, SessionHistory::Starting) || !owner.control_ready(id, true) {
+            return false;
+        }
+        self.history = SessionHistory::Connected(owner.record(directory, "connected"));
+        true
+    }
+
+    pub(crate) fn revoke_startup(&mut self) {
+        if !self.connected() {
+            self.history = SessionHistory::Revoked;
+        }
+    }
 }
 
 struct Active {
@@ -85,6 +113,17 @@ struct Active {
 }
 
 impl Active {
+    fn report(&self, event: &'static str, id: u64) {
+        let access = &self.access;
+        report(json!({
+            "event": event, "request": id, "peer": self.ip.to_string(),
+            "grant": access.input, "capabilities": access.capabilities,
+            "mode": if access.remote.is_some() { "id" } else { "lan" },
+            "unattended": access.approval != ApprovalPolicy::Manual,
+            "video_enabled": access.video_enabled,
+        }));
+    }
+
     fn companion_for(
         &self,
         ip: IpAddr,
@@ -113,6 +152,7 @@ struct Resume {
 pub(crate) struct Access {
     pub input: Grant,
     pub capabilities: Capabilities,
+    pub clipboard_media: bool,
     pub files: Option<Arc<Mutex<TransferStore>>>,
     pub lock_on_disconnect: Option<bool>,
     video_enabled: bool,
@@ -144,6 +184,7 @@ fn access(
     Access {
         input,
         capabilities,
+        clipboard_media: video_enabled && capabilities.includes(Capabilities::CLIPBOARD),
         files: capabilities
             .any_files()
             .then(|| Arc::new(Mutex::new(TransferStore::default()))),
@@ -227,6 +268,9 @@ enum LocalCommand {
     },
     ApplySettings {
         config: Box<ReceiverSettings>,
+    },
+    SettingsStatus {
+        request: u64,
     },
     RevokeController {
         request: u64,
@@ -315,6 +359,7 @@ impl DesktopHost {
         Ok(SessionSlot {
             permit,
             video_enabled,
+            history: SessionHistory::Starting,
         })
     }
 
@@ -324,6 +369,21 @@ impl DesktopHost {
 
     pub(crate) fn capture(&self) -> Option<CaptureTarget> {
         *self.capture.borrow()
+    }
+
+    pub(crate) fn capture_changes(&self) -> watch::Receiver<Option<CaptureTarget>> {
+        self.capture.subscribe()
+    }
+
+    // A revoked recording grant cannot wait for a running screen session to
+    // finish. Notify only video sessions. Pure file sessions don't use capture.
+    pub(crate) fn deny_capture(&self) {
+        self.capture.send_replace(None);
+        if let Ok(mut local) = self.local.lock() {
+            local
+                .resume
+                .retain(|_, resume| !resume.access.video_enabled);
+        }
     }
 
     pub(crate) fn share(&self) -> Option<Arc<Root>> {
@@ -418,6 +478,7 @@ impl DesktopHost {
             if access.input != Grant::Control {
                 access.capabilities = access.capabilities.without(Capabilities::TEXT);
             }
+            access.clipboard_media &= access.capabilities.includes(Capabilities::CLIPBOARD);
             if !access.capabilities.any_files() {
                 access.files = None;
             } else if previous.without(access.capabilities).any_files() {
@@ -483,24 +544,23 @@ impl DesktopHost {
             let mode = scope.to_owned();
             let open_store = open_store.clone();
             let stored = tokio::task::spawn_blocking(move || {
-                open_store().and_then(|store| store.controller_grant(&mode, &identity))
+                open_store().and_then(|store| store.controller_grant_with_media(&mode, &identity))
             })
             .await;
-            if let Ok(Ok(Some((control, permitted)))) = stored
+            if let Ok(Ok(Some((control, permitted, clipboard_media)))) = stored
                 && (grant == Grant::View || control)
                 && permitted.includes(capabilities)
             {
-                return Ok((
-                    id,
-                    access(
-                        grant,
-                        capabilities,
-                        remote,
-                        controller,
-                        policy,
-                        video_enabled,
-                    ),
-                ));
+                let mut accepted = access(
+                    grant,
+                    capabilities,
+                    remote,
+                    controller,
+                    policy,
+                    video_enabled,
+                );
+                accepted.clipboard_media &= clipboard_media;
+                return Ok((id, accepted));
             }
         }
         if trusted_only {
@@ -565,11 +625,12 @@ impl DesktopHost {
                     return Ok(());
                 }
                 let store = open_store()?;
-                store.trust_controller(
+                store.trust_controller_with_media(
                     &mode,
                     &identity,
                     input == Grant::Control,
                     accepted.without(Capabilities::SHELL),
+                    nexdesk_platform::Clipboard::media_supported(),
                 )
             })
             .await;
@@ -616,26 +677,16 @@ impl DesktopHost {
             .fill(&mut *token)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let token = Zeroizing::new(BASE64.encode(token.as_slice()));
-        let grant = access.input;
-        let capabilities = access.capabilities;
-        let mode = if access.remote.is_some() { "id" } else { "lan" };
-        let unattended = access.approval != ApprovalPolicy::Manual;
-        let video_enabled = access.video_enabled;
-        local.active.insert(
-            id,
-            Active {
-                digest: Some(token_digest(&token)),
-                ip,
-                access,
-                connected: false,
-                abort_file: watch::channel(0).0,
-            },
-        );
-        report(
-            json!({"event":"active", "request":id, "peer":ip.to_string(), "grant":grant,
-                "capabilities":capabilities, "mode":mode, "unattended":unattended, "video_enabled":video_enabled}),
-        );
-        self.record(mode, "connected");
+        let session = Active {
+            digest: Some(token_digest(&token)),
+            ip,
+            access,
+            connected: false,
+            abort_file: watch::channel(0).0,
+        };
+        // Make startup revocable in the UI without announcing a working link.
+        session.report("starting", id);
+        local.active.insert(id, session);
         Ok(token)
     }
 
@@ -655,16 +706,20 @@ impl DesktopHost {
         }
     }
 
-    pub(crate) fn control_ready(&self, id: u64, connected: bool) {
+    pub(crate) fn control_ready(&self, id: u64, connected: bool) -> bool {
         if let Ok(mut local) = self.local.lock()
             && let Some(session) = local.active.get_mut(&id)
-            && session.digest.is_some()
         {
-            session.connected = connected;
-            if connected && session.access.video_enabled {
+            if connected && !session.connected {
+                session.report("active", id);
+            }
+            session.connected = connected && session.digest.is_some();
+            if session.connected && session.access.video_enabled {
                 local.lock_after_resume = None;
             }
+            return true;
         }
+        false
     }
 
     pub(crate) async fn end(
@@ -734,7 +789,20 @@ impl DesktopHost {
             Some(slot.permit)
         };
         report(json!({"event":"ended", "request":id}));
-        self.record(if directory { "id" } else { "lan" }, "ended");
+        drop(_slot);
+        // Never hold a desktop permit, a lock, or a Tokio worker waiting for
+        // SQLite. A quick disconnect must not write "ended" before "connected".
+        let outcome = match slot.history {
+            SessionHistory::Starting => "transport",
+            SessionHistory::Revoked => "revoked",
+            SessionHistory::Connected(write) => {
+                if let Some(write) = write {
+                    let _ = write.await;
+                }
+                "ended"
+            }
+        };
+        self.record(directory, outcome);
     }
 
     async fn expire_resume(
@@ -769,13 +837,18 @@ impl DesktopHost {
         }
     }
 
-    fn record(&self, mode: &'static str, outcome: &'static str) {
-        if self.persistent {
+    pub(crate) fn record(
+        &self,
+        directory: bool,
+        outcome: &'static str,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        self.persistent.then(|| {
             tokio::task::spawn_blocking(move || {
+                let mode = if directory { "id" } else { "lan" };
                 let _ = nexdesk_store::Store::open()
                     .and_then(|store| store.record_session("incoming", mode, outcome));
-            });
-        }
+            })
+        })
     }
 
     pub(crate) fn configure_approval(&self, policy: ApprovalPolicy) {
@@ -974,6 +1047,14 @@ impl DesktopHost {
                     Some(LocalCommand::ApplySettings { config }) => {
                         if let Some(receivers) = &mut receivers {
                             receivers.apply(&self, &host, *config).await;
+                        }
+                    }
+                    Some(LocalCommand::SettingsStatus { request }) => {
+                        if let Some(status) = receivers
+                            .as_ref()
+                            .and_then(|state| state.settings_status(request))
+                        {
+                            report(status);
                         }
                     }
                     Some(LocalCommand::RefreshSource { request, source }) => {
@@ -1202,19 +1283,32 @@ fn token_digest(token: &str) -> [u8; 32] {
 }
 
 pub(crate) fn capture_target(source: &str) -> Option<CaptureTarget> {
+    probe_capture_target(source).ok().flatten()
+}
+
+pub(crate) fn probe_capture_target(source: &str) -> Result<Option<CaptureTarget>, &'static str> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if source == "picker" {
-        return Some(CaptureTarget::SystemPicker);
+        return Ok(Some(CaptureTarget::SystemPicker));
     }
-    let id = source.strip_prefix("screen:")?.parse().ok()?;
-    capture_sources(CaptureKind::Screen)
-        .ok()?
+    #[cfg(target_os = "macos")]
+    if !nexdesk_platform::screen_recording_allowed() {
+        return Err("recording_denied");
+    }
+    let Some(id) = source
+        .strip_prefix("screen:")
+        .and_then(|id| id.parse().ok())
+    else {
+        return Ok(None);
+    };
+    Ok(capture_sources(CaptureKind::Screen)
+        .map_err(|_| "discovery")?
         .iter()
         .any(|display| display.id == id)
         .then_some(CaptureTarget::Source {
             kind: CaptureKind::Screen,
             id,
-        })
+        }))
 }
 
 fn code_text(code: &AccessCode) -> &str {
@@ -1237,6 +1331,11 @@ mod tests {
         assert!(host.refresh_capture(None));
         assert!(host.capture().is_none());
         assert!(host.refresh_capture(Some(CaptureTarget::Pattern)));
+        let _video = host.reserve(true)?;
+        let capture = host.capture_changes();
+        host.deny_capture();
+        assert!(matches!(capture.has_changed(), Ok(true)));
+        assert!(host.capture().is_none());
         assert!(matches!(revoked.has_changed(), Ok(false)));
         Ok(())
     }
@@ -1251,6 +1350,37 @@ mod tests {
             controller: None,
             video_enabled,
         }
+    }
+
+    #[tokio::test]
+    async fn approval_is_revocable_before_activation_and_connection_is_recorded_once()
+    -> Result<(), StatusCode> {
+        let host = DesktopHost::new(CaptureTarget::Pattern, false, None);
+        host.configure_approval(ApprovalPolicy::Password);
+        let ip = incoming(true, Capabilities::FILE_READ).ip;
+        for cancel in [true, false] {
+            let mut slot = host.reserve(true)?;
+            let (id, access) = host
+                .authorize(incoming(true, Capabilities::FILE_READ), None)
+                .await?;
+            host.begin(id, ip, access, *host.revocation(false).borrow())?;
+            assert!(!slot.connected());
+            assert!(!host.local.lock().unwrap().active[&id].companion_for(ip, None, None));
+            if cancel {
+                host.revoke();
+                assert!(!slot.activate(&host, id, false));
+                slot.revoke_startup();
+                assert!(matches!(slot.history, SessionHistory::Revoked));
+            } else {
+                assert!(slot.activate(&host, id, false));
+                assert!(!slot.activate(&host, id, false));
+                assert!(host.local.lock().unwrap().active[&id].companion_for(ip, None, None));
+                host.control_ready(id, false);
+                assert!(slot.connected());
+            }
+            host.end(id, false, false, None, slot, || false).await;
+        }
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
@@ -1528,6 +1658,56 @@ mod tests {
             Some(StatusCode::FORBIDDEN)
         );
         host.end(1, false, true, None, slot, || false).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn trusted_text_grants_never_inherit_media_without_fresh_consent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open_in(directory.path())?;
+        let controller = ControllerIdentity::parse(&BASE64.encode([6; 32]))?;
+        let mut settings = nexdesk_store::DesktopPreferences {
+            approval_policy: ApprovalPolicy::TrustedDevices,
+            ..Default::default()
+        };
+        let clipboard = Capabilities::CLIPBOARD;
+        let request = || Incoming {
+            controller: Some(controller.clone()),
+            ..incoming(true, clipboard)
+        };
+        let path = directory.path().to_owned();
+        let open_store = move || Store::open_in(&path);
+        for consent in [false, true, false] {
+            settings.approval_policy = ApprovalPolicy::TrustedDevices;
+            store.save_desktop_preferences(settings.clone())?;
+            if consent {
+                store.trust_controller_with_media("lan", &controller, true, clipboard, true)?;
+            } else {
+                store.trust_controller("lan", &controller, true, clipboard)?;
+            }
+            let records = store.trusted_devices()?;
+            assert_eq!(records[0].clipboard_media, consent);
+            assert_eq!(records[0].capabilities, clipboard.bits());
+            for policy in [ApprovalPolicy::TrustedDevices, ApprovalPolicy::TrustedOnly] {
+                settings.approval_policy = policy;
+                store.save_desktop_preferences(settings.clone())?;
+                let host = DesktopHost::new(CaptureTarget::Pattern, true, None);
+                host.configure_approval(policy);
+                let (_, grant) = host
+                    .authorize_with_store(request(), None, open_store.clone())
+                    .await
+                    .unwrap();
+                assert_eq!(grant.capabilities, clipboard);
+                assert_eq!(grant.clipboard_media, consent);
+            }
+        }
+        store.revoke_controller("lan", &controller)?;
+        assert!(
+            store
+                .controller_grant_with_media("lan", &controller)?
+                .is_none()
+        );
         Ok(())
     }
 
@@ -1861,6 +2041,7 @@ mod tests {
         let access = |input| Access {
             input,
             capabilities: caps,
+            clipboard_media: false,
             files: None,
             lock_on_disconnect: None,
             video_enabled: true,
@@ -1892,6 +2073,7 @@ mod tests {
         );
         let (_, grant) = host.authorize(request(ip, false), Some(&token)).await?;
         assert_eq!(grant.input, Grant::View);
+        assert!(!grant.clipboard_media);
         assert_eq!(grant.capabilities, Capabilities::CLIPBOARD);
         assert_eq!(
             host.authorize(request(ip, true), Some(&token)).await.err(),

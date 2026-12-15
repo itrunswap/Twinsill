@@ -73,8 +73,8 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
   void applyPreferences(WorkspacePreferences preferences) {
     final previous = _preferences;
     _preferences = preferences;
-    if (previous?.remoteImeMode != preferences.remoteImeMode ||
-        previous?.unicodeInput != preferences.unicodeInput) {
+    if (previous == null || !previous.sameKeyboardSettings(preferences)) {
+      _input?.release();
       for (final session in sessions) {
         session.applyImeSettings(preferences);
       }
@@ -99,7 +99,7 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
     return remoteKeyUsage(
       usage,
       session.info.remoteOs,
-      settings.mapModifiers ? settings.macModifierKeys : null,
+      settings.modifierMapping,
     );
   }
 
@@ -168,6 +168,36 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
               session.acceptsWallInput)
             session.viewer: session.info.generation,
     };
+  }
+
+  /// The toolbar supplies destination USB key codes. Do not reinterpret them
+  /// as physical keys on this controller, even when synchronization is on.
+  bool sendRemoteKeys(int viewer, List<int> keys) {
+    final input = _input;
+    if (_disposed ||
+        input == null ||
+        _inputSource?.viewer != viewer ||
+        keys.isEmpty) {
+      return false;
+    }
+    final eligible = _inputEligibility;
+    final generation = eligible[viewer];
+    if (generation == null) return false;
+    input.release();
+    bool send(int code, bool down) => input.dispatch(
+      viewer,
+      DesktopAction.key,
+      eligible: eligible,
+      generation: generation,
+      x: 0,
+      y: 0,
+      code: code,
+      down: down,
+      remapKeys: false,
+    );
+    // dispatch releases the entire active set on any failed edge.
+    return keys.every((key) => send(key, true)) &&
+        keys.reversed.every((key) => send(key, false));
   }
 
   bool sendInput(
@@ -378,6 +408,7 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
     int viewer, {
     int? returnedViewer,
     bool? controlPaused,
+    bool? syncClipboard,
     void Function(SessionWindowLaunch)? onDocked,
   }) {
     if (_disposed || native == null) return false;
@@ -407,6 +438,7 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
       _remove(session);
       return false;
     }
+    if (syncClipboard != null) session.clipboard.setEnabled(syncClipboard);
     if (onDocked != null) {
       final launch = session.windowLaunch(
         returnedViewer: returnedViewer,
@@ -419,6 +451,19 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
       onDocked(launch);
       return true;
     }
+    return reclaimWindow(session, returnedViewer, controlPaused);
+  }
+
+  bool reclaimWindow(
+    WallSession session,
+    int returnedViewer,
+    bool? controlPaused,
+  ) {
+    if (_disposed ||
+        _sessions[session.target] != session ||
+        (!session.inWindow && !session.handoff)) {
+      return false;
+    }
     _input?.release();
     _focused?.release();
     _focused = null;
@@ -427,6 +472,7 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
       returnedViewer: returnedViewer,
       paused: controlPaused,
     );
+    _startPoll();
     _updatePresentation();
     notifyListeners();
     return true;

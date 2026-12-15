@@ -17,19 +17,34 @@ typedef MacModifierMapping = ({
   MacModifierKey alt,
 });
 
-int remoteKeyUsage(int usage, String? remoteOs, MacModifierMapping? mapping) {
-  if (mapping == null ||
-      remoteOs != 'macOS' ||
-      defaultTargetPlatform == TargetPlatform.macOS) {
-    return usage;
-  }
+enum WindowsModifierKey {
+  ctrl('Ctrl', 0x000700e0),
+  win('Windows / Super', 0x000700e3),
+  alt('Alt', 0x000700e2);
+
+  const WindowsModifierKey(this.label, this.usage);
+  final String label;
+  final int usage;
+}
+
+typedef RemoteKeyMapping = ({int ctrl, int meta, int alt, int backspace});
+
+int remoteKeyUsage(int usage, String? remoteOs, RemoteKeyMapping? mapping) {
+  if (mapping == null) return usage;
+  final crossPlatform = switch (defaultTargetPlatform) {
+    TargetPlatform.windows || TargetPlatform.linux => remoteOs == 'macOS',
+    TargetPlatform.macOS => remoteOs == 'Windows' || remoteOs == 'Linux',
+    _ => false,
+  };
+  if (!crossPlatform) return usage;
+  if (usage == 0x0007002a) return mapping.backspace;
   final target = switch (usage) {
     0x000700e0 || 0x000700e4 => mapping.ctrl,
     0x000700e3 || 0x000700e7 => mapping.meta,
     0x000700e2 || 0x000700e6 => mapping.alt,
     _ => null,
   };
-  return target == null ? usage : target.usage | (usage & 0x4);
+  return target == null ? usage : target | (usage & 0x4);
 }
 
 bool sendMappedKey<K>(

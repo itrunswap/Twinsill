@@ -382,7 +382,8 @@ class _SessionDeckScreenState extends State<SessionDeckScreen> {
     }
     final logical = event.logicalKey;
     final modifiers = SessionHotkey.activeModifiers();
-    if (tab.controller.forwardsKeyboardShortcuts ||
+    if (tab.controller.ignoresShortcut(logical, modifiers) ||
+        tab.controller.forwardsKeyboardShortcuts ||
         tab.controller.hasSessionShortcut(logical, modifiers)) {
       return KeyEventResult.ignored;
     }

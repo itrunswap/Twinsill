@@ -18,11 +18,12 @@ void main() {
   });
 
   testWidgets(
-    'Mac modifiers preserve left/right and release the usage sent down',
+    'Mac modifiers preserve left/right and release on live remapping',
     (tester) async {
       final focus = FocusNode();
       addTearDown(focus.dispose);
       final keys = <(int, bool)>[];
+      var releases = 0;
       Future<void> show(
         WorkspacePreferences preferences, {
         String? os = 'macOS',
@@ -37,9 +38,7 @@ void main() {
             generation: 1,
             canInput: true,
             remoteOs: os,
-            modifierMapping: preferences.mapModifiers
-                ? preferences.macModifierKeys
-                : null,
+            modifierMapping: preferences.modifierMapping,
             send:
                 (
                   viewer,
@@ -51,15 +50,14 @@ void main() {
                   down = false,
                 }) {
                   if (action == DesktopAction.key) keys.add((code, down));
+                  if (action == DesktopAction.release) releases++;
                   return true;
                 },
           ),
         ),
       );
 
-      const preferences = WorkspacePreferences({
-        WorkspacePreferences.mapModifiersKey: true,
-      });
+      const preferences = WorkspacePreferences();
       await show(preferences);
       focus.requestFocus();
       await tester.pump();
@@ -94,9 +92,11 @@ void main() {
         WorkspacePreferences.macCtrlKey,
         'option',
       );
+      final before = releases;
       await show(changed);
+      expect(releases, before + 1);
       await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
-      expect(keys, [(0x000700e3, true), (0x000700e3, false)]);
+      expect(keys, [(0x000700e3, true)]);
       keys.clear();
       await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
       await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
@@ -108,7 +108,7 @@ void main() {
       for (final (settings, os) in const [
         (preferences, 'Windows'),
         (preferences, null),
-        (WorkspacePreferences(), 'macOS'),
+        (WorkspacePreferences({'map_modifiers': false}), 'macOS'),
       ]) {
         await show(settings, os: os);
         keys.clear();

@@ -26,9 +26,11 @@ SessionTarget recentTarget(RecentDevice device) =>
     sessionTarget(device.origin, device.address, device.port);
 
 final class DeviceHistory extends ChangeNotifier {
-  DeviceHistory(this._native);
+  DeviceHistory(this._native, {this.includeInRefresh});
 
   final NativeDesktop? _native;
+  final bool Function(RecentDevice)? includeInRefresh;
+  final _probeOrder = <SessionTarget>{};
   List<RecentDevice> _devices = const [];
   final _presence = <SessionTarget, String>{};
   final _checking = <SessionTarget>{};
@@ -83,9 +85,22 @@ final class DeviceHistory extends ChangeNotifier {
     notifyListeners();
     try {
       if (reload) await load();
-      for (final device
-          in _devices.where((item) => item.origin != null).take(12)) {
+      final eligible = {
+        for (final device in _devices)
+          if (device.origin != null && includeInRefresh?.call(device) != false)
+            recentTarget(device): device,
+      };
+      // Retain the 12-query budget while rotating by identity, not by the
+      // position of a record in a frequently re-sorted history.
+      _probeOrder.retainAll(eligible.keys);
+      _probeOrder.addAll(eligible.keys);
+      for (final target in _probeOrder.take(12).toList()) {
         if (_disposed) return;
+        final device = eligible[target]!;
+        if (includeInRefresh?.call(device) == false) continue;
+        _probeOrder
+          ..remove(target)
+          ..add(target);
         await checkPresence(device);
       }
     } finally {

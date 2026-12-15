@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart' show ThemeMode;
 import 'package:flutter/services.dart';
 
@@ -35,12 +36,25 @@ final class SessionHotkey {
 
   LogicalKeyboardKey get logicalKey => LogicalKeyboardKey(key);
 
+  @override
+  bool operator ==(Object other) =>
+      other is SessionHotkey &&
+      other.key == key &&
+      other.modifiers == modifiers;
+
+  @override
+  int get hashCode => Object.hash(key, modifiers);
+
   String get label => [
     if (modifiers & 1 != 0) 'Ctrl',
-    if (modifiers & 2 != 0) 'Alt',
+    if (modifiers & 2 != 0)
+      defaultTargetPlatform == TargetPlatform.macOS ? 'Option' : 'Alt',
     if (modifiers & 4 != 0) 'Shift',
-    if (modifiers & 8 != 0) 'Meta',
-    logicalKey.keyLabel.toUpperCase(),
+    if (modifiers & 8 != 0)
+      defaultTargetPlatform == TargetPlatform.macOS ? 'Command' : 'Meta',
+    logicalKey == LogicalKeyboardKey.space
+        ? 'Space'
+        : logicalKey.keyLabel.toUpperCase(),
   ].join(' + ');
 
   Map<String, int> toJson() => {'key': key, 'modifiers': modifiers};
@@ -105,7 +119,13 @@ enum SessionWindowChrome {
 }
 
 final class WorkspacePreferences {
-  const WorkspacePreferences([this._values = const {}]);
+  const WorkspacePreferences([this._values = const {}]) : _partial = false;
+
+  // Older engines only broadcast the two IME settings. Preserve all absent
+  // fields in those updates, but allow a complete reset from the settings UI.
+  WorkspacePreferences.fromImeSettings(Map values)
+    : _values = values.cast<String, Object?>(),
+      _partial = true;
 
   factory WorkspacePreferences.fromJson(Object? value) {
     if (value is! Map) return const WorkspacePreferences();
@@ -116,6 +136,7 @@ final class WorkspacePreferences {
   }
 
   final Map<String, Object?> _values;
+  final bool _partial;
 
   T? get<T>(String key) {
     final value = _values[key];
@@ -146,6 +167,12 @@ final class WorkspacePreferences {
   static const macCtrlKey = 'mac_ctrl_key';
   static const macMetaKey = 'mac_meta_key';
   static const macAltKey = 'mac_alt_key';
+  static const mapWindowsModifiersKey = 'map_windows_modifiers';
+  static const windowsCommandKey = 'windows_command_key';
+  static const windowsControlKey = 'windows_control_key';
+  static const windowsOptionKey = 'windows_option_key';
+  static const windowsBackspaceKey = 'windows_backspace_key';
+  static const maxIgnoredShortcuts = 32;
   static const keepScreenAwakeKey = 'keep_screen_awake_when_controlled';
   bool get lockRemoteOnDisconnect => enabled(lockRemoteOnDisconnectKey);
   bool get preventSleep => enabled(preventSleepKey);
@@ -156,8 +183,12 @@ final class WorkspacePreferences {
   bool get scaleCursor => enabled(scaleCursorKey, defaultValue: true);
   bool get multiTabWindow => enabled(multiTabWindowKey, defaultValue: true);
   bool get tabShowDeviceCode => enabled(tabShowDeviceCodeKey);
-  bool get mapModifiers => enabled(mapModifiersKey);
+  bool get mapModifiers => enabled(mapModifiersKey, defaultValue: true);
+  bool get mapWindowsModifiers =>
+      enabled(mapWindowsModifiersKey, defaultValue: true);
   bool get unicodeInput => enabled(unicodeInputKey, defaultValue: true);
+  // A missing preference defers to the actual negotiated clipboard grant.
+  bool get syncClipboard => enabled('clipboard', defaultValue: true);
   DeviceCoverStyle get deviceCoverStyle =>
       DeviceCoverStyle.tryParse(_values[deviceCoverStyleKey]) ??
       DeviceCoverStyle.soft;
@@ -168,12 +199,46 @@ final class WorkspacePreferences {
   RemoteImeMode get remoteImeMode =>
       RemoteImeMode.tryParse(_values[remoteImeModeKey]) ?? RemoteImeMode.remote;
 
-  Map<String, Object> get imeSettings => {
+  Map<String, Object> get _keyboardOptions => {
     remoteImeModeKey: remoteImeMode.name,
     unicodeInputKey: unicodeInput,
+    'clipboard': syncClipboard,
+    'forward_shortcuts': forwardShortcuts,
+    mapModifiersKey: mapModifiers,
+    macCtrlKey: macModifierKeys.ctrl.name,
+    macMetaKey: macModifierKeys.meta.name,
+    macAltKey: macModifierKeys.alt.name,
+    mapWindowsModifiersKey: mapWindowsModifiers,
+    windowsCommandKey: windowsModifierKeys.command.name,
+    windowsControlKey: windowsModifierKeys.control.name,
+    windowsOptionKey: windowsModifierKeys.option.name,
+    windowsBackspaceKey: windowsModifierKeys.backspace,
   };
+
+  bool sameKeyboardSettings(WorkspacePreferences other) =>
+      mapEquals(_keyboardOptions, other._keyboardOptions) &&
+      listEquals(ignoredShortcuts, other.ignoredShortcuts) &&
+      SessionShortcut.values.every(
+        (action) => shortcut(action) == other.shortcut(action),
+      );
+
+  Map<String, Object> get imeSettings => {
+    ..._keyboardOptions,
+    'shortcuts': [
+      for (final action in SessionShortcut.values) shortcut(action).toJson(),
+    ],
+    'ignored_shortcuts': [
+      for (final binding in ignoredShortcuts) binding.toJson(),
+    ],
+  };
+
   WorkspacePreferences withImeSettings(WorkspacePreferences input) =>
-      WorkspacePreferences({..._values, ...input.imeSettings});
+      WorkspacePreferences({
+        ..._values,
+        for (final entry in input.imeSettings.entries)
+          if (!input._partial || input._values.containsKey(entry.key))
+            entry.key: entry.value,
+      });
   bool get keepScreenAwakeWhenControlled => enabled(keepScreenAwakeKey);
   MacModifierKey _macKey(String key, MacModifierKey fallback) =>
       MacModifierKey.values
@@ -186,6 +251,48 @@ final class WorkspacePreferences {
     meta: _macKey(macMetaKey, MacModifierKey.control),
     alt: _macKey(macAltKey, MacModifierKey.option),
   );
+  WindowsModifierKey _windowsKey(String key, WindowsModifierKey fallback) =>
+      WindowsModifierKey.values
+          .where((item) => item.name == get<String>(key))
+          .firstOrNull ??
+      fallback;
+
+  ({
+    WindowsModifierKey command,
+    WindowsModifierKey control,
+    WindowsModifierKey option,
+    String backspace,
+  })
+  get windowsModifierKeys => (
+    command: _windowsKey(windowsCommandKey, WindowsModifierKey.ctrl),
+    control: _windowsKey(windowsControlKey, WindowsModifierKey.win),
+    option: _windowsKey(windowsOptionKey, WindowsModifierKey.alt),
+    backspace: _values[windowsBackspaceKey] == 'delete'
+        ? 'delete'
+        : 'backspace',
+  );
+
+  RemoteKeyMapping? get modifierMapping {
+    if (defaultTargetPlatform == TargetPlatform.macOS) {
+      if (!mapWindowsModifiers) return null;
+      final keys = windowsModifierKeys;
+      return (
+        ctrl: keys.control.usage,
+        meta: keys.command.usage,
+        alt: keys.option.usage,
+        backspace: keys.backspace == 'delete' ? 0x0007004c : 0x0007002a,
+      );
+    }
+    if (!mapModifiers) return null;
+    final keys = macModifierKeys;
+    return (
+      ctrl: keys.ctrl.usage,
+      meta: keys.meta.usage,
+      alt: keys.alt.usage,
+      backspace: 0x0007002a,
+    );
+  }
+
   TransportEnginePreference? get configuredTransportEngine =>
       TransportEnginePreference.tryParse(get<String>('transport_engine'));
   TransportEnginePreference get transportEngine =>
@@ -251,6 +358,27 @@ final class WorkspacePreferences {
         (existing == action ? binding : shortcut(existing)).toJson(),
     ]);
   }
+
+  List<SessionHotkey> get ignoredShortcuts {
+    final bindings = <SessionHotkey>{};
+    for (final data in get<List>('ignored_shortcuts') ?? const []) {
+      if (data case {'key': final int key, 'modifiers': final int mods}
+          when key > 0 && mods >= 1 && mods <= 15) {
+        bindings.add(SessionHotkey(key, mods));
+        if (bindings.length == maxIgnoredShortcuts) break;
+      }
+    }
+    return bindings.toList(growable: false);
+  }
+
+  bool ignoresShortcut(LogicalKeyboardKey key, int modifiers) =>
+      ignoredShortcuts.contains(SessionHotkey(key.keyId, modifiers));
+
+  WorkspacePreferences withIgnoredShortcuts(Iterable<SessionHotkey> bindings) =>
+      withValue('ignored_shortcuts', [
+        for (final item in bindings.toSet().take(maxIgnoredShortcuts))
+          item.toJson(),
+      ]);
 
   VideoQuality videoQuality() {
     final selection = get<int>('quality') ?? 0;

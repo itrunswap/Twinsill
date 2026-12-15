@@ -8,6 +8,8 @@ import '../session/session_display_controller.dart';
 import '../session/session_file_overlay.dart';
 import '../settings/workspace_preferences.dart';
 import '../ui/components/nd_components.dart';
+import 'clipboard_transfer.dart';
+import 'local_clipboard_media.dart';
 import 'native_collaboration.dart';
 import 'session_terminal.dart';
 
@@ -78,9 +80,18 @@ class SessionToolActions {
       ? RemoteImeMode.remote
       : session.effectiveImeMode;
 
-  NdSubmenu imeMenu(ValueChanged<RemoteImeMode> onChanged) {
+  NdSubmenu imeMenu(
+    ValueChanged<RemoteImeMode> onChanged,
+    ValueChanged<List<int>> sendKeys, {
+    required bool canInput,
+  }) {
     final local = effectiveImeMode == RemoteImeMode.local;
     final syncing = syncEnabled?.call() == true;
+    final source = switch (session.info.remoteOs) {
+      'macOS' => ('Control + Space', const [0x000700e0, 0x0007002c]),
+      'Windows' => ('Win + Space', const [0x000700e3, 0x0007002c]),
+      _ => null,
+    };
     final hint = syncing
         ? '群控同步期间使用被控端输入法'
         : !session.preferences.unicodeInput
@@ -104,24 +115,42 @@ class SessionToolActions {
           hint: hint,
           onPressed: hint == null ? () => onChanged(RemoteImeMode.local) : null,
         ),
+        if (source != null) ...[
+          menuDivider,
+          NdMenuItem(
+            '切换远端输入法',
+            glyph: NdGlyph.keyboard,
+            hint: syncing ? '请先关闭群控同步' : '发送 ${source.$1}，以远端系统设置为准',
+            onPressed: !canInput || syncing
+                ? null
+                : () {
+                    if (session.canControl && syncEnabled?.call() != true) {
+                      session.release();
+                      sendKeys(source.$2);
+                    }
+                  },
+          ),
+        ],
       ],
+      value: local ? '本机直输' : '被控端',
       width: 224,
       glyph: NdGlyph.keyboard,
     );
   }
 
   // Bind each queued commit to the viewer and display that accepted it.
-  Future<void> Function(String)? get imeSender {
+  Future<void> Function(String, bool Function() active)? imeSender() {
     final backend = session.collaboration;
     if (backend == null || effectiveImeMode != RemoteImeMode.local) {
       return null;
     }
     final viewer = session.viewer;
     final generation = session.info.generation;
-    return (text) async {
+    return (text, active) async {
       try {
-        for (final part in _imeChunks(text)) {
+        for (final part in textChunks(text)) {
           if (!context.mounted ||
+              !active() ||
               session.viewer != viewer ||
               session.info.generation != generation ||
               effectiveImeMode != RemoteImeMode.local) {
@@ -141,56 +170,108 @@ class SessionToolActions {
     };
   }
 
-  // The agent accepts 4096 UTF-8 bytes per request. Split only between
-  // Unicode scalars, including for commits from long IME candidate phrases.
-  static Iterable<String> _imeChunks(String text) sync* {
-    const limit = 4096;
-    if (text.length <= limit ~/ 3) {
-      yield text;
-      return;
-    }
-    final runes = text.runes.iterator;
-    var start = 0, bytes = 0;
-    while (runes.moveNext()) {
-      final size = switch (runes.current) {
-        <= 0x7f => 1,
-        <= 0x7ff => 2,
-        <= 0xffff => 3,
-        _ => 4,
-      };
-      if (bytes + size > limit) {
-        yield text.substring(start, runes.rawIndex);
-        start = runes.rawIndex;
-        bytes = 0;
-      }
-      bytes += size;
-    }
-    yield text.substring(start);
+  NdSubmenu clipboardMenu(bool granted) {
+    final syncing = syncEnabled?.call() == true;
+    final supported =
+        granted &&
+        session.info.clipboardSyncSupported &&
+        session.preferences.syncClipboard;
+    final controller = session.clipboard;
+    final images =
+        granted &&
+        session.info.clipboardMediaSupported &&
+        LocalClipboardMedia.port != null &&
+        !syncing &&
+        session.canControl;
+    return NdSubmenu(
+      '同步剪贴板',
+      [
+        ListenableBuilder(
+          listenable: controller,
+          builder: (_, _) => NdMenuItem(
+            session.info.clipboardMediaSupported ? '自动同步与复制粘贴' : '自动同步文本',
+            toggle:
+                supported &&
+                controller.enabled &&
+                !syncing &&
+                session.canControl,
+            hint: !granted
+                ? '未获得剪贴板权限'
+                : !session.preferences.syncClipboard
+                ? '请在连接设置中启用同步剪贴板'
+                : !supported
+                ? '请升级被控端，当前支持手动同步'
+                : syncing
+                ? '群控同步期间暂停自动同步'
+                : !session.canControl
+                ? '仅在可控制时启用'
+                : session.info.clipboardMediaSupported
+                ? '新文本自动同步，图片和文件按需传输'
+                : '仅同步当前聚焦画布中的新文本，最多 1 MiB',
+            onPressed: supported && session.canControl && !syncing
+                ? () => controller.setEnabled(!controller.enabled)
+                : null,
+          ),
+        ),
+        menuDivider,
+        NdMenuItem(
+          '发送本机剪贴板文本',
+          onPressed: granted ? () => clipboard(send: true) : null,
+        ),
+        NdMenuItem(
+          '取回远端剪贴板文本',
+          onPressed: granted ? () => clipboard(send: false) : null,
+        ),
+        if (session.info.clipboardMediaSupported &&
+            LocalClipboardMedia.port != null) ...[
+          menuDivider,
+          NdMenuItem(
+            '发送本机剪贴板图片',
+            hint: syncing ? '请先关闭群控同步' : 'PNG，最多 8 MiB',
+            onPressed: images ? () => clipboard(send: true, image: true) : null,
+          ),
+          NdMenuItem(
+            '取回远端剪贴板图片',
+            hint: '复制到本机后即可粘贴',
+            onPressed: images
+                ? () => clipboard(send: false, image: true)
+                : null,
+          ),
+        ],
+        if (granted &&
+            session.info.clipboardMediaSupported &&
+            session.allows(CollaborationCapability.fileRead))
+          NdMenuItem(
+            '取回远端剪贴板文件',
+            hint: '仅限共享范围，确认后下载',
+            onPressed: !syncing && session.canControl
+                ? () => _run(
+                    (_, _) => session.clipboard.download(
+                      context,
+                      session,
+                      () => syncEnabled?.call() != true,
+                    ),
+                  )
+                : null,
+          ),
+      ],
+      glyph: NdGlyph.paste,
+      width: 220,
+    );
   }
 
-  Future<void> clipboard({required bool send}) => _run((backend, viewer) async {
-    if (!session.allows(CollaborationCapability.clipboard)) return;
-    if (send) {
-      final data = await Clipboard.getData(Clipboard.kTextPlain);
-      if (!context.mounted ||
-          session.viewer != viewer ||
-          !session.allows(CollaborationCapability.clipboard)) {
-        return;
-      }
-      await backend.remote(
-        viewer,
-        'clipboard_write',
-        fields: {'text': data?.text ?? ''},
-      );
-      _notice('文本已发送到被控端。');
-    } else {
-      final reply = await backend.remote(viewer, 'clipboard_read');
-      await Clipboard.setData(
-        ClipboardData(text: _map(reply['ok'])['text'] as String? ?? ''),
-      );
-      _notice('已复制被控端文本。');
-    }
-  });
+  Future<void> clipboard({required bool send, bool image = false}) =>
+      _run((_, _) async {
+        if (!session.allows(CollaborationCapability.clipboard)) return;
+        await session.clipboard.manual(
+          session,
+          send,
+          () => context.mounted && (!image || syncEnabled?.call() != true),
+          image: image,
+        );
+        final type = image ? '图片' : '文本';
+        _notice(send ? '$type已发送到被控端。' : '已复制被控端$type。');
+      });
 
   Future<void> text() => _run((backend, viewer) async {
     if (!canType) return;
@@ -199,15 +280,19 @@ class SessionToolActions {
       context,
       builder: (_) => const _CommittedText(),
     );
-    if (context.mounted &&
-        value != null &&
-        session.viewer == viewer &&
-        session.info.generation == generation &&
-        canType) {
+    if (value == null || value.isEmpty) return;
+    validateClipboard(value);
+    for (final part in textChunks(value)) {
+      if (!context.mounted ||
+          session.viewer != viewer ||
+          session.info.generation != generation ||
+          !canType) {
+        return;
+      }
       await backend.remote(
         viewer,
         'text',
-        fields: {'generation': generation, 'text': value},
+        fields: {'generation': generation, 'text': part},
       );
     }
   });
@@ -399,12 +484,9 @@ class _CommittedTextState extends State<_CommittedText> {
     child: NdInput(
       autofocus: true,
       controller: _text,
-      inputFormatters: [LengthLimitingTextInputFormatter(1200)],
+      inputFormatters: [LengthLimitingTextInputFormatter(16384)],
       lines: 4,
       label: '发送给被控端当前输入位置',
     ),
   );
 }
-
-Map<String, Object?> _map(Object? value) =>
-    value is Map ? value.cast<String, Object?>() : const {};

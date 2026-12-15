@@ -6,6 +6,66 @@ import 'package:twinsill_desktop/transfer/transfer_center.dart';
 
 void main() {
   testWidgets(
+    'pane path confirmations preserve unrelated names and explicit center policy',
+    (tester) async {
+      final calls = <Map<String, Object?>>[];
+      final center = TransferCenter.withTransport((_, command) async {
+        calls.add(command);
+        return {
+          'ok': {'task': calls.length},
+        };
+      }, (_) => {'tasks': []});
+      addTearDown(center.dispose);
+      const target = (viewer: 1, label: 'peer');
+      center.setSessions(center, [target]);
+      center.uploadPaths(
+        ['/one', '/two'],
+        [target],
+        conflict: 'replace',
+        replaceNames: {'one'},
+      );
+      center.uploadPaths(['/three'], [target], conflict: 'replace');
+      await tester.pump();
+      expect(calls.single['conflict'], 'replace');
+      expect(
+        {for (final task in center.tasks) task.uploadPath: task.conflict},
+        {'/one': 'replace', '/two': 'keep_both', '/three': 'replace'},
+      );
+      center.setSessions(center, const []);
+    },
+  );
+
+  testWidgets('selection preflight checks the encoded command and item count', (
+    tester,
+  ) async {
+    final submitted = <Map<String, Object?>>[];
+    final center = TransferCenter.withTransport((_, command) async {
+      submitted.add(command);
+      return {
+        'ok': {'task': 1},
+      };
+    }, (_) => {'tasks': []});
+    addTearDown(center.dispose);
+    const target = (viewer: 1, label: 'peer');
+    center.setSessions(center, [target]);
+    Future<void> send(List<String> items) => center.downloadSelection(
+      target,
+      source: [],
+      destination: [],
+      items: items,
+      conflict: 'keep_both',
+    );
+    final limit = throwsA(
+      isA<CollaborationIssue>().having((issue) => issue.code, 'code', 'limit'),
+    );
+    await expectLater(send(List.generate(129, (i) => '$i')), limit);
+    await expectLater(send(List.generate(64, (i) => '${'名' * 72}$i')), limit);
+    expect(submitted, isEmpty);
+    await send(List.generate(128, (i) => '$i'));
+    expect(submitted, hasLength(1));
+    center.setSessions(center, const []);
+  });
+  testWidgets(
     'late submissions from three retired viewers leave a slot for the fourth',
     (tester) async {
       final delayed = Completer<Map<String, Object?>>();

@@ -56,8 +56,9 @@ class FlutterWindow : public Win32Window {
                     std::unique_ptr<flutter::EncodableValue> arguments = nullptr,
                     Reply reply = nullptr);
   void FlushDeckCalls();
-  bool EndTab(const flutter::EncodableValue* arguments, bool dock);
-  void NotifyTabEnded(int64_t id, int64_t returned_viewer = 0, bool paused = false);
+  bool EndTab(int64_t id);
+  void DockTab(const flutter::EncodableValue* arguments, Reply reply, bool query);
+  void NotifyTabEnded(int64_t id);
   // The project to run.
   flutter::DartProject project_;
 
@@ -84,6 +85,9 @@ class FlutterWindow : public Win32Window {
   std::string theme_mode_;
   bool tab_show_device_code_ = false;
   std::set<int64_t> deck_tabs_;
+  std::map<int64_t, uint64_t> docking_;
+  uint64_t next_dock_ = 0;
+  std::shared_ptr<bool> engine_lifetime_ = std::make_shared<bool>(true);
   struct DeckCall {
     std::string method;
     std::unique_ptr<flutter::EncodableValue> arguments;

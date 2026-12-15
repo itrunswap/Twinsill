@@ -8,10 +8,19 @@ import '../connection/desktop_maintenance.dart';
 import '../connection/desktop_version.dart';
 import '../lan/host_controller.dart';
 import '../lan/media_diagnostics.dart';
+import '../lan/receiver_diagnostics.dart';
 import '../preview/native_preview.dart';
 import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
 import '../ui/workspace_widgets.dart';
+
+bool _validReceiverStatus(String platform, String status) {
+  if (platform == 'windows') return RegExp(r'^0x[0-9A-F]{8}$').hasMatch(status);
+  if (platform != 'macos') return false;
+  final match = RegExp(r'^(signal|exit) ([1-9][0-9]{0,2})$').firstMatch(status);
+  if (match == null) return false;
+  return int.parse(match[2]!) <= (match[1] == 'signal' ? 31 : 255);
+}
 
 Map<String, Object?> sanitizedDesktopDiagnostics({
   required String platform,
@@ -20,6 +29,7 @@ Map<String, Object?> sanitizedDesktopDiagnostics({
   required String? directoryStatus,
   required Object? history,
   String? receiverExitStatus,
+  Iterable<ReceiverStage> receiverStages = const [],
   Iterable<SessionMediaReport> media = const [],
 }) {
   const allowedOutcomes = {
@@ -49,8 +59,10 @@ Map<String, Object?> sanitizedDesktopDiagnostics({
         : 'unknown',
     'local_receiver': receiverReady ? 'ready' : 'unavailable',
     if (receiverExitStatus != null &&
-        RegExp(r'^0x[0-9A-F]{8}$').hasMatch(receiverExitStatus))
+        _validReceiverStatus(platform, receiverExitStatus))
       'receiver_exit_status': receiverExitStatus,
+    if (receiverStages.isNotEmpty)
+      'receiver_stages': [for (final stage in receiverStages) stage.toJson()],
     'directory': switch (directoryStatus) {
       'online' || 'offline' || 'connecting' || 'revoked' => directoryStatus,
       _ => 'unconfigured',
@@ -106,6 +118,7 @@ class _FeedbackPageState extends State<FeedbackPage> {
             host?.endpoint != null || host?.directoryStatus == 'online',
         directoryStatus: host?.directoryStatus,
         receiverExitStatus: host?.receiverExitStatus,
+        receiverStages: host?.receiverStages ?? const [],
         history: history,
         media: widget.mediaReports?.call().toList() ?? const [],
       ),
@@ -242,27 +255,52 @@ class _FeedbackPageState extends State<FeedbackPage> {
                 FutureBuilder(
                   future: _events,
                   builder: (context, snapshot) {
-                    if (snapshot.hasError) return const Text('无法读取本机会话诊断。');
-                    final events = snapshot.data;
-                    if (events == null) return const NdProgress();
-                    if (events.isEmpty) {
-                      return Text(
-                        '暂无会话事件。',
-                        style: NdTextStyle.body.copyWith(
-                          color: context.nd.textMuted,
-                        ),
-                      );
-                    }
-                    return Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      spacing: NdSpace.xs,
-                      children: [
-                        for (final event in events.take(12))
-                          SelectableText(
-                            _eventLine(event),
-                            style: NdTextStyle.caption.merge(NdTextStyle.mono),
-                          ),
-                      ],
+                    final events = snapshot.data ?? const [];
+                    return ListenableBuilder(
+                      listenable:
+                          receiver?.receiverStageUpdates ??
+                          const AlwaysStoppedAnimation(null),
+                      builder: (context, _) {
+                        final stages =
+                            receiver?.receiverStages ?? const <ReceiverStage>[];
+                        final start = stages.length > 10
+                            ? stages.length - 10
+                            : 0;
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          spacing: NdSpace.xs,
+                          children: [
+                            if (stages.isNotEmpty)
+                              SelectableText(
+                                stages
+                                    .skip(start)
+                                    .map((stage) => stage.summary)
+                                    .join('\n'),
+                                style: NdTextStyle.caption.merge(
+                                  NdTextStyle.tnum,
+                                ),
+                              ),
+                            if (snapshot.hasError)
+                              const Text('无法读取本机会话诊断。')
+                            else if (!snapshot.hasData)
+                              const NdProgress()
+                            else if (events.isEmpty && stages.isEmpty)
+                              Text(
+                                '暂无会话事件。',
+                                style: NdTextStyle.body.copyWith(
+                                  color: context.nd.textMuted,
+                                ),
+                              ),
+                            for (final event in events.take(12))
+                              SelectableText(
+                                _eventLine(event),
+                                style: NdTextStyle.caption.merge(
+                                  NdTextStyle.mono,
+                                ),
+                              ),
+                          ],
+                        );
+                      },
                     );
                   },
                 ),
@@ -271,6 +309,7 @@ class _FeedbackPageState extends State<FeedbackPage> {
                     host: receiver,
                     loadDiagnostics: _diagnostics,
                     onHistoryCleared: () {
+                      receiver.clearReceiverDiagnostics();
                       final events = _readEvents();
                       setState(() {
                         _events = events;

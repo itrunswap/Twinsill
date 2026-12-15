@@ -122,6 +122,9 @@ void main() {
       final selections = find.byWidgetPredicate(
         (w) => w is NdSelect<String> && w.options.containsKey('command'),
       );
+      expect(tester.widget<NdSwitch>(toggle('启用跨平台修饰键映射')).value, isTrue);
+      await tap(toggle('启用跨平台修饰键映射'));
+      expect(preferences.mapModifiers, isFalse);
       expect(selections, findsNothing);
       await tap(toggle('启用跨平台修饰键映射'));
       expect(preferences.mapModifiers, isTrue);
@@ -134,6 +137,21 @@ void main() {
       await tap(selections.first);
       await tap(find.byKey(const ValueKey('option')));
       expect(preferences.macModifierKeys.ctrl.name, 'option');
+
+      await tap(find.text('添加忽略快捷键'));
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
+      await tester.pump();
+      expect(find.text('该组合键已用于其他操作。'), findsOneWidget);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyV);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pumpAndSettle();
+      expect(preferences.ignoresShortcut(LogicalKeyboardKey.keyV, 1), isTrue);
+      expect(find.text('Ctrl + V'), findsOneWidget);
+      await tap(find.text('移除'));
+      expect(preferences.ignoredShortcuts, isEmpty);
 
       await tap(categoryItem('security'));
       expect(find.text('隐私与锁屏'), findsOneWidget);
@@ -732,6 +750,60 @@ void main() {
   );
 
   testWidgets(
+    'Mac exposes PC mappings, preserves the chosen delete mode across toggles',
+    (tester) async {
+      var prefs = const WorkspacePreferences({'map_modifiers': false});
+      await tester.binding.setSurfaceSize(const Size(880, 580));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (_, update) => _settingsPage(
+                SettingsCategory.input,
+                prefs,
+                onSave: (next) async => update(
+                  () => prefs = WorkspacePreferences.fromJson(next.toJson()),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      Future<void> tap(Finder target) async {
+        await tester.ensureVisible(target);
+        await tester.tap(target);
+        await tester.pumpAndSettle();
+      }
+
+      expect(find.text('远控 Windows / Linux 按键映射'), findsOneWidget);
+      expect(find.text('远控 macOS 按键映射'), findsNothing);
+      final selections = find.byWidgetPredicate(
+        (w) => w is NdSelect<String> && w.options.containsKey('win'),
+      );
+      expect(
+        tester
+            .widgetList<NdSelect<String>>(selections)
+            .map((item) => item.value),
+        ['ctrl', 'win', 'alt'],
+      );
+      await tap(find.text('Backspace'));
+      await tap(find.byKey(const ValueKey('delete')));
+      expect(prefs.windowsModifierKeys.backspace, 'delete');
+      final toggle = find.byWidgetPredicate(
+        (w) => w is NdSwitch && w.label == '启用跨平台按键映射',
+      );
+      await tap(toggle);
+      expect(prefs.modifierMapping, isNull);
+      expect(selections, findsNothing);
+      await tap(toggle);
+      expect(prefs.modifierMapping?.backspace, 0x7004c);
+      expect(tester.takeException(), isNull);
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.macOS}),
+  );
+
+  testWidgets(
     'shortcut recorder rejects duplicate chords and saves a new one',
     (tester) async {
       var prefs = const WorkspacePreferences();
@@ -1210,6 +1282,36 @@ void main() {
     expect(json, isNot(contains('private')));
     expect(json, isNot(contains('192.168')));
     expect(json, isNot(contains('fixture')));
+  });
+
+  test('Mac receiver diagnostics only include bounded numeric exit codes', () {
+    Object? exported(String status, {String platform = 'macos'}) =>
+        sanitizedDesktopDiagnostics(
+          platform: platform,
+          version: null,
+          receiverReady: false,
+          receiverExitStatus: status,
+          directoryStatus: null,
+          history: null,
+        )['receiver_exit_status'];
+
+    for (final status in ['signal 6', 'signal 31', 'exit 1', 'exit 255']) {
+      expect(exported(status), status);
+      expect(exported(status, platform: 'windows'), isNull);
+    }
+    for (final status in [
+      'signal 0',
+      'signal 32',
+      'signal 06',
+      'exit 0',
+      'exit 256',
+      'exit -6',
+      'exit 1\nprivate',
+      'signal 6 /Users/private',
+      '0xC0000005',
+    ]) {
+      expect(exported(status), isNull);
+    }
   });
 
   testWidgets('exports only diagnostics to the selected local folder', (

@@ -11,6 +11,8 @@ pub const LEGACY_DESKTOP_DIMENSION: u32 = 4096;
 pub const INPUT_SILENCE: std::time::Duration = std::time::Duration::from_secs(3);
 /// Keep the authenticated media transport alive through a transient interruption.
 pub const RECOVERY_GRACE: std::time::Duration = std::time::Duration::from_secs(14);
+/// Lifetime of a disconnected desktop's single-use resume token.
+pub const RESUME_TIME: std::time::Duration = std::time::Duration::from_secs(20);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -109,7 +111,8 @@ pub struct DesktopState {
     pub os: String,
     #[prost(string, tag = "9")]
     pub app_version: String,
-    /// Absent for a peer using an embedded cursor. Unknown shapes render as an arrow.
+    /// Cursor overlay for opted-in controllers. Hidden suppresses a duplicate
+    /// pointer when macOS falls back to embedding the cursor in video.
     #[prost(uint32, optional, tag = "10")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor_kind: Option<u32>,
@@ -149,6 +152,20 @@ pub struct SessionSecurity {
     #[prost(bool, optional, tag = "2")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub power_actions: Option<bool>,
+    /// Absence requires the original one-shot clipboard requests. Unknown
+    /// request kinds close the collaboration channel on older agents.
+    #[prost(bool, optional, tag = "3")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clipboard_sync: Option<bool>,
+    /// Independent opt-in for format probes and bounded PNG transfers. A
+    /// text-only agent closes the channel on an unrecognized request kind.
+    #[prost(bool, optional, tag = "4")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clipboard_media: Option<bool>,
+    /// Allows an explicit, version-checked request for an image's plain text.
+    #[prost(bool, optional, tag = "5")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clipboard_text_variant: Option<bool>,
 }
 
 #[derive(Clone, PartialEq, Message, Serialize)]
@@ -270,6 +287,9 @@ mod tests {
         for lock_on_disconnect in [None, Some(false), Some(true)] {
             state.security = Some(SessionSecurity {
                 lock_on_disconnect,
+                clipboard_sync: Some(true),
+                clipboard_media: Some(true),
+                clipboard_text_variant: Some(true),
                 ..SessionSecurity::default()
             });
             let packet = ControlMessage::State(state.clone());
@@ -315,7 +335,21 @@ mod tests {
         };
         let mut security = SessionSecurity::decode(old.encode_to_vec().as_slice()).unwrap();
         assert_eq!(security.power_actions, None);
+        assert_eq!(security.clipboard_sync, None);
+        assert_eq!(security.clipboard_media, None);
         security.power_actions = Some(true);
+        security.clipboard_sync = Some(true);
+        assert!(
+            serde_json::to_value(security)
+                .unwrap()
+                .get("clipboard_media")
+                .is_none()
+        );
+        security.clipboard_media = Some(true);
+        assert_eq!(
+            serde_json::to_value(security).unwrap()["clipboard_media"],
+            true
+        );
         assert_eq!(
             LegacySecurity::decode(security.encode_to_vec().as_slice()).unwrap(),
             old

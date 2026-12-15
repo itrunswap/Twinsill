@@ -31,11 +31,92 @@ static NSData *signature(NSCursor *cursor) {
   return [NSData dataWithBytes:mask length:sizeof(mask)];
 }
 
-static NSUInteger matchSignature(NSData *sample, NSArray<NSData *> *images) {
+// Keep a shape's wire code with its identity and bitmap. Skipping an unavailable
+// AppKit cursor must never shift the codes of the remaining shapes.
+@interface NexDeskCursorEntry : NSObject {
+@public
+  NSCursor *cursor;
+  NSData *pixels;
+  int code;
+}
+@end
+@implementation NexDeskCursorEntry
+@end
+
+typedef NSArray<NexDeskCursorEntry *> CursorTable;
+
+// Negative values are local diagnostics for cursor_macos.rs. Only the required
+// arrow's getter status crosses the bridge; optional shapes are best effort.
+typedef enum {
+  CursorOK = 0,
+  CursorMissing = -1,
+  CursorGetterException = -2,
+  CursorCurrentMissing = -3,
+  CursorSampleException = -4,
+  CursorNoGUISession = -5,
+  CursorAppKitUnavailable = -6,
+  CursorAppKitException = -7,
+  CursorMainTimeout = -8,
+  CursorOffMain = -9,
+  CursorUnavailable = -10,
+} CursorStatus;
+
+static CursorStatus addCursor(NSMutableArray<NexDeskCursorEntry *> *table, int code,
+                              NSCursor *(^readCursor)(void)) {
+  // Even nominally non-null system cursors can be nil in a headless agent.
+  // Keep the getter inside this boundary as it may itself raise an exception.
+  @try {
+    NSCursor *cursor = readCursor();
+    if (!cursor) return CursorMissing;
+    NexDeskCursorEntry *entry = [NexDeskCursorEntry new];
+    entry->cursor = cursor;
+    entry->code = code;
+    entry->pixels = signature(cursor);
+    [table addObject:entry];
+    return CursorOK;
+  } @catch (NSException *exception) {
+    return CursorGetterException;
+  }
+}
+
+static CursorTable *buildCursorTable(Class source, CursorStatus *status) {
+  NSMutableArray<NexDeskCursorEntry *> *table = [NSMutableArray new];
+  *status = addCursor(table, 0, ^{ return [source arrowCursor]; });
+  if (*status != CursorOK) return nil;
+  addCursor(table, 1, ^{ return [source IBeamCursor]; });
+  addCursor(table, 1, ^{ return [source IBeamCursorForVerticalLayout]; });
+  addCursor(table, 2, ^{ return [source pointingHandCursor]; });
+  addCursor(table, 2, ^{ return [source openHandCursor]; });
+  addCursor(table, 2, ^{ return [source closedHandCursor]; });
+  addCursor(table, 4, ^{ return [source crosshairCursor]; });
+  addCursor(table, 5, ^{ return [source resizeUpDownCursor]; });
+  addCursor(table, 5, ^{ return [source resizeDownCursor]; });
+  addCursor(table, 5, ^{ return [source resizeUpCursor]; });
+  addCursor(table, 6, ^{ return [source resizeLeftRightCursor]; });
+  addCursor(table, 6, ^{ return [source resizeLeftCursor]; });
+  addCursor(table, 6, ^{ return [source resizeRightCursor]; });
+  addCursor(table, 10, ^{ return [source operationNotAllowedCursor]; });
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+  if (@available(macOS 15.0, *)) {
+    addCursor(table, 7, ^{
+      return [source frameResizeCursorFromPosition:NSCursorFrameResizePositionTopLeft
+                                     inDirections:NSCursorFrameResizeDirectionsAll];
+    });
+    addCursor(table, 8, ^{
+      return [source frameResizeCursorFromPosition:NSCursorFrameResizePositionTopRight
+                                     inDirections:NSCursorFrameResizeDirectionsAll];
+    });
+  }
+#endif
+  return [table copy];
+}
+
+static int matchSignature(NSData *sample, CursorTable *table) {
   const uint8_t *pixels = sample.bytes;
-  NSUInteger best = NSNotFound, bestError = NSUIntegerMax;
-  for (NSUInteger i = 0; i < images.count; ++i) {
-    NSData *reference = images[i];
+  int best = 0;
+  NSUInteger bestError = NSUIntegerMax;
+  for (NexDeskCursorEntry *entry in table) {
+    NSData *reference = entry->pixels;
     if (reference.length != sample.length || sample.length < 3) continue;
     const uint8_t *other = reference.bytes;
     NSUInteger size = reference.length - 2;
@@ -45,69 +126,96 @@ static NSUInteger matchSignature(NSData *sample, NSArray<NSData *> *images) {
       visible += pixels[j] != 0 || other[j] != 0;
       error += pixels[j] != other[j];
     }
-    if (visible && error * 12 <= visible && error < bestError) { bestError = error; best = i; }
+    if (visible && error * 12 <= visible && error < bestError) {
+      bestError = error;
+      best = entry->code;
+    }
   }
   return best;
 }
 
 // AppKit returns a snapshot for another application's cursor. Compare the image
 // when the system does not return one of our process's singleton objects.
-static int shape(void) {
-  if (!CGCursorIsVisible()) return 11;
-  NSCursor *current = NSCursor.currentSystemCursor;
-  if (!current) return -1;
-  static NSArray<NSCursor *> *standards;
-  static NSArray<NSNumber *> *codes;
-  static NSArray<NSData *> *images;
-  static dispatch_once_t once;
-  dispatch_once(&once, ^{
-    NSMutableArray *c = [@[NSCursor.arrowCursor, NSCursor.IBeamCursor, NSCursor.IBeamCursorForVerticalLayout,
-      NSCursor.pointingHandCursor, NSCursor.openHandCursor, NSCursor.closedHandCursor,
-      NSCursor.crosshairCursor, NSCursor.resizeUpDownCursor, NSCursor.resizeDownCursor,
-      NSCursor.resizeUpCursor, NSCursor.resizeLeftRightCursor, NSCursor.resizeLeftCursor,
-      NSCursor.resizeRightCursor, NSCursor.operationNotAllowedCursor] mutableCopy];
-    NSMutableArray *k = [@[@0,@1,@1,@2,@2,@2,@4,@5,@5,@5,@6,@6,@6,@10] mutableCopy];
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-    if (@available(macOS 15.0, *)) {
-      [c addObject:[NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionTopLeft inDirections:NSCursorFrameResizeDirectionsAll]];
-      [c addObject:[NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionTopRight inDirections:NSCursorFrameResizeDirectionsAll]];
-      [k addObjectsFromArray:@[@7,@8]];
-    }
-#endif
-    standards = [c copy]; codes = [k copy];
-    NSMutableArray *representations = [NSMutableArray new];
-    for (NSCursor *cursor in c) [representations addObject:signature(cursor) ?: [NSData data]];
-    images = [representations copy];
-  });
-  NSUInteger index = [standards indexOfObjectIdenticalTo:current];
-  if (index != NSNotFound) return codes[index].intValue;
+static int shape(Class source, BOOL visible) {
+  // All samples run on the main thread. Publish only a completed table, never
+  // throw through dispatch_once, and allow the next session to retry on failure.
+  // Validate even when hidden: open() decides whether capture embeds the cursor.
+  static CursorTable *table;
+  if (!table) {
+    CursorStatus status;
+    table = buildCursorTable(source, &status);
+    if (!table) return status == CursorOK ? CursorUnavailable : status;
+  }
+  if (!visible) return 11;
+  NSCursor *current = [source currentSystemCursor];
+  if (!current) return CursorCurrentMissing;
+  for (NexDeskCursorEntry *entry in table) {
+    if (entry->cursor == current) return entry->code;
+  }
   NSData *image = signature(current);
   if (!image) return 0;
   static NSData *previous;
   static int last;
   if (![image isEqualToData:previous]) {
     previous = image;
-    index = matchSignature(image, images);
-    last = index == NSNotFound ? 0 : codes[index].intValue;
+    last = matchSignature(image, table);
   }
   return last;
 }
 
+// Main-thread only. A process without a GUI session must still be able to
+// serve files, and must not lazily initialize AppKit from the cursor sampler.
+static CursorStatus agentAppStatus;
+
 static int sampleOnMain(void) {
+  if (!NSThread.isMainThread) return CursorOffMain;
+  if (agentAppStatus != CursorOK) return agentAppStatus;
   @autoreleasepool {
-    @try { return shape(); }
-    @catch (NSException *exception) { return -1; }
+    @try { return shape(NSCursor.class, CGCursorIsVisible()); }
+    @catch (NSException *exception) { return CursorSampleException; }
   }
 }
 
 int nexdesk_system_cursor(void) {
   @autoreleasepool {
     if (NSThread.isMainThread) return sampleOnMain();
-    __block int value = -1;
+    __block int value = CursorUnavailable;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_main_queue(), ^{ value = sampleOnMain(); dispatch_semaphore_signal(done); });
-    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC))) return -1;
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC))) {
+      return CursorMainTimeout;
+    }
     return value;
+  }
+}
+
+// Called only from twinsill-agent's main(), never from the Flutter application
+// (which shares the bundle and the platform library). The system picker and
+// explicit permission requests still need an app capable of presenting UI.
+void nexdesk_prepare_agent_app(void) {
+  @autoreleasepool {
+    if (!NSThread.isMainThread) return;
+    agentAppStatus = CursorNoGUISession;
+    CFDictionaryRef session = CGSessionCopyCurrentDictionary();
+    if (!session) return;
+    CFRelease(session);
+    @try {
+      NSApplication *app = [NSApplication sharedApplication];
+      if (!app) {
+        agentAppStatus = CursorAppKitUnavailable;
+        return;
+      }
+      // Do not call run/finishLaunching or activate the helper. The CF loop
+      // below already services the main queue and the Flutter app owns the UI.
+      if (app.activationPolicy != NSApplicationActivationPolicyAccessory &&
+          ![app setActivationPolicy:NSApplicationActivationPolicyAccessory] &&
+          app.activationPolicy == NSApplicationActivationPolicyRegular) {
+        [app setActivationPolicy:NSApplicationActivationPolicyProhibited];
+      }
+      agentAppStatus = CursorOK;
+    } @catch (NSException *exception) {
+      agentAppStatus = CursorAppKitException;
+    }
   }
 }
 

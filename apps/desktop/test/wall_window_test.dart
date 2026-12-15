@@ -1109,6 +1109,73 @@ void main() {
     });
   }
 
+  for (final outcome in ['rejected', 'timeout', 'accepted']) {
+    testWidgets('handoff keeps source until destination confirms $outcome', (
+      tester,
+    ) async {
+      final native = _ConnectionDesktop();
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final response = Completer<bool>();
+      final offers = <SessionWindowLaunch>[];
+      messenger.setMockMethodCallHandler(_deck, (call) async => true);
+      messenger.setMockMethodCallHandler(_wall, (call) async {
+        if (call.method != 'addSession') return true;
+        offers.add(SessionWindowLaunch.decode(call.arguments));
+        if (offers.length == 1) return response.future;
+        return true;
+      });
+      await _mount(
+        tester,
+        AppShell(
+          desktop: native,
+          validator: _Validator(),
+          defaultDirectory: '',
+        ),
+      );
+      final launch = _launch(7);
+      await _event(tester, 'wallCountChanged', {
+        'count': 1,
+        'targets': [launch.encode()],
+      });
+      expect(await _event(tester, 'popOutSession', launch.encode()), isTrue);
+      await _event(tester, 'wallCountChanged', {'count': 0, 'targets': []});
+      final args = [7, 8, true, false, 'local'];
+      final pending = _event(tester, 'acceptDock', args, _deck);
+      await tester.pump();
+      expect(await _event(tester, 'acceptDock', args, _deck), isFalse);
+      final status = _event(tester, 'dockStatus', args, _deck);
+      expect(await _event(tester, 'dockStatus', [7, 9, true], _deck), isFalse);
+      expect(offers.single.imeModeOverride, RemoteImeMode.local);
+      expect(offers.single.controlPaused, isTrue);
+      expect(offers.single.syncClipboard, isFalse);
+      expect(native.preview.stopped, isEmpty);
+      if (outcome == 'timeout') {
+        await tester.pump(const Duration(seconds: 16));
+        response.complete(false);
+      } else {
+        response.complete(outcome == 'accepted');
+      }
+      await tester.pumpAndSettle();
+      expect(await pending, outcome == 'accepted');
+      expect(await status, outcome == 'accepted');
+      expect(
+        await _event(tester, 'dockStatus', args, _deck),
+        outcome == 'accepted',
+      );
+      expect(offers, hasLength(1));
+      if (outcome != 'accepted') {
+        expect(_sidebar(tester).sessions, 0);
+        expect(await _event(tester, 'acceptDock', args, _deck), isTrue);
+        await tester.pumpAndSettle();
+        expect(offers, hasLength(2));
+      }
+      expect(_sidebar(tester).sessions, 1);
+      expect(native.preview.stopped, isEmpty);
+      expect(native.preview.attached, isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
   testWidgets(
     'a device joins, opens companion files, pops out and docks without a home texture',
     (tester) async {
@@ -1177,8 +1244,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(_sidebar(tester).sessions, 0);
       expect(find.text('远控中'), findsNWidgets(2));
-      await _event(tester, 'docked', [7, 8, true], _deck);
-      await _event(tester, 'docked', [7, 8, true], _deck);
+      await _event(tester, 'docked', [7, 8, true, false], _deck);
+      await _event(tester, 'docked', [7, 8, true, false], _deck);
       expect(
         messages.where((call) => call.method == 'addSession'),
         hasLength(2),
@@ -1189,6 +1256,7 @@ void main() {
       final returned = SessionWindowLaunch.decode(messages.last.arguments);
       expect(returned.viewer, 8);
       expect(returned.controlPaused, isTrue);
+      expect(returned.syncClipboard, isFalse);
       expect(_sidebar(tester).sessions, 1);
       expect(find.text('查看屏幕墙'), findsOneWidget);
       expect(native.preview.attached, isEmpty);
@@ -1261,6 +1329,14 @@ void main() {
       expect(messages, isNot(contains('requestConnect')));
       await tester.tap(find.text('取消'));
       await tester.pumpAndSettle();
+      expect(
+        await _event(
+          tester,
+          'addSession',
+          _launch(7).encode(dockDeadlineMs: 1),
+        ),
+        isFalse,
+      );
       expect(await _event(tester, 'addSession', _launch(7).encode()), isTrue);
       expect(await _event(tester, 'addSession', _launch(7).encode()), isTrue);
       await tester.pump();

@@ -2,7 +2,7 @@ part of 'settings_page.dart';
 
 class _RecordShortcut extends StatefulWidget {
   const _RecordShortcut({required this.action, required this.unavailable});
-  final SessionShortcut action;
+  final SessionShortcut? action;
   final List<SessionHotkey> unavailable;
 
   @override
@@ -14,7 +14,7 @@ class _RecordShortcutState extends State<_RecordShortcut> {
 
   @override
   Widget build(BuildContext context) => NdModal(
-    title: widget.action.label,
+    title: widget.action?.label ?? '添加忽略快捷键',
     width: NdModal.sm,
     actions: [
       NdButton(
@@ -27,7 +27,8 @@ class _RecordShortcutState extends State<_RecordShortcut> {
       autofocus: true,
       onKeyEvent: (_, event) {
         if (event is! KeyDownEvent ||
-            event.logicalKey == LogicalKeyboardKey.escape) {
+            event.logicalKey == LogicalKeyboardKey.escape &&
+                SessionHotkey.activeModifiers() == 0) {
           return KeyEventResult.ignored;
         }
         final key = event.logicalKey;
@@ -48,13 +49,11 @@ class _RecordShortcutState extends State<_RecordShortcut> {
           return KeyEventResult.ignored;
         }
         final mods = SessionHotkey.activeModifiers();
-        if (mods == 0 ||
-            widget.unavailable.any(
-              (item) => item.key == key.keyId && item.modifiers == mods,
-            )) {
+        final binding = SessionHotkey(key.keyId, mods);
+        if (mods == 0 || widget.unavailable.contains(binding)) {
           setState(() => _issue = mods == 0 ? '请按住至少一个修饰键。' : '该组合键已用于其他操作。');
         } else {
-          Navigator.pop(context, SessionHotkey(key.keyId, mods));
+          Navigator.pop(context, binding);
         }
         return KeyEventResult.handled;
       },

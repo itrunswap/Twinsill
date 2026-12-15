@@ -534,6 +534,9 @@ class _DevicesPageState extends State<DevicesPage> {
       child: const Text('复制邀请信息'),
     );
     final peer = host?.peer;
+    final incomingTitle = host?.incomingStarting == true
+        ? '正在建立来访连接'
+        : '正在访问本机';
     final incoming = peer == null || host == null
         ? null
         : Wrap(
@@ -541,7 +544,7 @@ class _DevicesPageState extends State<DevicesPage> {
             spacing: NdSpace.sm,
             runSpacing: NdSpace.sm,
             children: [
-              if (compact) const Text('正在访问本机', style: NdTextStyle.label),
+              if (compact) Text(incomingTitle, style: NdTextStyle.label),
               Text(
                 formatDeviceId(peer),
                 overflow: TextOverflow.ellipsis,
@@ -589,7 +592,7 @@ class _DevicesPageState extends State<DevicesPage> {
         ]),
       ),
       if (incoming != null)
-        NdSectionCard(title: '正在访问本机', filled: true, child: incoming)
+        NdSectionCard(title: incomingTitle, filled: true, child: incoming)
       else
         DefaultTextStyle.merge(
           style: NdTextStyle.body.copyWith(color: context.nd.textMuted),

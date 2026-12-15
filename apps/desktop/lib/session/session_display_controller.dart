@@ -5,6 +5,7 @@ import '../lan/remote_surface.dart';
 import '../lan/session_window.dart';
 import '../preview/native_preview.dart';
 import '../settings/workspace_preferences.dart';
+import 'session_clipboard.dart';
 
 /// State and operations owned by the active viewer, in either Flutter engine.
 abstract interface class SessionDisplayController {
@@ -15,6 +16,7 @@ abstract interface class SessionDisplayController {
   WorkspacePreferences get preferences;
   RemoteImeMode? get imeModeOverride;
   NativeCollaboration? get collaboration;
+  SessionClipboard get clipboard;
   bool get ready;
   DateTime? get connectedAt;
   bool get displayAvailable;

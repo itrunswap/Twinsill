@@ -49,6 +49,7 @@ SessionWindowLaunch _launch(
   bool fromWall = true,
   bool saved = false,
   bool controlPaused = false,
+  RemoteImeMode? imeModeOverride,
 }) => SessionWindowLaunch(
   viewer: id,
   address: '${123456780 + id}',
@@ -59,6 +60,7 @@ SessionWindowLaunch _launch(
   saved: saved,
   fromWall: fromWall,
   controlPaused: controlPaused,
+  imeModeOverride: imeModeOverride,
   preferences: preferences,
 );
 
@@ -76,7 +78,7 @@ Future<void> _open(
   Size size = const Size(1060, 680),
   Brightness brightness = Brightness.light,
   SessionWindowLaunch? initial,
-  bool Function(MethodCall)? reply,
+  FutureOr<bool> Function(MethodCall)? reply,
 }) async {
   final messenger = tester.binding.defaultBinaryMessenger;
   messenger.setMockMethodCallHandler(_channel, (call) async {
@@ -186,6 +188,61 @@ class _SlowDeck extends _DeckDesktop {
 }
 
 void main() {
+  for (final password in [false, true]) {
+    for (final scenario in ['unchanged', 'resume', 'newTab']) {
+      testWidgets(
+        'local ${password ? "password" : "search"} stays focused on $scenario',
+        (tester) async {
+          final native = _DeckDesktop();
+          await _open(tester, native, []);
+          await _tap(tester, find.byTooltip('快速连接新设备'));
+          if (password) await _tap(tester, find.text('通过 ID / IP 添加 →'));
+          final field = find
+              .byWidgetPredicate(
+                (w) => w is EditableText && w.obscureText == password,
+              )
+              .first;
+          await _tap(tester, field);
+          final local = tester.widget<EditableText>(field).focusNode;
+          expect(local.hasPrimaryFocus, isTrue);
+          if (scenario == 'resume') {
+            tester.binding.handleAppLifecycleStateChanged(
+              AppLifecycleState.inactive,
+            );
+            await tester.pumpAndSettle();
+            tester.binding.handleAppLifecycleStateChanged(
+              AppLifecycleState.resumed,
+            );
+            await tester.pumpAndSettle();
+          } else if (scenario == 'newTab') {
+            await _command(tester, 'addTab', _launch(8).encode());
+            await _poll(tester);
+          }
+          final canvas = tester.widget<RemoteSurface>(
+            find.byType(RemoteSurface),
+          );
+          native.actions.clear();
+          await tester.sendKeyEvent(LogicalKeyboardKey.keyJ);
+          await tester.pump();
+          expect(local.hasPrimaryFocus, isTrue);
+          expect(canvas.canInput, isFalse);
+          expect(canvas.focus.hasFocus, isFalse);
+          expect(
+            native.actions.where((a) => a.action == DesktopAction.key),
+            isEmpty,
+          );
+          await _tap(tester, find.text('取消'));
+          expect(
+            tester.widget<RemoteSurface>(find.byType(RemoteSurface)).canInput,
+            isTrue,
+          );
+          await tester.pumpWidget(const SizedBox.shrink());
+        },
+        variant: _deckPlatforms,
+      );
+    }
+  }
+
   testWidgets('delayed history while closing', (tester) async {
     final native = _SlowDeck();
     await _open(tester, native, []);
@@ -1118,17 +1175,62 @@ void main() {
         return true;
       },
     );
-    await _command(tester, 'addTab', _launch(8).encode());
+    await _command(
+      tester,
+      'addTab',
+      _launch(8, imeModeOverride: RemoteImeMode.local).encode(),
+    );
     await _poll(tester);
     await _tap(tester, find.byTooltip('独立窗口悬浮控制菜单'));
     await _tap(tester, find.text('移入屏幕墙监看'));
     expect(calls.last.method, 'dockTab');
-    expect(calls.last.arguments, [8, 8, false]);
+    expect(calls.last.arguments, [8, 8, false, true, 'local']);
     expect(native.preview.stopped, isEmpty);
     expect(find.byKey(const ValueKey('session-deck-tab-8')), findsNothing);
     expect(find.byKey(const ValueKey('session-deck-tab-7')), findsOneWidget);
     expect(_visibleViewer(tester), 7);
   });
+
+  for (final accepted in [true, false]) {
+    testWidgets(
+      'lost dock reply checks ownership before recovery ($accepted)',
+      (tester) async {
+        final native = _DeckDesktop();
+        final calls = <MethodCall>[];
+        final lateReply = Completer<bool>();
+        await _open(
+          tester,
+          native,
+          calls,
+          reply: (call) => switch (call.method) {
+            'dockTab' => lateReply.future,
+            'dockStatus' => accepted,
+            _ => true,
+          },
+        );
+        await _command(tester, 'addTab', _launch(8).encode());
+        await _poll(tester);
+        await _tap(tester, find.byTooltip('独立窗口悬浮控制菜单'));
+        await _tap(tester, find.text('移入屏幕墙监看'));
+        expect(native.preview.detached, [8]);
+        expect(_tab(8), findsOneWidget);
+        await tester.pump(const Duration(seconds: 19));
+        await tester.pumpAndSettle();
+        final offer = calls.singleWhere((call) => call.method == 'dockTab');
+        final query = calls.singleWhere((call) => call.method == 'dockStatus');
+        expect(query.arguments, offer.arguments);
+        lateReply.complete(!accepted);
+        await tester.pumpAndSettle();
+        expect(_tab(8), accepted ? findsNothing : findsOneWidget);
+        expect(
+          native.preview.attached.where((id) => id == 8),
+          hasLength(accepted ? 1 : 2),
+        );
+        expect(_visibleViewer(tester), accepted ? 7 : 8);
+        expect(native.preview.stopped, isEmpty);
+      },
+    );
+  }
 
   testWidgets('a rejected dock reattaches that viewer inside the same tab', (
     tester,

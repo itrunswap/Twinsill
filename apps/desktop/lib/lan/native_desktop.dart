@@ -615,6 +615,9 @@ final class DesktopInfo {
     this.sessionSecuritySupported = false,
     this.lockOnDisconnect,
     this.powerActionsSupported = false,
+    this.clipboardSyncSupported = false,
+    this.clipboardMediaSupported = false,
+    this.clipboardTextVariantSupported = false,
     this.mediaInterrupted = false,
     this.selected = '',
     this.displays = const [],
@@ -623,6 +626,8 @@ final class DesktopInfo {
     this.sourceHeight = 0,
     this.route,
     this.transportEngine,
+    this.nativeDiagnosticCode,
+    this.nativeStartupStage,
     this.fecRecoveredShards,
     this.rttMs,
     this.decodeFps,
@@ -659,6 +664,17 @@ final class DesktopInfo {
           : null,
       powerActionsSupported:
           security is Map && security['power_actions'] == true,
+      clipboardSyncSupported:
+          security is Map && security['clipboard_sync'] == true,
+      clipboardMediaSupported:
+          security is Map &&
+          security['clipboard_sync'] == true &&
+          security['clipboard_media'] == true,
+      clipboardTextVariantSupported:
+          security is Map &&
+          security['clipboard_sync'] == true &&
+          security['clipboard_media'] == true &&
+          security['clipboard_text_variant'] == true,
       mediaInterrupted: json['media_interrupted'] == true,
       selected: data['selected'] as String? ?? '',
       displays: displays
@@ -675,6 +691,8 @@ final class DesktopInfo {
       sourceHeight: data['height'] as int? ?? 0,
       route: json['route'] as String?,
       transportEngine: json['transport_engine'] as String?,
+      nativeDiagnosticCode: json['native_diagnostic_code'] as String?,
+      nativeStartupStage: json['native_startup_stage'] as String?,
       fecRecoveredShards: json['fec_recovered_shards'] as int?,
       rttMs: (json['rtt_ms'] as num?)?.toDouble(),
       decodeFps: (json['decode_fps'] as num?)?.toDouble(),
@@ -708,7 +726,8 @@ final class DesktopInfo {
   final String? identity;
   final int generation;
   final int sourceWidth, sourceHeight;
-  final String? route, transportEngine;
+  final String? route, transportEngine, nativeDiagnosticCode;
+  final String? nativeStartupStage;
   final int? fecRecoveredShards;
   final double? rttMs, decodeFps;
   final double? receiveKbps;
@@ -725,6 +744,9 @@ final class DesktopInfo {
   final bool sessionSecuritySupported;
   final bool? lockOnDisconnect;
   final bool powerActionsSupported;
+  final bool clipboardSyncSupported;
+  final bool clipboardMediaSupported;
+  final bool clipboardTextVariantSupported;
   final bool? savedCredentials;
   final String selected, notice;
   final List<DisplayChoice> displays;
@@ -736,6 +758,9 @@ final class DesktopInfo {
       sessionSecuritySupported == other.sessionSecuritySupported &&
       lockOnDisconnect == other.lockOnDisconnect &&
       powerActionsSupported == other.powerActionsSupported &&
+      clipboardSyncSupported == other.clipboardSyncSupported &&
+      clipboardMediaSupported == other.clipboardMediaSupported &&
+      clipboardTextVariantSupported == other.clipboardTextVariantSupported &&
       mediaInterrupted == other.mediaInterrupted &&
       storageFailed == other.storageFailed &&
       savedCredentials == other.savedCredentials &&
@@ -745,6 +770,8 @@ final class DesktopInfo {
       sourceHeight == other.sourceHeight &&
       route == other.route &&
       transportEngine == other.transportEngine &&
+      nativeDiagnosticCode == other.nativeDiagnosticCode &&
+      nativeStartupStage == other.nativeStartupStage &&
       fecRecoveredShards == other.fecRecoveredShards &&
       rttMs == other.rttMs &&
       decodeFps == other.decodeFps &&

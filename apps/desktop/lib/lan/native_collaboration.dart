@@ -10,7 +10,7 @@ import 'native_json.dart';
 
 enum CollaborationCapability {
   audio(1, '系统声音'),
-  clipboard(2, '文本剪贴板'),
+  clipboard(2, '剪贴板文本及按需传输图片'),
   fileRead(4, '浏览并下载文件'),
   fileWrite(8, '浏览并上传文件'),
   display(16, '修改分辨率'),
@@ -152,7 +152,14 @@ interface class NativeCollaboration {
     Map<String, Object?> request,
   ) async {
     final data = utf8.encode(jsonEncode(request));
-    if (data.length > 12 * 1024) throw const CollaborationIssue('limit');
+    final png = switch (request) {
+      {'operation': 'remote', 'request': {'kind': 'clipboard_png_push'}} =>
+        true,
+      _ => false,
+    };
+    if (data.length > (png ? 64 : 12) * 1024) {
+      throw const CollaborationIssue('limit');
+    }
     final notify = _notify;
     final events = notify == null ? null : ReceivePort();
     final timer = Stopwatch()..start();
@@ -300,6 +307,16 @@ class CollaborationIssue implements Exception {
     'unsupported' => '被控端版本不支持此操作。',
     'unavailable' => '系统暂时无法完成此操作。',
     'invalid' => '输入无效，或文本超出会话限制。',
+    'empty_clipboard' => '剪贴板中没有可同步的文本。',
+    'clipboard_invalid' => '剪贴板内容无效，已取消传输。',
+    'no_image' => '剪贴板中没有可传输的图片。',
+    'image_unsupported' => '当前会话不支持图片剪贴板，请使用文件传输。',
+    'image_unconfirmed' => '图片提交结果待确认，请先检查远端剪贴板。',
+    'image_limit' => '图片过大或格式不受支持，请使用文件传输（PNG 上限 8 MiB、约 1678 万像素）。',
+    'file_clipboard' => '请通过文件双栏复制和粘贴文件。',
+    'clipboard_scope' => '请从远端共享范围内的同一目录复制文件或文件夹。',
+    'clipboard_limit' => '一次最多取回 32 项，路径过长时请分批复制。',
+    'no_files' => '请先在被控端复制文件或文件夹。',
     'limit' => '所选内容超过单次操作的限制。',
     'missing' => '该文件或目录已不存在。',
     'not_empty' => '目录内容已经变化，请刷新后重试。',

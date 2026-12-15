@@ -75,8 +75,8 @@ pub struct IceServer {
 #[cfg(target_os = "windows")]
 pub use native_receive::DecodeOutput;
 pub use native_transport::{
-    DesktopView, NATIVE_ACTIVATE, NATIVE_FALLBACK_H264, NativeLink, advertise_native_media,
-    native_decode_capabilities, native_decode_capabilities_for,
+    DesktopView, NATIVE_ACTIVATE, NATIVE_FALLBACK_H264, NATIVE_FIRST_FRAME_TIMEOUT, NativeLink,
+    advertise_native_media, native_decode_capabilities, native_decode_capabilities_for,
 };
 pub use peer::{
     Codec, DesktopMediaSettings, DesktopPipes, EncodingPreference, HostMedia, HostPeer, IceOptions,

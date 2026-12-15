@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use nexdesk_transport::{VideoCodec, VideoFrame};
+use nexdesk_transport::{NativeStartupStage, TransportStats, VideoCodec, VideoFrame};
 use tokio::{
     runtime::Handle,
     sync::{Notify, mpsc, oneshot},
@@ -19,11 +19,10 @@ use crate::{
     Codec, ControlPipe, DesktopPipes, FrameSize, MediaError, MediaStats, NativeLink, PixelFrame,
     VideoColorSpace,
     native_send::METADATA_SIZE,
-    native_transport::{NATIVE_ACTIVATE, NATIVE_FALLBACK_H264},
+    native_transport::{NATIVE_ACTIVATE, NATIVE_FALLBACK_H264, NATIVE_FIRST_FRAME_TIMEOUT},
     still::StillReceiver,
 };
 
-const FIRST_PICTURE: Duration = Duration::from_secs(4);
 const MAX_PENDING_PICTURES: usize = 32;
 
 pub enum DecodeOutput {
@@ -80,7 +79,44 @@ struct Decoded {
     chroma_444: bool,
     failed_444: bool,
     codec: Option<Codec>,
+    startup: FirstPicture,
     ended: bool,
+}
+
+// Keep decoder errors across retries. Otherwise track whether the current
+// prediction chain needs a new key frame or the decoder is processing input.
+#[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd)]
+enum FirstPicture {
+    #[default]
+    Waiting,
+    Received,
+    NeedsKeyFrame,
+    Decoding,
+    DecodeError,
+    DecoderUnavailable,
+}
+
+impl FirstPicture {
+    fn observe(self, next: Self) -> Self {
+        match (self, next) {
+            (Self::Decoding, Self::NeedsKeyFrame) => Self::NeedsKeyFrame,
+            _ => self.max(next),
+        }
+    }
+
+    fn failure(self, timed_out: bool, stats: &TransportStats) -> &'static str {
+        match self {
+            Self::DecoderUnavailable => "first_frame_decoder_unavailable",
+            _ if !timed_out => "first_frame_closed",
+            Self::DecodeError => "first_frame_decode_error",
+            Self::Decoding => "first_frame_no_output",
+            Self::NeedsKeyFrame => "first_frame_needs_keyframe",
+            Self::Received => "first_frame_rejected",
+            Self::Waiting if stats.video_frames_received > 0 => "first_frame_no_output",
+            Self::Waiting if stats.packets_received > 0 => "first_frame_incomplete",
+            Self::Waiting => "first_frame_no_packets",
+        }
+    }
 }
 
 impl Pictures {
@@ -186,17 +222,65 @@ impl NativeView {
             exact: false,
             _stop: Some(stop),
         };
-        let first = timeout(FIRST_PICTURE, view.next_frame())
-            .await
-            .map_err(|_| MediaError::VideoTimeout)??
-            .ok_or(MediaError::VideoTimeout)?;
-        if !view
-            .pipes
-            .as_ref()
-            .is_some_and(|pipes| pipes.control.send(NATIVE_ACTIVATE))
+        view.link
+            .diagnostics
+            .advance_startup(NativeStartupStage::FirstFrameWait);
+        let started = tokio::time::Instant::now();
+        let first = match timeout(NATIVE_FIRST_FRAME_TIMEOUT, view.next_frame()).await {
+            Ok(Ok(Some(frame))) => frame,
+            result => {
+                let stats = view.link.endpoint.stats();
+                let timed_out = result.is_err();
+                let stage = view
+                    .pictures
+                    .state
+                    .lock()
+                    .map_err(|_| MediaError::NativeTransport)?
+                    .startup;
+                view.link.diagnostics.fail_terminal(
+                    stage.failure(timed_out, &stats),
+                    format!(
+                        "packets={} frames={} dropped={} nacks={} key_requests={} elapsed_ms={}",
+                        stats.packets_received,
+                        stats.video_frames_received,
+                        stats.video_frames_dropped,
+                        stats.video_nacks_sent,
+                        stats.keyframe_requests_sent,
+                        started.elapsed().as_millis(),
+                    ),
+                );
+                return Err(if timed_out {
+                    MediaError::VideoTimeout
+                } else {
+                    MediaError::NativeTransport
+                });
+            }
+        };
+        view.link
+            .diagnostics
+            .advance_startup(NativeStartupStage::FirstFrameDecoded);
+        view.link.diagnostics.note(
+            "first_frame_decoded",
+            format!(
+                "controller decoded video elapsed_ms={}",
+                started.elapsed().as_millis()
+            ),
+        );
+        if view.link.endpoint.is_closed()
+            || !view
+                .pipes
+                .as_ref()
+                .is_some_and(|pipes| pipes.control.send(NATIVE_ACTIVATE))
         {
+            view.link
+                .diagnostics
+                .fail_terminal("first_frame_activation_failed", "control queue unavailable");
             return Err(MediaError::NativeTransport);
         }
+        view.link.diagnostics.note(
+            "native_activation_queued",
+            "controller queued video activation",
+        );
         view.first = Some(first);
         Ok(view)
     }
@@ -397,11 +481,26 @@ async fn decode_video(
     };
     let mut waiting_for_picture = None;
     let mut allow_444 = prefer_hardware && link.chroma_444;
+    let mut startup = true;
+    let mut first_packet = Some(std::time::Instant::now());
     while let Some(packet) = tokio::select! {
         biased;
         _ = &mut stopped => None,
         packet = endpoint.recv_video() => packet,
     } {
+        if let Some(started) = first_packet.take() {
+            link.diagnostics.note(
+                "first_video_frame_received",
+                format!("elapsed_ms={}", started.elapsed().as_millis()),
+            );
+        }
+        // Skip all diagnostic locking once a picture has been published.
+        let observe = move |stage| {
+            if startup && let Ok(mut state) = pictures.state.lock() {
+                state.startup = state.startup.observe(stage);
+            }
+        };
+        observe(FirstPicture::Received);
         let Some(AccessUnit { metadata, payload }) = AccessUnit::parse(&packet) else {
             continue;
         };
@@ -435,10 +534,12 @@ async fn decode_video(
             });
         let gap = last_id.is_some_and(|last| last.wrapping_add(1) != packet.frame_id);
         if !key && (needs_idr || changed_format || gap) {
+            observe(FirstPicture::NeedsKeyFrame);
             needs_idr = true;
             endpoint.request_keyframe();
             continue;
         }
+        observe(FirstPicture::Decoding);
         if changed_format {
             drop(decoder.take());
             pending.clear();
@@ -459,6 +560,7 @@ async fn decode_video(
                     ))
                 }
                 _ if advanced => {
+                    observe(FirstPicture::DecodeError);
                     if control.try_send(NATIVE_FALLBACK_H264.to_vec()).is_ok() {
                         selected = Codec::H264;
                         if metadata.chroma_444 {
@@ -470,7 +572,10 @@ async fn decode_video(
                     }
                     continue;
                 }
-                _ => return,
+                _ => {
+                    observe(FirstPicture::DecoderUnavailable);
+                    return;
+                }
             }
         }
         let Some((_, _, _, _, active)) = &mut decoder else {
@@ -505,6 +610,7 @@ async fn decode_video(
                         return;
                     };
                     if published {
+                        startup = false;
                         waiting_for_picture = None;
                     }
                     if consumed {
@@ -534,9 +640,16 @@ async fn decode_video(
                     waiting_for_picture = None;
                     break;
                 }
-                Ok(DecodeOutput::NeedsKeyFrame) => break,
-                Err(MediaError::CodecUnavailable) if !advanced => return,
+                Ok(DecodeOutput::NeedsKeyFrame) => {
+                    observe(FirstPicture::NeedsKeyFrame);
+                    break;
+                }
+                Err(MediaError::CodecUnavailable) if !advanced => {
+                    observe(FirstPicture::DecoderUnavailable);
+                    return;
+                }
                 Err(_) => {
+                    observe(FirstPicture::DecodeError);
                     unusable = true;
                     break;
                 }
@@ -575,6 +688,98 @@ async fn decode_video(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_decoder_keyframe_request_survives_rejected_packets_until_retry() {
+        use FirstPicture::*;
+        let stats = TransportStats::default();
+        let retry = Decoding.observe(NeedsKeyFrame).observe(Received);
+        assert_eq!(retry.failure(true, &stats), "first_frame_needs_keyframe");
+        assert_eq!(
+            retry.observe(Decoding).failure(true, &stats),
+            "first_frame_no_output"
+        );
+        assert_eq!(
+            DecodeError.observe(NeedsKeyFrame).failure(true, &stats),
+            "first_frame_decode_error"
+        );
+    }
+
+    #[test]
+    fn first_picture_diagnostics_only_infer_observed_stages() {
+        let mut stats = TransportStats::default();
+        assert_eq!(
+            FirstPicture::Waiting.failure(true, &stats),
+            "first_frame_no_packets"
+        );
+        stats.packets_received = 4;
+        assert_eq!(
+            FirstPicture::Waiting.failure(true, &stats),
+            "first_frame_incomplete"
+        );
+        stats.video_frames_received = 1;
+        assert_eq!(
+            FirstPicture::Waiting.failure(true, &stats),
+            "first_frame_no_output"
+        );
+        for (stage, reason) in [
+            (FirstPicture::Received, "first_frame_rejected"),
+            (FirstPicture::NeedsKeyFrame, "first_frame_needs_keyframe"),
+            (FirstPicture::Decoding, "first_frame_no_output"),
+            (FirstPicture::DecodeError, "first_frame_decode_error"),
+        ] {
+            assert_eq!(stage.failure(true, &stats), reason);
+            assert_eq!(stage.failure(false, &stats), "first_frame_closed");
+        }
+        assert_eq!(
+            FirstPicture::DecoderUnavailable.failure(false, &stats),
+            "first_frame_decoder_unavailable",
+        );
+    }
+
+    #[tokio::test]
+    async fn closing_the_path_before_video_is_not_a_first_picture_timeout() {
+        use nexdesk_transport::{Endpoint, EndpointConfig, NativeDiagnostics, Role};
+        let (network, incoming) = mpsc::channel(16);
+        let (outgoing, _peer) = mpsc::channel(16);
+        let diagnostics = NativeDiagnostics::default();
+        let endpoint = Endpoint::connect_datagrams_with_diagnostics(
+            incoming,
+            outgoing,
+            [7; 32].into(),
+            8,
+            Role::Controller,
+            EndpointConfig::default(),
+            diagnostics.clone(),
+        )
+        .unwrap();
+        let link = NativeLink {
+            endpoint: Arc::new(endpoint),
+            path: crate::IcePathStats {
+                protocol: "udp".into(),
+                relay_protocol: None,
+                local_relay: None,
+                local_scope: "local".into(),
+                remote_scope: "local".into(),
+                relayed: false,
+                rtt_ms: 0.0,
+            },
+            codec: Codec::H264,
+            bt709_full: false,
+            chroma_444: false,
+            start_chroma_444: false,
+            diagnostics: diagnostics.clone(),
+            ice_closed: tokio::sync::watch::channel(()).1,
+        };
+        drop(network);
+        let result = NativeView::start(link, false, false, false, false, true).await;
+        assert!(matches!(result, Err(MediaError::NativeTransport)));
+        assert_eq!(diagnostics.latest().unwrap().code, "first_frame_closed");
+        assert_eq!(
+            diagnostics.startup_stage(),
+            Some(NativeStartupStage::FirstFrameWait)
+        );
+    }
 
     #[tokio::test]
     async fn software_receive_only_advertises_portable_h264() {

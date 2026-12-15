@@ -140,6 +140,10 @@ class RemoteSurface extends StatefulWidget {
     this.scaleCursor = true,
     this.remoteOs,
     this.modifierMapping,
+    this.mapAtDestination = false,
+    this.ignoredShortcuts = const [],
+    this.beforePaste,
+    this.afterCopy,
     this.onShortcut,
     this.onSelectPreview,
     this.onOpenPreview,
@@ -152,7 +156,8 @@ class RemoteSurface extends StatefulWidget {
   final bool canInput;
   final bool suppressLocalIme;
   final RemoteImeMode imeMode;
-  final Future<void> Function(String text)? onCommitText;
+  final Future<void> Function(String text, bool Function() active)?
+  onCommitText;
   final SurfaceScale scale;
   final int? zoomPercent;
   final SurfaceMeasurements? measurements;
@@ -161,7 +166,12 @@ class RemoteSurface extends StatefulWidget {
   final bool invertWheel, swapButtons, forwardShortcuts;
   final bool scaleCursor;
   final String? remoteOs;
-  final MacModifierMapping? modifierMapping;
+  final RemoteKeyMapping? modifierMapping;
+  // A wall sends physical keys to its controller, which maps each target.
+  final bool mapAtDestination;
+  final List<SessionHotkey> ignoredShortcuts;
+  final Future<bool> Function()? beforePaste;
+  final VoidCallback? afterCopy;
   final bool Function(KeyEvent)? onShortcut;
   final VoidCallback? onSelectPreview, onOpenPreview;
 
@@ -179,6 +189,13 @@ class _RemoteSurfaceState extends State<RemoteSurface>
   final _horizontal = ScrollController();
   final _cursorPosition = ValueNotifier<Offset?>(null);
   final _pressedMappedKeys = <PhysicalKeyboardKey, int>{};
+  final _deferredModifiers = <PhysicalKeyboardKey, bool>{};
+  final _ignoredKeys = <PhysicalKeyboardKey>{};
+  bool _skipPaste = false;
+  int _pendingPastes = 0;
+  int _pendingPointers = 0;
+  ModalRoute<dynamic>? _route;
+  bool get _current => _appActive && _route?.isCurrent != false;
   int _keyEpoch = 0;
   StreamSubscription<int>? _cursorSubscription;
   MouseCursor _cursor = SystemMouseCursors.basic;
@@ -194,19 +211,39 @@ class _RemoteSurfaceState extends State<RemoteSurface>
 
   void _compositionChanged() {
     // The IME may consume the key-up of a modifier pressed before composing.
-    if (_localIme.isComposing && _pressedMappedKeys.isNotEmpty) _release();
+    if (_localIme.isComposing &&
+        (_pressedMappedKeys.isNotEmpty ||
+            _deferredModifiers.isNotEmpty ||
+            _pendingPastes > 0)) {
+      _release();
+    }
   }
 
   void _syncLocalIme() {
-    final active = widget.canInput && widget.focus.hasFocus && _appActive;
+    final active = widget.canInput && widget.focus.hasPrimaryFocus && _current;
     final local = _localImeEnabled;
     final controller = RemoteImeController.instance;
-    if (!active || !local) _localIme.reset();
+    if (!active || (!local && _localIme.attached)) _localIme.reset();
     controller.setSuppressed(this, active && !local && widget.suppressLocalIme);
     if (active && local) {
       // Restore the HWND before TextInput.show, even during a focus handoff.
       if (!_localIme.attached) controller.releaseAll();
-      _localIme.open(widget.onCommitText!);
+      final commit = widget.onCommitText!;
+      _localIme.open((text) {
+        // A suspended RPC may complete after focus has left and returned.
+        // Check this same input epoch before every remaining UTF-8 chunk.
+        final epoch = _keyEpoch;
+        return commit(
+          text,
+          () =>
+              mounted &&
+              epoch == _keyEpoch &&
+              _current &&
+              widget.canInput &&
+              widget.focus.hasPrimaryFocus &&
+              _localIme.attached,
+        );
+      });
       _scheduleCaret();
     }
   }
@@ -253,8 +290,14 @@ class _RemoteSurfaceState extends State<RemoteSurface>
     _appActive = lifecycle == null || lifecycle == AppLifecycleState.resumed;
     _localIme.composingText.addListener(_compositionChanged);
     widget.focus.addListener(_syncLocalIme);
-    _syncLocalIme();
     _listenCursor();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _route = ModalRoute.of(context);
+    _syncLocalIme();
   }
 
   @override
@@ -267,6 +310,13 @@ class _RemoteSurfaceState extends State<RemoteSurface>
     final inputChanged =
         old.imeMode != widget.imeMode ||
         (old.onCommitText == null) != (widget.onCommitText == null);
+    final keyboardChanged =
+        old.remoteOs != widget.remoteOs ||
+        old.modifierMapping != widget.modifierMapping ||
+        old.mapAtDestination != widget.mapAtDestination ||
+        old.forwardShortcuts != widget.forwardShortcuts ||
+        (old.beforePaste == null) != (widget.beforePaste == null) ||
+        !listEquals(old.ignoredShortcuts, widget.ignoredShortcuts);
     if (old.viewer != widget.viewer || old.generation != widget.generation) {
       _lastAnchor = null;
     }
@@ -284,6 +334,7 @@ class _RemoteSurfaceState extends State<RemoteSurface>
     }
     if (old.measurements != widget.measurements) old.measurements?.detach(this);
     if (inputChanged ||
+        keyboardChanged ||
         old.focus != widget.focus ||
         old.canInput && !widget.canInput ||
         old.generation != widget.generation ||
@@ -323,11 +374,21 @@ class _RemoteSurfaceState extends State<RemoteSurface>
     super.dispose();
   }
 
-  void _release() {
+  void _clearKeyboard() {
     _keyEpoch++;
+    if (_pendingPastes > 0) _localIme.cancelPending();
+    _pendingPastes = 0;
+    _pendingPointers = 0;
+    _skipPaste = false;
+    _deferredModifiers.clear();
+    _ignoredKeys.clear();
+    _pressedMappedKeys.clear();
+  }
+
+  void _release() {
+    _clearKeyboard();
     _cancelMove();
     _cursorPosition.value = null;
-    _pressedMappedKeys.clear();
     _buttons = 0;
     _wheelRemainder = Offset.zero;
     widget.send(widget.viewer, DesktopAction.release);
@@ -343,7 +404,7 @@ class _RemoteSurfaceState extends State<RemoteSurface>
     _pendingMove = null;
     final point = _latestMove;
     _latestMove = null;
-    if (!mounted || !widget.canInput || point == null) return;
+    if (!mounted || !_current || !widget.canInput || point == null) return;
     _lastMove = _motion.elapsedMilliseconds;
     widget.send(
       widget.viewer,
@@ -355,12 +416,26 @@ class _RemoteSurfaceState extends State<RemoteSurface>
   }
 
   KeyEventResult _key(FocusNode _, KeyEvent event) {
+    if (!_current) return KeyEventResult.ignored;
     final physical = event.physicalKey;
     // Windows can report VK_PROCESSKEY before the first composing update.
     // Let the platform handle it without running session or ancestor shortcuts.
     if (_localImeEnabled && (_localIme.isComposing || _isImeKey(event))) {
       _localIme.noteInputKey(event);
       return KeyEventResult.skipRemainingHandlers;
+    }
+    if (_ignoredKeys.contains(physical)) {
+      if (event is KeyUpEvent) _ignoredKeys.remove(physical);
+      return KeyEventResult.ignored;
+    }
+    if (event is KeyUpEvent && _deferredModifiers.containsKey(physical)) {
+      if (_deferredModifiers.remove(physical) == true) {
+        return KeyEventResult.ignored;
+      }
+      // A standalone modifier tap was not part of an ignored shortcut.
+      _sendKey(physical, true);
+      _sendKey(physical, false);
+      return KeyEventResult.handled;
     }
     if (widget.canInput &&
         event is KeyUpEvent &&
@@ -370,6 +445,33 @@ class _RemoteSurfaceState extends State<RemoteSurface>
     }
     final keyboard = HardwareKeyboard.instance;
     if (widget.canInput &&
+        event is KeyDownEvent &&
+        widget.ignoredShortcuts.isNotEmpty &&
+        widget.ignoredShortcuts.contains(
+          SessionHotkey(
+            event.logicalKey.keyId,
+            SessionHotkey.activeModifiers(),
+          ),
+        )) {
+      final held = [
+        ..._deferredModifiers.keys,
+        ..._pressedMappedKeys.keys.where(_isModifier),
+      ];
+      if (_pressedMappedKeys.isNotEmpty) _release();
+      // The same held modifier can still be used with a later remote chord.
+      for (final key in held) {
+        _deferredModifiers[key] = true;
+      }
+      _ignoredKeys.add(physical);
+      return KeyEventResult.ignored;
+    }
+    if (widget.onShortcut?.call(event) == true) {
+      // Session shortcuts release the destination before running an action.
+      // Retire local deferred edges too, including a still-pending paste.
+      if (event is KeyDownEvent) _clearKeyboard();
+      return KeyEventResult.handled;
+    }
+    if (widget.canInput &&
         _localImeEnabled &&
         !keyboard.isControlPressed &&
         !keyboard.isAltPressed &&
@@ -378,7 +480,6 @@ class _RemoteSurfaceState extends State<RemoteSurface>
       _localIme.noteInputKey(event);
       return KeyEventResult.skipRemainingHandlers;
     }
-    if (widget.onShortcut?.call(event) == true) return KeyEventResult.handled;
     if (!widget.canInput) return KeyEventResult.ignored;
     final usage = physical.usbHidUsage;
     if (usage < 0x00070004 || usage > 0x000700e7) return KeyEventResult.ignored;
@@ -394,8 +495,37 @@ class _RemoteSurfaceState extends State<RemoteSurface>
         return KeyEventResult.ignored;
       }
     }
+    if (event is KeyRepeatEvent && !_pressedMappedKeys.containsKey(physical)) {
+      return KeyEventResult.ignored;
+    }
+    // Do not send even the modifier down for a local-only chord. In
+    // particular, sending Windows down/up on its own opens the Start menu.
+    if (event is KeyDownEvent &&
+        _isModifier(physical) &&
+        widget.ignoredShortcuts.isNotEmpty) {
+      final mods = SessionHotkey.activeModifiers();
+      if (widget.ignoredShortcuts.any(
+        (binding) => binding.modifiers & mods == mods,
+      )) {
+        _deferredModifiers[physical] = false;
+        return KeyEventResult.handled;
+      }
+    }
+    if (event is KeyDownEvent && !_flushModifiers()) {
+      return KeyEventResult.handled;
+    }
     _sendKey(physical, event is! KeyUpEvent);
     return KeyEventResult.handled;
+  }
+
+  static bool _isModifier(PhysicalKeyboardKey key) =>
+      key.usbHidUsage >= 0x700e0 && key.usbHidUsage <= 0x700e7;
+
+  bool _flushModifiers() {
+    if (_deferredModifiers.isEmpty) return true;
+    final keys = _deferredModifiers.keys.toList();
+    _deferredModifiers.clear();
+    return keys.every((key) => _sendKey(key, true));
   }
 
   static bool _isImeKey(KeyEvent event) {
@@ -422,37 +552,98 @@ class _RemoteSurfaceState extends State<RemoteSurface>
         event.logicalKey.keyLabel.startsWith('Numpad');
   }
 
-  void _sendKey(PhysicalKeyboardKey physical, bool down) {
+  int _mappedUsage(int usage) =>
+      remoteKeyUsage(usage, widget.remoteOs, widget.modifierMapping);
+
+  bool get _clipboardModifier {
+    final command =
+        widget.remoteOs == 'macOS' ||
+        widget.remoteOs == null &&
+            defaultTargetPlatform == TargetPlatform.macOS;
+    final expected = command ? 0x700e3 : 0x700e0;
+    var held = false;
+    for (final usage in _pressedMappedKeys.values) {
+      if (usage < 0x700e0 || usage > 0x700e7) continue;
+      final target = widget.mapAtDestination ? _mappedUsage(usage) : usage;
+      if ((target & ~4) != expected) return false;
+      held = true;
+    }
+    return held;
+  }
+
+  bool _sendKey(PhysicalKeyboardKey physical, bool down) {
+    final firstDown = down && !_pressedMappedKeys.containsKey(physical);
+    final paste =
+        firstDown && physical == PhysicalKeyboardKey.keyV && _clipboardModifier
+        ? widget.beforePaste
+        : null;
+    final copy =
+        firstDown &&
+            (physical == PhysicalKeyboardKey.keyC ||
+                physical == PhysicalKeyboardKey.keyX) &&
+            _clipboardModifier
+        ? widget.afterCopy
+        : null;
     final sent = sendMappedKey(
       _pressedMappedKeys,
       physical,
-      remoteKeyUsage(
-        physical.usbHidUsage,
-        widget.remoteOs,
-        widget.modifierMapping,
-      ),
+      widget.mapAtDestination
+          ? physical.usbHidUsage
+          : _mappedUsage(physical.usbHidUsage),
       down: down,
       send: (usage) {
-        bool dispatch() => widget.send(
-          widget.viewer,
-          DesktopAction.key,
-          generation: widget.generation,
-          code: usage,
-          down: down,
-        );
+        bool dispatch() {
+          if (_skipPaste && physical == PhysicalKeyboardKey.keyV) {
+            if (!down) _skipPaste = false;
+            return true;
+          }
+          final ok = widget.send(
+            widget.viewer,
+            DesktopAction.key,
+            generation: widget.generation,
+            code: usage,
+            down: down,
+          );
+          if (ok) copy?.call();
+          return ok;
+        }
+
         // Resolve key mapping synchronously so a queued key-up still matches
         // its key-down. A release cancels pending edges without delaying it.
         final epoch = _keyEpoch;
-        if (_localImeEnabled &&
-            _localIme.deferKey(() {
-              if (mounted && epoch == _keyEpoch && !dispatch()) _release();
-            })) {
+        bool active() =>
+            mounted &&
+            epoch == _keyEpoch &&
+            widget.canInput &&
+            widget.focus.hasFocus &&
+            _current;
+        if (paste != null) {
+          _pendingPastes++;
+          _localIme.enqueue(() async {
+            if (!active()) return;
+            var ready = false;
+            try {
+              ready = await paste();
+            } catch (_) {
+              // Never paste stale remote data on a failed local read or RPC.
+            }
+            if (!active()) return;
+            _pendingPastes--;
+            _skipPaste = !ready;
+            if (!dispatch()) _release();
+          });
+          return true;
+        }
+        if (_localIme.deferKey(() {
+          if (active() && !dispatch()) _release();
+        })) {
           return true;
         }
         return dispatch();
       },
     );
     if (!sent) _release();
+    return sent;
   }
 
   (int, int) _point(Offset offset, Size size) {
@@ -461,31 +652,56 @@ class _RemoteSurfaceState extends State<RemoteSurface>
     return (axis(offset.dx, size.width), axis(offset.dy, size.height));
   }
 
+  // A click must not pass a queued Ctrl+V or its modifier-up. Never retain
+  // unbounded mouse motion while waiting for the clipboard or a text commit.
+  void _orderedPointer(VoidCallback send) {
+    if (_pendingPointers >= 64) {
+      _release();
+      return;
+    }
+    final epoch = _keyEpoch;
+    if (_localIme.deferKey(() {
+      if (!mounted || epoch != _keyEpoch) return;
+      _pendingPointers--;
+      if (_current && widget.canInput && widget.focus.hasPrimaryFocus) send();
+    })) {
+      _pendingPointers++;
+    } else {
+      send();
+    }
+  }
+
   void _pointer(PointerEvent event, Size size, {bool buttonEvent = false}) {
-    if (size.isEmpty || event.kind != PointerDeviceKind.mouse) return;
+    if (!_current || size.isEmpty || event.kind != PointerDeviceKind.mouse) {
+      return;
+    }
     _trackCursor(event.localPosition, size);
     if (!widget.canInput) return;
     final (x, y) = _point(event.localPosition, size);
     final changed = _buttons ^ event.buttons;
     if (buttonEvent || changed != 0) {
+      if (!_flushModifiers()) return;
       _cancelMove();
-      for (var index = 0; index < 5; index++) {
-        final bit = 1 << index;
-        if (changed & bit != 0) {
-          widget.send(
-            widget.viewer,
-            DesktopAction.button,
-            generation: widget.generation,
-            x: x,
-            y: y,
-            code: widget.swapButtons && index < 2 ? 2 - index : index + 1,
-            down: event.buttons & bit != 0,
-          );
+      _orderedPointer(() {
+        for (var index = 0; index < 5; index++) {
+          final bit = 1 << index;
+          if (changed & bit != 0) {
+            widget.send(
+              widget.viewer,
+              DesktopAction.button,
+              generation: widget.generation,
+              x: x,
+              y: y,
+              code: widget.swapButtons && index < 2 ? 2 - index : index + 1,
+              down: event.buttons & bit != 0,
+            );
+          }
         }
-      }
+      });
       _buttons = event.buttons;
       return;
     }
+    if (_pendingPointers > 0 || _pendingPastes > 0) return;
     _latestMove = (x, y);
     final remaining = 4 - (_motion.elapsedMilliseconds - _lastMove);
     if (remaining <= 0) {
@@ -501,7 +717,9 @@ class _RemoteSurfaceState extends State<RemoteSurface>
   }
 
   void _wheel(Offset position, Offset delta, Size size) {
-    if (!widget.canInput || size.isEmpty || !delta.isFinite) return;
+    if (!_current || !widget.canInput || size.isEmpty || !delta.isFinite) {
+      return;
+    }
     final direction = widget.invertWheel ? -1 : 1;
     final units =
         Offset(delta.dx, -delta.dy) *
@@ -512,23 +730,26 @@ class _RemoteSurfaceState extends State<RemoteSurface>
     _wheelRemainder =
         units - Offset(horizontal.toDouble(), vertical.toDouble());
     if (horizontal == 0 && vertical == 0) return;
+    if (!_flushModifiers()) return;
     _cancelMove();
 
     final (x, y) = _point(position, size);
-    widget.send(
-      widget.viewer,
-      DesktopAction.move,
-      generation: widget.generation,
-      x: x,
-      y: y,
-    );
-    widget.send(
-      widget.viewer,
-      DesktopAction.wheel,
-      generation: widget.generation,
-      x: horizontal.clamp(-1200, 1200),
-      y: vertical.clamp(-1200, 1200),
-    );
+    _orderedPointer(() {
+      widget.send(
+        widget.viewer,
+        DesktopAction.move,
+        generation: widget.generation,
+        x: x,
+        y: y,
+      );
+      widget.send(
+        widget.viewer,
+        DesktopAction.wheel,
+        generation: widget.generation,
+        x: horizontal.clamp(-1200, 1200),
+        y: vertical.clamp(-1200, 1200),
+      );
+    });
   }
 
   @override
@@ -698,6 +919,7 @@ class _RemoteSurfaceState extends State<RemoteSurface>
   );
 
   void _focusOnPointerDown() {
+    if (!_current) return;
     if (!widget.canInput && widget.onShortcut == null) return;
     final focus = widget.focus;
     if (focus.hasFocus && _localImeEnabled && !_localIme.attached) {
@@ -710,7 +932,7 @@ class _RemoteSurfaceState extends State<RemoteSurface>
       // The field's tap-outside handler runs later in this pointer dispatch
       // and can otherwise replace our focus request with its enclosing scope.
       scheduleMicrotask(() {
-        if (mounted && widget.focus == focus && _appActive) {
+        if (mounted && widget.focus == focus && _current) {
           focus.requestFocus();
         }
       });
@@ -720,24 +942,27 @@ class _RemoteSurfaceState extends State<RemoteSurface>
   }
 
   void _previewTap(Offset position, Size size, int button) {
+    if (!_current) return;
     widget.onSelectPreview?.call();
     if (!widget.canInput && widget.suppressLocalIme && _appActive) {
       RemoteImeController.instance.preparePreviewFocus(widget.focus);
     }
     widget.focus.requestFocus();
-    if (!widget.canInput || size.isEmpty) return;
+    if (!widget.canInput || size.isEmpty || !_flushModifiers()) return;
     final (x, y) = _point(position, size);
-    for (final down in [true, false]) {
-      widget.send(
-        widget.viewer,
-        DesktopAction.button,
-        generation: widget.generation,
-        x: x,
-        y: y,
-        code: widget.swapButtons ? 3 - button : button,
-        down: down,
-      );
-    }
+    _orderedPointer(() {
+      for (final down in [true, false]) {
+        widget.send(
+          widget.viewer,
+          DesktopAction.button,
+          generation: widget.generation,
+          x: x,
+          y: y,
+          code: widget.swapButtons ? 3 - button : button,
+          down: down,
+        );
+      }
+    });
   }
 
   Widget _surface(Size size, Widget texture, {required bool scaledCursor}) =>

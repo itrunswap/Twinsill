@@ -15,6 +15,20 @@ use crate::error::*;
 const MAX_RTX_INTERVAL_IN_MS: u16 = 1600;
 const MAX_RTX_COUNT: u16 = 7; // total 7 requests (Rc)
 
+fn next_interval(value: u16) -> u16 {
+    value.saturating_mul(2).min(MAX_RTX_INTERVAL_IN_MS)
+}
+
+pub(super) fn transaction_timeout(mut interval: u16) -> Duration {
+    (0..MAX_RTX_COUNT)
+        .map(|_| {
+            let delay = Duration::from_millis(u64::from(interval));
+            interval = next_interval(interval);
+            delay
+        })
+        .sum()
+}
+
 async fn on_rtx_timeout(
     conn: &Arc<dyn Conn + Send + Sync>,
     tr_map: &Arc<Mutex<TransactionMap>>,
@@ -32,11 +46,7 @@ async fn on_rtx_timeout(
         if let Some(tr) = tm.delete(tr_key) {
             if !tr
                 .write_result(TransactionResult {
-                    err: Some(Error::Other(format!(
-                        "{:?} {}",
-                        Error::ErrAllRetransmissionsFailed,
-                        tr_key
-                    ))),
+                    err: Some(Error::ErrAllRetransmissionsFailed),
                     ..Default::default()
                 })
                 .await
@@ -58,11 +68,7 @@ async fn on_rtx_timeout(
         if let Some(tr) = tm.delete(tr_key) {
             if !tr
                 .write_result(TransactionResult {
-                    err: Some(Error::Other(format!(
-                        "{:?} {}",
-                        Error::ErrAllRetransmissionsFailed,
-                        tr_key
-                    ))),
+                    err: Some(Error::ErrFailedToRetransmitTransaction),
                     ..Default::default()
                 })
                 .await
@@ -178,11 +184,7 @@ impl Transaction {
                     _ = timer.as_mut() => {
                         let rtx = n_rtx.fetch_add(1, Ordering::SeqCst);
 
-                        let mut val = interval.load(Ordering::SeqCst);
-                        val *= 2;
-                        if val > MAX_RTX_INTERVAL_IN_MS {
-                            val = MAX_RTX_INTERVAL_IN_MS;
-                        }
+                        let val = next_interval(interval.load(Ordering::SeqCst));
                         interval.store(val, Ordering::SeqCst);
 
                         done = on_rtx_timeout(&conn, &tr_map, &key, rtx + 1).await;

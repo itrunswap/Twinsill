@@ -16,6 +16,7 @@ import '../session/cascading_menu.dart';
 import '../session/display_preview_bar.dart';
 import '../session/floating_control_menu.dart';
 import '../session/session_controller.dart';
+import '../session/session_clipboard.dart';
 import '../session/session_display_menu.dart';
 import '../session/session_display_controller.dart';
 import '../session/session_display_modes.dart';
@@ -71,6 +72,14 @@ final class SessionDeckTab extends ChangeNotifier {
 
   SessionDisplayController? get session => _screen;
   bool get paused => _screen?._controlPaused ?? false;
+  bool ignoresShortcut(LogicalKeyboardKey key, int modifiers) {
+    final screen = _screen;
+    return screen != null &&
+        screen._focus.hasFocus &&
+        screen.canControl &&
+        screen._preferences.ignoresShortcut(key, modifiers);
+  }
+
   bool get forwardsKeyboardShortcuts {
     final screen = _screen;
     return screen != null &&
@@ -111,7 +120,7 @@ final class SessionDeckTab extends ChangeNotifier {
     return _carriedKeys.contains(key);
   }
 
-  void focusRemote() => _screen?._focus.requestFocus();
+  void focusRemote() => _screen?._requestRemoteFocus();
   void toggleControl() => _screen?._toggleControl();
   Future<Object?> connectionPrompt(Map<Object?, Object?> data) async =>
       _screen?._connectionPrompt(data);
@@ -136,7 +145,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   final _controlMenu = NdMenuController();
   late final _popovers =
       widget.deckTab?.popovers ??
-      SessionPopoverController(focusRemote: _focus.requestFocus);
+      SessionPopoverController(focusRemote: _requestRemoteFocus);
   final _surfaceKey = GlobalKey();
   late final _transfers = widget.transfers ?? TransferCenter(widget.native);
   int? _viewer, _texture;
@@ -194,7 +203,9 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   late bool _scaleCursor = _preferences.scaleCursor;
   bool _menuOpen = false;
   @override
-  RemoteImeMode? imeModeOverride;
+  late final clipboard = SessionClipboard(widget.launch.syncClipboard);
+  @override
+  late RemoteImeMode? imeModeOverride = widget.launch.imeModeOverride;
   late bool _controlPaused = widget.launch.controlPaused;
   late bool _ownsViewer = !widget.launch.fromWall;
   bool _appVisible = true, _appFocused = true;
@@ -202,6 +213,35 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   bool get _videoVisible => _active && _appVisible;
   bool _confirmingClose = false;
   bool _closing = false;
+  bool _restoreFocus = false;
+  ModalRoute<dynamic>? _route;
+  bool get _acceptsInput =>
+      mounted &&
+      _active &&
+      !_closing &&
+      !_confirmingClose &&
+      !_menuOpen &&
+      _route?.isCurrent != false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // Rebuild the surface and its clipboard binding whenever a local route
+    // covers this session. Check the live route again in async callbacks.
+    _route = ModalRoute.of(context);
+  }
+
+  void _requestRemoteFocus() {
+    if (!_acceptsInput || !_appFocused) return;
+    final focused = FocusManager.instance.primaryFocus?.context;
+    if (focused != null &&
+        (!focused.mounted ||
+            focused.findAncestorWidgetOfExactType<EditableText>() != null)) {
+      return;
+    }
+    _focus.requestFocus();
+  }
+
   WorkspacePreferences? _updatedPreferences;
   WorkspacePreferences get _preferences =>
       _updatedPreferences ?? widget.launch.preferences;
@@ -209,7 +249,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   void _applyImeSettings(WorkspacePreferences? settings) {
     _updatedPreferences = settings == null
         ? null
-        : widget.launch.preferences.withImeSettings(settings);
+        : _preferences.withImeSettings(settings);
   }
 
   @override
@@ -264,6 +304,9 @@ class _LanSessionScreenState extends State<LanSessionScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (_appFocused && state != AppLifecycleState.resumed) {
+      _restoreFocus = _acceptsInput && _focus.hasPrimaryFocus;
+    }
     _appFocused = state == AppLifecycleState.resumed;
     if (!_closing && state != AppLifecycleState.resumed) {
       _focus.unfocus();
@@ -279,13 +322,15 @@ class _LanSessionScreenState extends State<LanSessionScreen>
       _appVisible = visible;
       if (_active) _updateVideoVisibility();
     }
-    if (_appFocused && _active && !_menuOpen && !_closing) {
-      _focus.requestFocus();
+    if (_appFocused && _restoreFocus) {
+      _restoreFocus = false;
+      _requestRemoteFocus();
     }
   }
 
   void _activationChanged() {
     if (!_active) {
+      clipboard.cancelManual();
       _focus.unfocus();
       _menuOpen = false;
       if (!_closing) {
@@ -294,9 +339,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
       }
     } else {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _active && _appFocused && !_closing) {
-          _focus.requestFocus();
-        }
+        _requestRemoteFocus();
       });
     }
     _updateVideoVisibility();
@@ -410,7 +453,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
       }
       _ownsViewer = true;
       setState(() => _texture = texture);
-      if (_active && _appFocused) _focus.requestFocus();
+      _requestRemoteFocus();
       _notifyDeck();
       // Publish a new background tab's state before its slower polling starts.
       if (widget.deckTab != null && !_videoVisible) _refresh(id);
@@ -692,21 +735,26 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     if (_full && _active) await _fullscreen(false);
     if (!mounted) return;
     final tab = widget.deckTab;
-    // A deck keeps the engine alive for its other tabs. Release this viewer's
-    // frame callback before the wall registers a replacement.
-    if (tab != null) {
-      widget.native.preview.setVideoVisible(viewer, false);
-      setState(() => _texture = null);
-      await widget.native.preview.detachTexture(viewer);
-      if (!mounted) return;
-    }
+    // Even a standalone engine stays alive until the destination accepts.
+    widget.native.preview.setVideoVisible(viewer, false);
+    setState(() => _texture = null);
+    await widget.native.preview.detachTexture(viewer);
+    if (!mounted) return;
     _ownsViewer = false;
     final docked = tab == null
         ? await SessionWindow.close(
             returnViewer: viewer,
             controlPaused: _controlPaused,
+            syncClipboard: clipboard.enabled,
+            imeModeOverride: imeModeOverride,
           )
-        : await SessionWindow.dockTab(launch.viewer, viewer, _controlPaused);
+        : await SessionWindow.dockTab(
+            launch.viewer,
+            viewer,
+            _controlPaused,
+            syncClipboard: clipboard.enabled,
+            imeModeOverride: imeModeOverride,
+          );
     if (!mounted) return;
     if (docked) {
       tab?.onRemoved();
@@ -716,12 +764,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     _modes.addListener(_modesChanged);
     setState(() => _closing = false);
     NdToastOverlay.show(context, '无法移入屏幕墙，远程会话仍在此窗口中。');
-    if (tab != null) {
-      await _attach(viewer);
-    } else {
-      _updateVideoVisibility();
-      _focus.requestFocus();
-    }
+    await _attach(viewer);
   }
 
   void _selectDisplay(String? display) {
@@ -743,21 +786,27 @@ class _LanSessionScreenState extends State<LanSessionScreen>
       return;
     }
     for (final key in keys) {
-      widget.native.send(
+      if (!widget.native.send(
         viewer,
         DesktopAction.key,
         generation: _info.generation,
         code: key,
         down: true,
-      );
+      )) {
+        _release();
+        return;
+      }
     }
     for (final key in keys.reversed) {
-      widget.native.send(
+      if (!widget.native.send(
         viewer,
         DesktopAction.key,
         generation: _info.generation,
         code: key,
-      );
+      )) {
+        _release();
+        return;
+      }
     }
   }
 
@@ -796,6 +845,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   void dispose() {
     _resetQualityDefaults();
     if (widget.passwordPolicy == null) _passwords.dispose();
+    clipboard.dispose();
     WidgetsBinding.instance.removeObserver(this);
     if (widget.deckTab case final tab?) {
       if (tab._screen == this) tab._screen = null;
@@ -831,6 +881,17 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     if (!_active) return const SizedBox.expand();
     final viewer = _viewer;
     final texture = _texture;
+    if (_closing && viewer != null && texture == null) {
+      return const ColoredBox(
+        color: NexDeskPalette.videoBackdrop,
+        child: Center(
+          child: Text(
+            '正在移交会话…',
+            style: TextStyle(color: NexDeskPalette.glassText),
+          ),
+        ),
+      );
+    }
     final active = _frames.status == 2;
     return TransferScope(
       center: _transfers,
@@ -912,7 +973,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     if (mode == RemoteImeMode.local && !canLocalIme) return;
     _release();
     setState(() => imeModeOverride = mode);
-    if (_active && _appFocused && !_closing) _focus.requestFocus();
+    _requestRemoteFocus();
   }
 
   void _toggleControl() {
@@ -936,6 +997,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
 
   SessionShortcut? _sessionShortcutFor(LogicalKeyboardKey key, int modifiers) {
     if (!_active || _menuOpen || _closing) return null;
+    if (_preferences.ignoresShortcut(key, modifiers)) return null;
     for (final action in [
       SessionShortcut.fullscreen,
       SessionShortcut.windowsSecurity,
@@ -951,9 +1013,12 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   }
 
   bool _onShortcut(KeyEvent event) {
-    if (!_active || _menuOpen || _closing) return false;
+    if (!_acceptsInput || !_appFocused) return false;
     if (widget.deckTab?._ignoreCarriedKey(event) == true) return true;
-    if (_popovers.handleEscape(event)) return true;
+    if (_popovers.handleEscape(event)) {
+      if (event is KeyDownEvent) _release();
+      return true;
+    }
     if (event is KeyUpEvent) return _localShortcuts.remove(event.physicalKey);
     if (event is! KeyDownEvent) {
       return _localShortcuts.contains(event.physicalKey);
@@ -1002,33 +1067,39 @@ class _LanSessionScreenState extends State<LanSessionScreen>
       children: [
         ColoredBox(
           color: NexDeskPalette.videoBackdrop,
-          child: RemoteSurface(
-            key: _surfaceKey,
-            send: _sendSurfaceInput,
-            cursorChanges: widget.native.cursorChanges,
-            viewer: viewer,
-            texture: texture,
+          child: SessionClipboardBinding(
+            session: this,
             focus: _focus,
-            frameWidth: _frames.width,
-            frameHeight: _frames.height,
-            generation: _info.generation,
-            canInput: !_menuOpen && canControl,
-            imeMode: effectiveImeMode,
-            onCommitText: SessionToolActions(context, this).imeSender,
-            scale: _scale,
-            measurements: measurements,
-            zoomPercent: _zoomPercent,
-            liftShadows: _liftShadows,
-            wheelSpeed: _preferences.wheelSpeed,
-            invertWheel: _preferences.enabled('invert_wheel'),
-            swapButtons: _preferences.enabled('swap_buttons'),
-            forwardShortcuts: _preferences.forwardShortcuts,
-            scaleCursor: scaleCursor,
-            remoteOs: _info.remoteOs,
-            modifierMapping: _preferences.mapModifiers
-                ? _preferences.macModifierKeys
-                : null,
-            onShortcut: _onShortcut,
+            active: _acceptsInput,
+            child: RemoteSurface(
+              key: _surfaceKey,
+              send: _sendSurfaceInput,
+              cursorChanges: widget.native.cursorChanges,
+              viewer: viewer,
+              texture: texture,
+              focus: _focus,
+              frameWidth: _frames.width,
+              frameHeight: _frames.height,
+              generation: _info.generation,
+              canInput: _acceptsInput && canControl,
+              imeMode: effectiveImeMode,
+              onCommitText: SessionToolActions(context, this).imeSender(),
+              scale: _scale,
+              measurements: measurements,
+              zoomPercent: _zoomPercent,
+              liftShadows: _liftShadows,
+              wheelSpeed: _preferences.wheelSpeed,
+              invertWheel: _preferences.enabled('invert_wheel'),
+              swapButtons: _preferences.enabled('swap_buttons'),
+              forwardShortcuts: _preferences.forwardShortcuts,
+              scaleCursor: scaleCursor,
+              remoteOs: _info.remoteOs,
+              modifierMapping: _preferences.modifierMapping,
+              ignoredShortcuts: _preferences.ignoredShortcuts,
+              beforePaste: clipboard.beforePaste,
+              afterCopy: clipboard.afterCopy,
+              onShortcut: _onShortcut,
+            ),
           ),
         ),
         if (notice)
@@ -1060,8 +1131,8 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     bool down = false,
     String display = '',
   }) =>
-      !_closing &&
-      (action == DesktopAction.release || _active) &&
+      (!_closing || _ownsViewer) &&
+      (action == DesktopAction.release || _acceptsInput && _appFocused) &&
       widget.native.send(
         viewer,
         action,

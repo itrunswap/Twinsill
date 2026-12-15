@@ -755,9 +755,17 @@ async fn finish_native(
     answer: &DesktopAnswer,
     prefer_hardware_decode: bool,
 ) -> Result<DesktopView, SessionError> {
+    use crate::native_ice::NativeStartupStage;
+    // finish_desktop has authenticated the answer and validated its grant,
+    // requested capabilities and transport. Rejections never reach this point.
+    pending
+        .diagnostics()
+        .advance_startup(NativeStartupStage::Accepted);
     let link = pending
         .connect(candidates, key, crate::native_ice::Role::Controller)
         .await?;
+    link.diagnostics
+        .advance_startup(NativeStartupStage::IceSelected);
     let shell = answer
         .capabilities
         .is_some_and(|grant| grant.includes(Capabilities::SHELL));
@@ -777,8 +785,10 @@ async fn finish_native(
                 MediaError::VideoTimeout => NativeFallbackReason::FirstFrameTimeout,
                 _ => NativeFallbackReason::NativeStartupFailed,
             };
-            link.diagnostics
-                .fail_if_empty(reason.code(), reason.to_string());
+            if link.diagnostics.latest().is_none() {
+                link.diagnostics
+                    .fail_if_empty(reason.code(), reason.to_string());
+            }
             link.close().await;
             Err(reason.into())
         }

@@ -468,7 +468,9 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
   private var remoteTexture: RemoteTextureChannel?
   private var tabs: Set<Int64>
   private var pending: [(method: String, arguments: Any?, reply: FlutterResult?)] = []
-  private var pendingDock: [(id: Int64, viewer: Int64, paused: Bool)] = []
+  private var pendingDock: [(id: Int64, arguments: [Any], reply: FlutterResult)] = []
+  private var docking = Set<Int64>()
+  private var dockRequests: [Int64: UUID] = [:]
   private var ready = false
   private var transitioningFullscreen = false
   private var transitioningZoom: (frame: NSRect, toZoomed: Bool)?
@@ -541,6 +543,8 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
     windowChannel.setMethodCallHandler { [weak self] call, reply in
       guard let self else { reply(false); return }
       switch call.method {
+      case "clipboardStamp":
+        reply(self.window.isKeyWindow && NSApp.isActive ? NSPasteboard.general.changeCount : -1)
       case "startDrag":
         reply(self.window.startTitleDrag())
       case "minimize":
@@ -593,22 +597,35 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
       showHome()
       homeChannel.invokeMethod(call.method, arguments: call.arguments)
       reply(true)
+    case "dockStatus" where !files:
+      guard let args = call.arguments as? [Any], (3...5).contains(args.count),
+            let id = (args[0] as? NSNumber)?.int64Value else { reply(false); return }
+      if !docking.contains(id) {
+        reply(!tabs.contains(id))
+      } else if let index = pendingDock.firstIndex(where: { $0.id == id }) {
+        // AppKit never left fullscreen. Withdraw the unsent offer.
+        docking.remove(id)
+        let offer = pendingDock.remove(at: index)
+        offer.reply(false)
+        reply(false)
+      } else {
+        requestDock(id, arguments: args, reply: reply, query: true)
+      }
     case "dockTab" where !files:
-      guard let args = call.arguments as? [Any], args.count == 3,
-            let id = (args[0] as? NSNumber)?.int64Value,
-            let viewer = (args[1] as? NSNumber)?.int64Value, viewer > 0,
-            let paused = args[2] as? Bool, tabs.remove(id) != nil
+      guard let args = call.arguments as? [Any], (3...5).contains(args.count),
+            let id = (args[0] as? NSNumber)?.int64Value, tabs.contains(id),
+            docking.insert(id).inserted
       else { reply(false); return }
       // Dart can report the dock while AppKit is still leaving its fullscreen Space.
-      if tabs.isEmpty && (transitioningFullscreen || window.styleMask.contains(.fullScreen)) {
-        pendingDock.append((id, viewer, paused))
+      if tabs.count == docking.count && (transitioningFullscreen || window.styleMask.contains(.fullScreen)) {
+        pendingDock.append((id, args, reply))
+        scheduleDockOrClose()
       } else {
-        homeChannel.invokeMethod("docked", arguments: [id, viewer, paused] as [Any])
+        requestDock(id, arguments: args, reply: reply)
       }
-      reply(true)
-      scheduleDockOrClose()
     case "tabClosed":
-      guard let id = (call.arguments as? NSNumber)?.int64Value, tabs.remove(id) != nil
+      guard let id = (call.arguments as? NSNumber)?.int64Value, !docking.contains(id),
+            tabs.remove(id) != nil
       else { reply(false); return }
       homeChannel.invokeMethod("closed", arguments: id)
       reply(true)
@@ -649,7 +666,7 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
   }
 
   func containsTab(_ id: Int64) -> Bool {
-    tabs.contains(id) || pendingDock.contains { $0.id == id }
+    tabs.contains(id)
   }
 
   func updateSetting(_ method: String, value: Any) {
@@ -658,7 +675,7 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
 
   func focusTab(_ id: Int64, close: Bool) -> Bool {
     // Let the pending dock finish transferring this viewer back to the wall.
-    if pendingDock.contains(where: { $0.id == id }) { return true }
+    if docking.contains(id) { return true }
     guard tabs.contains(id) else { return false }
     show()
     send(close ? "requestCloseTab" : "selectTab", arguments: id)
@@ -739,7 +756,22 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
     let docked = pendingDock
     pendingDock.removeAll()
     for tab in docked {
-      homeChannel.invokeMethod("docked", arguments: [tab.id, tab.viewer, tab.paused] as [Any])
+      requestDock(tab.id, arguments: tab.arguments, reply: tab.reply)
+    }
+  }
+
+  private func requestDock(_ id: Int64, arguments: [Any], reply: @escaping FlutterResult, query: Bool = false) {
+    let request = UUID()
+    dockRequests[id] = request
+    homeChannel.invokeMethod(query ? "dockStatus" : "acceptDock", arguments: arguments) { [weak self] result in
+      guard let self else { return }
+      guard self.dockRequests[id] == request else { reply(false); return }
+      self.dockRequests.removeValue(forKey: id)
+      self.docking.remove(id)
+      let accepted = (result as? Bool) == true
+      if accepted { self.tabs.remove(id) }
+      reply(accepted)
+      self.scheduleDockOrClose()
     }
   }
 
@@ -811,7 +843,10 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
     windowChannel.setMethodCallHandler(nil)
     window.unregisterDraggedTypes()
     remoteTexture = nil
-    publishPendingDock()
+    for tab in pendingDock { tab.reply(false) }
+    pendingDock.removeAll()
+    docking.removeAll()
+    dockRequests.removeAll()
     for id in tabs { homeChannel.invokeMethod("closed", arguments: id) }
     tabs.removeAll()
     onClosed()

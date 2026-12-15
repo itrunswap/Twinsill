@@ -4,9 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing version tag with a draft release
+        description: Version of the draft release (e.g. v1.0.3)
         required: true
         type: string
+      draft_commit:
+        description: Build the exact commit targeted by a draft before creating its public tag
+        default: false
+        type: boolean
       windows:
         description: Build and attach Windows packages
         default: true
@@ -35,10 +39,11 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       name: ${{ steps.version.outputs.name }}
+      sha: ${{ steps.version.outputs.sha }}
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: refs/tags/${{ inputs.tag }}
+          ref: ${{ inputs.draft_commit && github.sha || format('refs/tags/{0}', inputs.tag) }}
           persist-credentials: false
       - name: Check tag and unpublished release
         id: version
@@ -48,8 +53,14 @@ jobs:
           set -euo pipefail
           version=$(awk '$1 == "version:" { split($2, parts, "+"); print parts[1] }' apps/desktop/pubspec.yaml)
           [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $RELEASE_TAG == "v$version" ]]
-          [[ $(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft') == true ]]
+          release=$(gh release view "$RELEASE_TAG" --json isDraft,targetCommitish)
+          [[ $(jq -r .isDraft <<< "$release") == true ]]
+          sha=$(git rev-parse HEAD)
+          if [[ '${{ inputs.draft_commit }}' == true ]]; then
+            [[ $(jq -r .targetCommitish <<< "$release") == "$sha" ]]
+          fi
           printf 'name=%s\n' "$version" >> "$GITHUB_OUTPUT"
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
 
   macos:
     needs: version
@@ -57,6 +68,7 @@ jobs:
     uses: ./.github/workflows/release-macos.yml
     with:
       tag: ${{ inputs.tag }}
+      source_sha: ${{ needs.version.outputs.sha }}
 
   web:
     needs: version
@@ -68,7 +80,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: refs/tags/${{ inputs.tag }}
+          ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
       - uses: actions/setup-node@v6
         with:
@@ -89,6 +101,7 @@ jobs:
         run: |
           npm --prefix extensions/pi ci --no-audit --no-fund
           npm --prefix extensions/pi run check
+          node --experimental-transform-types --test extensions/pi/fingerprint.test.mjs
           mkdir -p dist
           python3 tools/release/notices.py apps/web/dist/THIRD-PARTY-NOTICES.txt --web
           (cd apps/web/dist && zip -qr "$GITHUB_WORKSPACE/dist/Twinsill-$VERSION-Web.zip" .)
@@ -114,7 +127,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: refs/tags/${{ inputs.tag }}
+          ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@v4
         if: ${{ !inputs.linux_only }}
@@ -141,7 +154,7 @@ jobs:
           echo 'deb [signed-by=/usr/share/keyrings/llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' |
             sudo tee /etc/apt/sources.list.d/llvm.list
           sudo apt-get update
-          sudo apt-get install -y clang-22 cmake ninja-build pkg-config libgtk-3-dev libpulse-dev libx11-dev libxext-dev libxrandr-dev libxfixes-dev libxtst-dev
+          sudo apt-get install -y clang-22 cmake ninja-build pkg-config dpkg-dev libgtk-3-dev libpulse-dev libx11-dev libxext-dev libxrandr-dev libxfixes-dev libxtst-dev
           printf 'CC=clang-22\nCXX=clang++-22\n' >> "$GITHUB_ENV"
           git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
@@ -161,11 +174,13 @@ jobs:
           tar -xzf "target/release-$VERSION/Twinsill-$VERSION-Desktop-Linux-x64.tar.gz" -C "$RUNNER_TEMP/check"
           "$RUNNER_TEMP/check/twinsill-cli" check-id 012345678
           ldd "$RUNNER_TEMP/check/twinsill_desktop" | tee "$RUNNER_TEMP/linkage"
-          ! grep -q 'not found' "$RUNNER_TEMP/linkage"
+          if grep -q 'not found' "$RUNNER_TEMP/linkage"; then exit 1; fi
+      - name: Build and verify Debian installer
+        run: python3 tools/release/package-installer.py "$RUNNER_TEMP/check" "$VERSION"
       - name: Attach Linux packages
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$RELEASE_TAG" "target/release-$VERSION/"*Linux-x64.tar.gz --clobber
+        run: gh release upload "$RELEASE_TAG" "target/release-$VERSION/"*Linux-x64.tar.gz "target/release-$VERSION/"*Linux-x64.deb --clobber
 
   windows:
     needs: [version, web]
@@ -177,7 +192,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: refs/tags/${{ inputs.tag }}
+          ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
@@ -225,11 +240,35 @@ jobs:
           Expand-Archive -LiteralPath "target/release-$env:VERSION/Twinsill-$env:VERSION-Desktop-Windows-x64.zip" -DestinationPath "$env:RUNNER_TEMP/check"
           & "$env:RUNNER_TEMP/check/twinsill-cli.exe" check-id 012345678
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build, install and verify Windows setup
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          if (-not (Test-Path -LiteralPath $iscc)) { $iscc = (Get-Command ISCC.exe).Source }
+          $out = (Resolve-Path "target/release-$env:VERSION").Path
+          $payload = Join-Path $env:RUNNER_TEMP 'check'
+          & $iscc "/DPayload=$payload" "/DAppVersion=$env:VERSION" "/O$out" tools/release/windows-setup.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $setup = Join-Path $out "Twinsill-$env:VERSION-Desktop-Windows-x64-Setup.exe"
+          $installed = Join-Path $env:RUNNER_TEMP 'installed'
+          $silent = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
+          $install = Start-Process -FilePath $setup -ArgumentList ($silent + @('/SP-', "/DIR=`"$installed`"")) -WindowStyle Hidden -PassThru -Wait
+          if ($install.ExitCode) { throw "Setup failed with exit code $($install.ExitCode)" }
+          foreach ($file in Get-ChildItem -LiteralPath $payload -Recurse -File) {
+            $relative = [IO.Path]::GetRelativePath($payload, $file.FullName)
+            $copy = Join-Path $installed $relative
+            if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath $copy).Hash) {
+              throw "Installed file mismatch $relative"
+            }
+          }
+          & "$installed/twinsill-cli.exe" check-id 012345678
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $uninstall = Start-Process -FilePath "$installed/unins000.exe" -ArgumentList $silent -WindowStyle Hidden -PassThru -Wait
+          if ($uninstall.ExitCode -or (Test-Path "$installed/twinsill_desktop.exe")) { throw 'Uninstall failed' }
       - name: Attach Windows packages
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $files = (Get-ChildItem -LiteralPath "target/release-$env:VERSION" -Filter '*Windows-x64.zip').FullName
+          $files = (Get-ChildItem -LiteralPath "target/release-$env:VERSION" -File -Filter '*Windows-x64*').FullName
           gh release upload $env:RELEASE_TAG @files --clobber
           exit $LASTEXITCODE
 
@@ -251,7 +290,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: refs/tags/${{ inputs.tag }}
+          ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
       - uses: actions/setup-java@v5
         if: matrix.platform == 'android'

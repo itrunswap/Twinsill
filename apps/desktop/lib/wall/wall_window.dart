@@ -63,12 +63,26 @@ abstract final class WallWindow {
   });
 
   /// Only a missing channel permits the caller to host the viewer locally.
-  static Future<bool?> addSession(SessionWindowLaunch session) async {
+  static Future<bool?> addSession(
+    SessionWindowLaunch session, {
+    bool docking = false,
+  }) async {
     try {
-      return await _channel.invokeMethod<bool>(
-            'addSession',
-            session.encode(),
-          ) ??
+      // Expire cold-start messages at the destination before allowing the
+      // source to reattach. Leave time for the reply or the wall snapshot.
+      final deadline = docking
+          ? DateTime.now().millisecondsSinceEpoch + 12000
+          : null;
+      final reply = _channel.invokeMethod<bool>(
+        'addSession',
+        session.encode(dockDeadlineMs: deadline),
+      );
+      return await (docking
+              ? reply.timeout(
+                  const Duration(seconds: 15),
+                  onTimeout: () => false,
+                )
+              : reply) ??
           false;
     } on MissingPluginException {
       return null;
@@ -133,7 +147,13 @@ abstract final class WallWindow {
                 case ('connectionPrompt', final Map data):
                   return dispatchConnectionPrompt(prompt, data);
                 case ('addSession', final String json):
-                  return addSession(SessionWindowLaunch.decode(json));
+                  final data = jsonDecode(json) as Map<String, Object?>;
+                  final deadline = data['dock_deadline_ms'];
+                  if (deadline is int &&
+                      DateTime.now().millisecondsSinceEpoch >= deadline) {
+                    return false;
+                  }
+                  return addSession(SessionWindowLaunch.fromJson(data));
                 case ('requestCloseWindow', _):
                   return requestClose?.call(call.arguments == true);
                 case ('selectSession', {'viewer': final int viewer}):
@@ -148,7 +168,9 @@ abstract final class WallWindow {
                 case ('tabShowDeviceCode', final bool value):
                   tabShowDeviceCode?.call(value);
                 case ('imeSettings', final Map settings):
-                  onImeSettings?.call(WorkspacePreferences.fromJson(settings));
+                  onImeSettings?.call(
+                    WorkspacePreferences.fromImeSettings(settings),
+                  );
                 case ('savePasswords', final bool enabled):
                   onSavePasswords?.call(enabled);
                 case ('fullscreenChanged', final bool value):

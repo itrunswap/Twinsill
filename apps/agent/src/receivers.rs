@@ -15,7 +15,7 @@ use serde_json::json;
 use tokio::{net::TcpListener, sync::watch};
 
 use crate::{
-    desktop_host::{DesktopHost, capture_target, report},
+    desktop_host::{DesktopHost, probe_capture_target, report},
     directory_host,
     server::{Host, serve_http},
 };
@@ -38,6 +38,7 @@ pub(crate) struct ManagedReceivers {
     directory: Option<Receiver<DirectoryReceiver>>,
     share: Option<(FileAccessScope, String)>,
     source: Option<String>,
+    last_result: Option<(u64, serde_json::Value)>,
 }
 
 impl Drop for ManagedReceivers {
@@ -73,11 +74,16 @@ impl ManagedReceivers {
         source: String,
     ) {
         let selection = source.clone();
-        let result = tokio::task::spawn_blocking(move || capture_target(&selection)).await;
+        let result = tokio::task::spawn_blocking(move || probe_capture_target(&selection)).await;
         let error = match result {
-            Err(_) => Some("source"),
-            Ok(target) if !desktop.refresh_capture(target) => Some("busy"),
-            Ok(target) => {
+            Ok(Err("recording_denied")) => {
+                desktop.deny_capture();
+                self.source = None;
+                Some("recording_denied")
+            }
+            Err(_) | Ok(Err(_)) => Some("discovery"),
+            Ok(Ok(target)) if !desktop.refresh_capture(target) => Some("busy"),
+            Ok(Ok(target)) => {
                 // An unavailable display must be validated again on the next attempt.
                 self.source = (target.is_some() || source.is_empty()).then_some(source);
                 self.source.is_none().then_some("source")
@@ -93,9 +99,29 @@ impl ManagedReceivers {
         request: ReceiverSettings,
     ) {
         let id = request.request;
-        if let Err(error) = self.configure(desktop, host, request).await {
-            report(json!({"event":"settings_result", "request":id, "error":error}));
+        let response = match self.configure(desktop, host, request).await {
+            Ok(status) => status,
+            Err(error) => json!({"event":"settings_result", "request":id, "error":error}),
+        };
+        self.last_result = Some((id, response.clone()));
+        report(response);
+    }
+
+    pub(crate) fn settings_status(&self, request: u64) -> Option<serde_json::Value> {
+        // Serialize readback with configuration commands. A late read must
+        // never acknowledge a different revision or revive a failed listener.
+        let (id, result) = self.last_result.as_ref()?;
+        if *id != request {
+            return None;
         }
+        let mut status = result.clone();
+        if status["endpoint"].is_string()
+            && self.lan.as_ref().is_none_or(|lan| lan.close.is_closed())
+        {
+            status["endpoint"] = serde_json::Value::Null;
+            status["lan_issue"] = json!("listen");
+        }
+        Some(status)
     }
 
     async fn configure(
@@ -103,7 +129,7 @@ impl ManagedReceivers {
         desktop: &DesktopHost,
         host: &Arc<Host>,
         request: ReceiverSettings,
-    ) -> Result<(), &'static str> {
+    ) -> Result<serde_json::Value, &'static str> {
         let settings = request.settings.validated().map_err(|_| "invalid")?;
         let origin = settings
             .active_origin(&request.default_directory)
@@ -160,8 +186,8 @@ impl ManagedReceivers {
                 .is_some_and(|(scope, _)| *scope == FileAccessScope::FullSystem);
         let source = request.source;
         let new_source = (self.source.as_ref() != Some(&source)).then(|| source.clone());
-        let (settings, target, share, share_issue) = tokio::task::spawn_blocking(move || {
-            let target = new_source.as_deref().map(capture_target);
+        let (settings, probe, share, share_issue) = tokio::task::spawn_blocking(move || {
+            let target = new_source.as_deref().map(probe_capture_target);
             let mut warning = None;
             let share = if replace_share {
                 let root = match scope {
@@ -204,6 +230,9 @@ impl ManagedReceivers {
         })
         .await
         .map_err(|_| "unavailable")??;
+        // Never keep a previous, different display when a new selection fails.
+        let source_issue = probe.and_then(Result::err);
+        let target = probe.map(Result::unwrap_or_default);
         if target.is_some() {
             self.source = (target.flatten().is_some() || source.is_empty()).then_some(source);
         }
@@ -310,15 +339,14 @@ impl ManagedReceivers {
             }
         }
 
-        report(json!({
+        Ok(json!({
             "event":"settings_result", "request":request.request, "settings":settings,
             "endpoint":active_lan.map(|lan| lan.value.to_string()),
             "directory":self.directory.as_ref().map(|link| link.value.origin.as_str()),
             "generation":self.directory.as_ref().map(|link| link.value.generation),
             "lan_issue":lan_issue, "share_issue":share_issue,
-            "source_issue":self.source.is_none().then_some("source"),
-        }));
-        Ok(())
+            "source_issue":source_issue.or_else(|| self.source.is_none().then_some("source")),
+        }))
     }
 }
 
@@ -356,4 +384,35 @@ fn open_share(path: &str) -> Result<Option<Arc<Root>>, &'static str> {
     }
     let root = Root::open(Path::new(path)).map_err(|_| "share_root")?;
     Ok(Some(Arc::new(root)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readback_is_scoped_to_the_write_and_reports_a_stopped_listener() {
+        let (close, listener) = watch::channel(false);
+        let endpoint = SocketAddr::from(([127, 0, 0, 1], 53980));
+        let reply =
+            json!({"event":"settings_result","request":17,"endpoint":endpoint,"generation":3});
+        let receivers = ManagedReceivers {
+            lan: Some(Receiver {
+                value: endpoint,
+                close,
+            }),
+            last_result: Some((17, reply.clone())),
+            directory: None,
+            share: None,
+            source: None,
+            discovery: None,
+        };
+        assert_eq!(receivers.settings_status(16), None);
+        assert_eq!(receivers.settings_status(17), Some(reply));
+        drop(listener);
+        let state = receivers.settings_status(17).unwrap();
+        assert!(state["endpoint"].is_null());
+        assert_eq!(state["lan_issue"], "listen");
+        assert_eq!(state["generation"], 3);
+    }
 }

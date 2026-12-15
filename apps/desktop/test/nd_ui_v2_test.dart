@@ -754,6 +754,11 @@ void main() {
             WorkspacePreferences.devicesLayoutKey: devices.name,
             'remote_ime_mode': ime.name,
             'unicode_input': mode != ThemeMode.dark,
+            'map_windows_modifiers': mode == ThemeMode.light,
+            'windows_backspace_key': 'delete',
+            'ignored_shortcuts': [
+              SessionHotkey(LogicalKeyboardKey.keyJ.keyId, 1).toJson(),
+            ],
             'theme_preset': 'warm_paper',
           },
         });
@@ -768,6 +773,11 @@ void main() {
         expect(saved.devicesLayout, devices);
         expect(saved.remoteImeMode, ime);
         expect(saved.unicodeInput, mode != ThemeMode.dark);
+        expect(saved.mapWindowsModifiers, mode == ThemeMode.light);
+        expect(saved.windowsModifierKeys.backspace, 'delete');
+        expect(saved.ignoredShortcuts, [
+          SessionHotkey(LogicalKeyboardKey.keyJ.keyId, 1),
+        ]);
         expect(saved.wheelSpeed, before.wheelSpeed);
       }
     },

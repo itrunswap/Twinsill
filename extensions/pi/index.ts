@@ -120,7 +120,7 @@ function launch(origin: string, device: string, control: boolean): Bridge {
   });
 }
 
-class DesktopComponent {
+export class DesktopComponent {
   private child?: Bridge;
   private code = "";
   private line = "";
@@ -128,6 +128,7 @@ class DesktopComponent {
   private frame: string[] = [];
   private status = "输入六位连接密码";
   private fingerprint = "";
+  private fingerprintView?: { columns: number; rows: number };
   private mode: "password" | "waiting" | "local" | "remote" = "password";
   private viewport = { cols: 72, rows: 14 };
   private sentSize = "";
@@ -220,6 +221,7 @@ class DesktopComponent {
         )
           throw new Error("identity");
         this.fingerprint = event.fingerprint;
+        this.fingerprintView = undefined;
         this.status = "与被控端核对完整指纹后按 Enter";
         break;
       case "waiting":
@@ -268,6 +270,27 @@ class DesktopComponent {
   }
 
   render(width: number) {
+    if (this.mode === "waiting" && this.fingerprint) {
+      const { columns, rows } = this.tui.terminal;
+      this.fingerprintView = undefined;
+      const available = Math.min(width, columns);
+      const lines = [];
+      // The bridge accepts exactly 43 ASCII characters. Never ellipsize
+      // an identity or let Enter confirm a partially rendered fingerprint.
+      if (available >= 16) {
+        for (let i = 0; i < this.fingerprint.length; i += available) {
+          lines.push(this.fingerprint.slice(i, i + available));
+        }
+      }
+      if (!lines.length || rows < lines.length + 2)
+        return [truncateToWidth("请扩大终端后核对指纹", width)];
+      this.fingerprintView = { columns, rows };
+      return [
+        truncateToWidth(`Twinsill · ${this.device}`, available),
+        available >= 32 ? this.status : "核对指纹后回车",
+        ...lines,
+      ];
+    }
     const cols = Math.max(1, Math.min(width - 1, 100));
     const rows = Math.max(1, Math.min(this.tui.terminal.rows - 8, 30));
     this.viewport = { cols, rows };
@@ -319,9 +342,12 @@ class DesktopComponent {
     } else if (
       this.mode === "waiting" &&
       this.fingerprint &&
+      this.fingerprintView?.columns === this.tui.terminal.columns &&
+      this.fingerprintView.rows === this.tui.terminal.rows &&
       matchesKey(data, "enter")
     ) {
       this.fingerprint = "";
+      this.fingerprintView = undefined;
       this.send({ kind: "trust", accept: true });
     } else if (this.mode === "local") {
       if (matchesKey(data, "enter")) {

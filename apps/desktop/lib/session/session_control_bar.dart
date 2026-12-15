@@ -241,26 +241,13 @@ class SessionControlBar extends StatelessWidget {
                     onPressed: available ? menu.toggle : null,
                   ),
                   items: [
-                    tools.imeMenu(onImeChanged),
+                    tools.imeMenu(onImeChanged, onKeys, canInput: canInput),
                     NdMenuItem(
                       '发送文本',
                       glyph: NdGlyph.text,
                       onPressed: canInput && tools.canType ? tools.text : null,
                     ),
-                    NdSubmenu('同步剪贴板', [
-                      NdMenuItem(
-                        '发送本机剪贴板文本',
-                        onPressed: clipboard
-                            ? () => tools.clipboard(send: true)
-                            : null,
-                      ),
-                      NdMenuItem(
-                        '取回远端剪贴板文本',
-                        onPressed: clipboard
-                            ? () => tools.clipboard(send: false)
-                            : null,
-                      ),
-                    ], glyph: NdGlyph.paste),
+                    tools.clipboardMenu(clipboard),
                     for (final (label, keys, hint) in sessionKeyCombinations)
                       NdMenuItem(
                         label,

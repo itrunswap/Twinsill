@@ -10,7 +10,7 @@ use std::{
 
 use nexdesk_media::{Codec, IceOptions, IcePathStats, NativeLink};
 use nexdesk_transport::{Datagram, Endpoint, EndpointConfig, packet::MTU};
-pub use nexdesk_transport::{NativeDiagnostic, NativeDiagnostics, Role};
+pub use nexdesk_transport::{NativeDiagnostic, NativeDiagnostics, NativeStartupStage, Role};
 use tokio::{
     net::UdpSocket,
     sync::{Notify, mpsc, watch},
@@ -296,6 +296,22 @@ impl PendingNative {
             }
         };
         let candidates = select_candidates(local, lan, loopback);
+        // A gather deadline can still leave viable direct candidates. Keep
+        // its outcome separate from the later connectivity check result.
+        let mode = if lan {
+            "lan"
+        } else if relay_only {
+            "relay_only"
+        } else {
+            "routed"
+        };
+        diagnostics.note(
+            "ice_gathered",
+            format!(
+                "mode={mode} deadline={timed_out} local {}",
+                candidate_counts(&candidates)
+            ),
+        );
         if candidates.is_empty() {
             let (reason, detail) = if timed_out {
                 (
@@ -454,6 +470,10 @@ impl PendingNative {
         if candidates.is_empty() {
             return Err(NoRemoteCandidates);
         }
+        diagnostics.note(
+            "ice_checking",
+            format!("remote {}", candidate_counts(&candidates)),
+        );
         let split = if !self.lan && !self.relay_only {
             candidates.sort_by_key(|candidate| match candidate.candidate_type() {
                 CandidateType::ServerReflexive => 0,
@@ -640,6 +660,23 @@ fn add_remote_candidates(
     Ok(())
 }
 
+// Count only candidates that survived the same validation and limits used by
+// ICE. Do not record addresses, candidate strings, usernames or credentials.
+fn candidate_counts(candidates: &[UdpCandidate]) -> String {
+    let mut host = 0;
+    let mut reflexive = 0;
+    let mut relay = 0;
+    for candidate in candidates {
+        match candidate.candidate_type() {
+            CandidateType::Host => host += 1,
+            CandidateType::ServerReflexive => reflexive += 1,
+            CandidateType::Relay => relay += 1,
+            _ => {}
+        }
+    }
+    format!("host={host} srflx={reflexive} relay={relay}")
+}
+
 fn select_candidates(
     candidates: impl IntoIterator<Item = UdpCandidate>,
     lan: bool,
@@ -779,6 +816,22 @@ mod tests {
     use crate::pairing::{AccessCode, ClientPairing, HostPairing, PairingScope};
 
     #[test]
+    fn candidate_counts_exclude_addresses_duplicates_and_unusable_routes() {
+        let candidates = [
+            "one 1 udp 123 192.0.2.19 9000 typ host",
+            "two 1 udp 123 192.0.2.19 9000 typ host",
+            "three 1 udp 123 127.0.0.1 9000 typ host",
+            "four 1 udp 123 192.0.2.20 9001 typ srflx",
+            "five 1 udp 123 192.0.2.21 9002 typ relay",
+        ]
+        .map(|line| Arc::new(unmarshal_candidate(line).unwrap()) as UdpCandidate);
+        assert_eq!(
+            candidate_counts(&select_candidates(candidates, false, false)),
+            "host=1 srflx=1 relay=1"
+        );
+    }
+
+    #[test]
     fn forwarding_error_bursts_allow_recovery_and_only_terminate_after_the_budget() {
         let start = Instant::now();
         let mut failures = ForwardFailures::default();
@@ -909,8 +962,262 @@ mod tests {
         ));
         let last = diagnostics.latest().unwrap();
         assert_eq!(last.code, "local_gather_failed");
-        assert_eq!(last.detail, "Allocate error response (401 Unauthorized)");
+        assert_eq!(
+            last.detail,
+            "Allocate authenticated: error response (401 Unauthorized)"
+        );
         server.close().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn turn_retransmission_failure_is_not_decoded_as_an_empty_response() {
+        let address = SocketAddr::from(([127, 0, 0, 1], 0));
+        let silent = UdpSocket::bind(address).await.unwrap();
+        let client = Client::new(ClientConfig {
+            stun_serv_addr: String::new(),
+            turn_serv_addr: silent.local_addr().unwrap().to_string(),
+            username: "fixture".into(),
+            password: "secret".into(),
+            realm: String::new(),
+            software: String::new(),
+            rto_in_ms: 10,
+            conn: Arc::new(UdpSocket::bind(address).await.unwrap()),
+            vnet: None,
+        })
+        .await
+        .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(3), client.allocate())
+            .await
+            .unwrap();
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "Allocate challenge: all retransmissions failed"
+        );
+        client.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn turn_allocate_rotates_a_stale_nonce_once() {
+        use stun::{
+            attributes::{ATTR_NONCE, ATTR_REALM},
+            error_code::CODE_UNAUTHORIZED,
+            message::{METHOD_ALLOCATE, Setter},
+            textattrs::{Nonce, Realm},
+        };
+        use turn::proto::{lifetime::Lifetime, relayaddr::RelayedAddress};
+
+        let bind = SocketAddr::from(([127, 0, 0, 1], 0));
+        let socket = UdpSocket::bind(bind).await.unwrap();
+        let client = Client::new(ClientConfig {
+            stun_serv_addr: String::new(),
+            turn_serv_addr: socket.local_addr().unwrap().to_string(),
+            username: "fixture".into(),
+            password: "secret".into(),
+            realm: String::new(),
+            software: String::new(),
+            rto_in_ms: 200,
+            conn: Arc::new(UdpSocket::bind(bind).await.unwrap()),
+            vnet: None,
+        })
+        .await
+        .unwrap();
+        client.listen().await.unwrap();
+        let respond = async {
+            let mut buffer = [0; 1500];
+            let mut previous = None;
+            for (index, expected) in ["", "first", "second"].iter().enumerate() {
+                let (size, peer) = socket.recv_from(&mut buffer).await.unwrap();
+                let mut request = Message::new();
+                request.unmarshal_binary(&buffer[..size]).unwrap();
+                assert_eq!(
+                    request.typ,
+                    MessageType::new(METHOD_ALLOCATE, CLASS_REQUEST)
+                );
+                assert_ne!(previous, Some(request.transaction_id));
+                previous = Some(request.transaction_id);
+                if index != 0 {
+                    assert_eq!(
+                        Nonce::get_from_as(&request, ATTR_NONCE).unwrap().text,
+                        *expected
+                    );
+                }
+                let mut attributes: Vec<Box<dyn Setter>> = vec![Box::new(request.transaction_id)];
+                if index < 2 {
+                    attributes.push(Box::new(MessageType::new(
+                        METHOD_ALLOCATE,
+                        CLASS_ERROR_RESPONSE,
+                    )));
+                    attributes.push(Box::new(if index == 0 {
+                        CODE_UNAUTHORIZED
+                    } else {
+                        CODE_STALE_NONCE
+                    }));
+                    attributes.push(Box::new(Nonce::new(
+                        ATTR_NONCE,
+                        if index == 0 {
+                            "first".into()
+                        } else {
+                            "second".into()
+                        },
+                    )));
+                    attributes.push(Box::new(Realm::new(ATTR_REALM, "fixture".into())));
+                } else {
+                    attributes.push(Box::new(MessageType::new(
+                        METHOD_ALLOCATE,
+                        CLASS_SUCCESS_RESPONSE,
+                    )));
+                    attributes.push(Box::new(RelayedAddress {
+                        ip: bind.ip(),
+                        port: 3479,
+                    }));
+                    attributes.push(Box::new(Lifetime(Duration::from_secs(120))));
+                }
+                let mut reply = Message::new();
+                reply.build(&attributes).unwrap();
+                socket.send_to(&reply.raw, peer).await.unwrap();
+            }
+        };
+        let (relay, ()) = tokio::time::timeout(ROUTED_GATHER_TIMEOUT, async {
+            tokio::join!(client.allocate(), respond)
+        })
+        .await
+        .unwrap();
+        let relay = relay.unwrap();
+        assert_eq!(relay.local_addr().unwrap().port(), 3479);
+        relay.close().await.unwrap();
+        client.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_gather_reports_the_failed_transaction_and_field_without_server_text() {
+        use stun::{
+            attributes::{ATTR_NONCE, ATTR_REALM},
+            error_code::CODE_UNAUTHORIZED,
+            message::{METHOD_ALLOCATE, Setter},
+            textattrs::{Nonce, Realm},
+        };
+        use turn::proto::{lifetime::Lifetime, relayaddr::RelayedAddress};
+
+        // Exercise the actual TURN client and webrtc-ice warning path, including
+        // an invalid UTF-8 reason that must never be formatted or logged.
+        async fn failed(replies: Vec<Vec<Box<dyn Setter>>>) -> String {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let address = socket.local_addr().unwrap();
+            let options = IceOptions::Routed {
+                servers: vec![IceServer {
+                    urls: vec![format!("turn:{address}?transport=udp")],
+                    username: "fixture".into(),
+                    password: "secret".into(),
+                }],
+                relay_only: true,
+            };
+            let respond = async {
+                let mut buffer = [0; 1500];
+                for mut attributes in replies {
+                    let (size, peer) = socket.recv_from(&mut buffer).await.unwrap();
+                    let mut request = Message::new();
+                    request.unmarshal_binary(&buffer[..size]).unwrap();
+                    assert_eq!(
+                        request.typ,
+                        MessageType::new(METHOD_ALLOCATE, CLASS_REQUEST)
+                    );
+                    attributes.insert(0, Box::new(request.transaction_id));
+                    let mut reply = Message::new();
+                    reply.build(&attributes).unwrap();
+                    socket.send_to(&reply.raw, peer).await.unwrap();
+                }
+            };
+            let diagnostics = NativeDiagnostics::default();
+            let gather = PendingNative::gather_with_diagnostics(options, true, diagnostics.clone());
+            let (result, ()) = tokio::join!(gather, async {
+                tokio::time::timeout(ROUTED_GATHER_TIMEOUT, respond)
+                    .await
+                    .unwrap()
+            });
+            assert!(matches!(
+                result,
+                Err(NativeFallbackReason::LocalGatherFailed)
+            ));
+            diagnostics.latest().unwrap().detail
+        }
+
+        crate::NativeIceLog::install_if_unset();
+        let denied = || Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_ERROR_RESPONSE));
+        let success = || Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_SUCCESS_RESPONSE));
+        let nonce = || Box::new(Nonce::new(ATTR_NONCE, "private-nonce".into()));
+        let challenge = || -> Vec<Box<dyn Setter>> {
+            vec![
+                denied(),
+                Box::new(CODE_UNAUTHORIZED),
+                nonce(),
+                Box::new(Realm::new(ATTR_REALM, "private-realm".into())),
+            ]
+        };
+        let refusal = Box::new(ErrorCodeAttribute {
+            code: CODE_FORBIDDEN,
+            reason: b"private\xff".to_vec(),
+        });
+        let stale = || -> Vec<Box<dyn Setter>> {
+            vec![
+                denied(),
+                Box::new(CODE_STALE_NONCE),
+                Box::new(Nonce::new(ATTR_NONCE, "rotated".into())),
+            ]
+        };
+        assert_eq!(
+            failed(vec![challenge(), stale(), stale()]).await,
+            "Allocate authenticated: error response (438 Stale Nonce)"
+        );
+        assert_eq!(
+            failed(vec![
+                challenge(),
+                vec![denied(), Box::new(CODE_STALE_NONCE)]
+            ])
+            .await,
+            "Allocate authenticated: missing NONCE"
+        );
+        assert_eq!(
+            failed(vec![
+                challenge(),
+                vec![denied(), Box::new(CODE_STALE_NONCE), nonce()]
+            ])
+            .await,
+            "Allocate authenticated: invalid NONCE"
+        );
+        assert_eq!(
+            failed(vec![vec![denied(), refusal]]).await,
+            "Allocate challenge: error response (403 Forbidden)"
+        );
+        assert_eq!(
+            failed(vec![vec![denied(), Box::new(CODE_UNAUTHORIZED)]]).await,
+            "Allocate challenge: missing NONCE"
+        );
+        assert_eq!(
+            failed(vec![vec![denied(), Box::new(CODE_UNAUTHORIZED), nonce()]]).await,
+            "Allocate challenge: missing REALM"
+        );
+        assert_eq!(
+            failed(vec![challenge(), vec![success()]]).await,
+            "Allocate authenticated: missing XOR-RELAYED-ADDRESS"
+        );
+        let address = || {
+            Box::new(RelayedAddress {
+                ip: "127.0.0.1".parse().unwrap(),
+                port: 3479,
+            })
+        };
+        assert_eq!(
+            failed(vec![challenge(), vec![success(), address()]]).await,
+            "Allocate authenticated: missing LIFETIME"
+        );
+        assert_eq!(
+            failed(vec![
+                challenge(),
+                vec![success(), address(), Box::new(Lifetime(Duration::ZERO))]
+            ])
+            .await,
+            "Allocate authenticated: invalid LIFETIME"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -3,7 +3,7 @@ use std::net::IpAddr;
 use nexdesk_core::TransportPreference;
 use nexdesk_directory::DirectoryProxy;
 use nexdesk_session::{collaboration::Quality, pairing::HostIdentity};
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use zeroize::Zeroizing;
 
@@ -100,6 +100,14 @@ pub struct WorkspacePreferences {
     pub mac_ctrl_key: String,
     pub mac_meta_key: String,
     pub mac_alt_key: String,
+    // Older Mac clients persisted map_modifiers=false even though that
+    // preference was only exposed to controllers running Windows or Linux.
+    pub map_windows_modifiers: bool,
+    pub windows_command_key: String,
+    pub windows_control_key: String,
+    pub windows_option_key: String,
+    pub windows_backspace_key: String,
+    pub ignored_shortcuts: Vec<WorkspaceShortcut>,
     pub unicode_input: bool,
     pub remote_ime_mode: RemoteImeMode,
     pub wheel_speed: u16,
@@ -146,10 +154,16 @@ impl Default for WorkspacePreferences {
             bandwidth: None,
             sharpness: 100,
             forward_shortcuts: true,
-            map_modifiers: false,
+            map_modifiers: true,
             mac_ctrl_key: "command".into(),
             mac_meta_key: "control".into(),
             mac_alt_key: "option".into(),
+            map_windows_modifiers: true,
+            windows_command_key: "ctrl".into(),
+            windows_control_key: "win".into(),
+            windows_option_key: "alt".into(),
+            windows_backspace_key: "backspace".into(),
+            ignored_shortcuts: Vec::new(),
             unicode_input: true,
             remote_ime_mode: RemoteImeMode::Remote,
             wheel_speed: 100,
@@ -164,7 +178,7 @@ impl Default for WorkspacePreferences {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceShortcut {
     pub key: u64,
@@ -246,14 +260,110 @@ impl WorkspacePreferences {
             && [&self.mac_ctrl_key, &self.mac_meta_key, &self.mac_alt_key]
                 .iter()
                 .all(|key| matches!(key.as_str(), "command" | "control" | "option"))
+            && [
+                &self.windows_command_key,
+                &self.windows_control_key,
+                &self.windows_option_key,
+            ]
+            .iter()
+            .all(|key| matches!(key.as_str(), "ctrl" | "win" | "alt"))
+            && matches!(self.windows_backspace_key.as_str(), "backspace" | "delete")
             && (50..=200).contains(&self.wheel_speed)
+            && self.ignored_shortcuts.len() <= 32
+            && self
+                .ignored_shortcuts
+                .iter()
+                .enumerate()
+                .all(|(index, shortcut)| {
+                    !self.ignored_shortcuts[..index].contains(shortcut)
+                        && !self.shortcuts.contains(&Some(*shortcut))
+                })
             && self
                 .shortcuts
                 .iter()
                 .flatten()
+                .chain(&self.ignored_shortcuts)
                 .all(|shortcut| shortcut.key != 0 && (1..=15).contains(&shortcut.modifiers))
             && self.proxy.valid()
     }
+}
+
+// v1.0.2 rejects unknown fields in workspace_preferences. Keep the wire format
+// flat, but commit these options separately so that a rollback can still read
+// connection, authorization and proxy settings.
+const KEYBOARD_FIELDS: [&str; 6] = [
+    "map_windows_modifiers",
+    "windows_command_key",
+    "windows_control_key",
+    "windows_option_key",
+    "windows_backspace_key",
+    "ignored_shortcuts",
+];
+
+fn write_workspace(
+    write: &Transaction<'_>,
+    settings: &WorkspacePreferences,
+) -> Result<(), StoreError> {
+    let mut main = serde_json::to_value(settings).map_err(|_| StoreError::Invalid)?;
+    let fields = main.as_object_mut().ok_or(StoreError::Invalid)?;
+    let mut keyboard = serde_json::Map::new();
+    for name in KEYBOARD_FIELDS {
+        keyboard.insert(
+            name.to_owned(),
+            fields.remove(name).ok_or(StoreError::Invalid)?,
+        );
+    }
+    write.execute(
+        "INSERT INTO workspace_preferences VALUES (1,?1)
+         ON CONFLICT(id) DO UPDATE SET json=excluded.json",
+        [main.to_string()],
+    )?;
+    write.execute(
+        "INSERT INTO workspace_keyboard_preferences VALUES (1,?1)
+         ON CONFLICT(id) DO UPDATE SET json=excluded.json",
+        [serde_json::Value::Object(keyboard).to_string()],
+    )?;
+    Ok(())
+}
+
+// Early test builds wrote the extended JSON inline. Only migrate valid rows,
+// and recheck after taking the write lock to avoid overwriting another save.
+pub(super) fn split_inline_keyboard_preferences(db: &Connection) -> Result<(), StoreError> {
+    let saved: Option<String> = db
+        .query_row(
+            r#"SELECT json FROM workspace_preferences WHERE id=1 AND
+               (instr(json,'"windows_') OR instr(json,'"map_windows_modifiers"')
+                OR instr(json,'"ignored_shortcuts"'))"#,
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(saved) = saved else { return Ok(()) };
+    // The cheap SQL filter can also match a string such as a proxy username.
+    let Ok(fields) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&saved)
+    else {
+        return Ok(());
+    };
+    if !KEYBOARD_FIELDS.iter().any(|key| fields.contains_key(*key)) {
+        return Ok(());
+    }
+    let Ok(settings) = serde_json::from_str::<WorkspacePreferences>(&saved) else {
+        return Ok(());
+    };
+    if !settings.valid() {
+        return Ok(());
+    }
+    let write = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    let unchanged: bool = write.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workspace_preferences WHERE id=1 AND json=?1)",
+        [saved],
+        |row| row.get(0),
+    )?;
+    if unchanged {
+        write_workspace(&write, &settings)?;
+    }
+    write.commit()?;
+    Ok(())
 }
 
 impl Store {
@@ -263,20 +373,35 @@ impl Store {
     }
 
     pub fn workspace_preferences(&self) -> Result<WorkspacePreferences, StoreError> {
-        let saved: Option<String> = self
+        let saved: Option<(String, Option<String>)> = self
             .db
             .query_row(
-                "SELECT json FROM workspace_preferences WHERE id=1",
+                "SELECT w.json, k.json FROM workspace_preferences w
+                 LEFT JOIN workspace_keyboard_preferences k ON k.id=w.id WHERE w.id=1",
                 [],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        let settings: WorkspacePreferences = saved
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(|_| StoreError::Invalid)?
-            .unwrap_or_default();
+        let Some((main, keyboard)) = saved else {
+            return Ok(WorkspacePreferences::default());
+        };
+        let mut settings: WorkspacePreferences =
+            serde_json::from_str(&main).map_err(|_| StoreError::Invalid)?;
+        if let Some(keyboard) = keyboard {
+            let extra: WorkspacePreferences =
+                serde_json::from_str(&keyboard).map_err(|_| StoreError::Invalid)?;
+            settings.map_windows_modifiers = extra.map_windows_modifiers;
+            settings.windows_command_key = extra.windows_command_key;
+            settings.windows_control_key = extra.windows_control_key;
+            settings.windows_option_key = extra.windows_option_key;
+            settings.windows_backspace_key = extra.windows_backspace_key;
+            settings.ignored_shortcuts = extra.ignored_shortcuts;
+            // A rolled-back client can rebind an action to an ignored key.
+            // Its explicit action wins over a stale local-only rule.
+            settings
+                .ignored_shortcuts
+                .retain(|shortcut| !settings.shortcuts.contains(&Some(*shortcut)));
+        }
         settings
             .valid()
             .then_some(settings)
@@ -299,7 +424,6 @@ impl Store {
             return Err(StoreError::Invalid);
         }
         let vault = self.lock_credentials()?;
-        let value = serde_json::to_string(&settings).map_err(|_| StoreError::Invalid)?;
         if let Some(password) = password {
             settings.proxy.validate_password(password)?;
         }
@@ -312,11 +436,7 @@ impl Store {
             && (old_account != next_account || previous.enabled && !settings.proxy.enabled);
         let password = password.filter(|_| settings.proxy.enabled || !retire);
         let write = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        write.execute(
-            "INSERT INTO workspace_preferences VALUES (1,?1)
-             ON CONFLICT(id) DO UPDATE SET json=excluded.json",
-            [value],
-        )?;
+        write_workspace(&write, &settings)?;
         if retire {
             vault.delete_secret(&old_account)?;
         }
@@ -559,12 +679,14 @@ mod tests {
         )?;
         let mut next = previous;
         next.proxy.host = "replacement.test".into();
+        next.map_windows_modifiers = false;
         assert!(
             store
                 .save_workspace_with_proxy(next, Some("new fixture"))
                 .is_err()
         );
         assert_eq!(store.workspace_preferences()?.proxy.host, "proxy.test");
+        assert!(store.workspace_preferences()?.map_windows_modifiers);
         assert_eq!(
             &**store.lock_credentials()?.read_secret(&account)?.unwrap(),
             b"old fixture"
@@ -637,6 +759,169 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_extension_roundtrips_without_breaking_v102_preferences()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = tempfile::tempdir()?;
+        let path = scratch.path().join("workspace.sqlite3");
+        let store = Store::open_at(&path)?;
+        let legacy = |store: &Store| -> Result<WorkspacePreferences, Box<dyn std::error::Error>> {
+            let raw: String = store.db.query_row(
+                "SELECT json FROM workspace_preferences WHERE id=1",
+                [],
+                |row| row.get(0),
+            )?;
+            let fields: serde_json::Value = serde_json::from_str(&raw)?;
+            for field in KEYBOARD_FIELDS {
+                assert!(
+                    fields.get(field).is_none(),
+                    "{field} leaked into the legacy row"
+                );
+            }
+            Ok(serde_json::from_str(&raw)?)
+        };
+        let ignore = WorkspaceShortcut {
+            key: 118,
+            modifiers: 8,
+        };
+        let settings = WorkspacePreferences {
+            map_modifiers: false,
+            map_windows_modifiers: false,
+            windows_command_key: "win".into(),
+            windows_control_key: "alt".into(),
+            windows_option_key: "ctrl".into(),
+            windows_backspace_key: "delete".into(),
+            ignored_shortcuts: vec![ignore],
+            proxy: WorkspaceProxy {
+                username: "windows_proxy".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(&settings)?;
+        store.save_workspace_preferences(settings)?;
+        let old = legacy(&store)?;
+        assert!(!old.map_modifiers);
+        assert_eq!(old.proxy.username, "windows_proxy");
+        assert!(old.map_windows_modifiers && old.ignored_shortcuts.is_empty());
+        drop(store);
+        let reopened = Store::open_at(&path)?;
+        assert_eq!(
+            serde_json::to_value(reopened.workspace_preferences()?)?,
+            wire
+        );
+        let side: String = reopened.db.query_row(
+            "SELECT json FROM workspace_keyboard_preferences WHERE id=1",
+            [],
+            |row| row.get(0),
+        )?;
+        let side: serde_json::Value = serde_json::from_str(&side)?;
+        assert_eq!(
+            side.as_object().map(|obj| obj.len()),
+            Some(KEYBOARD_FIELDS.len())
+        );
+        assert!(side.get("proxy").is_none());
+
+        // An older binary only knows about the original row.
+        let mut old_json = serde_json::to_value(&old)?;
+        for key in KEYBOARD_FIELDS {
+            if let Some(obj) = old_json.as_object_mut() {
+                obj.remove(key);
+            }
+        }
+        old_json["shortcuts"][0] = serde_json::to_value(ignore)?;
+        reopened.db.execute(
+            "UPDATE workspace_preferences SET json=?1",
+            [old_json.to_string()],
+        )?;
+        let upgraded = reopened.workspace_preferences()?;
+        assert_eq!(upgraded.shortcuts[0], Some(ignore));
+        assert!(upgraded.ignored_shortcuts.is_empty());
+        assert_eq!(upgraded.windows_backspace_key, "delete");
+
+        reopened.save_workspace_preferences(WorkspacePreferences::default())?;
+        legacy(&reopened)?;
+        drop(reopened);
+        let restored = Store::open_at(&path)?.workspace_preferences()?;
+        assert_eq!(
+            serde_json::to_value(restored)?,
+            serde_json::to_value(WorkspacePreferences::default())?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inline_keyboard_settings_are_split_on_open_before_a_rollback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = tempfile::tempdir()?;
+        let path = scratch.path().join("workspace.sqlite3");
+        let store = Store::open_at(&path)?;
+        store.db.execute_batch(
+            r#"DROP TABLE workspace_keyboard_preferences;
+               INSERT INTO workspace_preferences VALUES (1,
+               '{"map_modifiers":false,"windows_command_key":"win","ignored_shortcuts":[{"key":86,"modifiers":8}]}');"#,
+        )?;
+        drop(store);
+        let upgraded = Store::open_at(&path)?;
+        let settings = upgraded.workspace_preferences()?;
+        assert!(!settings.map_modifiers);
+        assert_eq!(settings.windows_command_key, "win");
+        assert_eq!(
+            settings.ignored_shortcuts,
+            [WorkspaceShortcut {
+                key: 86,
+                modifiers: 8
+            }]
+        );
+        let raw: String = upgraded.db.query_row(
+            "SELECT json FROM workspace_preferences WHERE id=1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(!raw.contains("windows_command_key") && !raw.contains("ignored_shortcuts"));
+        Ok(())
+    }
+
+    #[test]
+    fn keyboard_settings_preserve_opt_out_and_reject_invalid_combinations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut settings: WorkspacePreferences =
+            serde_json::from_str(r#"{"map_modifiers":false}"#)?;
+        assert!(!settings.map_modifiers);
+        assert!(settings.map_windows_modifiers);
+        assert_eq!(settings.windows_command_key, "ctrl");
+        assert_eq!(settings.windows_control_key, "win");
+        assert_eq!(settings.windows_option_key, "alt");
+        assert_eq!(settings.windows_backspace_key, "backspace");
+        let ignore = WorkspaceShortcut {
+            key: 118,
+            modifiers: 8,
+        };
+        settings.ignored_shortcuts.push(ignore);
+        settings.windows_backspace_key = "delete".into();
+        settings.windows_control_key = "ctrl".into();
+        let scratch = tempfile::tempdir()?;
+        let path = scratch.path().join("workspace.sqlite3");
+        Store::open_at(&path)?.save_workspace_preferences(settings)?;
+        let mut restored = Store::open_at(&path)?.workspace_preferences()?;
+        assert!(!restored.map_modifiers);
+        assert_eq!(restored.windows_backspace_key, "delete");
+        assert_eq!(restored.windows_control_key, "ctrl");
+        assert_eq!(restored.ignored_shortcuts, [ignore]);
+        restored.ignored_shortcuts.push(ignore);
+        assert!(!restored.valid());
+        restored.ignored_shortcuts.pop();
+        restored.shortcuts[0] = Some(ignore);
+        assert!(!restored.valid());
+        restored.shortcuts[0] = None;
+        restored.ignored_shortcuts[0].modifiers = 0;
+        assert!(!restored.valid());
+        restored.ignored_shortcuts.clear();
+        restored.windows_backspace_key = "alt".into();
+        assert!(!restored.valid());
+        Ok(())
+    }
+
+    #[test]
     fn workspace_layout_preferences_upgrade_and_roundtrip() -> Result<(), Box<dyn std::error::Error>>
     {
         let legacy: WorkspacePreferences = serde_json::from_str(r#"{"theme_mode":"dark"}"#)?;
@@ -683,7 +968,7 @@ mod tests {
         assert_eq!(legacy.session_window_chrome, SessionWindowChrome::Floating);
         assert!(legacy.multi_tab_window);
         assert!(!legacy.tab_show_device_code);
-        assert!(!legacy.map_modifiers);
+        assert!(legacy.map_modifiers);
         assert_eq!(legacy.mac_ctrl_key, "command");
         assert_eq!(legacy.mac_meta_key, "control");
         assert_eq!(legacy.mac_alt_key, "option");

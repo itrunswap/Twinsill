@@ -9,14 +9,154 @@ import 'package:twinsill_desktop/connection/directory_origin.dart';
 import 'package:twinsill_desktop/connection/session_permissions.dart';
 import 'package:twinsill_desktop/connection/transport_engine.dart';
 import 'package:twinsill_desktop/connection/video_quality.dart';
+import 'package:twinsill_desktop/connection/window_connection.dart';
+import 'package:twinsill_desktop/lan/connect_dialog.dart';
 import 'package:twinsill_desktop/lan/connection_approval_dialog.dart';
 import 'package:twinsill_desktop/lan/connection_password.dart';
 import 'package:twinsill_desktop/lan/host_controller.dart';
 import 'package:twinsill_desktop/lan/media_diagnostics.dart';
+import 'package:twinsill_desktop/lan/native_desktop.dart';
 import 'package:twinsill_desktop/lan/session_status.dart';
+import 'package:twinsill_desktop/preview/native_preview.dart';
 import 'package:twinsill_desktop/ui/theme/nd_theme.dart';
 
+import '../test_support/session_menu_fixture.dart';
+
+class _StartupPreview extends MenuPreviewFixture {
+  _StartupPreview(this.status);
+  final int status;
+
+  @override
+  PreviewState inspect(int id) => PreviewState(status: status);
+}
+
+class _StartupDesktop extends MenuDesktopFixture {
+  _StartupDesktop(int status) : super(preview: _StartupPreview(status));
+
+  @override
+  int connectTarget(
+    String address,
+    int port,
+    String? origin,
+    ConnectionPassword password, {
+    bool forceRelay = false,
+    TransportEnginePreference? transportEngine,
+    bool videoEnabled = true,
+  }) => 7;
+}
+
 void main() {
+  testWidgets('status 9 follows the authenticated native startup stages', (
+    tester,
+  ) async {
+    final native = _StartupDesktop(9);
+    final dialog = ConnectDialog(
+      native: native,
+      address: '127.0.0.1',
+      port: 53980,
+      origin: null,
+      label: '测试设备',
+      password: ConnectionPassword.request(
+        permissions: const DesktopPermissions(),
+        offersCollaboration: true,
+      ),
+      settings: const DesktopSettings(),
+    );
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: dialog)));
+    await tester.pump(const Duration(milliseconds: 110));
+    expect(find.textContaining('等待被控端授权'), findsOneWidget);
+    for (final (stage, hint) in const [
+      ('accepted', '已允许连接'),
+      ('ice_selected', '启动视频通道'),
+      ('first_frame_wait', '等待解码首帧'),
+      ('first_frame_decoded', '首帧已解码'),
+    ]) {
+      native.info = DesktopInfo.fromJson({'native_startup_stage': stage});
+      await tester.pump(const Duration(milliseconds: 110));
+      expect(find.textContaining(hint), findsOneWidget);
+      expect(find.textContaining('等待被控端授权'), findsNothing);
+      expect(
+        sessionProgress(9, nativeStage: stage, videoEnabled: false),
+        isNot(contains('首帧')),
+      );
+    }
+    expect(sessionProgress(9, nativeStage: 'unknown'), sessionProgress(9));
+    expect(sessionProgress(11, nativeStage: 'accepted'), sessionProgress(11));
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(native.preview.stopped, [7]);
+  });
+
+  test('candidate and ICE failures suggest checks for the actual route', () {
+    for (final status in [27, 28, 29, 30, 32, 33]) {
+      expect(sessionError(status, byId: true), contains('TURN'));
+      final lan = sessionError(status, byId: false);
+      expect(lan, contains('局域网'));
+      expect(lan, isNot(contains('TURN')));
+    }
+  });
+
+  test('first picture issues distinguish transport and decoder evidence', () {
+    const issues = {
+      'first_frame_no_packets': (34, '通过验证的数据包'),
+      'first_frame_incomplete': (34, '完整视频帧'),
+      'first_frame_rejected': (34, '格式不可用'),
+      'first_frame_needs_keyframe': (34, '关键帧'),
+      'first_frame_no_output': (34, '解出可用首帧'),
+      'first_frame_decode_error': (34, '解码首帧时出错'),
+      'first_frame_decoder_unavailable': (35, '解码器不可用'),
+      'first_frame_closed': (35, '接收通道已关闭'),
+      'first_frame_activation_failed': (35, '启动确认'),
+    };
+    for (final entry in issues.entries) {
+      final (status, hint) = entry.value;
+      final issue = sessionError(status, byId: true, nativeCode: entry.key);
+      expect(issue, contains(hint));
+      expect(issue, isNot(contains('WebRTC')));
+    }
+    for (final status in [34, 35]) {
+      final generic = sessionError(status, byId: false);
+      expect(generic, isNot(contains('WebRTC')));
+      expect(
+        sessionError(status, byId: false, nativeCode: 'private data'),
+        generic,
+      );
+    }
+    expect(
+      sessionError(32, byId: false, nativeCode: 'first_frame_no_packets'),
+      contains('ICE'),
+    );
+  });
+
+  testWidgets('both connection flows read the diagnostic before stopping', (
+    tester,
+  ) async {
+    final native = _StartupDesktop(34);
+    native.info = DesktopInfo.fromJson({
+      'native_diagnostic_code': 'first_frame_no_packets',
+      'detail': 'private data',
+    });
+    final dialog = ConnectDialog(
+      native: native,
+      address: '127.0.0.1',
+      port: 53980,
+      origin: null,
+      label: '测试设备',
+      password: ConnectionPassword.request(
+        permissions: const DesktopPermissions(),
+        offersCollaboration: true,
+      ),
+      settings: const DesktopSettings(),
+    );
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: dialog)));
+    await tester.pump(const Duration(milliseconds: 110));
+    expect(find.textContaining('通过验证的数据包'), findsOneWidget);
+    expect(find.textContaining('private data'), findsNothing);
+    final source = WindowConnection(tab: 3, files: false, active: () => true);
+    expect(await dialog.connectSilently(source), isNull);
+    expect(source.error, contains('通过验证的数据包'));
+    expect(native.preview.stopped, [7, 7]);
+  });
+
   test('Native UDP auto selects an actual screen and never substitutes a pinned target', () {
     const native = DesktopSettings(
       transportEngine: TransportEnginePreference.nativeUdp,
@@ -44,6 +184,15 @@ void main() {
       picker.id,
     );
     expect(HostSource.resolve(webRtc, const [picker]), picker.id);
+    final pinned = webRtc.withLanListener(source: 'screen:8');
+    expect(HostSource.resolve(pinned, const [display, picker]), isEmpty);
+    expect(
+      HostSource.resolve(pinned, const [
+        display,
+        HostSource('screen:8', '显示器 2'),
+      ]),
+      'screen:8',
+    );
     expect(
       HostSource.resolve(webRtc.withLanListener(source: picker.id), const [
         display,

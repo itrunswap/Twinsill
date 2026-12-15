@@ -34,6 +34,7 @@ final class SynchronizedInput {
     required int y,
     required int code,
     required bool down,
+    bool remapKeys = true,
   }) {
     if (action == DesktopAction.release) {
       final sent = _active.containsKey(source);
@@ -59,7 +60,7 @@ final class SynchronizedInput {
         code: usage,
         down: down,
       );
-      final mapper = keyMapper;
+      final mapper = remapKeys ? keyMapper : null;
       final sent = action == DesktopAction.key && mapper != null
           ? sendMappedKey(
               _pressed.putIfAbsent(viewer, () => {}),

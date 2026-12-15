@@ -12,7 +12,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use futures_util::{StreamExt, stream::FuturesOrdered};
+use futures_util::{
+    StreamExt,
+    stream::{self, FuturesOrdered},
+};
 use nexdesk_files::{
     BLOCK, Conflict, Entry, EntryKind, FileError, FileReply, FileRequest, Incoming,
     MAX_DIRECTORY_ENTRIES, MAX_ITEMS, MAX_TRANSFER_TASKS, Opened, Outgoing, Page, RelativePath,
@@ -202,6 +205,24 @@ pub(crate) struct TransferSpec {
     destination: RelativePath,
     items: Vec<String>,
     conflict: Conflict,
+    // Indices in the original selection, not the directory listing. A v1
+    // caller can still supply a single policy for its entire selection.
+    #[serde(default)]
+    replace_indices: Option<BTreeSet<usize>>,
+}
+
+impl TransferSpec {
+    fn conflict_for(&self, name: &str) -> Conflict {
+        if self.conflict == Conflict::Replace
+            && let Some(confirmed) = &self.replace_indices
+            && !confirmed
+                .iter()
+                .any(|&i| self.items.get(i).is_some_and(|item| item == name))
+        {
+            return Conflict::KeepBoth;
+        }
+        self.conflict
+    }
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
@@ -563,6 +584,70 @@ impl Files {
         }
     }
 
+    // A partial listing cannot establish which selected names already exist.
+    // Use the negotiated stat operation and never walk a large directory here.
+    pub async fn target_conflicts(
+        &self,
+        context: &Context,
+        remote: bool,
+        path: RelativePath,
+        items: Vec<String>,
+    ) -> Result<Option<Vec<usize>>, FileError> {
+        if items.is_empty() || items.len() > 128 {
+            return Err(FileError::Limit);
+        }
+        let children = items
+            .into_iter()
+            .map(|name| path.child(name))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !remote {
+            let root = self.root()?;
+            return disk(move || {
+                let mut found = Vec::new();
+                for (index, child) in children.iter().enumerate() {
+                    match root.stat(child) {
+                        Ok(_) => found.push(index),
+                        Err(FileError::Missing) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(Some(found))
+            })
+            .await;
+        }
+        let link = context
+            .link()
+            .filter(|link| link.capabilities.any_files())
+            .ok_or(FileError::Denied)?;
+        if !link.file_features.stat_and_suspend {
+            // Never send an unknown request variant to an older peer.
+            return Ok(None);
+        }
+        let pipe = &link.files.ok_or(FileError::Disconnected)?;
+        let mut calls = stream::iter(children.into_iter().enumerate().map(
+            |(index, child)| async move {
+                let request = FileRequest::Stat {
+                    path: child.clone(),
+                };
+                let found = match call(context, pipe, &request, Vec::new()).await {
+                    Ok((FileReply::Stat { entry }, _)) if child.0.last() == Some(&entry.name) => {
+                        true
+                    }
+                    Ok(_) => return Err(FileError::Invalid),
+                    Err(TransferError::File(FileError::Missing)) => false,
+                    Err(error) => return Err(error.file()),
+                };
+                Ok(found.then_some(index))
+            },
+        ))
+        .buffered(PIPELINE_DEPTH);
+        let mut found = Vec::new();
+        while let Some(result) = calls.next().await {
+            found.extend(result?);
+        }
+        Ok(Some(found))
+    }
+
     pub async fn create_directory(
         &self,
         context: &Context,
@@ -910,6 +995,7 @@ impl Files {
             destination,
             items: vec![name],
             conflict,
+            replace_indices: None,
         };
         self.start_at(context, spec, root, parent, Arc::default())
     }
@@ -926,6 +1012,9 @@ impl Files {
         spec.destination.validate()?;
         let first = spec.items.first().ok_or(FileError::Invalid)?;
         if spec.items.len() > 128
+            || spec.replace_indices.as_ref().is_some_and(|indices| {
+                spec.conflict != Conflict::Replace || indices.iter().any(|&i| i >= spec.items.len())
+            })
             || spec.items.iter().collect::<BTreeSet<_>>().len() != spec.items.len()
         {
             return Err(FileError::Invalid);
@@ -1107,6 +1196,7 @@ struct Item {
     source: RelativePath,
     entry: Entry,
     parent: Option<usize>,
+    conflict: Conflict,
 }
 
 impl Work {
@@ -1219,7 +1309,7 @@ impl Work {
         };
         let path = parent.child(item.entry.name.clone())?;
         if item.entry.kind == EntryKind::Directory {
-            return match self.directory(path).await? {
+            return match self.directory(path, item.conflict).await? {
                 Some(name) => Ok(ItemOutcome::Directory(parent.child(name)?)),
                 None => Ok(ItemOutcome::Skipped),
             };
@@ -1336,12 +1426,15 @@ impl Work {
             .await?
             .into_iter()
             .rev()
-            .map(|entry| (self.spec.source.clone(), entry, None))
+            .map(|entry| {
+                let conflict = self.spec.conflict_for(&entry.name);
+                (self.spec.source.clone(), entry, None, conflict)
+            })
             .collect();
         let mut plan = Vec::new();
         let mut omitted = 0u64;
         let mut size = 0u64;
-        while let Some((path, entry, parent)) = stack.pop() {
+        while let Some((path, entry, parent, conflict)) = stack.pop() {
             self.ready(Phase::Scanning).await?;
             if plan.len() + stack.len() >= MAX_ITEMS {
                 return Err(FileError::Limit);
@@ -1357,7 +1450,7 @@ impl Work {
                     children
                         .into_iter()
                         .rev()
-                        .map(|entry| (source.clone(), entry, Some(plan.len()))),
+                        .map(|entry| (source.clone(), entry, Some(plan.len()), conflict)),
                 );
             } else {
                 size = size.saturating_add(entry.size);
@@ -1366,6 +1459,7 @@ impl Work {
                 source,
                 entry,
                 parent,
+                conflict,
             });
         }
         Ok(FrozenPlan {
@@ -1446,8 +1540,11 @@ impl Work {
         }
     }
 
-    async fn directory(&self, path: RelativePath) -> Result<Option<String>, FileError> {
-        let conflict = self.spec.conflict;
+    async fn directory(
+        &self,
+        path: RelativePath,
+        conflict: Conflict,
+    ) -> Result<Option<String>, FileError> {
         if self.spec.direction.is_download() {
             let root = self.root.clone();
             disk(move || root.create_directory(&path, conflict)).await
@@ -1488,7 +1585,7 @@ impl Work {
             id,
             path: destination,
             stamp: stamp.clone(),
-            conflict: self.spec.conflict,
+            conflict: item.conflict,
         };
         self.ready(Phase::Transferring).await?;
         let job = self.job.clone();
@@ -1804,7 +1901,7 @@ impl Work {
             let root = self.root.clone();
             let path = destination.clone();
             let spec = stamp.clone();
-            let conflict = self.spec.conflict;
+            let conflict = item.conflict;
             *incoming = disk(move || Incoming::open(&root, &path, spec, conflict)).await?;
         }
         if incoming.is_none() {
@@ -2220,6 +2317,7 @@ mod pipeline_tests {
                     destination: RelativePath::default(),
                     items: vec![NAME.into()],
                     conflict: Conflict::KeepBoth,
+                    replace_indices: None,
                 },
             )
             .unwrap()

@@ -257,15 +257,24 @@ void main() {
         [launch.viewer, launch.viewer],
       );
 
-      await _notifyWindow(tester, 'docked', [
+      await _notifyWindow(tester, 'acceptDock', [
         launch.viewer,
         launch.viewer,
         true,
+        false,
+        'remote',
       ]);
       await tester.pumpAndSettle();
       final wall = tester.widget<WallPage>(find.byType(WallPage)).wall;
       expect(wall.wallCount, 1);
       expect(wall.tiles.single.controlPaused, isTrue);
+      expect(wall.tiles.single.imeModeOverride, RemoteImeMode.remote);
+      expect(wall.tiles.single.clipboard.enabled, isFalse);
+      expect(
+        SessionWindowLaunch.decode(wall.tiles.single.windowLaunch().encode())
+            .imeModeOverride,
+        RemoteImeMode.remote,
+      );
       expect(wall.focused, isNull);
       expect(native.preview.stopped, isEmpty);
       await tester.pumpWidget(const SizedBox.shrink());
@@ -506,7 +515,7 @@ void main() {
           expect(wall.tiles, isEmpty);
           SessionWindow.onClosed(
             wall.windowClosed,
-            onDocked: (window, viewer, paused) => expect(
+            onDocked: (window, viewer, paused, _) => expect(
               wall.windowClosed(
                 window,
                 returnedViewer: viewer,
@@ -557,7 +566,7 @@ void main() {
       });
       SessionWindow.onClosed(
         wall.windowClosed,
-        onDocked: (tab, viewer, paused) => wall.windowClosed(
+        onDocked: (tab, viewer, paused, _) => wall.windowClosed(
           tab,
           returnedViewer: viewer,
           controlPaused: paused,
@@ -1372,6 +1381,12 @@ void main() {
       wall.applyPreferences(
         preferences.withValue(WorkspacePreferences.macCtrlKey, 'option'),
       );
+      expect(
+        native.actions
+            .where((entry) => entry.action == DesktopAction.release)
+            .map((entry) => entry.viewer),
+        containsAll([1, 2]),
+      );
       expect(send(false), isTrue);
       expect(send(true), isTrue);
       expect(send(false), isTrue);
@@ -1382,14 +1397,28 @@ void main() {
         [
           (1, 0x000700e0, true),
           (2, 0x000700e3, true),
-          (1, 0x000700e0, false),
-          (2, 0x000700e3, false),
           (1, 0x000700e0, true),
           (2, 0x000700e2, true),
           (1, 0x000700e0, false),
           (2, 0x000700e2, false),
         ],
       );
+      native.actions.clear();
+      expect(wall.sendRemoteKeys(second.viewer, [0x700e0, 0x7002c]), isFalse);
+      expect(wall.sendRemoteKeys(first.viewer, [0x700e0, 0x7002c]), isTrue);
+      for (final viewer in [first.viewer, second.viewer]) {
+        expect(
+          native.actions
+              .where((e) => e.viewer == viewer && e.action == DesktopAction.key)
+              .map((e) => (e.code, e.down)),
+          [
+            (0x700e0, true),
+            (0x7002c, true),
+            (0x7002c, false),
+            (0x700e0, false),
+          ],
+        );
+      }
     } finally {
       await tester.pumpWidget(const SizedBox.shrink());
       wall.dispose();
@@ -1419,6 +1448,59 @@ void main() {
     expect(find.byTooltip('办公电脑 · 192.168.1.1:53980'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  for (final interruption in ['inactive', 'dialog', 'none', 'error']) {
+    testWidgets('wall IME checks each text chunk after $interruption', (
+      tester,
+    ) async {
+      final backend = _DelayedText()..grant |= CollaborationCapability.text.bit;
+      final native = MenuDesktopFixture(control: true, collaboration: backend);
+      final wall = WallController(native, onEnded: (_) {});
+      final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+      try {
+        wall.applyPreferences(
+          const WorkspacePreferences({'remote_ime_mode': 'local'}),
+        );
+        await _focusWall(tester, wall);
+        final first = 'a' * 4096;
+        tester.testTextInput.enterText('$first后续');
+        await tester.pump();
+        expect(backend.textRequests, [(1, 1, first)]);
+        switch (interruption) {
+          case 'inactive':
+            lifecycle(AppLifecycleState.inactive);
+            await tester.pump();
+            lifecycle(AppLifecycleState.resumed);
+            await tester.pump();
+          case 'dialog':
+            final context = tester.element(find.byType(RemoteSurface));
+            final dialog = showDialog<void>(
+              context: context,
+              requestFocus: false,
+              builder: (_) => const AlertDialog(title: Text('本地对话框')),
+            );
+            await tester.pumpAndSettle();
+            Navigator.of(context).pop();
+            await dialog;
+            await tester.pumpAndSettle();
+        }
+        if (interruption == 'error') {
+          backend.gate.completeError(const CollaborationIssue('无法输入'));
+        } else {
+          backend.gate.complete();
+        }
+        await tester.pump();
+        expect(backend.textRequests, [
+          (1, 1, first),
+          if (interruption == 'none') (1, 1, '后续'),
+        ]);
+      } finally {
+        lifecycle(AppLifecycleState.resumed);
+        await tester.pumpWidget(const SizedBox.shrink());
+        wall.dispose();
+      }
+    });
+  }
 
   testWidgets(
     'focus view keeps its IME choice across control and focus changes',
@@ -1820,7 +1902,14 @@ void main() {
           [true, false],
         );
         expect(find.text('网络诊断'), findsOneWidget);
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+        expect(
+          native.actions.last.code,
+          PhysicalKeyboardKey.shiftLeft.usbHidUsage,
+        );
         await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        expect(native.actions.last.action, DesktopAction.release);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
         await tester.pumpAndSettle();
         expect(find.text('网络诊断'), findsNothing);
 
@@ -2076,6 +2165,27 @@ WallSession _session(MenuDesktopFixture native) =>
       ..frames = native.preview.inspect(1)
       ..info = native.info
       ..grant = CollaborationCapability.display.bit;
+
+class _DelayedText extends MenuCollaborationFixture {
+  final gate = Completer<void>();
+
+  @override
+  Future<Map<String, Object?>> remote(
+    int viewer,
+    String kind, {
+    Map<String, Object?> fields = const {},
+    bool remember = false,
+  }) async {
+    final result = await super.remote(
+      viewer,
+      kind,
+      fields: fields,
+      remember: remember,
+    );
+    if (kind == 'text') await gate.future;
+    return result;
+  }
+}
 
 class _WallShellDesktop extends MenuDesktopFixture {
   _WallShellDesktop({super.powerActionsSupported, super.preview})

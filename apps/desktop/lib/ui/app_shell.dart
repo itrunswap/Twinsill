@@ -95,8 +95,12 @@ class _AppShellState extends State<AppShell> {
     onDirectoryError: () => _notice('无法打开接收文件夹。'),
   );
   RawDialogRoute<void>? _consentDialog;
-  int? _consentId;
-  late final _history = DeviceHistory(widget.desktop);
+  HostRequest? _consentRequest;
+  late final _history = DeviceHistory(
+    widget.desktop,
+    includeInRefresh: (device) =>
+        _inCurrentDirectory(device) && _host?.isLocalDevice(device) != true,
+  );
   late final _discovery = LanDiscovery(
     widget.desktop == null
         ? null
@@ -119,7 +123,11 @@ class _AppShellState extends State<AppShell> {
       _externalWall.value.count +
           _wall.count +
           _joiningWall.keys
-              .where((target) => !_externalWallTargets.containsKey(target))
+              .where(
+                (target) =>
+                    !_externalWallTargets.containsKey(target) &&
+                    !_wall.contains(target),
+              )
               .length >=
       WallController.maxSessions;
   late final _transfers = TransferCenter(widget.desktop, workspace: true);
@@ -199,7 +207,8 @@ class _AppShellState extends State<AppShell> {
       );
       SessionWindow.onClosed(
         _wall.windowClosed,
-        onDocked: (window, viewer, controlPaused) {
+        acceptDock: _acceptDock,
+        onDocked: (window, viewer, controlPaused, syncClipboard) {
           if (_joiningWall.containsValue(viewer) ||
               _externalWallTargets.values.any(
                 (item) => item.viewer == viewer,
@@ -210,6 +219,7 @@ class _AppShellState extends State<AppShell> {
             window,
             returnedViewer: viewer,
             controlPaused: controlPaused,
+            syncClipboard: syncClipboard,
             onDocked: (launch) => unawaited(_joinWall(launch)),
           );
         },
@@ -369,9 +379,9 @@ class _AppShellState extends State<AppShell> {
     final request = host?.request;
     final current = _consentDialog;
     final navigator = Navigator.of(context, rootNavigator: true);
-    if (_consentId != request?.id && current != null) {
+    if (!identical(_consentRequest, request) && current != null) {
       _consentDialog = null;
-      _consentId = null;
+      _consentRequest = null;
       if (current.isActive) navigator.removeRoute(current);
     }
     if (request == null || host == null || _consentDialog != null) return;
@@ -382,9 +392,10 @@ class _AppShellState extends State<AppShell> {
       builder: (_) => ConnectionApprovalDialog(
         request: request,
         onDecision: (decision, capabilities, remember) {
+          if (decided || !identical(_consentRequest, request)) return;
           decided = true;
           host.decide(
-            request.id,
+            request,
             decision,
             capabilities: capabilities,
             rememberController: remember,
@@ -399,15 +410,15 @@ class _AppShellState extends State<AppShell> {
       ),
     );
     _consentDialog = dialog;
-    _consentId = request.id;
+    _consentRequest = request;
     unawaited(
       navigator.push(dialog).then((_) {
         if (identical(_consentDialog, dialog)) {
           _consentDialog = null;
-          _consentId = null;
+          _consentRequest = null;
         }
-        if (!decided && host.request?.id == request.id) {
-          host.decide(request.id, 'deny');
+        if (!decided && identical(host.request, request)) {
+          host.decide(request, 'deny');
         }
       }),
     );
@@ -679,18 +690,67 @@ class _AppShellState extends State<AppShell> {
     );
   }
 
-  Future<bool> _joinWall(
+  Future<bool> _acceptDock(
+    int tab,
+    int viewer,
+    bool paused,
+    bool syncClipboard,
+    RemoteImeMode? ime,
+  ) async {
+    if (!mounted) return false;
+    final tracked = _wall.windowSessions
+        .where((entry) => entry.viewer == tab)
+        .firstOrNull;
+    if (tracked == null) {
+      return _externalWallTargets.values.any((item) => item.viewer == viewer);
+    }
+    if (tracked.handoff ||
+        _joiningWall.containsKey(tracked.target) ||
+        _wall.sessions.any((s) => s != tracked && s.viewer == viewer) ||
+        WallController.sessionIssue(
+              tracked.native.preview.inspect(viewer).status,
+              tracked,
+            ) !=
+            null) {
+      return false;
+    }
+    // Keep the routing record until the destination owns the viewer. Neither
+    // rejection nor timeout may stop the source's live session.
+    tracked.imeModeOverride = ime;
+    tracked.clipboard.setEnabled(syncClipboard);
+    final launch = tracked.windowLaunch(
+      returnedViewer: viewer,
+      paused: paused,
+      workspace: _preferences,
+      theme: _appearance.value,
+    );
+    final accepted = await _sendToWall(launch, docking: true);
+    if (accepted == true) {
+      if (mounted) _wall.untrackWindow(tracked);
+      return true;
+    }
+    if (!mounted ||
+        accepted == false ||
+        _wall.sessionFor(tracked.target) != tracked) {
+      return false;
+    }
+    // A missing wall plugin uses the existing local slot, including at capacity.
+    if (!_wall.reclaimWindow(tracked, viewer, paused)) return false;
+    _selectPage(WorkspaceDestination.wall, keepFocus: true);
+    return true;
+  }
+
+  Future<bool?> _sendToWall(
     SessionWindowLaunch launch, {
-    WindowConnection? source,
+    bool docking = false,
   }) async {
     final target = sessionTarget(launch.origin, launch.address, launch.port);
-    if (_joiningWall[target] == launch.viewer) return false;
+    if (_joiningWall.containsKey(target)) return false;
     _joiningWall[target] = launch.viewer;
     final before = _externalWall.value;
-    final desktop = widget.desktop;
     final bool? added;
     try {
-      added = await WallWindow.addSession(launch);
+      added = await WallWindow.addSession(launch, docking: docking);
     } finally {
       if (_joiningWall[target] == launch.viewer) _joiningWall.remove(target);
     }
@@ -706,7 +766,21 @@ class _AppShellState extends State<AppShell> {
       }
       return true;
     }
-    if (_externalWallTargets[target]?.viewer == launch.viewer) return true;
+    if (mounted && _externalWallTargets[target]?.viewer == launch.viewer) {
+      return true;
+    }
+    return added;
+  }
+
+  Future<bool> _joinWall(
+    SessionWindowLaunch launch, {
+    WindowConnection? source,
+  }) async {
+    final desktop = widget.desktop;
+    final target = sessionTarget(launch.origin, launch.address, launch.port);
+    if (_joiningWall[target] == launch.viewer) return false;
+    final added = await _sendToWall(launch);
+    if (added == true) return true;
     if (!mounted || added == false || _desktopFull || source != null) {
       if (mounted) {
         (source?.report ?? _notice)(
@@ -1558,6 +1632,7 @@ class _AppShellState extends State<AppShell> {
 
   String get _status => switch (_host) {
     null => '远控核心不可用',
+    HostController host when host.incomingStarting => '正在建立来访连接',
     HostController host when host.peer != null => '本机正在共享',
     HostController host when host.directoryStatus == 'online' =>
       '本机可被控 · ID 在线',
@@ -1612,9 +1687,7 @@ class _AppShellState extends State<AppShell> {
 
   void _applyWorkspacePreferences(WorkspacePreferences preferences) {
     final layoutChanged = preferences.assistLayout != _preferences.assistLayout;
-    final imeChanged =
-        preferences.remoteImeMode != _preferences.remoteImeMode ||
-        preferences.unicodeInput != _preferences.unicodeInput;
+    final keyboardChanged = !preferences.sameKeyboardSettings(_preferences);
     final labelsChanged =
         preferences.tabShowDeviceCode != _preferences.tabShowDeviceCode;
     final savingChanged =
@@ -1626,7 +1699,7 @@ class _AppShellState extends State<AppShell> {
     _hostNotices.enabled = preferences.showHostFileTransferNotice;
     _wall.applyPreferences(preferences);
     _applyAppearance(preferences);
-    if (imeChanged) {
+    if (keyboardChanged) {
       unawaited(SessionWindow.updateImeSettings(preferences));
     }
     if (labelsChanged) {

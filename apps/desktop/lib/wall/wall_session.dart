@@ -12,6 +12,7 @@ import '../lan/remote_surface.dart';
 import '../lan/session_window.dart';
 import '../preview/native_preview.dart';
 import '../settings/workspace_preferences.dart';
+import '../session/session_clipboard.dart';
 import '../session/session_controller.dart';
 import '../session/session_display_controller.dart';
 import '../session/session_display_modes.dart';
@@ -56,14 +57,14 @@ final class WallSession extends ChangeNotifier
       _updatedPreferences ?? launch.preferences;
   WorkspacePreferences? _updatedPreferences;
   @override
-  RemoteImeMode? imeModeOverride;
+  late RemoteImeMode? imeModeOverride = launch.imeModeOverride;
+  @override
+  late final clipboard = SessionClipboard(launch.syncClipboard);
 
   void applyImeSettings(WorkspacePreferences value) {
-    if (preferences.remoteImeMode == value.remoteImeMode &&
-        preferences.unicodeInput == value.unicodeInput) {
-      return;
-    }
-    _updatedPreferences = launch.preferences.withImeSettings(value);
+    final merged = preferences.withImeSettings(value);
+    if (preferences.sameKeyboardSettings(merged)) return;
+    _updatedPreferences = merged;
     notifyListeners();
   }
 
@@ -271,6 +272,7 @@ final class WallSession extends ChangeNotifier
       _sentQuality = null;
       appliedQuality = null;
     }
+    if (mode != WallPresentation.full) clipboard.cancelManual();
     _presentation = mode;
     if (wasFull && mode != WallPresentation.full) release();
     _setVisible(mode != WallPresentation.hidden);
@@ -586,7 +588,6 @@ final class WallSession extends ChangeNotifier
       scaleCursor,
     );
     if (workspace case final current?) {
-      final keys = current.macModifierKeys;
       windowPreferences = windowPreferences
           .withValue(
             WorkspacePreferences.multiTabWindowKey,
@@ -596,11 +597,8 @@ final class WallSession extends ChangeNotifier
             WorkspacePreferences.tabShowDeviceCodeKey,
             current.tabShowDeviceCode,
           )
-          .withValue(WorkspacePreferences.mapModifiersKey, current.mapModifiers)
-          .withValue('save_passwords', current.savePasswords)
-          .withValue(WorkspacePreferences.macCtrlKey, keys.ctrl.name)
-          .withValue(WorkspacePreferences.macMetaKey, keys.meta.name)
-          .withValue(WorkspacePreferences.macAltKey, keys.alt.name);
+          .withImeSettings(current)
+          .withValue('save_passwords', current.savePasswords);
     }
     if (theme != null) {
       windowPreferences = windowPreferences.withThemeMode(theme);
@@ -619,6 +617,8 @@ final class WallSession extends ChangeNotifier
       preset: _preset,
       fromWall: true,
       controlPaused: paused ?? controlPaused,
+      syncClipboard: clipboard.enabled,
+      imeModeOverride: imeModeOverride,
       connectedAt: connectedAt,
     );
   }
@@ -653,6 +653,7 @@ final class WallSession extends ChangeNotifier
 
   @override
   void dispose() {
+    clipboard.dispose();
     _disposed = true;
     _displayModes?.dispose();
     if (!inWindow) {
