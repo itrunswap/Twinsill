@@ -1346,6 +1346,65 @@ void main() {
     },
   );
 
+  testWidgets(
+    'wall sends physical Caps to one Mac or each synchronized target',
+    (tester) async {
+      final native = MenuDesktopFixture(control: true);
+      native.info = DesktopInfo(
+        canInput: true,
+        selected: 'first',
+        generation: 1,
+        displays: native.info.displays,
+        sourceWidth: 1920,
+        sourceHeight: 1080,
+        remoteOs: 'macOS',
+      );
+      final wall = WallController(native, onEnded: (_) {});
+      try {
+        final first = await _focusWall(tester, wall);
+        native.actions.clear();
+        await tester.sendKeyEvent(LogicalKeyboardKey.capsLock);
+        expect(
+          native.actions
+              .where((e) => e.action == DesktopAction.key)
+              .map((e) => (e.viewer, e.code, e.down)),
+          [(1, 0x70039, true), (1, 0x70039, false)],
+        );
+        wall.add(_launch(2));
+        final second = wall.sessions.last;
+        wall.tileVisibility(second, Object(), true);
+        wall.setSyncTarget(second, true);
+        wall.setSyncEnabled(true);
+        wall.focus(first);
+        await tester.pump();
+        second.info = const DesktopInfo(
+          generation: 1,
+          canInput: true,
+          remoteOs: 'Windows',
+        );
+        native.actions.clear();
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.capsLock);
+        await tester.sendKeyRepeatEvent(LogicalKeyboardKey.capsLock);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.capsLock);
+        expect(
+          native.actions
+              .where((e) => e.action == DesktopAction.key)
+              .map((e) => (e.viewer, e.code, e.down)),
+          [
+            (1, 0x70039, true),
+            (2, 0x70039, true),
+            (1, 0x70039, false),
+            (2, 0x70039, false),
+          ],
+        );
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        wall.dispose();
+      }
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.windows}),
+  );
+
   testWidgets('synchronized keyboard mapping follows each target OS', (
     tester,
   ) async {

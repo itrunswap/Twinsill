@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -107,6 +108,12 @@ class SessionToolActions {
         NdMenuItem(
           '使用被控端输入法',
           selected: !local,
+          hint:
+              !syncing &&
+                  defaultTargetPlatform == TargetPlatform.windows &&
+                  session.info.remoteOs == 'macOS'
+              ? 'Caps Lock 按原键发送，切换输入法可使用下方菜单'
+              : null,
           onPressed: syncing ? null : () => onChanged(RemoteImeMode.remote),
         ),
         NdMenuItem(

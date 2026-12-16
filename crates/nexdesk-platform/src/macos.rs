@@ -4,7 +4,7 @@ use std::{
     sync::Mutex,
 };
 
-use crate::{Injector, Input, InputError, Region};
+use crate::{Injector, Input, InputError, Region, macos_keyboard::Keyboard};
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -211,7 +211,7 @@ pub fn screen_region(id: u64, platform_id: i64, _captured: Region) -> Option<Reg
 pub struct NativeInput {
     point: Point,
     buttons: [bool; 5],
-    modifiers: u8,
+    keyboard: Keyboard,
 }
 
 impl NativeInput {
@@ -227,7 +227,7 @@ impl NativeInput {
         Ok(Self {
             point,
             buttons: [false; 5],
-            modifiers: 0,
+            keyboard: Keyboard::default(),
         })
     }
 }
@@ -246,6 +246,8 @@ impl Injector for NativeInput {
                 let event =
                     Event::from_raw(unsafe { CGEventCreateKeyboardEvent(null(), 0, down) })?;
                 unsafe {
+                    // Text commits already contain the desired case and punctuation.
+                    CGEventSetFlags(event.0.as_ptr(), 0);
                     CGEventKeyboardSetUnicodeString(
                         event.0.as_ptr(),
                         encoded.len(),
@@ -303,37 +305,21 @@ impl Injector for NativeInput {
                 unsafe { CGEventCreateScrollWheelEvent2(null(), 0, 2, vertical, horizontal, 0) }
             }
             Input::Key { usage, down } => {
-                let code = key_code(usage).ok_or(InputError::Unsupported)?;
-                if (0x0007_00e0..=0x0007_00e7).contains(&usage) {
-                    let bit = 1 << (usage - 0x0007_00e0);
-                    if down {
-                        self.modifiers |= bit;
-                    } else {
-                        self.modifiers &= !bit;
-                    }
+                if let Some(event) = Event::keyboard(&mut self.keyboard, usage, down)? {
+                    event.post();
                 }
-                // SAFETY: The keycode is a validated hardware key enum, passed by value.
-                unsafe { CGEventCreateKeyboardEvent(null(), code, down) }
+                return Ok(());
             }
         };
         let event = Event::from_raw(event)?;
-        let mut flags = 0;
-        for (index, mask) in [1u64 << 18, 1u64 << 17, 1u64 << 19, 1u64 << 20]
-            .into_iter()
-            .enumerate()
-        {
-            if self.modifiers & (0x11 << index) != 0 {
-                flags |= mask;
-            }
-        }
         // SAFETY: Event is retained until CoreGraphics has consumed the post call.
         unsafe {
             if matches!(input, Input::Wheel { .. }) {
                 CGEventSetLocation(event.0.as_ptr(), self.point);
             }
-            CGEventSetFlags(event.0.as_ptr(), flags);
-            CGEventPost(0, event.0.as_ptr());
+            CGEventSetFlags(event.0.as_ptr(), self.keyboard.flags());
         }
+        event.post();
         Ok(())
     }
 }
@@ -341,6 +327,30 @@ impl Injector for NativeInput {
 struct Event(NonNull<c_void>);
 
 impl Event {
+    fn post(&self) {
+        // SAFETY: self owns a live Quartz reference through this call.
+        unsafe { CGEventPost(0, self.0.as_ptr()) };
+    }
+
+    fn keyboard(
+        keyboard: &mut Keyboard,
+        usage: u32,
+        down: bool,
+    ) -> Result<Option<Self>, InputError> {
+        // Commit the lock and modifiers only if Quartz created the event.
+        let mut next = *keyboard;
+        let Some(key) = next.key(usage, down)? else {
+            return Ok(None);
+        };
+        // SAFETY: The key code is validated and the event owns its reference.
+        let event =
+            Self::from_raw(unsafe { CGEventCreateKeyboardEvent(null(), key.code, key.down) })?;
+        // SAFETY: The event is live and flags is a CGEventFlags bit mask.
+        unsafe { CGEventSetFlags(event.0.as_ptr(), key.flags) };
+        *keyboard = next;
+        Ok(Some(event))
+    }
+
     fn from_raw(pointer: *mut c_void) -> Result<Self, InputError> {
         NonNull::new(pointer).map(Self).ok_or(InputError::Rejected)
     }
@@ -353,36 +363,36 @@ impl Drop for Event {
     }
 }
 
-fn key_code(usage: u32) -> Option<u16> {
-    if usage >> 16 != 7 {
-        return None;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" {
+        fn CGEventGetFlags(event: *const c_void) -> u64;
+        fn CGEventGetIntegerValueField(event: *const c_void, field: u32) -> i64;
     }
-    let id = (usage & 0xffff) as usize;
-    Some(match id {
-        4..=29 => [
-            0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7,
-            16, 6,
-        ][id - 4],
-        30..=39 => [18, 19, 20, 21, 23, 22, 26, 28, 25, 29][id - 30],
-        40..=57 => [
-            36, 53, 51, 48, 49, 27, 24, 33, 30, 42, 10, 41, 39, 50, 43, 47, 44, 57,
-        ][id - 40],
-        58..=69 => [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111][id - 58],
-        73 => 114,
-        74 => 115,
-        75 => 116,
-        76 => 117,
-        77 => 119,
-        78 => 121,
-        79 => 124,
-        80 => 123,
-        81 => 125,
-        82 => 126,
-        83 => 71,
-        84..=99 => [
-            75, 67, 78, 69, 76, 83, 84, 85, 86, 87, 88, 89, 91, 92, 82, 65,
-        ][id - 84],
-        224..=231 => [59, 56, 58, 55, 62, 60, 61, 54][id - 224],
-        _ => return None,
-    })
+
+    #[test]
+    fn quartz_caps_events_retain_the_physical_code_and_flags() -> Result<(), InputError> {
+        // Inspect real Quartz events without posting input to a developer's Mac.
+        const KEYCODE: u32 = 9; // kCGKeyboardEventKeycode
+        let mut keyboard = Keyboard::default();
+        for (usage, down, code, flags) in [
+            (0x70039, true, 0x39, 1 << 16),
+            (0x70039, false, 0x39, 0),
+            (0x70004, true, 0, 1 << 16),
+            (0x70004, false, 0, 1 << 16),
+            (0x70039, true, 0x39, 1 << 16),
+            (0x70039, false, 0x39, 0),
+            (0x70004, true, 0, 0),
+        ] {
+            let event = Event::keyboard(&mut keyboard, usage, down)?.ok_or(InputError::Rejected)?;
+            // SAFETY: Both queries borrow a live CGEvent.
+            unsafe {
+                assert_eq!(CGEventGetIntegerValueField(event.0.as_ptr(), KEYCODE), code);
+                assert_eq!(CGEventGetFlags(event.0.as_ptr()), flags);
+            }
+        }
+        Ok(())
+    }
 }

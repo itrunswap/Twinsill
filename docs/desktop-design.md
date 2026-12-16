@@ -59,13 +59,15 @@
 
 | 主控 → 被控 | 默认按键映射 | 复制与粘贴 | 「切换远端输入法」实际发送 |
 | --- | --- | --- | --- |
-| Windows → macOS | Ctrl → Command，Win → Control，Alt → Option | Ctrl+C / Ctrl+V | Control+Space |
+| Windows → macOS | Ctrl → Command，Win → Control，Alt → Option，Caps Lock → Caps Lock | Ctrl+C / Ctrl+V | Control+Space |
 | macOS → Windows | Command → Ctrl，Control → Win，Option → Alt，⌫ → Backspace | ⌘C / ⌘V | Win+Space |
 | Windows → Windows | 保留原键 | Ctrl+C / Ctrl+V | Win+Space |
 
 「设置 → 键鼠与快捷键」可以调整映射，也可以录制仅在本机使用的组合键。旧配置已经关闭映射时保留原选择。系统先行处理的组合键可能无法到达应用。屏幕墙群控按每台设备的系统分别映射。
 
 会话「控制 → 输入法模式」中可以选用被控端输入法或本机输入法直输。前者发送物理按键，后者在获准输入文本后，仅发送输入法已确认的文字。菜单中的「切换远端输入法」直接发送表中的目标系统按键，切换结果取决于远端启用的输入源和系统快捷键设置。群控期间使用被控端输入法，暂停单台设备的直输和输入源切换。
+
+Windows 控制 Mac 时，使用被控端输入法会按原始顺序发送 Caps Lock 的按下与松开（USB HID `0x00070039`，Mac 键码 `0x39`）。短按和长按都不附带快捷键。Mac 接收端单独维护本次会话的大写锁定状态。需要切换输入源时可用「切换远端输入法」。使用本机直输时，Caps Lock 留在 Windows 本机。
 
 在本机直输模式下，输入法选词优先。结束组合后，已绑定的 Shift 加字母会执行会话快捷键。需要用同一组合输入大写字母时，可在设置中更换绑定。打开本地弹窗、切换标签或窗口失活时会释放远端按键，并停止发送剩余的文字分块。已发送的文字不会撤回。
 
