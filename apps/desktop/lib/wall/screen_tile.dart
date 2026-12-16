@@ -221,6 +221,9 @@ class _ScreenTileState extends State<ScreenTile> {
           modifierMapping: preferences.modifierMapping,
           ignoredShortcuts: preferences.ignoredShortcuts,
           mapAtDestination: true,
+          switchMacInputSource: widget.wall.syncEnabled
+              ? null
+              : widget.wall.switchMacInputSource,
           imeMode: tools.effectiveImeMode,
           onCommitText: tools.imeSender(),
           beforePaste: widget.wall.syncEnabled

@@ -24,6 +24,7 @@ import '../session/session_file_overlay.dart';
 import '../session/session_popovers.dart';
 import 'native_collaboration.dart';
 import 'native_desktop.dart';
+import 'remote_modifiers.dart';
 import 'remote_surface.dart';
 import 'session_status.dart';
 import 'session_tools.dart';
@@ -785,29 +786,17 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     if (viewer == null || !canControl) {
       return;
     }
-    for (final key in keys) {
-      if (!widget.native.send(
+    final sent = sendRemoteChord(
+      keys,
+      (key, down) => widget.native.send(
         viewer,
         DesktopAction.key,
         generation: _info.generation,
         code: key,
-        down: true,
-      )) {
-        _release();
-        return;
-      }
-    }
-    for (final key in keys.reversed) {
-      if (!widget.native.send(
-        viewer,
-        DesktopAction.key,
-        generation: _info.generation,
-        code: key,
-      )) {
-        _release();
-        return;
-      }
-    }
+        down: down,
+      ),
+    );
+    if (!sent) _release();
   }
 
   Future<void> _fullscreen(bool enabled, {bool remember = false}) =>

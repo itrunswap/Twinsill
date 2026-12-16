@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -11,6 +12,7 @@ import '../ui/components/nd_components.dart';
 import 'clipboard_transfer.dart';
 import 'local_clipboard_media.dart';
 import 'native_collaboration.dart';
+import 'remote_modifiers.dart';
 import 'session_terminal.dart';
 
 const windowsSecurityKeys = [0x000700e0, 0x000700e2, 0x0007004c];
@@ -88,7 +90,7 @@ class SessionToolActions {
     final local = effectiveImeMode == RemoteImeMode.local;
     final syncing = syncEnabled?.call() == true;
     final source = switch (session.info.remoteOs) {
-      'macOS' => ('Control + Space', const [0x000700e0, 0x0007002c]),
+      'macOS' => ('Control + Space', macInputSourceKeys),
       'Windows' => ('Win + Space', const [0x000700e3, 0x0007002c]),
       _ => null,
     };
@@ -107,6 +109,12 @@ class SessionToolActions {
         NdMenuItem(
           '使用被控端输入法',
           selected: !local,
+          hint:
+              !syncing &&
+                  defaultTargetPlatform == TargetPlatform.windows &&
+                  session.info.remoteOs == 'macOS'
+              ? '短按 Caps Lock 切换 Mac 输入法，长按 0.5 秒切换会话大写锁定'
+              : null,
           onPressed: syncing ? null : () => onChanged(RemoteImeMode.remote),
         ),
         NdMenuItem(

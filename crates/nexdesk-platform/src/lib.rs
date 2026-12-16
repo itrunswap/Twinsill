@@ -15,6 +15,8 @@ mod clipboard;
 #[allow(unsafe_code)]
 mod cursor;
 mod display;
+#[cfg(any(target_os = "macos", test))]
+mod macos_keyboard;
 mod remote_devices;
 pub use cursor::SystemCursor;
 #[cfg(target_os = "macos")]

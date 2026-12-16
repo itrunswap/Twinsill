@@ -20,12 +20,16 @@ class _Canvas {
   final events = <(DesktopAction, int, bool)>[];
   final paste = Completer<bool>();
   int copies = 0, pastes = 0, releases = 0;
+  int? rejectKeyNumber;
 
   Future<void> show({
     String remote = 'macOS',
     int viewer = 1,
+    int generation = 1,
+    bool canInput = true,
     WorkspacePreferences preferences = const WorkspacePreferences(),
     bool wall = false,
+    bool Function(int, int)? switchMacInputSource,
     bool Function(KeyEvent)? shortcut,
   }) async {
     await tester.pumpWidget(
@@ -36,8 +40,8 @@ class _Canvas {
           focus: focus,
           frameWidth: 640,
           frameHeight: 480,
-          generation: 1,
-          canInput: true,
+          generation: generation,
+          canInput: canInput,
           imeMode: shortcut == null
               ? RemoteImeMode.remote
               : RemoteImeMode.local,
@@ -47,6 +51,7 @@ class _Canvas {
           modifierMapping: preferences.modifierMapping,
           ignoredShortcuts: preferences.ignoredShortcuts,
           mapAtDestination: wall,
+          switchMacInputSource: switchMacInputSource,
           afterCopy: () => copies++,
           beforePaste: () {
             pastes++;
@@ -65,7 +70,10 @@ class _Canvas {
                 if (action != DesktopAction.move) {
                   events.add((action, code, down));
                 }
-                if (action == DesktopAction.key) keys.add((code, down));
+                if (action == DesktopAction.key) {
+                  keys.add((code, down));
+                  if (keys.length == rejectKeyNumber) return false;
+                }
                 if (action == DesktopAction.release) releases++;
                 return true;
               },
@@ -89,6 +97,210 @@ void main() {
   const ctrlCode = 0x700e0;
   const cmdCode = 0x700e3;
   const vCode = 0x70019;
+  const caps = LogicalKeyboardKey.capsLock;
+  const rawCaps = [(0x70039, true), (0x70039, false)];
+  const switchSource = [
+    (ctrlCode, true),
+    (0x7002c, true),
+    (0x7002c, false),
+    (ctrlCode, false),
+  ];
+
+  group('Windows controlling macOS', () {
+    testWidgets('Caps tap switches once, bypassing Ctrl to Command mapping', (
+      t,
+    ) async {
+      final canvas = _Canvas(t);
+      await canvas.show();
+      await t.sendKeyDownEvent(caps);
+      await t.sendKeyRepeatEvent(caps);
+      await t.pump(const Duration(milliseconds: 100));
+      expect(canvas.keys, isEmpty);
+      await t.sendKeyUpEvent(caps);
+      expect(canvas.keys, switchSource);
+      await t.sendKeyEvent(caps);
+      expect(canvas.keys, [...switchSource, ...switchSource]);
+      await t.pump(const Duration(seconds: 1));
+      expect(canvas.keys, hasLength(8));
+    }, variant: win);
+
+    testWidgets('overlapping keys and drags cannot accidentally lock Caps', (
+      t,
+    ) async {
+      final canvas = _Canvas(t);
+      await canvas.show();
+      for (final key in [shift, LogicalKeyboardKey.keyA]) {
+        await t.sendKeyDownEvent(key);
+        await t.sendKeyEvent(caps);
+        await t.sendKeyUpEvent(key);
+        await t.sendKeyDownEvent(caps);
+        await t.sendKeyEvent(key);
+        await t.pump(const Duration(seconds: 1));
+        await t.sendKeyUpEvent(caps);
+      }
+      final mouse = await t.startGesture(
+        t.getCenter(find.byType(RemoteSurface)),
+        kind: PointerDeviceKind.mouse,
+      );
+      await t.sendKeyEvent(caps);
+      await mouse.up();
+      expect(canvas.keys, [
+        for (final code in [0x700e1, 0x700e1, 0x70004, 0x70004]) ...[
+          (code, true),
+          (code, false),
+        ],
+      ]);
+    }, variant: win);
+
+    testWidgets('holding Caps sends a single lock pair and preserves Shift+A', (
+      t,
+    ) async {
+      final canvas = _Canvas(t);
+      await canvas.show();
+      await t.sendKeyDownEvent(caps);
+      await t.pump(const Duration(milliseconds: 499));
+      expect(canvas.keys, isEmpty);
+      await t.pump(const Duration(milliseconds: 1));
+      await t.sendKeyRepeatEvent(caps);
+      await t.sendKeyUpEvent(caps);
+      await t.sendKeyDownEvent(shift);
+      await t.sendKeyEvent(LogicalKeyboardKey.keyA);
+      await t.sendKeyUpEvent(shift);
+      expect(canvas.keys, [
+        ...rawCaps,
+        (0x700e1, true),
+        (0x70004, true),
+        (0x70004, false),
+        (0x700e1, false),
+      ]);
+    }, variant: win);
+
+    testWidgets(
+      'synthesized Caps and interrupted taps never switch the source',
+      (t) async {
+        final canvas = _Canvas(t);
+        await canvas.show();
+        final focus = canvas.focus;
+        for (final event in const [
+          KeyDownEvent(
+            physicalKey: PhysicalKeyboardKey.capsLock,
+            logicalKey: caps,
+            timeStamp: Duration.zero,
+            synthesized: true,
+          ),
+          KeyUpEvent(
+            physicalKey: PhysicalKeyboardKey.capsLock,
+            logicalKey: caps,
+            timeStamp: Duration.zero,
+            synthesized: true,
+          ),
+        ]) {
+          focus.onKeyEvent!(focus, event);
+        }
+        await t.sendKeyDownEvent(caps);
+        focus.unfocus();
+        await t.pump();
+        focus.requestFocus();
+        await t.pump();
+        await t.sendKeyUpEvent(caps);
+        await t.sendKeyDownEvent(caps);
+        await canvas.show(canInput: false);
+        await canvas.show();
+        await t.sendKeyUpEvent(caps);
+        await t.sendKeyDownEvent(caps);
+        await canvas.show(viewer: 2);
+        await t.pump(const Duration(seconds: 1));
+        await t.sendKeyUpEvent(caps);
+        await t.sendKeyDownEvent(caps);
+        await canvas.show(viewer: 2, generation: 2);
+        await t.sendKeyUpEvent(caps);
+        await t.sendKeyDownEvent(caps);
+        t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        await t.sendKeyUpEvent(caps);
+        await t.sendKeyDownEvent(caps);
+        await t.pumpWidget(const SizedBox());
+        await t.pump(const Duration(seconds: 1));
+        await t.sendKeyUpEvent(caps);
+        expect(canvas.keys, isEmpty);
+      },
+      variant: win,
+    );
+
+    testWidgets(
+      'a failed switch releases Control and a queued switch follows paste',
+      (t) async {
+        final canvas = _Canvas(t)..rejectKeyNumber = 2;
+        await canvas.show();
+        await t.sendKeyEvent(caps);
+        expect(canvas.keys, switchSource.take(2));
+        expect(canvas.releases, 1);
+        canvas.keys.clear();
+        canvas.rejectKeyNumber = null;
+        await t.sendKeyDownEvent(ctrl);
+        await t.sendKeyEvent(v);
+        await t.sendKeyUpEvent(ctrl);
+        await t.sendKeyEvent(caps);
+        expect(canvas.keys, [(cmdCode, true)]);
+        canvas.paste.complete(true);
+        await t.pump();
+        expect(canvas.keys, [
+          (cmdCode, true),
+          (vCode, true),
+          (vCode, false),
+          (cmdCode, false),
+          ...switchSource,
+        ]);
+      },
+      variant: win,
+    );
+
+    testWidgets(
+      'wall switches only one Mac, sync and Windows keep raw lock keys',
+      (t) async {
+        final canvas = _Canvas(t);
+        final requests = <(int, int)>[];
+        await canvas.show(
+          wall: true,
+          generation: 8,
+          switchMacInputSource: (viewer, generation) {
+            requests.add((viewer, generation));
+            return true;
+          },
+        );
+        await t.sendKeyEvent(caps);
+        expect(requests, [(1, 8)]);
+        expect(canvas.keys, isEmpty);
+        await t.sendKeyDownEvent(caps);
+        await canvas.show(wall: true, generation: 8);
+        await t.sendKeyUpEvent(caps);
+        expect(requests, hasLength(1));
+        await t.sendKeyEvent(caps);
+        await canvas.show(remote: 'Windows');
+        await t.sendKeyEvent(caps);
+        expect(canvas.keys, [...rawCaps, ...rawCaps]);
+      },
+      variant: win,
+    );
+
+    testWidgets(
+      'local IME keeps Caps local and cancels a pending remote hold',
+      (t) async {
+        final canvas = _Canvas(t);
+        await canvas.show();
+        await t.sendKeyDownEvent(caps);
+        await canvas.show(shortcut: (_) => false);
+        await t.pump(const Duration(seconds: 1));
+        await t.sendKeyUpEvent(caps);
+        await t.sendKeyEvent(caps);
+        expect(canvas.keys, isEmpty);
+        await canvas.show();
+        await t.sendKeyEvent(caps);
+        expect(canvas.keys, switchSource);
+      },
+      variant: win,
+    );
+  });
 
   testWidgets(
     'printable Shift shortcut takes priority outside composition',

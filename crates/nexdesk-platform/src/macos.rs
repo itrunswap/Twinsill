@@ -4,7 +4,7 @@ use std::{
     sync::Mutex,
 };
 
-use crate::{Injector, Input, InputError, Region};
+use crate::{Injector, Input, InputError, Region, macos_keyboard::Keyboard};
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -211,7 +211,7 @@ pub fn screen_region(id: u64, platform_id: i64, _captured: Region) -> Option<Reg
 pub struct NativeInput {
     point: Point,
     buttons: [bool; 5],
-    modifiers: u8,
+    keyboard: Keyboard,
 }
 
 impl NativeInput {
@@ -227,7 +227,7 @@ impl NativeInput {
         Ok(Self {
             point,
             buttons: [false; 5],
-            modifiers: 0,
+            keyboard: Keyboard::default(),
         })
     }
 }
@@ -246,6 +246,8 @@ impl Injector for NativeInput {
                 let event =
                     Event::from_raw(unsafe { CGEventCreateKeyboardEvent(null(), 0, down) })?;
                 unsafe {
+                    // Text commits already contain the desired case and punctuation.
+                    CGEventSetFlags(event.0.as_ptr(), 0);
                     CGEventKeyboardSetUnicodeString(
                         event.0.as_ptr(),
                         encoded.len(),
@@ -263,6 +265,8 @@ impl Injector for NativeInput {
         if !unsafe { AXIsProcessTrusted() } {
             return Err(InputError::Unavailable);
         }
+        // Only commit a held modifier once Quartz has created its event.
+        let mut keyboard = self.keyboard;
         let event = match input {
             Input::Move { x, y } => {
                 self.point = Point {
@@ -303,35 +307,22 @@ impl Injector for NativeInput {
                 unsafe { CGEventCreateScrollWheelEvent2(null(), 0, 2, vertical, horizontal, 0) }
             }
             Input::Key { usage, down } => {
-                let code = key_code(usage).ok_or(InputError::Unsupported)?;
-                if (0x0007_00e0..=0x0007_00e7).contains(&usage) {
-                    let bit = 1 << (usage - 0x0007_00e0);
-                    if down {
-                        self.modifiers |= bit;
-                    } else {
-                        self.modifiers &= !bit;
-                    }
-                }
+                let Some(code) = keyboard.key(usage, down)? else {
+                    self.keyboard = keyboard;
+                    return Ok(());
+                };
                 // SAFETY: The keycode is a validated hardware key enum, passed by value.
                 unsafe { CGEventCreateKeyboardEvent(null(), code, down) }
             }
         };
         let event = Event::from_raw(event)?;
-        let mut flags = 0;
-        for (index, mask) in [1u64 << 18, 1u64 << 17, 1u64 << 19, 1u64 << 20]
-            .into_iter()
-            .enumerate()
-        {
-            if self.modifiers & (0x11 << index) != 0 {
-                flags |= mask;
-            }
-        }
+        self.keyboard = keyboard;
         // SAFETY: Event is retained until CoreGraphics has consumed the post call.
         unsafe {
             if matches!(input, Input::Wheel { .. }) {
                 CGEventSetLocation(event.0.as_ptr(), self.point);
             }
-            CGEventSetFlags(event.0.as_ptr(), flags);
+            CGEventSetFlags(event.0.as_ptr(), self.keyboard.flags());
             CGEventPost(0, event.0.as_ptr());
         }
         Ok(())
@@ -351,38 +342,4 @@ impl Drop for Event {
         // SAFETY: Each CGEventCreate* success transfers exactly one reference.
         unsafe { CFRelease(self.0.as_ptr()) };
     }
-}
-
-fn key_code(usage: u32) -> Option<u16> {
-    if usage >> 16 != 7 {
-        return None;
-    }
-    let id = (usage & 0xffff) as usize;
-    Some(match id {
-        4..=29 => [
-            0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7,
-            16, 6,
-        ][id - 4],
-        30..=39 => [18, 19, 20, 21, 23, 22, 26, 28, 25, 29][id - 30],
-        40..=57 => [
-            36, 53, 51, 48, 49, 27, 24, 33, 30, 42, 10, 41, 39, 50, 43, 47, 44, 57,
-        ][id - 40],
-        58..=69 => [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111][id - 58],
-        73 => 114,
-        74 => 115,
-        75 => 116,
-        76 => 117,
-        77 => 119,
-        78 => 121,
-        79 => 124,
-        80 => 123,
-        81 => 125,
-        82 => 126,
-        83 => 71,
-        84..=99 => [
-            75, 67, 78, 69, 76, 83, 84, 85, 86, 87, 88, 89, 91, 92, 82, 65,
-        ][id - 84],
-        224..=231 => [59, 56, 58, 55, 62, 60, 61, 54][id - 224],
-        _ => return None,
-    })
 }

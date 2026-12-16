@@ -170,6 +170,19 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
     };
   }
 
+  /// Recheck the live target after a deferred paste or a wall selection change.
+  bool switchMacInputSource(int viewer, int generation) {
+    final source = _inputSource;
+    if (_syncEnabled ||
+        source == null ||
+        source.viewer != viewer ||
+        source.info.generation != generation ||
+        source.info.remoteOs != 'macOS') {
+      return false;
+    }
+    return sendRemoteKeys(viewer, macInputSourceKeys);
+  }
+
   /// The toolbar supplies destination USB key codes. Do not reinterpret them
   /// as physical keys on this controller, even when synchronization is on.
   bool sendRemoteKeys(int viewer, List<int> keys) {
@@ -196,8 +209,7 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
       remapKeys: false,
     );
     // dispatch releases the entire active set on any failed edge.
-    return keys.every((key) => send(key, true)) &&
-        keys.reversed.every((key) => send(key, false));
+    return sendRemoteChord(keys, send);
   }
 
   bool sendInput(

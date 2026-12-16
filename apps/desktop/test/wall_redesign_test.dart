@@ -1346,6 +1346,53 @@ void main() {
     },
   );
 
+  testWidgets('wall Caps taps send raw Control+Space only to the focused Mac', (
+    tester,
+  ) async {
+    final native = MenuDesktopFixture(control: true);
+    native.info = DesktopInfo(
+      canInput: true,
+      selected: 'first',
+      generation: 1,
+      displays: native.info.displays,
+      sourceWidth: 1920,
+      sourceHeight: 1080,
+      remoteOs: 'macOS',
+    );
+    final wall = WallController(native, onEnded: (_) {});
+    try {
+      final first = await _focusWall(tester, wall);
+      native.actions.clear();
+      await tester.sendKeyEvent(LogicalKeyboardKey.capsLock);
+      expect(
+        native.actions
+            .where((e) => e.action == DesktopAction.key)
+            .map((e) => (e.viewer, e.code, e.down)),
+        [
+          (1, 0x700e0, true),
+          (1, 0x7002c, true),
+          (1, 0x7002c, false),
+          (1, 0x700e0, false),
+        ],
+      );
+      native.actions.clear();
+      expect(wall.switchMacInputSource(first.viewer, 2), isFalse);
+      wall.setSyncEnabled(true);
+      expect(wall.switchMacInputSource(first.viewer, 1), isFalse);
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.capsLock);
+      expect(
+        native.actions
+            .where((e) => e.action == DesktopAction.key)
+            .map((e) => (e.code, e.down)),
+        [(0x70039, true), (0x70039, false)],
+      );
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      wall.dispose();
+    }
+  }, variant: const TargetPlatformVariant({TargetPlatform.windows}));
+
   testWidgets('synchronized keyboard mapping follows each target OS', (
     tester,
   ) async {

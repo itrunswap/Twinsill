@@ -1,5 +1,14 @@
 import 'package:flutter/foundation.dart';
 
+// Destination HID codes, shared by the session menu and a short Caps Lock tap.
+// In particular, do not remap this Control to Command on Windows.
+const macInputSourceKeys = [0x000700e0, 0x0007002c];
+
+/// On failure the caller must release the destination's partial chord.
+bool sendRemoteChord(List<int> keys, bool Function(int, bool) send) =>
+    keys.every((key) => send(key, true)) &&
+    keys.reversed.every((key) => send(key, false));
+
 enum MacModifierKey {
   command('Command (⌘)', 0x000700e3),
   control('Control (⌃)', 0x000700e0),

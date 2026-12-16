@@ -368,6 +368,9 @@ class _FocusSessionViewState extends State<FocusSessionView> {
             modifierMapping: preferences.modifierMapping,
             ignoredShortcuts: preferences.ignoredShortcuts,
             mapAtDestination: true,
+            switchMacInputSource: widget.wall.syncEnabled
+                ? null
+                : widget.wall.switchMacInputSource,
             beforePaste: widget.wall.syncEnabled
                 ? null
                 : session.clipboard.beforePaste,

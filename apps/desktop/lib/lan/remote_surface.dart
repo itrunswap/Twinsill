@@ -94,7 +94,12 @@ typedef DesktopActionSender = bool Function(
   bool down,
 });
 
+// Wire 11 also means that capture embeds the cursor. Only wire 12 allows
+// local movement to override a temporary hide without painting two cursors.
+const _temporarilyHidden = 12;
+
 MouseCursor remoteCursor(int kind) {
+  if (kind == _temporarilyHidden) return SystemMouseCursors.none;
   const shapes = [
     SystemMouseCursors.basic,
     SystemMouseCursors.text,
@@ -141,6 +146,7 @@ class RemoteSurface extends StatefulWidget {
     this.remoteOs,
     this.modifierMapping,
     this.mapAtDestination = false,
+    this.switchMacInputSource,
     this.ignoredShortcuts = const [],
     this.beforePaste,
     this.afterCopy,
@@ -169,6 +175,9 @@ class RemoteSurface extends StatefulWidget {
   final RemoteKeyMapping? modifierMapping;
   // A wall sends physical keys to its controller, which maps each target.
   final bool mapAtDestination;
+
+  /// Wall surfaces supply a single-target, unmapped sender outside group control.
+  final bool Function(int viewer, int generation)? switchMacInputSource;
   final List<SessionHotkey> ignoredShortcuts;
   final Future<bool> Function()? beforePaste;
   final VoidCallback? afterCopy;
@@ -191,6 +200,7 @@ class _RemoteSurfaceState extends State<RemoteSurface>
   final _pressedMappedKeys = <PhysicalKeyboardKey, int>{};
   final _deferredModifiers = <PhysicalKeyboardKey, bool>{};
   final _ignoredKeys = <PhysicalKeyboardKey>{};
+  Timer? _capsLockHold;
   bool _skipPaste = false;
   int _pendingPastes = 0;
   int _pendingPointers = 0;
@@ -198,7 +208,11 @@ class _RemoteSurfaceState extends State<RemoteSurface>
   bool get _current => _appActive && _route?.isCurrent != false;
   int _keyEpoch = 0;
   StreamSubscription<int>? _cursorSubscription;
-  MouseCursor _cursor = SystemMouseCursors.basic;
+  int _cursorKind = 0;
+  bool _pointerActive = false;
+  MouseCursor get _cursor => _cursorKind == _temporarilyHidden && _pointerActive
+      ? SystemMouseCursors.basic
+      : remoteCursor(_cursorKind);
   bool get _usesRemoteCursor => widget.canInput && widget.onOpenPreview == null;
   bool _appActive = true;
   final _localIme = RemoteLocalIme();
@@ -265,18 +279,29 @@ class _RemoteSurfaceState extends State<RemoteSurface>
 
   void _listenCursor() {
     _cursorSubscription?.cancel();
-    _cursor = SystemMouseCursors.basic;
+    _cursorKind = 0;
+    _pointerActive = false;
     _cursorSubscription = widget.cursorChanges?.call(widget.viewer).listen((
       kind,
     ) {
-      final cursor = remoteCursor(kind);
-      if (!mounted || cursor == _cursor) return;
+      if (!mounted || kind == _cursorKind) return;
       if (_usesRemoteCursor) {
-        setState(() => _cursor = cursor);
+        setState(() => _cursorKind = kind);
       } else {
-        _cursor = cursor;
+        _cursorKind = kind;
       }
     });
+  }
+
+  // The Mac may stay hidden after synthetic mouse movement, or the hide
+  // message may arrive after the user has already moved. Local activity wins
+  // until typing resumes. Never rebuild the texture on every mouse move.
+  void _setPointerActive(bool active) {
+    if (_pointerActive == active) return;
+    _pointerActive = active;
+    if (_cursorKind == _temporarilyHidden && _usesRemoteCursor) {
+      setState(() {});
+    }
   }
 
   Timer? _pendingMove;
@@ -314,6 +339,7 @@ class _RemoteSurfaceState extends State<RemoteSurface>
         old.remoteOs != widget.remoteOs ||
         old.modifierMapping != widget.modifierMapping ||
         old.mapAtDestination != widget.mapAtDestination ||
+        old.switchMacInputSource != widget.switchMacInputSource ||
         old.forwardShortcuts != widget.forwardShortcuts ||
         (old.beforePaste == null) != (widget.beforePaste == null) ||
         !listEquals(old.ignoredShortcuts, widget.ignoredShortcuts);
@@ -329,6 +355,7 @@ class _RemoteSurfaceState extends State<RemoteSurface>
     }
     _syncLocalIme();
     if (old.viewer != widget.viewer ||
+        old.generation != widget.generation ||
         old.cursorChanges != widget.cursorChanges) {
       _listenCursor();
     }
@@ -375,6 +402,7 @@ class _RemoteSurfaceState extends State<RemoteSurface>
   }
 
   void _clearKeyboard() {
+    _cancelCapsLock();
     _keyEpoch++;
     if (_pendingPastes > 0) _localIme.cancelPending();
     _pendingPastes = 0;
@@ -418,6 +446,25 @@ class _RemoteSurfaceState extends State<RemoteSurface>
   KeyEventResult _key(FocusNode _, KeyEvent event) {
     if (!_current) return KeyEventResult.ignored;
     final physical = event.physicalKey;
+    final caps = physical == PhysicalKeyboardKey.capsLock;
+    if (!caps && event is KeyDownEvent) {
+      _cancelCapsLock();
+      if (widget.canInput && !event.synthesized && !_isModifier(physical)) {
+        _setPointerActive(false);
+      }
+    }
+    if (caps && _windowsToMac) {
+      // Flutter synchronizes the local lock LED with synthesized down/up
+      // pairs on startup and focus changes. They aren't user input.
+      if (event.synthesized) {
+        _cancelCapsLock();
+        if (event is KeyUpEvent && _pressedMappedKeys.containsKey(physical)) {
+          _sendKey(physical, false);
+        }
+        return KeyEventResult.handled;
+      }
+      if (event is KeyRepeatEvent) return KeyEventResult.handled;
+    }
     // Windows can report VK_PROCESSKEY before the first composing update.
     // Let the platform handle it without running session or ancestor shortcuts.
     if (_localImeEnabled && (_localIme.isComposing || _isImeKey(event))) {
@@ -481,6 +528,15 @@ class _RemoteSurfaceState extends State<RemoteSurface>
       return KeyEventResult.skipRemainingHandlers;
     }
     if (!widget.canInput) return KeyEventResult.ignored;
+    if (caps && _windowsToMac && _localImeEnabled) {
+      // The local IME owns letter case. Forwarding a lock would silently
+      // change the Mac's state for the next remote-IME session.
+      return KeyEventResult.skipRemainingHandlers;
+    }
+    if (caps && _canSwitchMacSource) {
+      _handleMacCapsLock(event);
+      return KeyEventResult.handled;
+    }
     final usage = physical.usbHidUsage;
     if (usage < 0x00070004 || usage > 0x000700e7) return KeyEventResult.ignored;
     if (!widget.forwardShortcuts) {
@@ -520,6 +576,74 @@ class _RemoteSurfaceState extends State<RemoteSurface>
 
   static bool _isModifier(PhysicalKeyboardKey key) =>
       key.usbHidUsage >= 0x700e0 && key.usbHidUsage <= 0x700e7;
+
+  bool get _windowsToMac =>
+      defaultTargetPlatform == TargetPlatform.windows &&
+      widget.remoteOs == 'macOS';
+
+  bool get _canSwitchMacSource =>
+      _windowsToMac &&
+      widget.imeMode == RemoteImeMode.remote &&
+      (!widget.mapAtDestination || widget.switchMacInputSource != null) &&
+      widget.canInput &&
+      _current &&
+      widget.focus.hasPrimaryFocus;
+
+  void _cancelCapsLock() {
+    _capsLockHold?.cancel();
+    _capsLockHold = null;
+  }
+
+  void _handleMacCapsLock(KeyEvent event) {
+    if (event is KeyUpEvent) {
+      if (_capsLockHold != null) {
+        _cancelCapsLock();
+        _switchMacSource();
+      }
+      return;
+    }
+    // Do not turn a chord, drag, or overlapping keystroke into a lock.
+    if (event is! KeyDownEvent ||
+        _buttons != 0 ||
+        _pressedMappedKeys.isNotEmpty ||
+        _deferredModifiers.isNotEmpty ||
+        HardwareKeyboard.instance.physicalKeysPressed.any(
+          (key) => key != PhysicalKeyboardKey.capsLock,
+        )) {
+      return;
+    }
+    _capsLockHold ??= Timer(const Duration(milliseconds: 500), () {
+      _capsLockHold = null;
+      if (mounted && _canSwitchMacSource) {
+        // Only a hold reaches the agent as a physical lock key. The matching
+        // up follows the ordinary pressed-key path before shortcut handling.
+        _sendKey(PhysicalKeyboardKey.capsLock, true);
+      }
+    });
+  }
+
+  void _switchMacSource() {
+    final epoch = _keyEpoch;
+    void send() {
+      if (!mounted || epoch != _keyEpoch || !_canSwitchMacSource) return;
+      final sent =
+          widget.switchMacInputSource?.call(widget.viewer, widget.generation) ??
+          sendRemoteChord(
+            macInputSourceKeys,
+            (code, down) => widget.send(
+              widget.viewer,
+              DesktopAction.key,
+              generation: widget.generation,
+              code: code,
+              down: down,
+            ),
+          );
+      if (!sent) _release();
+    }
+
+    // Do not overtake a queued paste or send the chord with Ctrl still held.
+    if (!_localIme.deferKey(send)) send();
+  }
 
   bool _flushModifiers() {
     if (_deferredModifiers.isEmpty) return true;
@@ -680,6 +804,7 @@ class _RemoteSurfaceState extends State<RemoteSurface>
     final (x, y) = _point(event.localPosition, size);
     final changed = _buttons ^ event.buttons;
     if (buttonEvent || changed != 0) {
+      _cancelCapsLock();
       if (!_flushModifiers()) return;
       _cancelMove();
       _orderedPointer(() {
@@ -713,13 +838,16 @@ class _RemoteSurfaceState extends State<RemoteSurface>
   }
 
   void _trackCursor(Offset position, Size size) {
-    _cursorPosition.value = size.contains(position) ? position : null;
+    final inside = size.contains(position);
+    _cursorPosition.value = inside ? position : null;
+    if (inside) _setPointerActive(true);
   }
 
   void _wheel(Offset position, Offset delta, Size size) {
     if (!_current || !widget.canInput || size.isEmpty || !delta.isFinite) {
       return;
     }
+    _trackCursor(position, size);
     final direction = widget.invertWheel ? -1 : 1;
     final units =
         Offset(delta.dx, -delta.dy) *
@@ -943,6 +1071,7 @@ class _RemoteSurfaceState extends State<RemoteSurface>
 
   void _previewTap(Offset position, Size size, int button) {
     if (!_current) return;
+    _cancelCapsLock();
     widget.onSelectPreview?.call();
     if (!widget.canInput && widget.suppressLocalIme && _appActive) {
       RemoteImeController.instance.preparePreviewFocus(widget.focus);

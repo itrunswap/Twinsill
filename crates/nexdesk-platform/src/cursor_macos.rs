@@ -29,7 +29,13 @@ fn decode(value: i32) -> Result<CursorKind, &'static str> {
     // CursorStatus in native/macos/system_cursor.m. No exception details or
     // system-provided strings cross this boundary.
     u32::try_from(value)
-        .map(CursorKind::from_wire)
+        .map(|code| match code {
+            0..=10 => CursorKind::from_wire(code),
+            // The native sampler's 11 means CGCursorIsVisible() was false.
+            // Only capture fallback sends wire 11 for a cursor baked into video.
+            11 => CursorKind::TemporarilyHidden,
+            _ => CursorKind::Arrow,
+        })
         .map_err(|_| match value {
             -1 => "cursor_arrow_missing",
             -2 => "cursor_arrow_exception",
@@ -72,8 +78,11 @@ mod tests {
 
     #[test]
     fn cursor_probe_preserves_shapes_and_only_returns_known_failure_codes() {
-        assert_eq!(decode(0), Ok(CursorKind::Arrow));
-        assert_eq!(decode(11), Ok(CursorKind::Hidden));
+        for code in 0..=10 {
+            assert_eq!(decode(code), Ok(CursorKind::from_wire(code as u32)));
+        }
+        assert_eq!(decode(11), Ok(CursorKind::TemporarilyHidden));
+        assert_eq!(decode(12), Ok(CursorKind::Arrow));
         assert_eq!(decode(-1), Err("cursor_arrow_missing"));
         assert_eq!(decode(-2), Err("cursor_arrow_exception"));
         assert_eq!(decode(-3), Err("cursor_current_missing"));
