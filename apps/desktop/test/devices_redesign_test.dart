@@ -41,7 +41,7 @@ const _nearby = DiscoveredLanDevice(
   'linux',
   '0.1.16',
 );
-const _actions = ['远程控制', '文件传输', '加入屏幕墙', '仅观看'];
+const _actions = ['远程控制', '文件传输', '加入屏幕墙', '更多'];
 
 final _list = find.byKey(const PageStorageKey('device-list'));
 final _local = find.byKey(const ValueKey('device-local'));
@@ -143,6 +143,56 @@ class _WorkbenchDesktop extends MenuDesktopFixture {
 }
 
 void _workbenchTests() {
+  testWidgets('mouse double-click opens control once on each device surface', (
+    tester,
+  ) async {
+    _window(tester);
+    final requests = <(RecentDevice, DeviceConnectionMode)>[];
+    Widget page(DevicesLayout layout) => _page(
+      layout: layout,
+      onConnect: (device, mode) => requests.add((device, mode)),
+    );
+    Future<void> doubleClick(Finder label) async {
+      final point = tester.getCenter(label);
+      await tester.tapAt(point, kind: PointerDeviceKind.mouse);
+      await tester.pump(const Duration(milliseconds: 90));
+      await tester.tapAt(point, kind: PointerDeviceKind.mouse);
+      await tester.pump(kDoubleTapTimeout);
+      await tester.pumpAndSettle();
+    }
+
+    await tester.pumpWidget(page(DevicesLayout.split));
+    await doubleClick(_inList(_office.label));
+    expect(requests, [(_office, DeviceConnectionMode.control)]);
+    await tester.pumpWidget(page(DevicesLayout.list));
+    await tester.pumpAndSettle();
+    for (final (surface, fileAction, list) in [
+      (_cards.first, find.byTooltip('文件传输'), false),
+      (_rows.first, _button('文件'), true),
+    ]) {
+      if (list) {
+        await _tap(tester, find.byTooltip('列表视图'));
+      }
+      requests.clear();
+      await doubleClick(_within(surface, find.text(_office.label)));
+      expect(requests, [(_office, DeviceConnectionMode.control)]);
+      expect(_drawer, findsNothing);
+      requests.clear();
+      await doubleClick(_within(surface, fileAction));
+      expect(requests, [
+        (_office, DeviceConnectionMode.files),
+        (_office, DeviceConnectionMode.files),
+      ]);
+      expect(_drawer, findsNothing);
+      requests.clear();
+      expect(find.text('仅观看'), findsNothing);
+      await _tap(tester, _within(surface, find.byTooltip('设备详情与更多操作')));
+      await _tap(tester, find.text('仅观看'));
+      expect(requests, [(_office, DeviceConnectionMode.view)]);
+      expect(_drawer, findsNothing);
+    }
+  });
+
   testWidgets(
     'mouse opens the drawer from sidebar focus and Escape closes one layer at a time',
     (tester) async {
@@ -165,6 +215,7 @@ void _workbenchTests() {
 
       Future<void> open() async {
         await tester.tap(_cards.first, kind: PointerDeviceKind.mouse);
+        await tester.pump(kDoubleTapTimeout);
         await tester.pumpAndSettle();
         expect(_drawer, findsOneWidget);
       }
@@ -393,14 +444,12 @@ void _workbenchTests() {
         expect(tester.getSize(_drawer).width, 396);
         expect(tester.getTopRight(_drawer).dx, size.width);
         expect(_within(_drawer, find.text(_office.label)), findsOneWidget);
-        for (final label in [
-          ..._actions,
-          '编辑别名',
-          '修改分组',
-          '查询在线状态',
-          '忘记密码',
-          '移除记录',
-        ]) {
+        expect(find.text('仅观看'), findsNothing);
+        for (final label in _actions) {
+          await _tap(tester, _within(_drawer, _button(label)));
+        }
+        await _tap(tester, find.text('仅观看'));
+        for (final label in ['编辑别名', '修改分组', '查询在线状态', '忘记密码', '移除记录']) {
           await _tap(tester, _within(_drawer, _button(label)));
         }
         expect(requests, [
@@ -421,12 +470,14 @@ void _workbenchTests() {
         expect(_drawer, findsNothing);
         expect(tester.widget<NdDeviceCard>(_cards.first).selected, isFalse);
         await _tap(tester, _within(_cards.at(1), find.byTooltip('设备详情与更多操作')));
+        await _tap(tester, find.text('设备详情'));
         expect(_within(_drawer, find.text(_saved.label)), findsOneWidget);
         await tester.tapAt(const Offset(255, 160));
         await tester.pumpAndSettle();
         expect(_drawer, findsNothing);
         await _tap(tester, find.byTooltip('列表视图'));
-        await _tap(tester, _within(_rows.first, _button('详情')));
+        await _tap(tester, _within(_rows.first, find.byTooltip('设备详情与更多操作')));
+        await _tap(tester, find.text('设备详情'));
         expect(_drawer, findsOneWidget);
         expect(tester.widget<NdDeviceListRow>(_rows.first).selected, isTrue);
         expect(tester.widget<NdDeviceListRow>(_rows.last).selected, isFalse);
@@ -617,23 +668,39 @@ void _workbenchTests() {
             ..inWindow = true;
       addTearDown(session.dispose);
       final actions = <RecentAction>[];
+      final requests = <(RecentDevice, DeviceConnectionMode)>[];
       await tester.pumpWidget(
         _page(
           layout: DevicesLayout.list,
           session: session,
           onExternalWall: (device) => device == _saved,
           fileConnected: (device) => device == _office,
+          onConnect: (device, mode) => requests.add((device, mode)),
           onAction: (device, action) => actions.add(action),
         ),
       );
-      expect(_within(_cards.first, find.text('远控中')), findsOneWidget);
+      expect(_within(_cards.first, find.text('会话中')), findsOneWidget);
+      expect(_within(_cards.first, find.byTooltip('返回会话')), findsOneWidget);
       expect(_within(_cards.at(1), find.text('屏幕墙')), findsOneWidget);
+      await _tap(tester, _within(_cards.first, find.byTooltip('设备详情与更多操作')));
+      expect(find.text('设备详情'), findsOneWidget);
+      expect(find.text('仅观看'), findsNothing);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
       await _tap(tester, find.byTooltip('列表视图'));
-      expect(_within(_rows.first, find.text('远控中')), findsOneWidget);
+      expect(_within(_rows.first, find.text('会话中')), findsOneWidget);
+      expect(_within(_rows.first, _button('返回会话')), findsOneWidget);
       expect(_within(_rows.first, find.text('文件已连')), findsOneWidget);
       expect(_within(_rows.at(1), find.text('屏幕墙')), findsOneWidget);
       await _tap(tester, find.text(_saved.label));
       expect(_within(_drawer, _button('查看屏幕墙')), findsOneWidget);
+      await _tap(tester, _within(_drawer, _button('返回会话')));
+      await _tap(tester, _within(_drawer, _button('更多')));
+      await _tap(tester, find.text('仅观看'));
+      expect(requests, [
+        (_saved, DeviceConnectionMode.control),
+        (_saved, DeviceConnectionMode.view),
+      ]);
       await _tap(tester, _button('断开会话'));
       expect(actions, [RecentAction.disconnect]);
       await tester.pumpWidget(const SizedBox.shrink());
@@ -810,8 +877,9 @@ void main() {
           );
         }
         for (final label in _actions) {
-          await tester.tap(_button(label));
+          await _tap(tester, _button(label));
         }
+        await _tap(tester, find.text('仅观看'));
         expect(calls, [
           DeviceConnectionMode.control,
           DeviceConnectionMode.files,

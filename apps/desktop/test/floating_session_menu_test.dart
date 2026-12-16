@@ -77,6 +77,71 @@ Future<void> _openImeMenu(WidgetTester tester) async {
 }
 
 void main() {
+  testWidgets('pausing releases input and resuming checks the live grant', (
+    tester,
+  ) async {
+    final native = MenuDesktopFixture(control: true);
+    final granted = native.info;
+    await _open(tester, native);
+    RemoteSurface surface() =>
+        tester.widget<RemoteSurface>(find.byType(RemoteSurface));
+    Future<void> controlMenu() async {
+      await _tap(tester, _ball);
+      await _tap(tester, _branch('控制'));
+    }
+
+    expect(surface().canInput, isTrue);
+    await controlMenu();
+    native.actions.clear();
+    await _tap(tester, find.text('暂停操作'));
+    expect(
+      native.actions.any((e) => e.action == DesktopAction.release),
+      isTrue,
+    );
+    expect(surface().canInput, isFalse);
+    expect(surface().send(7, DesktopAction.key, code: 4, down: true), isFalse);
+    expect(native.actions.where((e) => e.action == DesktopAction.key), isEmpty);
+    await controlMenu();
+    await _tap(tester, find.text('恢复操作'));
+    expect(surface().canInput, isTrue);
+    await controlMenu();
+    await _tap(tester, find.text('暂停操作'));
+    await controlMenu();
+    // Revoke behind an already open menu, before the next status tick.
+    native.info = const DesktopInfo(canRequestControl: true);
+    await _tap(tester, find.text('恢复操作'));
+    expect(surface().canInput, isFalse);
+    await controlMenu();
+    expect(find.text('申请控制'), findsOneWidget);
+    expect(find.text('恢复操作'), findsNothing);
+    native.info = granted;
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(surface().canInput, isFalse);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('media interruption releases keys and prevents new input', (
+    tester,
+  ) async {
+    final native = MenuDesktopFixture(control: true);
+    await _open(tester, native);
+    native.actions.clear();
+    native.info = const DesktopInfo(
+      canInput: true,
+      generation: 1,
+      mediaInterrupted: true,
+    );
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(
+      native.actions.any((e) => e.action == DesktopAction.release),
+      isTrue,
+    );
+    expect(
+      tester.widget<RemoteSurface>(find.byType(RemoteSurface)).canInput,
+      isFalse,
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
   for (final (os, modifier) in [('macOS', 0x700e0), ('Windows', 0x700e3)]) {
     testWidgets(
       'switch input source sends raw $os keys and releases in reverse order',
@@ -1015,6 +1080,49 @@ void main() {
   );
 
   testWidgets(
+    'desktop without file grants can explicitly ask for an independent file viewer',
+    (tester) async {
+      final native = MenuDesktopFixture(control: true);
+      native.collaboration.grant = 51;
+      final requests = <Object?>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(_channel, (call) async {
+        if (call.method == 'fileTransfer') {
+          requests.add(call.arguments);
+          if ((call.arguments as List).last == 'send') return true;
+          throw PlatformException(
+            code: 'file_connect',
+            message: '对方已拒绝本次文件传输请求。',
+          );
+        }
+        return call.method == 'displayPreferences' ? <String, Object?>{} : true;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(_channel, null));
+      await _open(tester, native);
+      await _tap(tester, _ball);
+      expect(requests, isEmpty);
+      await _tap(tester, find.text('文件传输'));
+      expect(requests, isEmpty);
+      await _tap(tester, find.text('发送文件'));
+      expect(requests, [
+        [7, 7, 'send'],
+      ]);
+      await _tap(tester, _ball);
+      await _tap(tester, find.text('文件传输'));
+      await _tap(tester, find.text('浏览对方文件'));
+      expect(requests, [
+        [7, 7, 'send'],
+        [7, 7, []],
+      ]);
+      expect(find.text('对方已拒绝本次文件传输请求。'), findsOneWidget);
+      expect(native.collaboration.grant, 51);
+      expect(native.preview.stopped, isEmpty);
+      expect(find.byType(RemoteSurface), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
     'floating controls honor grants, keep window commands local, and copy only masked metadata',
     (tester) async {
       final native = MenuDesktopFixture();
@@ -1038,12 +1146,15 @@ void main() {
       });
       await _open(tester, native);
       await _tap(tester, _ball);
-      expect(
-        tester
-            .widget<NdMenuItem>(find.widgetWithText(NdMenuItem, '文件传输'))
-            .onPressed,
-        isNull,
-      );
+      await _tap(tester, find.text('文件传输'));
+      for (final label in ['发送文件', '浏览对方文件']) {
+        expect(
+          tester
+              .widget<NdMenuItem>(find.widgetWithText(NdMenuItem, label))
+              .onPressed,
+          isNotNull,
+        );
+      }
       await _tap(tester, find.text('控制'));
       expect(
         tester

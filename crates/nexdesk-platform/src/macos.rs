@@ -151,17 +151,34 @@ fn system_events_power(script: &str) -> bool {
 }
 
 pub fn request_permissions() -> bool {
-    // SAFETY: Invoked by the foreground operator, with no borrowed objects.
-    unsafe {
-        let capture = CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess();
-        let input = AXIsProcessTrusted() || CGRequestPostEventAccess();
-        capture && input
-    }
+    // Legacy CLI users explicitly ask for both, even if one is declined.
+    let capture = request_screen_recording();
+    let input = request_accessibility();
+    capture && input
 }
 
 pub fn screen_recording_allowed() -> bool {
     // SAFETY: This query takes no arguments and never prompts for permission.
     unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+pub fn accessibility_allowed() -> bool {
+    // SAFETY: Read-only query matching the check in NativeInput::open.
+    unsafe { AXIsProcessTrusted() }
+}
+
+pub fn request_screen_recording() -> bool {
+    // SAFETY: Only called in response to the operator's request to share.
+    screen_recording_allowed() || unsafe { CGRequestScreenCaptureAccess() }
+}
+
+pub fn request_accessibility() -> bool {
+    if !accessibility_allowed() {
+        // SAFETY: Only called when the operator explicitly requests input.
+        // This may merely open a prompt. Verify trust independently below.
+        unsafe { CGRequestPostEventAccess() };
+    }
+    accessibility_allowed()
 }
 
 pub fn capture_display_ids() -> Option<Vec<u32>> {
@@ -217,7 +234,7 @@ pub struct NativeInput {
 impl NativeInput {
     pub fn open() -> Result<Self, InputError> {
         // SAFETY: The OS permission check is local and never requests elevation.
-        if !unsafe { AXIsProcessTrusted() } {
+        if !accessibility_allowed() {
             return Err(InputError::Unavailable);
         }
         // SAFETY: A null source uses the default event source. The new event owns itself.
@@ -235,7 +252,7 @@ impl NativeInput {
 impl Injector for NativeInput {
     fn insert_text(&mut self, text: &str) -> Result<(), InputError> {
         // SAFETY: Accessibility is checked before posting any keyboard events.
-        if !unsafe { AXIsProcessTrusted() } {
+        if !accessibility_allowed() {
             return Err(InputError::Unavailable);
         }
         for character in text.chars() {
@@ -262,7 +279,7 @@ impl Injector for NativeInput {
 
     fn send(&mut self, input: Input) -> Result<(), InputError> {
         // SAFETY: A revoked Accessibility permission fails closed and new events use an owned object.
-        if !unsafe { AXIsProcessTrusted() } {
+        if !accessibility_allowed() {
             return Err(InputError::Unavailable);
         }
         let event = match input {

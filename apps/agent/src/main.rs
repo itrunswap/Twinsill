@@ -32,6 +32,7 @@ const USAGE: &str = "Twinsill agent
                       [--screen ID | --window ID | --picker] [--browser] [--tone]
                       [--mf-h264 (Windows only)]
   twinsill-agent sources screen|window
+  twinsill-agent permissions status|recording|accessibility (macOS only)
   twinsill-agent probe IP PORT [--pin HOST_IDENTITY]
   twinsill-agent host --listen IP:PORT [--screen ID | --window ID | --picker]
                      [--share-root ABSOLUTE_DIRECTORY] [--directory HTTPS_ORIGIN] [--allow-shell]
@@ -105,6 +106,20 @@ async fn run_cli() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+// Keep passive inspection independent from both interactive prompts. Use
+// these same checks inside the running receiver, whose TCC state may differ
+// from that of a helper launched after a grant.
+#[cfg(target_os = "macos")]
+fn mac_permission_status() -> serde_json::Value {
+    let recording = nexdesk_platform::screen_recording_allowed();
+    let accessibility = nexdesk_platform::accessibility_allowed();
+    serde_json::json!({
+        "recording": recording,
+        "accessibility": accessibility,
+        "available": recording && accessibility,
+    })
+}
+
 async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     nexdesk_platform::initialize();
     match args {
@@ -138,6 +153,20 @@ async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
             let sources = tokio::task::spawn_blocking(move || capture_sources(kind)).await??;
             println!("{}", serde_json::to_string(&sources)?);
+        }
+        #[cfg(target_os = "macos")]
+        [command, action] if command == "permissions" => {
+            match action.as_str() {
+                "status" => {}
+                "recording" => {
+                    nexdesk_platform::request_screen_recording();
+                }
+                "accessibility" => {
+                    nexdesk_platform::request_accessibility();
+                }
+                _ => return Err(invalid("expected status, recording or accessibility").into()),
+            }
+            println!("{}", mac_permission_status());
         }
         [command] if command == "permissions" => {
             println!(

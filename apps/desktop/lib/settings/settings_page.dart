@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../assist/connection_mode_menu.dart';
+import '../assist/mac_permission_panel.dart';
 import '../connection/desktop_maintenance.dart' show TrustedDevicesDialog;
 import '../connection/desktop_settings.dart';
 import '../connection/directory_origin.dart';
@@ -531,9 +532,7 @@ class SettingsPage extends StatelessWidget {
     final permissions = config.permissions;
     final incoming = permissions.incoming;
     final clipboard = CollaborationCapability.clipboard.bit;
-    final files =
-        CollaborationCapability.fileRead.bit |
-        CollaborationCapability.fileWrite.bit;
+    final receive = CollaborationCapability.fileDrop.bit;
     final trustedOnly = config.approvalPolicy == ApprovalPolicy.trustedOnly;
 
     Future<void> setIncoming(bool control, int capabilities) =>
@@ -630,10 +629,14 @@ class SettingsPage extends StatelessWidget {
               : null,
         ),
         _receiverToggle(
-          '允许远程文件传输',
-          '允许来访者在下方指定的共享目录范围内浏览、上传和下载文件。',
-          value: incoming.capabilities & files != 0,
-          onChanged: enabled ? (allow) => setCapability(files, allow) : null,
+          '允许接收文件',
+          trustedOnly
+              ? '仅可信设备模式下暂停逐批收件，保留原接收设置和文件管理授权。'
+              : '每批文件都需本机确认，默认保存到「基本设置」的接收位置。此开关不授予浏览、下载或删除权限。',
+          value: !trustedOnly && incoming.capabilities & receive != 0,
+          onChanged: enabled && !trustedOnly
+              ? (allow) => setCapability(receive, allow)
+              : null,
         ),
         _receiverToggle(
           '允许远程终端（PTY）',
@@ -658,7 +661,14 @@ class SettingsPage extends StatelessWidget {
             WorkspacePreferences.keepScreenAwakeKey,
           ),
       ]),
-      _group('被控共享范围', '选择来访会话可以访问的显示器与文件。', [
+      if (host != null &&
+          defaultTargetPlatform == TargetPlatform.macOS &&
+          host.supportsMacPermissions)
+        Padding(
+          padding: const EdgeInsets.only(bottom: NdSpace.lg),
+          child: NdCard(child: MacPermissionPanel(host: host, settings: true)),
+        ),
+      _group('屏幕共享', '选择被控时共享的画面。', [
         _row(
           '初始共享显示器',
           host?.sourceIssue ?? '新来访会话首先看到的画面。',
@@ -684,86 +694,22 @@ class SettingsPage extends StatelessWidget {
             onRefresh: enabled ? host?.refreshDevices : null,
           ),
         ),
-        _row(
-          '文件访问范围',
-          '更改范围后，现有来访会话会断开，需要重新连接。',
-          NdSegmented<FileAccessScope>(
-            key: const ValueKey('receiver-file-access-scope'),
-            value: config.fileAccessScope,
-            options: {
-              for (final scope in FileAccessScope.values) scope: scope.label,
-            },
-            onChanged: enabled
-                ? (scope) => _setFileAccessScope(context, host, config, scope)
-                : null,
-          ),
-        ),
-        if (config.fileAccessScope == FileAccessScope.fullSystem)
-          const Text('全盘访问已开启。获准写入的设备可修改或删除本机账号能够访问的文件。')
-        else
-          _FolderSetting(
-            key: ValueKey(('share', config.shareRoot)),
-            initial: config.shareRoot,
-            label: '被控端文件共享目录',
-            description: '限制来访者浏览与传输本机文件的根目录，与「基本设置」中的本机下载保存路径相互独立。',
-            enabled: enabled,
-            onSave: (path) => onReceiverChanged(
-              (host?.settingsDraft ?? config).withLanListener(shareRoot: path),
-            ),
-          ),
+      ]),
+      _group('文件传输', '仅接收文件无需共享目录。远程文件管理需要单独授权。', [
         _toggle(
           '文件传入/传出时显示桌面提示',
           '本机接收或被下载文件时在右下角显示进度与完成通知，支持一键中止。',
           WorkspacePreferences.hostFileTransferNoticeKey,
           fallback: true,
         ),
-        if (defaultTargetPlatform == TargetPlatform.macOS)
-          Align(
-            alignment: Alignment.centerLeft,
-            child: NdButton(
-              glyph: NdGlyph.shield,
-              onPressed: enabled ? host?.requestSystemPermissions : null,
-              child: const Text('申请系统录屏与辅助功能权限'),
-            ),
-          ),
+        _AdvancedFileManagement(
+          host: host,
+          config: config,
+          enabled: enabled,
+          onChanged: onReceiverChanged,
+        ),
       ]),
     ];
-  }
-
-  Future<void> _setFileAccessScope(
-    BuildContext context,
-    HostController? host,
-    DesktopSettings config,
-    FileAccessScope scope,
-  ) async {
-    if (config.fileAccessScope == scope) return;
-    if (scope == FileAccessScope.fullSystem) {
-      final confirmed = await NdModal.show<bool>(
-        context,
-        builder: (context) => NdModal(
-          title: '允许浏览本机全部目录？',
-          actions: [
-            NdButton(
-              variant: NdButtonVariant.ghost,
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('取消'),
-            ),
-            NdButton(
-              variant: NdButtonVariant.danger,
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('开启全盘访问'),
-            ),
-          ],
-          child: const Text(
-            '获准传输文件的设备将能访问本机账号可访问的磁盘和目录。拥有写入权限时，也可上传、重命名和删除文件。现有来访会话会断开。',
-          ),
-        ),
-      );
-      if (!context.mounted || confirmed != true) return;
-    }
-    await onReceiverChanged(
-      (host?.settingsDraft ?? config).withLanListener(fileAccessScope: scope),
-    );
   }
 
   List<Widget> _networkGroups(

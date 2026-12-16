@@ -8,6 +8,7 @@ import '../connection/desktop_settings.dart';
 import '../connection/device_id.dart';
 import '../connection/password_policy.dart';
 import '../connection/target_validator.dart';
+import '../devices/device_history.dart' show recentTarget;
 import '../devices/device_identity.dart';
 import '../devices/devices_page.dart' show DeviceConnectionMode;
 import '../lan/connection_password.dart';
@@ -18,6 +19,7 @@ import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
 import '../ui/workspace_widgets.dart';
 import 'connection_mode_menu.dart';
+import 'mac_permission_panel.dart';
 
 part 'assist_components.dart';
 
@@ -49,6 +51,7 @@ class AssistPage extends StatefulWidget {
     this.layout = AssistLayout.stacked,
     this.recentDevices = const [],
     this.recentOnline,
+    this.recentConnected,
     this.onConnectRecent,
     this.onViewAllDevices,
     this.canRequestFiles = false,
@@ -64,6 +67,7 @@ class AssistPage extends StatefulWidget {
   final Future<void> Function(AssistTarget, DeviceConnectionMode) onConnect;
   final List<RecentDevice> recentDevices;
   final bool? Function(RecentDevice)? recentOnline;
+  final bool Function(RecentDevice)? recentConnected;
   final void Function(RecentDevice, DeviceConnectionMode)? onConnectRecent;
   final VoidCallback? onViewAllDevices;
   final bool canRequestFiles;
@@ -284,6 +288,8 @@ class _AssistPageState extends State<AssistPage> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               spacing: gap,
               children: [
+                if (widget.host case final host? when host.needsPermissionSetup)
+                  MacPermissionPanel(host: host),
                 if (sideBySide)
                   IntrinsicHeight(
                     child: Row(
@@ -319,8 +325,10 @@ class _AssistPageState extends State<AssistPage> {
         .take(AssistPage.recentLimitFor(widget.layout))
         .toList(growable: false);
     Widget card(RecentDevice device) => _RecentDeviceCard(
+      key: ValueKey(recentTarget(device)),
       device: device,
       online: widget.recentOnline?.call(device),
+      connected: widget.recentConnected?.call(device) == true,
       canRequestFiles: widget.canRequestFiles,
       connect: widget.connecting ? null : widget.onConnectRecent,
     );
@@ -457,6 +465,7 @@ class _AssistPageState extends State<AssistPage> {
         endpoint != null &&
         issue == null &&
         (_lan || host?.directoryStatus == 'online');
+    final checkPermissions = ready && host?.needsPermissionSetup == true;
     return _LocalCard(
       lan: _lan,
       sideBySide: sideBySide,
@@ -464,12 +473,18 @@ class _AssistPageState extends State<AssistPage> {
       status: NdBadge(
         confirming
             ? '确认中'
+            : checkPermissions
+            ? '待授权'
             : ready
             ? '可连接'
             : host != null && !enabled
             ? '已关闭'
             : '未就绪',
-        tone: ready ? NdBadgeTone.green : NdBadgeTone.neutral,
+        tone: checkPermissions
+            ? NdBadgeTone.amber
+            : ready
+            ? NdBadgeTone.green
+            : NdBadgeTone.neutral,
         dot: true,
       ),
       copy: NdButton(

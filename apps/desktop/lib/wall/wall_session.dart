@@ -177,24 +177,9 @@ final class WallSession extends ChangeNotifier
   @override
   bool get switchingDisplay => _session.switchingDisplay;
   @override
-  bool get canControl =>
-      launch.videoEnabled &&
-      ready &&
-      info.canInput &&
-      !info.mediaInterrupted &&
-      !controlPaused &&
-      !handoff &&
-      !inWindow &&
-      !switchingDisplay;
+  bool get canControl => controlAvailable && info.canInput && !controlPaused;
   bool get acceptsWallInput =>
       canControl && _presentation != WallPresentation.hidden;
-  bool get canSendFiles =>
-      ready &&
-      collaboration != null &&
-      ((grant ?? 0) &
-              (CollaborationCapability.fileRead.bit |
-                  CollaborationCapability.fileWrite.bit) !=
-          0);
   @override
   bool allows(CollaborationCapability capability) =>
       ready && (grant ?? 0) & capability.bit != 0;
@@ -224,11 +209,11 @@ final class WallSession extends ChangeNotifier
       _sentQuality = null;
       appliedQuality = null;
     }
+    if (update.releaseInput) release();
     if (!visible) {
       if (update.changed) notifyListeners();
       return;
     }
-    if (update.releaseInput) release();
     if (ready && grant != null) {
       final sourceChanged =
           _presentation == WallPresentation.full &&
@@ -495,7 +480,11 @@ final class WallSession extends ChangeNotifier
   void toggleControl() => setControlPaused(!controlPaused);
 
   void setControlPaused(bool paused) {
-    if (controlPaused == paused) return;
+    if (controlPaused == paused || _disposed || handoff || inWindow) return;
+    if (!paused) {
+      poll(inspectHidden: true);
+      if (!controlAvailable || !info.canInput) return;
+    }
     release();
     controlPaused = paused;
     notifyListeners();

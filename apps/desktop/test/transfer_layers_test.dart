@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -44,14 +46,16 @@ Future<void> _nativeEvent(WidgetTester tester, String method, Object? args) =>
     );
 
 void main() {
+  late String selectedPath;
   setUp(() {
+    selectedPath = r'C:\sample.txt';
     useEmbeddedWall();
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(
           _texture,
           (call) async => switch (call.method) {
             'selectDirectory' => r'C:\Other',
-            'selectFiles' => [r'C:\sample.txt'],
+            'selectFiles' => [selectedPath],
             'defaultDownloadDirectory' => r'C:\Downloads',
             _ => null,
           },
@@ -103,8 +107,8 @@ void main() {
                   files: files,
                   transfers: center,
                   devices: const [_centerDevice],
-                  connectAddress: (_) async => null,
-                  connectDevice: (device, {required openWindow}) async {
+                  connectAddress: (_, _) async => null,
+                  connectDevice: (device, {required openWindow, batch}) async {
                     expect(openWindow, isTrue);
                     final existing = files.sessionFor(recentTarget(device));
                     if (existing != null) {
@@ -172,8 +176,9 @@ void main() {
   );
 
   testWidgets(
-    'a denied file-only connection can be retried for the same device',
+    'a delivery retries with a fresh manifest and never uses a manager grant',
     (tester) async {
+      selectedPath = File('pubspec.yaml').absolute.path;
       final backend = _FileBackend()..grant = 0;
       final native = _FileOnlyDesktop(backend)..recent = [_recentJson];
       await tester.binding.setSurfaceSize(const Size(1060, 700));
@@ -207,9 +212,21 @@ void main() {
       Future<void> connect() async {
         await tester.ensureVisible(send);
         await tester.tap(send);
+        for (
+          var i = 0;
+          i < 5 &&
+              find
+                  .byKey(const ValueKey('connection-password'))
+                  .evaluate()
+                  .isEmpty;
+          i++
+        ) {
+          await tester.runAsync(() => File(selectedPath).readAsString());
+          await tester.pump();
+        }
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
-        expect(find.text('将请求文件传输权限'), findsOneWidget);
+        expect(find.text('仅请求对方接收所选文件或文件夹'), findsOneWidget);
         await tester.enterText(
           find.byKey(const ValueKey('connection-password')),
           'A1b2C3',
@@ -223,6 +240,13 @@ void main() {
 
       await connect();
       expect(native.requestedVideo, isFalse);
+      expect(
+        native.requestedCapabilities,
+        CollaborationCapability.fileDrop.bit,
+      );
+      expect(native.manifest, [
+        ('pubspec.yaml', File(selectedPath).lengthSync()),
+      ]);
       expect(native.connections, 1);
       expect(find.text('被控端尚未授权文件传输。'), findsOneWidget);
       expect(
@@ -235,25 +259,19 @@ void main() {
       backend.grant = _read;
       await connect();
       expect(native.connections, 2);
-      expect(files.sessions.single.capabilities, _read);
-      expect(find.text('接收设备尚未授权写入文件。'), findsOneWidget);
+      expect(files.sessions, isEmpty);
       expect(
         backend.requests.where((item) => item['operation'] == 'upload_path'),
         isEmpty,
       );
       expect(find.byType(DualPaneFileBrowser), findsNothing);
 
-      backend.grant = _read | _write;
-      await tester.pump(TransferCenter.pollInterval);
-      await tester.enterText(input, _target.label);
-      await tester.pumpAndSettle();
-      await tester.ensureVisible(send);
-      await tester.tap(send);
-      await tester.pumpAndSettle();
-      expect(native.connections, 2);
+      backend.grant = CollaborationCapability.fileDrop.bit;
+      await connect();
+      expect(native.connections, 3);
       expect(
         backend.requests.where((item) => item['operation'] == 'upload_path'),
-        [containsPair('path', r'C:\sample.txt')],
+        [containsPair('path', selectedPath)],
       );
       await tester.pumpWidget(const SizedBox.shrink());
     },
@@ -482,8 +500,8 @@ void main() {
                     writable: false,
                   ),
                 ],
-                connectDevice: (_, {required openWindow}) async => null,
-                connectAddress: (_) async => null,
+                connectDevice: (_, {required openWindow, batch}) async => null,
+                connectAddress: (_, _) async => null,
               ),
             ),
           ),
@@ -620,7 +638,8 @@ void main() {
   testWidgets(
     'batch picker includes files and folders and applies one policy to the chosen devices',
     (tester) async {
-      final backend = _FileBackend()..grant = _read | _write;
+      final backend = _FileBackend()
+        ..grant = CollaborationCapability.fileDrop.bit;
       final native = MenuDesktopFixture(collaboration: backend);
       final center = TransferCenter.withTransport(
         backend.request,
@@ -643,6 +662,7 @@ void main() {
             displayName: target.label,
             videoEnabled: false,
           ),
+          delivery: true,
         );
       }
       await tester.binding.setSurfaceSize(const Size(1060, 760));
@@ -668,11 +688,15 @@ void main() {
                       writable: true,
                     ),
                 ],
-                connectDevice: (device, {required openWindow}) async {
+                connectDevice: (device, {required openWindow, batch}) async {
                   expect(openWindow, isFalse);
-                  return files.sessionFor(recentTarget(device));
+                  expect(batch?.length, 2);
+                  expect(files.sessionFor(recentTarget(device)), isNull);
+                  return files.sessions.singleWhere(
+                    (s) => s.target == recentTarget(device),
+                  );
                 },
-                connectAddress: (_) async => null,
+                connectAddress: (_, _) async => null,
               ),
             ),
           ),
@@ -1217,6 +1241,7 @@ class _FileOnlyDesktop extends MenuDesktopFixture {
       );
 
   bool? requestedVideo;
+  List<(String, int?)> manifest = [];
   int? requestedCapabilities;
   int connections = 0;
   int companionViewer = 0;
@@ -1252,8 +1277,10 @@ class _FileOnlyDesktop extends MenuDesktopFixture {
     bool forceRelay = false,
     TransportEnginePreference? transportEngine,
     bool videoEnabled = true,
+    List<(String, int?)> delivery = const [],
   }) {
     connections++;
+    manifest = delivery;
     requestedVideo = videoEnabled;
     requestedCapabilities = password.capabilities;
     return full ? 0 : _target.viewer;

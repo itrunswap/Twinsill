@@ -607,10 +607,10 @@ void FlutterWindow::RegisterWallChannel() {
       closing_wall_ = success;
     } else if (method == "wallCountChanged" || method == "requestConnect" ||
                method == "connectTargets" ||
-               method == "popOutSession" || method == "requestFiles" ||
+               method == "popOutSession" || method == "requestFiles" || method == "openSender" ||
                method == "sessionEnded") {
       if (home_->wall_channel_ && home_->GetHandle()) {
-        if (method == "requestConnect") ActivateWindow(home_->GetHandle());
+        if (method == "requestConnect" || method == "openSender") ActivateWindow(home_->GetHandle());
         home_->wall_channel_->InvokeMethod(method, copy(), std::move(result));
         return;
       }
@@ -700,6 +700,10 @@ void FlutterWindow::RegisterSessionChannel() {
           !home_->file_channel_) {
         result->Success();
         return;
+      }
+      if (const auto* action = std::get_if<std::string>(&args->back());
+          action && *action == "send" && home_->GetHandle()) {
+        ActivateWindow(home_->GetHandle());
       }
       std::shared_ptr<flutter::MethodResult<Value>> reply(std::move(result));
       home_->file_channel_->InvokeMethod("fromRemote", std::make_unique<Value>(*call.arguments()),

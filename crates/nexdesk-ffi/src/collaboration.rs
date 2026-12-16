@@ -50,7 +50,6 @@ pub(crate) struct Context {
     pub files: Files,
     pub volume: Arc<AtomicU8>,
     pub ended: AtomicBool,
-    pub upgrade: AtomicBool,
 }
 
 #[derive(Clone, Copy)]
@@ -99,9 +98,24 @@ impl Link {
     }
 }
 
+// A request belongs to a particular viewing connection. Never let a queued
+// command from a former connection close its replacement.
+#[derive(Default)]
+enum ControlUpgrade {
+    #[default]
+    Disabled,
+    Available {
+        first_id: u64,
+    },
+    Pending,
+    Reconnecting,
+}
+
 #[derive(Default, Serialize)]
 struct Info {
     recovery: VecDeque<RecoveryEvent>,
+    #[serde(skip)]
+    control_upgrade: ControlUpgrade,
     #[serde(skip)]
     restore_quality: Option<Quality>,
     capabilities: Option<Capabilities>,
@@ -136,6 +150,7 @@ struct RecoveryEvent {
 
 #[derive(Default, Serialize)]
 pub(crate) struct DesktopMetrics {
+    can_request_control: bool,
     route: Option<&'static str>,
     rtt_ms: Option<f64>,
     decode_fps: Option<f64>,
@@ -157,6 +172,8 @@ pub(crate) enum Operation {
     },
     LocalRoot {
         path: String,
+        #[serde(default)]
+        default_inbox: bool,
     },
     List {
         remote: bool,
@@ -239,6 +256,7 @@ impl Context {
         };
         let ice = info.media.as_ref().and_then(|media| media.ice.as_ref());
         DesktopMetrics {
+            can_request_control: matches!(info.control_upgrade, ControlUpgrade::Available { .. }),
             route: ice.map(|path| if path.relayed { "relay" } else { "direct" }),
             rtt_ms: ice
                 .map(|path| path.rtt_ms)
@@ -281,7 +299,6 @@ impl Context {
                 files: Files::new(target),
                 volume: Arc::new(AtomicU8::new(0)),
                 ended: AtomicBool::new(false),
-                upgrade: AtomicBool::new(false),
             }),
             commands,
         )
@@ -359,6 +376,29 @@ impl Context {
         }
     }
 
+    fn request_control(&self, id: u64, deadline: tokio::time::Instant) -> Value {
+        if tokio::time::Instant::now() >= deadline {
+            return json!({"error":"timeout"});
+        }
+        if self.link().is_none() {
+            return json!({"error":"disconnected"});
+        }
+        if self.files.busy() {
+            return json!({"error":"busy"});
+        }
+        let Ok(mut info) = self.info.lock() else {
+            return json!({"error":"unavailable"});
+        };
+        match info.control_upgrade {
+            ControlUpgrade::Available { first_id } if id >= first_id => {
+                info.control_upgrade = ControlUpgrade::Pending;
+                json!({"ok":null})
+            }
+            ControlUpgrade::Pending | ControlUpgrade::Reconnecting => json!({"error":"busy"}),
+            _ => json!({"error":"denied"}),
+        }
+    }
+
     pub fn start(self: &Arc<Self>, mut commands: mpsc::Receiver<Command>) -> CommandLoop {
         let context = self.clone();
         let task = tokio::spawn(async move {
@@ -410,8 +450,10 @@ impl Context {
                                     context.complete(id, notify, reply);
                                 });
                             }
-                            Operation::Volume { .. } | Operation::Task { .. } | Operation::ClearFinished { .. }
-                                | Operation::RequestControl => {
+                            Operation::RequestControl => {
+                                context.complete(id, notify, context.request_control(id, deadline));
+                            }
+                            Operation::Volume { .. } | Operation::Task { .. } | Operation::ClearFinished { .. } => {
                                 context.complete(id, notify, context.operation(operation).await);
                             }
                             _ => {
@@ -516,13 +558,23 @@ impl Context {
 
     async fn operation(self: &Arc<Self>, operation: Operation) -> Value {
         let reply = match operation {
-            Operation::Remote { .. } => return json!({"error":"invalid"}),
+            Operation::Remote { .. } | Operation::RequestControl => {
+                return json!({"error":"invalid"});
+            }
             Operation::Volume { level } if level <= 100 => {
                 self.volume.store(level, Relaxed);
                 Ok(Value::Null)
             }
             Operation::Volume { .. } => Err(FileError::Invalid),
-            Operation::LocalRoot { path } => self.files.set_root(path).await.map(|_| Value::Null),
+            Operation::LocalRoot {
+                path,
+                default_inbox,
+            } => if default_inbox {
+                self.files.set_inbox_root(path).await
+            } else {
+                self.files.set_root(path).await
+            }
+            .map(|_| Value::Null),
             Operation::List {
                 remote,
                 path,
@@ -602,13 +654,6 @@ impl Context {
                 .files
                 .clear_finished(complete_only)
                 .map(|_| Value::Null),
-            Operation::RequestControl => {
-                if self.link().is_none() || self.files.busy() {
-                    return json!({"error":"busy"});
-                }
-                self.upgrade.store(true, Relaxed);
-                Ok(Value::Null)
-            }
         };
         match reply {
             Ok(value) => json!({"ok":value}),
@@ -814,6 +859,28 @@ pub(crate) struct Attachment {
 }
 
 impl Attachment {
+    pub fn allow_control_request(&self, allowed: bool) {
+        if let Ok(mut info) = self.context.info.lock() {
+            if !allowed {
+                info.control_upgrade = ControlUpgrade::Disabled;
+            } else if matches!(info.control_upgrade, ControlUpgrade::Disabled) {
+                info.control_upgrade = ControlUpgrade::Available {
+                    first_id: self.context.ids.load(Relaxed),
+                };
+            }
+        }
+    }
+
+    pub fn take_control_request(&self) -> bool {
+        if let Ok(mut info) = self.context.info.lock()
+            && matches!(info.control_upgrade, ControlUpgrade::Pending)
+        {
+            info.control_upgrade = ControlUpgrade::Reconnecting;
+            return true;
+        }
+        false
+    }
+
     pub fn reset_rates(&mut self) {
         self.previous = None;
         if let Ok(mut info) = self.context.info.lock() {
@@ -1051,6 +1118,53 @@ pub extern "C" fn nexdesk_m3_toolbar_state(id: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn control_requests_belong_to_the_current_view_and_are_consumed_once() {
+        let (context, _commands) = Context::new(None);
+        let request =
+            |id| context.request_control(id, tokio::time::Instant::now() + METADATA_REQUEST);
+        let attach = || {
+            let (rpc, _peer) = crate::rpc::test_pipe::pair(1);
+            context.set_test_files(rpc, Capabilities::FILE_READ);
+            Attachment {
+                context: context.clone(),
+                tasks: Vec::new(),
+                previous: None,
+            }
+        };
+        assert_eq!(request(context.next())["error"], "disconnected");
+        let first = attach();
+        assert!(!context.desktop_metrics().can_request_control);
+        assert_eq!(request(context.next())["error"], "denied");
+
+        first.allow_control_request(true);
+        assert!(context.desktop_metrics().can_request_control);
+        assert_eq!(
+            context.request_control(context.next(), tokio::time::Instant::now())["error"],
+            "timeout"
+        );
+        assert_eq!(request(context.next()), json!({"ok":null}));
+        assert!(!context.desktop_metrics().can_request_control);
+        assert_eq!(request(context.next())["error"], "busy");
+        first.allow_control_request(false);
+        assert!(!first.take_control_request());
+
+        first.allow_control_request(true);
+        assert_eq!(request(context.next()), json!({"ok":null}));
+        let delayed = context.next();
+        drop(first);
+        assert!(!context.desktop_metrics().can_request_control);
+        let second = attach();
+        second.allow_control_request(true);
+        assert!(!second.take_control_request());
+        assert_eq!(request(delayed)["error"], "denied");
+        assert_eq!(request(context.next()), json!({"ok":null}));
+        second.allow_control_request(true);
+        assert!(second.take_control_request());
+        assert!(!second.take_control_request());
+        assert_eq!(request(context.next())["error"], "busy");
+    }
 
     #[tokio::test]
     async fn clipboard_files_require_both_grants_and_validate_returned_relative_names() {

@@ -119,13 +119,13 @@ void main() {
         expect(session, isNotNull);
         for (final input in inputs) {
           expect(
-            await page.connectAddress(input),
+            await page.connectAddress(input, null),
             same(session),
             reason: input,
           );
         }
       }
-      expect(await page.connectAddress('shared'), isNull);
+      expect(await page.connectAddress('shared', null), isNull);
       await tester.pumpAndSettle();
       expect(find.textContaining('有多台设备使用这个名称'), findsOneWidget);
       await tester.pumpWidget(const SizedBox.shrink());
@@ -166,6 +166,44 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('正在访问本机'), findsOneWidget);
   });
+
+  testWidgets(
+    'recent connections support mouse double-click, excluding disabled file shortcuts',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1000, 650);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      final device = RecentDevice.fromDirectory({
+        'device': '123456789',
+        'label': '工作站',
+        'host_name': '工作站',
+        'origin': 'https://example.org',
+      });
+      final requests = <(RecentDevice, DeviceConnectionMode)>[];
+      await tester.pumpWidget(
+        _assistSurface(
+          devices: [device],
+          canRequestFiles: false,
+          recentConnected: (entry) => entry == device,
+          onConnectRecent: (entry, mode) => requests.add((entry, mode)),
+        ),
+      );
+      expect(find.byTooltip('返回会话'), findsOneWidget);
+      expect(find.byTooltip('远程控制'), findsNothing);
+      Future<void> doubleClick(Finder target) async {
+        await tester.tap(target, kind: PointerDeviceKind.mouse);
+        await tester.pump(const Duration(milliseconds: 90));
+        await tester.tap(target, kind: PointerDeviceKind.mouse);
+        await tester.pumpAndSettle();
+      }
+
+      await doubleClick(find.byTooltip('文件传输'));
+      expect(requests, isEmpty);
+      await doubleClick(find.byType(NdDeviceCover));
+      expect(requests, [(device, DeviceConnectionMode.control)]);
+    },
+  );
 
   for (final count in [1, 2, 3]) {
     testWidgets('recent cards keep their column width (device count $count)', (
@@ -922,6 +960,7 @@ Widget _assistSurface({
   bool canRequestFiles = true,
   Brightness brightness = Brightness.light,
   bool? Function(RecentDevice)? recentOnline,
+  bool Function(RecentDevice)? recentConnected,
   void Function(RecentDevice, DeviceConnectionMode)? onConnectRecent,
 }) => MaterialApp(
   theme: buildNexDeskTheme(brightness, platform: TargetPlatform.windows),
@@ -940,6 +979,7 @@ Widget _assistSurface({
         onSettings: () {},
         recentDevices: devices,
         recentOnline: recentOnline,
+        recentConnected: recentConnected,
         onConnectRecent: onConnectRecent,
       ),
     ),

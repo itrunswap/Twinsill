@@ -9,6 +9,7 @@ import 'package:twinsill_desktop/connection/desktop_settings.dart';
 import 'package:twinsill_desktop/connection/target_validator.dart';
 import 'package:twinsill_desktop/connection/transport_engine.dart';
 import 'package:twinsill_desktop/connection/window_connection.dart';
+import 'package:twinsill_desktop/devices/device_history.dart';
 import 'package:twinsill_desktop/lan/connection_password.dart';
 import 'package:twinsill_desktop/lan/native_collaboration.dart';
 import 'package:twinsill_desktop/lan/native_desktop.dart';
@@ -101,6 +102,14 @@ class _ConnectionPreview extends MenuPreviewFixture {
       PreviewState(status: status[id] ?? 2, width: 1920, height: 1080);
 }
 
+class _SeparateGrants extends MenuCollaborationFixture {
+  @override
+  ToolbarState toolbarState(int viewer) => (
+    grant: viewer == 107 ? CollaborationCapability.fileRead.bit : 51,
+    volume: 0,
+  );
+}
+
 class _ConnectionDesktop extends _HomeDesktop {
   _ConnectionDesktop() : super(preview: _ConnectionPreview());
   @override
@@ -121,6 +130,7 @@ class _ConnectionDesktop extends _HomeDesktop {
     bool forceRelay = false,
     TransportEnginePreference? transportEngine,
     bool videoEnabled = true,
+    List<(String, int?)> delivery = const [],
   }) {
     passwords.add(password);
     return 6 + passwords.length;
@@ -238,6 +248,111 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  testWidgets('sending selects the live device without starting a transfer', (
+    tester,
+  ) async {
+    final native = _HomeDesktop(collaboration: _SeparateGrants());
+    await _mount(
+      tester,
+      AppShell(desktop: native, validator: _Validator(), defaultDirectory: ''),
+    );
+    await _event(tester, 'wallCountChanged', {
+      'count': 2,
+      'targets': [_launch(8).encode(), _launch(9).encode()],
+    });
+    expect(await _event(tester, 'openSender', 42), false);
+    expect(find.byKey(const ValueKey('file-center-workspace')), findsNothing);
+    expect(await _event(tester, 'openSender', 9), true);
+    await tester.pumpAndSettle();
+    bool selected(int tab) {
+      final target = sessionTarget(null, '192.168.1.$tab', 53980);
+      return tester
+          .widget<Semantics>(
+            find.byKey(ValueKey(('file-center-select', target))),
+          )
+          .properties
+          .selected!;
+    }
+
+    expect(selected(9), isTrue);
+    expect(selected(8), isFalse);
+    expect(find.text('0 项 → 1 台设备'), findsOneWidget);
+    await tester.tap(find.textContaining('传输记录').first);
+    await tester.pumpAndSettle();
+    expect(await _event(tester, 'fromRemote', [8, 8, 'send'], _files), true);
+    await tester.pumpAndSettle();
+    expect(selected(8), isTrue);
+    expect(selected(9), isFalse);
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      _texture,
+      (call) async => call.method == 'selectFiles' ? [r'C:\example.txt'] : null,
+    );
+    addTearDown(() => messenger.setMockMethodCallHandler(_texture, null));
+    await tester.tap(find.text('添加文件'));
+    await tester.pumpAndSettle();
+    expect(find.text('1 项 → 1 台设备'), findsOneWidget);
+    expect(await _event(tester, 'openSender', 9), true);
+    await tester.pumpAndSettle();
+    expect(selected(8), isTrue);
+    expect(selected(9), isFalse);
+    expect(find.textContaining('已保留其他设备的待发项目'), findsOneWidget);
+    expect(find.text('1 项 → 1 台设备'), findsOneWidget);
+    expect(native.explicitRequests, isEmpty);
+    expect(native.companions, isEmpty);
+    expect(native.preview.stopped, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('a wall viewer without file access requests it once on click', (
+    tester,
+  ) async {
+    final native = _HomeDesktop(collaboration: _SeparateGrants());
+    final opened = <int>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(_files, (call) async {
+      if (call.method == 'open') opened.add(call.arguments['id']);
+      return true;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(_files, null));
+    await _mount(
+      tester,
+      AppShell(desktop: native, validator: _Validator(), defaultDirectory: ''),
+    );
+    await _event(tester, 'wallCountChanged', {
+      'count': 1,
+      'targets': [_launch(9).encode()],
+    });
+    Future<void> blockedUpload() => expectLater(
+      _event(tester, 'requestFiles', {
+        'tab': 9,
+        'viewer': 9,
+        'paths': ['sample.txt'],
+      }),
+      throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'denied')),
+    );
+
+    await blockedUpload();
+    expect(native.explicitRequests, isEmpty);
+    for (var i = 0; i < 2; i++) {
+      expect(
+        await _event(tester, 'requestFiles', {
+          'tab': 9,
+          'viewer': 9,
+          'paths': [],
+        }),
+        107,
+      );
+    }
+    await blockedUpload();
+    expect(native.explicitRequests, [9]);
+    expect(native.companions, isEmpty);
+    expect(opened, [107]);
+    expect(native.collaboration.toolbarState(9).grant, 51);
+    expect(native.preview.stopped, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets('pending companion after source file deck is closed', (
     tester,
@@ -1243,7 +1358,7 @@ void main() {
       await _event(tester, 'wallCountChanged', {'count': 0, 'targets': []});
       await tester.pumpAndSettle();
       expect(_sidebar(tester).sessions, 0);
-      expect(find.text('远控中'), findsNWidgets(2));
+      expect(find.text('会话中'), findsNWidgets(2));
       await _event(tester, 'docked', [7, 8, true, false], _deck);
       await _event(tester, 'docked', [7, 8, true, false], _deck);
       expect(
@@ -1537,10 +1652,17 @@ class _Validator extends Fake implements TargetValidator {
 }
 
 class _HomeDesktop extends MenuDesktopFixture {
-  _HomeDesktop({super.preview});
+  _HomeDesktop({super.preview, super.collaboration});
   bool remembered = true;
   bool? savePasswords;
   final companions = <int>[];
+  final explicitRequests = <int>[];
+  @override
+  int requestCompanionFiles(int viewer) {
+    explicitRequests.add(viewer);
+    return 107;
+  }
+
   @override
   bool get supportsDirectory => false;
   @override
@@ -1574,6 +1696,7 @@ class _HomeDesktop extends MenuDesktopFixture {
     bool forceRelay = false,
     TransportEnginePreference? transportEngine,
     bool videoEnabled = true,
+    List<(String, int?)> delivery = const [],
   }) => 7;
 
   @override

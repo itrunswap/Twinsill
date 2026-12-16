@@ -97,6 +97,7 @@ class _SessionSecurityPopoverState extends State<SessionSecurityPopover> {
     final p = context.nd;
     final tools = SessionToolActions(context, session);
     final available = session.displayAvailable && session.collaboration != null;
+    final control = tools.controlButton(widget.paused, widget.onToggleControl);
     final encryption = session.ready
         ? sessionEncryption(session.info.transportEngine)
         : null;
@@ -137,20 +138,14 @@ class _SessionSecurityPopoverState extends State<SessionSecurityPopover> {
         Divider(height: NdSpace.md, color: p.border),
         _section('隐私与安全控制', NdGlyph.adjustments),
         _row(
-          '允许键鼠控制',
-          session.info.canInput
-              ? NdSwitch(
-                  value: !widget.paused,
-                  label: '允许键鼠控制',
-                  onChanged: session.displayAvailable
-                      ? (_) => widget.onToggleControl()
-                      : null,
-                )
+          '键鼠控制 · ${control.action.status}',
+          control.action == SessionControlAction.view
+              ? Text(control.hint ?? '无法申请控制', style: NdTextStyle.caption)
               : NdButton(
                   variant: NdButtonVariant.secondary,
                   size: NdButtonSize.sm,
-                  onPressed: available ? tools.requestControl : null,
-                  child: const Text('申请控制'),
+                  onPressed: control.onPressed,
+                  child: Text(control.action.label),
                 ),
         ),
         _row(
@@ -186,7 +181,10 @@ class _SessionSecurityPopoverState extends State<SessionSecurityPopover> {
         _device('摄像头', 'camera'),
         Divider(height: NdSpace.md, color: p.border),
         _section('当前会话授权', NdGlyph.key),
-        _permission('文件传输', tools.hasFiles),
+        Tooltip(
+          message: '可从「文件传输」单独申请权限，不影响当前远控。',
+          child: _permission('文件传输', tools.hasFiles),
+        ),
         _permission('剪贴板同步', session.allows(CollaborationCapability.clipboard)),
         Tooltip(
           message: '远程终端通过单独会话申请并由被控端批准。',

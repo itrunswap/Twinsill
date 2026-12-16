@@ -70,9 +70,8 @@ class SessionToolActions {
     await showSessionTerminal(context, arguments);
   }
 
-  bool get hasFiles =>
-      session.allows(CollaborationCapability.fileRead) ||
-      session.allows(CollaborationCapability.fileWrite);
+  bool get hasFiles => session.hasFileGrant;
+  bool get canOpenFileManager => session.canOpenFileManager;
   bool get canType => session.canLocalIme;
 
   // Only physical input is synchronized. Recheck before each queued text
@@ -341,10 +340,27 @@ class SessionToolActions {
   });
 
   void files() {
-    if (context.mounted && hasFiles) {
+    if (context.mounted && canOpenFileManager) {
       unawaited(requestSessionFiles(context, session));
     }
   }
+
+  List<Widget> fileItems({VoidCallback? onBrowse}) => [
+    NdMenuItem(
+      '发送文件',
+      glyph: NdGlyph.upload,
+      hint: '前往文件中心选择要发送的文件或文件夹',
+      onPressed: canOpenFileManager
+          ? () => openSessionSender(context, session)
+          : null,
+    ),
+    NdMenuItem(
+      '浏览对方文件',
+      glyph: NdGlyph.folder,
+      hint: '在双栏窗口中浏览对方允许访问的目录',
+      onPressed: canOpenFileManager ? onBrowse ?? files : null,
+    ),
+  ];
 
   Future<void> copyRemoteInfo() async {
     final id = session.launch.address;
@@ -362,8 +378,66 @@ class SessionToolActions {
     }
   }
 
+  ({SessionControlAction action, VoidCallback? onPressed, String? hint})
+  controlButton(bool paused, VoidCallback toggle) {
+    final action = session.controlAction(paused);
+    final VoidCallback? onPressed = !session.controlAvailable
+        ? null
+        : switch (action) {
+            SessionControlAction.view => null,
+            SessionControlAction.request => requestControl,
+            _ => toggle,
+          };
+    return (
+      action: action,
+      onPressed: onPressed,
+      hint: switch (action) {
+        SessionControlAction.view => session.info.inputRestriction,
+        SessionControlAction.request => '需要重新连接，观看可能中断',
+        _ => null,
+      },
+    );
+  }
+
+  static final _controlRequests = <(SessionDisplayController, int)>{};
+
   Future<void> requestControl() => _run((backend, viewer) async {
-    await backend.request(viewer, {'operation': 'request_control'});
+    final key = (session, viewer);
+    if (!session.canRequestControl || !_controlRequests.add(key)) return;
+    final connectedAt = session.connectedAt;
+    try {
+      final confirmed = await NdModal.show<bool>(
+        context,
+        builder: (context) => NdModal(
+          title: '申请键鼠控制？',
+          actions: [
+            NdButton(
+              variant: NdButtonVariant.ghost,
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('继续观看'),
+            ),
+            NdButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('确认申请'),
+            ),
+          ],
+          child: Text(
+            '将重新连接「${session.launch.label}」并申请键鼠控制，画面会暂时中断。如果对方拒绝或确认超时，当前观看将结束。',
+          ),
+        ),
+      );
+      if (!context.mounted ||
+          confirmed != true ||
+          session.viewer != viewer ||
+          session.connectedAt != connectedAt ||
+          !identical(backend, session.collaboration) ||
+          !session.canRequestControl) {
+        return;
+      }
+      await backend.request(viewer, {'operation': 'request_control'});
+    } finally {
+      _controlRequests.remove(key);
+    }
   });
 
   String? get lockOnDisconnectHint => !session.info.sessionSecuritySupported

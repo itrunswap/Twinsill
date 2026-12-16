@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:twinsill_desktop/assist/temporary_password_dialog.dart';
 import 'package:twinsill_desktop/connection/desktop_settings.dart';
@@ -42,6 +43,7 @@ class _StartupDesktop extends MenuDesktopFixture {
     bool forceRelay = false,
     TransportEnginePreference? transportEngine,
     bool videoEnabled = true,
+    List<(String, int?)> delivery = const [],
   }) => 7;
 }
 
@@ -283,7 +285,7 @@ void main() {
   test('permission defaults are compatible with earlier desktop settings', () {
     const settings = DesktopSettings(
       permissions: DesktopPermissions(
-        outgoing: SessionPermissions.full,
+        outgoing: SessionPermissions.approvalLimit,
         incoming: SessionPermissions.viewing,
         deviceAuthorization: true,
       ),
@@ -301,7 +303,7 @@ void main() {
     expect(old.permissions.outgoing.effectiveCapabilities, 51);
     final saved = DesktopPermissions.fromJson({'request_capabilities': 35});
     expect(saved.outgoing.effectiveCapabilities, 35);
-    expect(old.permissions.incoming.effectiveCapabilities, 63);
+    expect(old.permissions.incoming.effectiveCapabilities, 191);
   });
 
   test('video preferences survive unrelated settings changes', () {
@@ -367,7 +369,7 @@ void main() {
                     saved: false,
                     offersCollaboration: true,
                     permissions: const DesktopPermissions(
-                      outgoing: SessionPermissions.full,
+                      outgoing: SessionPermissions.approvalLimit,
                       deviceAuthorization: true,
                     ),
                   );
@@ -400,6 +402,31 @@ void main() {
     },
   );
 
+  test(
+    'all desktop requests narrow to the negotiated audio on view approval',
+    () {
+      for (var bits = 0; bits < 64; bits++) {
+        for (final canControl in [false, true]) {
+          final request = HostRequest(
+            1,
+            '设备',
+            canControl,
+            true,
+            bits,
+            true,
+            null,
+          );
+          expect(request.approvedCapabilities('view'), bits & 1);
+          expect(request.approvedCapabilities('deny'), 0);
+          expect(
+            request.approvedCapabilities('control'),
+            canControl ? bits : bits & 1,
+          );
+        }
+      }
+    },
+  );
+
   testWidgets(
     'host approval summarizes permissions and offers a view-only fallback',
     (tester) async {
@@ -425,12 +452,203 @@ void main() {
       );
       expect(find.byType(NdCheckbox), findsNothing);
       expect(find.textContaining('键鼠控制、系统声音'), findsOneWidget);
+      expect(find.textContaining('浏览、下载、上传、修改和删除文件'), findsOneWidget);
+      expect(find.textContaining('可以看到画面并听到系统声音'), findsOneWidget);
       await tester.tap(find.text('允许控制'));
       expect(decision, ('control', 63, false));
-      await tester.tap(find.text('仅观看'));
+      await tester.tap(find.text('仅允许观看'));
       expect(decision, ('view', 1, false));
     },
   );
+
+  testWidgets(
+    'viewer consent allows only the requested audio, even when trusted',
+    (tester) async {
+      (String, int, bool)? decision;
+      Future<void> prompt(HostRequest request) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: ConnectionApprovalDialog(
+                request: request,
+                onDecision: (mode, bits, remember) =>
+                    decision = (mode, bits, remember),
+              ),
+            ),
+          ),
+        );
+      }
+
+      await prompt(const HostRequest(1, '甲', true, true, 62, false, 'first'));
+      expect(find.textContaining('只能看到画面'), findsOneWidget);
+      await tester.tap(find.text('信任此设备 30 天'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('仅允许观看'));
+      expect(decision, ('view', 0, true));
+      await prompt(const HostRequest(2, '乙', false, true, 63, false, 'second'));
+      expect(tester.widget<NdCheckbox>(find.byType(NdCheckbox)).value, isFalse);
+      expect(find.text('允许远程观看？'), findsOneWidget);
+      expect(find.text('允许控制'), findsNothing);
+      expect(find.text('仅允许观看'), findsNothing);
+      expect(find.text('允许连接'), findsNothing);
+      expect(find.textContaining('剪贴板'), findsNothing);
+      expect(find.textContaining('文件'), findsNothing);
+      await tester.tap(find.text('允许观看'));
+      expect(decision, ('view', 1, false));
+      await tester.tap(find.text('信任此设备 30 天'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('拒绝'));
+      expect(decision, ('deny', 0, false));
+    },
+  );
+
+  testWidgets(
+    'unavailable control explains why without exposing extra grants',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(360, 320));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      (String, int, bool)? decision;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ConnectionApprovalDialog(
+              request: const HostRequest(
+                3,
+                '192.168.1.30',
+                false,
+                true,
+                62,
+                false,
+                null,
+                controlNotice: '本机已关闭「允许远程键鼠控制」。',
+              ),
+              onDecision: (mode, bits, remember) =>
+                  decision = (mode, bits, remember),
+            ),
+          ),
+        ),
+      );
+      expect(find.textContaining('本机已关闭'), findsOneWidget);
+      expect(find.textContaining('只能看到画面'), findsOneWidget);
+      expect(find.textContaining('系统声音'), findsNothing);
+      expect(find.text('允许控制'), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.text('允许观看'));
+      expect(decision, ('view', 0, false));
+    },
+  );
+
+  testWidgets('control actions remain reachable on a compact window', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(360, 320));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    (String, int, bool)? decision;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ConnectionApprovalDialog(
+            request: const HostRequest(
+              1,
+              '2001:db8:aaab:0000:0000::1',
+              true,
+              true,
+              63,
+              false,
+              'controller',
+            ),
+            onDecision: (mode, bits, remember) =>
+                decision = (mode, bits, remember),
+          ),
+        ),
+      ),
+    );
+    expect(tester.takeException(), isNull);
+    for (final action in ['拒绝', '仅允许观看', '允许控制']) {
+      expect(find.text(action).hitTestable(), findsOneWidget);
+    }
+    await tester.tap(find.text('仅允许观看'));
+    expect(decision, ('view', 1, false));
+  });
+
+  testWidgets('file management is approved separately from screen access', (
+    tester,
+  ) async {
+    (String, int, bool)? decision;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ConnectionApprovalDialog(
+            request: const HostRequest(
+              4,
+              '192.168.1.31',
+              false,
+              false,
+              12,
+              false,
+              'test-controller',
+              videoEnabled: false,
+              share: '/Users/shared',
+            ),
+            onDecision: (mode, bits, remember) =>
+                decision = (mode, bits, remember),
+          ),
+        ),
+      ),
+    );
+    expect(find.text('信任此设备 30 天'), findsNothing);
+    expect(find.textContaining('/Users/shared'), findsOneWidget);
+    expect(find.text('允许观看'), findsNothing);
+    await tester.tap(find.text('允许文件传输'));
+    expect(decision, ('view', 12, false));
+  });
+
+  testWidgets('delivery consent shows the batch and a one-time destination', (
+    tester,
+  ) async {
+    const channel = MethodChannel('dev.nexdesk/m1_texture');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      channel,
+      (call) async => call.method == 'selectDirectory' ? '/tmp/once' : null,
+    );
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    (String, int, bool)? decision;
+    String? destination;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ConnectionApprovalDialog(
+            request: const HostRequest(
+              12,
+              '192.168.1.100',
+              false,
+              false,
+              128,
+              false,
+              'controller',
+              delivery: [('example.html', 2000), ('相册', null)],
+              videoEnabled: false,
+            ),
+            onSaveTo: (path) => destination = path,
+            onDecision: (mode, bits, remember) =>
+                decision = (mode, bits, remember),
+          ),
+        ),
+      ),
+    );
+    expect(find.textContaining('example.html'), findsOneWidget);
+    expect(find.textContaining('相册'), findsOneWidget);
+    expect(find.textContaining('系统下载目录'), findsOneWidget);
+    expect(find.text('信任此设备 30 天'), findsNothing);
+    await tester.tap(find.text('另存到…'));
+    await tester.pumpAndSettle();
+    expect(destination, '/tmp/once');
+    expect(find.textContaining('/tmp/once'), findsOneWidget);
+    expect(decision, isNull);
+    await tester.tap(find.text('接收'));
+    expect(decision, ('view', 128, false));
+  });
 
   testWidgets('a Shell request has its own approval action', (tester) async {
     (String, int, bool)? decision;

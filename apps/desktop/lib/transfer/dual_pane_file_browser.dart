@@ -149,7 +149,7 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
     final configured =
         widget.transfers.downloadRoot.value ?? widget.initialDirectory;
     final existing = widget.transfers.localRoot(_viewer);
-    if (existing != null && (configured.isEmpty || existing == configured)) {
+    if (existing != null && existing == configured) {
       _root = existing;
       await _open(_local, const []);
     } else {
@@ -166,24 +166,40 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
   }
 
   Future<void> _downloadRoot([String? configured]) async {
-    final current = configured ?? widget.transfers.downloadRoot.value ?? '';
-    final version = _rootEpoch;
+    final current =
+        configured ??
+        widget.transfers.downloadRoot.value ??
+        widget.initialDirectory;
+    final version = ++_rootEpoch;
     final path = current.isNotEmpty
         ? current
         : await defaultDownloadDirectory();
-    if (mounted && version == _rootEpoch && path != null) {
-      await _setRoot(path);
+    if (!mounted || version != _rootEpoch) return;
+    if (path == null) {
+      _clearUnavailableRoot();
+      return;
     }
+    await _setRoot(path, fromSettings: true, defaultInbox: current.isEmpty);
+  }
+
+  void _clearUnavailableRoot() {
+    setState(() {
+      _root = null;
+      _local.reset();
+      _local.issue = '接收文件夹不可用，请在基本设置中更改接收位置。';
+    });
   }
 
   Future<bool> _setRoot(
     String path, {
+    bool fromSettings = false,
+    bool defaultInbox = false,
     bool remember = false,
     List<String> openPath = const [],
     bool toastFailure = false,
   }) async {
     if (!mounted || path.isEmpty) return false;
-    if (_rootChange == null && _root == path) {
+    if (!fromSettings && _rootChange == null && _root == path) {
       return _open(
         _local,
         openPath,
@@ -203,8 +219,8 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
     var changed = false;
     var loaded = false;
     try {
-      if (path != previous.root) {
-        await _setNativeRoot(path);
+      if (fromSettings || path != previous.root) {
+        await _setNativeRoot(path, defaultInbox: defaultInbox);
         changed = true;
         if (!mounted || revision != _local.revision) return false;
       }
@@ -224,12 +240,20 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
       loaded = true;
       return true;
     } on CollaborationIssue catch (error) {
-      if (revision == _local.revision) {
-        _reportPathError(_local, error, toastFailure);
+      if (mounted && revision == _local.revision) {
+        if (fromSettings) {
+          _clearUnavailableRoot();
+        } else {
+          _reportPathError(_local, error, toastFailure);
+        }
       }
       return false;
     } finally {
-      if (mounted && changed && !loaded && previous.root != null) {
+      if (mounted &&
+          changed &&
+          !loaded &&
+          previous.root != null &&
+          _root != null) {
         try {
           await _setNativeRoot(previous.root!);
         } on CollaborationIssue {
@@ -250,10 +274,11 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
     }
   }
 
-  Future<void> _setNativeRoot(String path) async {
+  Future<void> _setNativeRoot(String path, {bool defaultInbox = false}) async {
     await widget.native.request(_viewer, {
       'operation': 'local_root',
       'path': path,
+      if (defaultInbox) 'default_inbox': true,
     });
   }
 
@@ -1118,6 +1143,8 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
                       ? _refreshLocations
                       : side.remote || _root != null
                       ? () => _open(side, side.path)
+                      : side.issue != null
+                      ? _downloadRoot
                       : null,
                 ),
               ],

@@ -150,7 +150,7 @@ void main() {
             center,
             shell: true,
             devices: devices,
-            connectDevice: (device, {required openWindow}) async {
+            connectDevice: (device, {required openWindow, batch}) async {
               expect(openWindow, isTrue);
               opened.add(device);
               return null;
@@ -400,7 +400,7 @@ void main() {
         files,
         center,
         devices: const [FileCenterDevice(device, online: true)],
-        connectDevice: (item, {required openWindow}) async {
+        connectDevice: (item, {required openWindow, batch}) async {
           expect(openWindow, isTrue);
           opened = item;
           return null;
@@ -594,7 +594,7 @@ void main() {
           files,
           center,
           devices: [item],
-          connectDevice: (device, {required openWindow}) async {
+          connectDevice: (device, {required openWindow, batch}) async {
             opened = device == item.device && openWindow;
             return null;
           },
@@ -755,7 +755,7 @@ void main() {
   );
 
   testWidgets(
-    'offline and read-only recipients are unchecked before clearing a sent draft',
+    'offline recipients are unchecked and a rejected delivery retains the draft',
     (tester) async {
       final desktop = MenuDesktopFixture(
         collaboration: _RecipientPermissions(),
@@ -791,7 +791,7 @@ void main() {
           for (final (index, device) in devices.indexed)
             FileCenterDevice(device, online: index != 0 || firstOnline),
         ],
-        connectDevice: (device, {required openWindow}) => files.add(
+        connectDevice: (device, {required openWindow, batch}) => files.add(
           SessionWindowLaunch(
             viewer: devices.indexOf(device) + 1,
             address: device.address,
@@ -801,6 +801,7 @@ void main() {
             saved: false,
             videoEnabled: false,
           ),
+          delivery: true,
         ),
       );
       const channel = MethodChannel('dev.nexdesk/m1_texture');
@@ -835,15 +836,16 @@ void main() {
         // This transport never reports a size, so the progress track keeps animating.
         await tester.pump();
         expect(sent, [3]);
-        expect(tester.widget<Semantics>(field[1]).properties.selected, isFalse);
-        expect(find.textContaining('项 →'), findsNothing);
+        // A rejected recipient remains selected for retry. Never send on a manager grant.
+        expect(tester.widget<Semantics>(field[1]).properties.selected, isTrue);
+        expect(find.text('1 项 → 1 台设备'), findsOneWidget);
         expect(
           find.byKey(const ValueKey('file-center-live-chip')),
           findsOneWidget,
         );
         expect(
           find.byKey(const ValueKey(('file-center-path', r'C:\report.txt'))),
-          findsNothing,
+          findsOneWidget,
         );
       } finally {
         await tester.pumpWidget(const SizedBox.shrink());
@@ -975,8 +977,8 @@ Widget _app(
         devices: devices,
         connecting: connecting,
         connectDevice:
-            connectDevice ?? (_, {required openWindow}) async => null,
-        connectAddress: (_) async => null,
+            connectDevice ?? (_, {required openWindow, batch}) async => null,
+        connectAddress: (_, _) async => null,
       ),
     ),
   ),
@@ -1010,9 +1012,9 @@ Map<String, Object?> _entry(
 class _RecipientPermissions extends MenuCollaborationFixture {
   @override
   ToolbarState toolbarState(int viewer) => (
-    grant:
-        CollaborationCapability.fileRead.bit |
-        (viewer == 2 ? 0 : CollaborationCapability.fileWrite.bit),
+    grant: viewer == 3
+        ? CollaborationCapability.fileDrop.bit
+        : CollaborationCapability.fileRead.bit,
     volume: 0,
   );
 }

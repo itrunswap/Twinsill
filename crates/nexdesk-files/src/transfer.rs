@@ -322,6 +322,7 @@ struct CreatedDirectory {
 /// This state belongs to a single approved receiver, including its short reconnect window.
 #[derive(Default)]
 pub struct TransferStore {
+    delivery: Option<Delivery>,
     reader: Option<Outgoing>,
     writer: Option<(Destination, Incoming)>,
     suspended: BTreeMap<u64, (Destination, Incoming)>,
@@ -331,7 +332,122 @@ pub struct TransferStore {
     directories: BTreeMap<u64, CreatedDirectory>,
 }
 
+/// One consent covers exactly the submitted top-level names and file sizes.
+/// Directory entries permit a subtree only below a folder this session created.
+#[derive(Default)]
+struct Delivery {
+    entries: Vec<(String, Option<u64>)>,
+    claims: BTreeMap<u64, DeliveryClaim>,
+    published: BTreeMap<u64, Option<String>>,
+}
+
+struct DeliveryClaim {
+    path: RelativePath,
+    stamp: Option<Stamp>,
+    conflict: Conflict,
+}
+
 impl TransferStore {
+    pub fn valid_delivery(entries: &[(String, Option<u64>)]) -> bool {
+        (1..=32).contains(&entries.len())
+            && entries.iter().all(|(name, size)| {
+                RelativePath::default().child(name.clone()).is_ok()
+                    && size.is_none_or(|size| size <= MAX_FILE_SIZE)
+                    && !name
+                        .chars()
+                        .any(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+            })
+    }
+
+    pub fn bind_delivery(&mut self, entries: &[(String, Option<u64>)]) -> Result<(), FileError> {
+        if !Self::valid_delivery(entries) {
+            return Err(FileError::Invalid);
+        }
+        if let Some(existing) = &self.delivery {
+            return if existing.entries == entries {
+                Ok(())
+            } else {
+                Err(FileError::Denied)
+            };
+        }
+        self.delivery = Some(Delivery {
+            entries: entries.to_owned(),
+            ..Default::default()
+        });
+        Ok(())
+    }
+
+    fn check_delivery(&mut self, request: &FileRequest) -> Result<(), FileError> {
+        let Some(drop) = &mut self.delivery else {
+            return Ok(());
+        };
+        let (id, path, stamp, conflict) = match request {
+            FileRequest::Directory { id, path, conflict } => (*id, path, None, *conflict),
+            FileRequest::WriteOpen {
+                id,
+                path,
+                stamp,
+                conflict,
+            } => (*id, path, Some(stamp), *conflict),
+            FileRequest::WriteBlock { .. }
+            | FileRequest::Commit { .. }
+            | FileRequest::Cancel { id: 1.. }
+            | FileRequest::Suspend { id: 1.. } => return Ok(()),
+            _ => return Err(FileError::Denied),
+        };
+        if conflict == Conflict::Replace {
+            return Err(FileError::Denied);
+        }
+        path.validate()?;
+        let (name, parent) = path.0.split_last().ok_or(FileError::Denied)?;
+        if let Some(prior) = drop.claims.get(&id) {
+            return if &prior.path == path
+                && prior.stamp.as_ref() == stamp
+                && prior.conflict == conflict
+            {
+                Ok(())
+            } else {
+                Err(FileError::Denied)
+            };
+        }
+        if id == 0 || drop.claims.len() >= MAX_ITEMS {
+            return Err(FileError::Limit);
+        }
+        if parent.is_empty() {
+            let size = stamp.map(|s| s.size);
+            let approved = drop
+                .entries
+                .iter()
+                .filter(|(n, len)| n == name && *len == size)
+                .count();
+            if drop
+                .claims
+                .values()
+                .filter(|claim| &claim.path == path && claim.stamp.as_ref().map(|s| s.size) == size)
+                .count()
+                >= approved
+            {
+                return Err(FileError::Denied);
+            }
+        } else if !self.directories.values().any(|d| {
+            let Some((leaf, rest)) = parent.split_last() else {
+                return false;
+            };
+            d.name.as_ref() == Some(leaf) && d.target.0.split_last().is_some_and(|(_, p)| p == rest)
+        }) {
+            return Err(FileError::Denied);
+        }
+        drop.claims.insert(
+            id,
+            DeliveryClaim {
+                path: path.clone(),
+                stamp: stamp.cloned(),
+                conflict,
+            },
+        );
+        Ok(())
+    }
+
     pub fn install_reader(&mut self, reader: Outgoing) -> FileReply {
         let stamp = reader.stamp().clone();
         self.reader = Some(reader);
@@ -407,6 +523,7 @@ impl TransferStore {
         if !matches!(request, FileRequest::WriteBlock { .. }) && !bytes.is_empty() {
             return Err(FileError::Invalid);
         }
+        self.check_delivery(&request)?;
         if let FileRequest::WriteOpen { id, .. }
         | FileRequest::WriteBlock { id, .. }
         | FileRequest::Commit { id }
@@ -548,6 +665,13 @@ impl TransferStore {
     }
 
     fn write_open(&mut self, root: &Root, request: Destination) -> Result<Opened, FileError> {
+        if let Some(name) = self
+            .delivery
+            .as_ref()
+            .and_then(|drop| drop.published.get(&request.id))
+        {
+            return Ok(Opened::Complete { name: name.clone() });
+        }
         if let Some((target, name)) = &self.committed
             && target.id == request.id
         {
@@ -589,7 +713,7 @@ impl TransferStore {
                 Ok(Opened::Writing { offset: 0 })
             }
             None => {
-                self.committed = Some((request, None));
+                self.record_commit(request, None);
                 Ok(Opened::Complete { name: None })
             }
         }
@@ -605,6 +729,13 @@ impl TransferStore {
     }
 
     fn completed(&self, id: u64) -> Option<FileReply> {
+        if let Some(name) = self
+            .delivery
+            .as_ref()
+            .and_then(|drop| drop.published.get(&id))
+        {
+            return Some(FileReply::Complete { name: name.clone() });
+        }
         let (target, name) = self.committed.as_ref()?;
         (target.id == id).then(|| FileReply::Complete { name: name.clone() })
     }
@@ -621,6 +752,9 @@ impl TransferStore {
     }
 
     fn record_commit(&mut self, target: Destination, name: Option<String>) -> FileReply {
+        if let Some(drop) = &mut self.delivery {
+            drop.published.insert(target.id, name.clone());
+        }
         self.committed = Some((target, name.clone()));
         FileReply::Complete { name }
     }
@@ -640,6 +774,85 @@ mod tests {
             },
             conflict: Conflict::Skip,
         }
+    }
+
+    #[test]
+    fn delivery_replays_the_same_file_but_denies_new_claims_and_changed_content()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = Root::open(directory.path())?;
+        let mut store = TransferStore::default();
+        let entries = [("first".into(), Some(0)), ("second".into(), Some(0))];
+        store.bind_delivery(&entries)?;
+        for (id, name) in [(1, "first"), (2, "second")] {
+            store.execute(&root, open(id, name), &[], || false)?;
+            store.execute(&root, FileRequest::Commit { id }, &[], || false)?;
+        }
+        store.bind_delivery(&entries)?;
+        assert!(store.bind_delivery(&[("third".into(), Some(0))]).is_err());
+        assert!(
+            matches!(store.execute(&root, FileRequest::Commit { id: 1 }, &[], || false)?,
+            (FileReply::Complete { name: Some(name) }, _) if name == "first")
+        );
+        let mut changed = open(1, "first");
+        if let FileRequest::WriteOpen { stamp, .. } = &mut changed {
+            stamp.sha256[0] ^= 1;
+        }
+        for request in [
+            changed,
+            open(1, "second"),
+            open(3, "first"),
+            open(4, "third"),
+        ] {
+            assert!(matches!(
+                store.execute(&root, request, &[], || false),
+                Err(FileError::Denied)
+            ));
+        }
+        assert_eq!(std::fs::read_dir(directory.path())?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn delivery_only_writes_below_created_directories() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        std::fs::create_dir(directory.path().join("photos"))?;
+        let root = Root::open(directory.path())?;
+        let mut store = TransferStore::default();
+        store.bind_delivery(&[("photos".into(), None)])?;
+        let folder = FileRequest::Directory {
+            id: 1,
+            path: RelativePath(vec!["photos".into()]),
+            conflict: Conflict::KeepBoth,
+        };
+        let (FileReply::Directory { name: Some(name) }, _) =
+            store.execute(&root, folder, &[], || false)?
+        else {
+            panic!("expected a new folder")
+        };
+        assert_ne!(name, "photos");
+        let child = |target: &str, policy| {
+            let mut entry = open(2, "image");
+            if let FileRequest::WriteOpen { path, conflict, .. } = &mut entry {
+                path.0.insert(0, target.into());
+                *conflict = policy;
+            }
+            entry
+        };
+        for entry in [
+            child("photos", Conflict::KeepBoth),
+            child(&name, Conflict::Replace),
+        ] {
+            assert!(matches!(
+                store.execute(&root, entry, &[], || false),
+                Err(FileError::Denied)
+            ));
+        }
+        store.execute(&root, child(&name, Conflict::KeepBoth), &[], || false)?;
+        store.execute(&root, FileRequest::Commit { id: 2 }, &[], || false)?;
+        assert!(directory.path().join(name).join("image").exists());
+        assert!(!directory.path().join("photos/image").exists());
+        Ok(())
     }
 
     #[test]

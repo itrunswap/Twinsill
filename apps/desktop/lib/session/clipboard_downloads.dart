@@ -40,9 +40,8 @@ final class ClipboardDownloads extends ValueNotifier<TransferCenter?> {
     final selection = await pipe.files(revision);
     await center.refreshDownloadRoot();
     final configured = center.downloadRoot.value;
-    final root = configured == null || configured.isEmpty
-        ? await defaultDownloadDirectory()
-        : configured;
+    final defaultInbox = configured == null || configured.isEmpty;
+    final root = defaultInbox ? await defaultDownloadDirectory() : configured;
     pipe.check();
     if (root == null || root.isEmpty) {
       throw const CollaborationIssue('unavailable');
@@ -65,6 +64,7 @@ final class ClipboardDownloads extends ValueNotifier<TransferCenter?> {
     final pinned = await pipe.backend.request(pipe.viewer, {
       'operation': 'local_root',
       'path': root,
+      if (defaultInbox) 'default_inbox': true,
     });
     pipe.check();
     if (!pinned.containsKey('ok') || configured != center.downloadRoot.value) {

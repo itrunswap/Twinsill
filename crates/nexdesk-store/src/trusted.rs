@@ -70,7 +70,10 @@ impl Store {
         capabilities: Capabilities,
         clipboard_media: bool,
     ) -> Result<(), StoreError> {
-        if !valid_scope(scope) || capabilities.includes(Capabilities::SHELL) {
+        if !valid_scope(scope)
+            || capabilities.includes(Capabilities::SHELL)
+            || capabilities.includes(Capabilities::FILE_DROP)
+        {
             return Err(StoreError::Invalid);
         }
         let mut bits = capabilities.bits();
@@ -132,7 +135,11 @@ impl Store {
             let caps = Capabilities::from_bits(bits & !CLIPBOARD_MEDIA_CONSENT)?;
             let media =
                 bits & CLIPBOARD_MEDIA_CONSENT != 0 && caps.includes(Capabilities::CLIPBOARD);
-            Some((input, caps.without(Capabilities::SHELL), media))
+            // Batch delivery consent cannot be inferred from a stored device grant.
+            let reusable = caps
+                .without(Capabilities::SHELL)
+                .without(Capabilities::FILE_DROP);
+            Some((input, reusable, media))
         }))
     }
 
@@ -148,7 +155,10 @@ impl Store {
                 scope: row.get(0)?,
                 identity: row.get(1)?,
                 input: row.get(2)?,
-                capabilities: bits & !CLIPBOARD_MEDIA_CONSENT,
+                capabilities: bits
+                    & !(CLIPBOARD_MEDIA_CONSENT
+                        | Capabilities::SHELL.bits()
+                        | Capabilities::FILE_DROP.bits()),
                 clipboard_media: bits & CLIPBOARD_MEDIA_CONSENT != 0
                     && bits & Capabilities::CLIPBOARD.bits() != 0,
                 expires_at: row.get(4)?,

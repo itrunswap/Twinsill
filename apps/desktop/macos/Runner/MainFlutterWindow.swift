@@ -532,8 +532,8 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
           self.closingWall = true
           reply(true)
           self.scheduleDockOrClose()
-        case "wallCountChanged", "requestConnect", "connectTargets", "popOutSession", "requestFiles", "sessionEnded":
-          if call.method == "requestConnect" { self.showHome() }
+        case "wallCountChanged", "requestConnect", "connectTargets", "popOutSession", "requestFiles", "openSender", "sessionEnded":
+          if call.method == "requestConnect" || call.method == "openSender" { self.showHome() }
           homeWall.invokeMethod(call.method, arguments: call.arguments, result: reply)
         default:
           reply(FlutterMethodNotImplemented)
@@ -574,6 +574,7 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
         reply(nil)
         return
       }
+      if args[2] as? String == "send" { showHome() }
       fileChannel.invokeMethod("fromRemote", arguments: args, result: reply)
     case "minimize":
       window.miniaturize(nil)

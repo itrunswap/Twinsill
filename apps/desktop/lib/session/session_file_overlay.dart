@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -17,14 +19,34 @@ class RemoteFileTransferScope extends InheritedWidget {
   const RemoteFileTransferScope({
     super.key,
     required this.request,
+    this.openSender,
     required super.child,
   });
 
   final RemoteFileTransfer request;
+  final Future<bool> Function(int viewer)? openSender;
 
   @override
   bool updateShouldNotify(RemoteFileTransferScope oldWidget) =>
-      oldWidget.request != request;
+      oldWidget.request != request || oldWidget.openSender != openSender;
+}
+
+/// Only select a recipient. The user reviews the batch in the file center
+/// before the receiver is asked to approve delivery.
+Future<void> openSessionSender(
+  BuildContext context,
+  SessionDisplayController session,
+) async {
+  if (!context.mounted || !session.canOpenFileManager) return;
+  session.release();
+  final local = context
+      .getInheritedWidgetOfExactType<RemoteFileTransferScope>();
+  final opened =
+      await (local?.openSender?.call(session.viewer) ??
+          FileTransferWindow.openSender(session.launch.viewer, session.viewer));
+  if (!opened && context.mounted) {
+    NdToastOverlay.show(context, '无法打开文件中心，请从主窗口选择接收设备。');
+  }
 }
 
 const fileConnectionFailure = '未能建立独立文件连接，请检查被控权限或尝试从文件中心连接。';
@@ -132,14 +154,22 @@ Future<int?> requestSessionFiles(
   final local =
       request ??
       context.getInheritedWidgetOfExactType<RemoteFileTransferScope>()?.request;
+  final source = session.viewer;
+  // Existing file windows open immediately. Only surface a wait notice if
+  // the independent request is still pending on the same desktop.
+  final pending = paths.isEmpty && !session.hasFileGrant
+      ? Timer(const Duration(milliseconds: 450), () {
+          if (context.mounted &&
+              session.displayAvailable &&
+              session.viewer == source) {
+            NdToastOverlay.show(context, '正在申请文件传输，请等待对方授权。');
+          }
+        })
+      : null;
   try {
     final result = await (local != null
-        ? local(session.viewer, paths)
-        : FileTransferWindow.fromRemote(
-            session.launch.viewer,
-            session.viewer,
-            paths,
-          ));
+        ? local(source, paths)
+        : FileTransferWindow.fromRemote(session.launch.viewer, source, paths));
     if (result == null && context.mounted) {
       NdToastOverlay.show(context, fileConnectionFailure);
     }
@@ -149,6 +179,8 @@ Future<int?> requestSessionFiles(
       NdToastOverlay.show(context, error.message ?? '文件连接失败。');
     }
     return null;
+  } finally {
+    pending?.cancel();
   }
 }
 

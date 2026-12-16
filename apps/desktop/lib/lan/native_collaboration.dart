@@ -12,9 +12,10 @@ enum CollaborationCapability {
   audio(1, '系统声音'),
   clipboard(2, '剪贴板文本及按需传输图片'),
   fileRead(4, '浏览并下载文件'),
-  fileWrite(8, '浏览并上传文件'),
+  fileWrite(8, '浏览、上传、修改和删除文件'),
   display(16, '修改分辨率'),
-  text(32, '输入已提交文本');
+  text(32, '输入已提交文本'),
+  fileDrop(128, '仅接收本批文件');
 
   const CollaborationCapability(this.bit, this.label);
   final int bit;
@@ -25,6 +26,8 @@ bool canReadFiles(int capabilities) =>
     capabilities & CollaborationCapability.fileRead.bit != 0;
 bool canWriteFiles(int capabilities) =>
     capabilities & CollaborationCapability.fileWrite.bit != 0;
+bool isFileDelivery(int capabilities) =>
+    capabilities == CollaborationCapability.fileDrop.bit;
 
 typedef M3Connect = int Function(
   ffi.Pointer<ffi.Uint8>,

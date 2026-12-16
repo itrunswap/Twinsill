@@ -185,10 +185,13 @@ impl Direction {
         }
     }
 
-    fn permissions(self) -> Capabilities {
+    fn permitted(self, grant: Capabilities, drop_only: bool) -> bool {
+        if drop_only {
+            return grant == Capabilities::FILE_DROP && matches!(self, Self::Upload);
+        }
         match self {
-            Self::Upload => Capabilities::FILE_WRITE,
-            Self::Download => Capabilities::FILE_READ,
+            Self::Upload => grant.includes(Capabilities::FILE_WRITE),
+            Self::Download => grant.includes(Capabilities::FILE_READ),
         }
     }
 
@@ -361,6 +364,8 @@ impl ResumeState {
 }
 
 struct Job {
+    // A delivery to the inbox must not resume in the file manager's share.
+    drop_only: bool,
     resume: Arc<Mutex<ResumeState>>,
     progress: Mutex<Progress>,
     action: watch::Sender<Control>,
@@ -527,15 +532,31 @@ impl Files {
             job.root.clone(),
             job.local_base.clone(),
             job.resume.clone(),
+            job.drop_only,
         )
     }
 
     pub async fn set_root(&self, path: String) -> Result<(), FileError> {
+        self.pin_root(path, false).await
+    }
+
+    pub async fn set_inbox_root(&self, path: String) -> Result<(), FileError> {
+        self.pin_root(path, true).await
+    }
+
+    async fn pin_root(&self, path: String, default_inbox: bool) -> Result<(), FileError> {
         if path.is_empty() || path.len() > 2048 {
             return Err(FileError::Invalid);
         }
         let selected = PathBuf::from(&path);
-        let root = disk(move || Root::open(&selected)).await?;
+        let root = disk(move || {
+            if default_inbox {
+                Root::open_default_inbox(Some(&selected))
+            } else {
+                Root::open(&selected)
+            }
+        })
+        .await?;
         *self.local.lock().map_err(|_| FileError::Io)? = Some((path, Arc::new(root)));
         Ok(())
     }
@@ -567,7 +588,9 @@ impl Files {
         if remote {
             let link = context
                 .link()
-                .filter(|link| link.capabilities.any_files())
+                .filter(|link| {
+                    link.capabilities.any_files() && link.capabilities != Capabilities::FILE_DROP
+                })
                 .ok_or(FileError::Denied)?;
             let pipe = link.files.ok_or(FileError::Disconnected)?;
             let root = path.0.is_empty() && after.is_none();
@@ -617,7 +640,9 @@ impl Files {
         }
         let link = context
             .link()
-            .filter(|link| link.capabilities.any_files())
+            .filter(|link| {
+                link.capabilities.any_files() && link.capabilities != Capabilities::FILE_DROP
+            })
             .ok_or(FileError::Denied)?;
         if !link.file_features.stat_and_suspend {
             // Never send an unknown request variant to an older peer.
@@ -946,7 +971,15 @@ impl Files {
             .map_err(|_| FileError::Io)?
             .clone()
             .ok_or(FileError::Denied)?;
-        self.start_at(context, spec, root, PathBuf::from(label), Arc::default())
+        // A pane-relative selection never represents an approved delivery.
+        self.start_at(
+            context,
+            spec,
+            root,
+            PathBuf::from(label),
+            Arc::default(),
+            false,
+        )
     }
 
     pub async fn upload_path(
@@ -956,12 +989,18 @@ impl Files {
         destination: RelativePath,
         conflict: Conflict,
     ) -> Result<u64, FileError> {
-        let link = context
-            .link()
-            .filter(|link| link.capabilities.includes(Capabilities::FILE_WRITE))
-            .ok_or(FileError::Denied)?;
+        let link = context.link().ok_or(FileError::Denied)?;
+        let drop_only = link.capabilities == Capabilities::FILE_DROP;
+        if !Direction::Upload.permitted(link.capabilities, drop_only) {
+            return Err(FileError::Denied);
+        }
         let (parent, name) = picked_path(path)?;
-        let destination = if destination.0.is_empty() {
+        let destination = if drop_only {
+            if !destination.0.is_empty() || conflict == Conflict::Replace {
+                return Err(FileError::Denied);
+            }
+            destination
+        } else if destination.0.is_empty() {
             let known = link
                 .remote_upload
                 .lock()
@@ -997,7 +1036,7 @@ impl Files {
             conflict,
             replace_indices: None,
         };
-        self.start_at(context, spec, root, parent, Arc::default())
+        self.start_at(context, spec, root, parent, Arc::default(), drop_only)
     }
 
     fn start_at(
@@ -1007,6 +1046,7 @@ impl Files {
         root: Arc<Root>,
         local_base: PathBuf,
         resume: Arc<Mutex<ResumeState>>,
+        drop_only: bool,
     ) -> Result<u64, FileError> {
         spec.source.validate()?;
         spec.destination.validate()?;
@@ -1024,7 +1064,7 @@ impl Files {
         }
         if !context
             .link()
-            .is_some_and(|link| link.capabilities.includes(spec.direction.permissions()))
+            .is_some_and(|link| spec.direction.permitted(link.capabilities, drop_only))
         {
             return Err(FileError::Denied);
         }
@@ -1064,6 +1104,7 @@ impl Files {
             .unconfirmed
             .is_some();
         let job = Arc::new(Job {
+            drop_only,
             resume,
             progress: Mutex::new(Progress {
                 id,
@@ -1193,6 +1234,9 @@ struct FrozenPlan {
 }
 
 struct Item {
+    // A delivery claim is consumed once per approved item. Retrying an
+    // interrupted job must reuse the ID from its frozen selection.
+    delivery_id: Option<u64>,
     source: RelativePath,
     entry: Entry,
     parent: Option<usize>,
@@ -1309,7 +1353,7 @@ impl Work {
         };
         let path = parent.child(item.entry.name.clone())?;
         if item.entry.kind == EntryKind::Directory {
-            return match self.directory(path, item.conflict).await? {
+            return match self.directory(path, item).await? {
                 Some(name) => Ok(ItemOutcome::Directory(parent.child(name)?)),
                 None => Ok(ItemOutcome::Skipped),
             };
@@ -1349,6 +1393,13 @@ impl Work {
             cached
         } else {
             let link = self.context.link().ok_or(FileError::Disconnected)?;
+            if !self
+                .spec
+                .direction
+                .permitted(link.capabilities, self.job.drop_only)
+            {
+                return Err(FileError::Denied);
+            }
             if !link.file_features.cancel_reports_commit {
                 // Legacy Canceled cannot distinguish an aborted writer from
                 // an already published file. Never blindly overwrite it.
@@ -1456,6 +1507,7 @@ impl Work {
                 size = size.saturating_add(entry.size);
             }
             plan.push(Item {
+                delivery_id: self.job.drop_only.then(|| self.context.next()),
                 source,
                 entry,
                 parent,
@@ -1543,15 +1595,16 @@ impl Work {
     async fn directory(
         &self,
         path: RelativePath,
-        conflict: Conflict,
+        item: &Item,
     ) -> Result<Option<String>, FileError> {
+        let conflict = item.conflict;
         if self.spec.direction.is_download() {
             let root = self.root.clone();
             disk(move || root.create_directory(&path, conflict)).await
         } else {
             let (FileReply::Directory { name }, _) = self
                 .retry_call(&FileRequest::Directory {
-                    id: self.context.next(),
+                    id: item.delivery_id.unwrap_or_else(|| self.context.next()),
                     path,
                     conflict,
                 })
@@ -1580,7 +1633,7 @@ impl Work {
         if stamp.size != item.entry.size {
             return Err(FileError::Changed);
         }
-        let id = self.context.next();
+        let id = item.delivery_id.unwrap_or_else(|| self.context.next());
         let request = FileRequest::WriteOpen {
             id,
             path: destination,
@@ -2000,6 +2053,13 @@ impl Work {
     }
 
     async fn cancel_remote(&self, id: u64) {
+        // A newly granted connection can point at a different root. Do not
+        // send the previous delivery's cleanup request to that connection.
+        if self.context.link().is_some_and(|link| {
+            self.job.drop_only != (link.capabilities == Capabilities::FILE_DROP)
+        }) {
+            return;
+        }
         self.remember_cancel(id);
         // A parked writer has already released its permit. Let the scheduled
         // flush own cleanup instead of racing it on a second RPC.
@@ -2043,9 +2103,10 @@ impl Work {
                 }
                 let current = link.borrow_and_update().clone();
                 if let Some(link) = current {
-                    if !link
-                        .capabilities
-                        .includes(self.spec.direction.permissions())
+                    if !self
+                        .spec
+                        .direction
+                        .permitted(link.capabilities, self.job.drop_only)
                     {
                         return Err(FileError::Denied);
                     }

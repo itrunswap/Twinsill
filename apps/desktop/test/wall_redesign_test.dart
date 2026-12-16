@@ -214,7 +214,8 @@ void main() {
   testWidgets(
     'device viewing opens read-only and reuses the window until docked',
     (tester) async {
-      final native = _ConnectionDesktop(saved: [_savedDevice(7, '观察工作站')]);
+      final native = _ConnectionDesktop(saved: [_savedDevice(7, '观察工作站')])
+        ..info = const DesktopInfo(canInput: false);
       final calls = _recordWindowCalls(tester);
       await _mountShell(
         tester,
@@ -226,7 +227,10 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(NdTappable, '观察工作站'));
       await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(NdButton, '仅观看'));
+      expect(find.text('仅观看'), findsNothing);
+      await tester.tap(find.widgetWithText(NdButton, '更多'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('仅观看'));
       await tester.pumpAndSettle();
 
       expect(native.attempts, [('192.168.1.7', false)]);
@@ -234,40 +238,40 @@ void main() {
       final launch = SessionWindowLaunch.decode(
         opened.arguments['launch'] as String,
       );
-      expect(launch.controlPaused, isTrue);
+      // A view-only grant has no input permission to pause locally.
+      expect(launch.controlPaused, isFalse);
       expect(launch.fromWall, isTrue);
-      expect(find.text('远控中'), findsNWidgets(2));
-      expect(find.widgetWithText(NdButton, '仅观看'), findsNothing);
-
-      for (final action in ['聚焦远控', '加入屏幕墙']) {
-        await tester.tap(find.widgetWithText(NdButton, action));
-        await tester.pumpAndSettle();
-        expect(
-          tester
-              .widget<WorkspaceSidebar>(find.byType(WorkspaceSidebar))
-              .destination,
-          WorkspaceDestination.devices,
-        );
-      }
+      expect(find.text('会话中'), findsNWidgets(2));
+      expect(find.text('仅观看'), findsNothing);
+      expect(find.widgetWithText(NdButton, '加入屏幕墙'), findsNothing);
+      await tester.tap(find.widgetWithText(NdButton, '返回会话'));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<WorkspaceSidebar>(find.byType(WorkspaceSidebar))
+            .destination,
+        WorkspaceDestination.devices,
+      );
       expect(native.attempts, hasLength(1));
       expect(
         calls
             .where((call) => call.method == 'focus')
             .map((call) => call.arguments),
-        [launch.viewer, launch.viewer],
+        [launch.viewer],
       );
 
       await _notifyWindow(tester, 'acceptDock', [
         launch.viewer,
         launch.viewer,
-        true,
+        false,
         false,
         'remote',
       ]);
       await tester.pumpAndSettle();
       final wall = tester.widget<WallPage>(find.byType(WallPage)).wall;
       expect(wall.wallCount, 1);
-      expect(wall.tiles.single.controlPaused, isTrue);
+      expect(wall.tiles.single.controlPaused, isFalse);
+      expect(wall.tiles.single.canControl, isFalse);
       expect(wall.tiles.single.imeModeOverride, RemoteImeMode.remote);
       expect(wall.tiles.single.clipboard.enabled, isFalse);
       expect(
@@ -2302,6 +2306,7 @@ class _ConnectionDesktop extends _WallShellDesktop {
     bool forceRelay = false,
     TransportEnginePreference? transportEngine,
     bool videoEnabled = true,
+    List<(String, int?)> delivery = const [],
   }) {
     attempts.add((address, password.control));
     if (fail.contains(address)) return 0;

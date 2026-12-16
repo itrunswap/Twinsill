@@ -639,6 +639,22 @@ impl FileService {
     }
 
     fn allows(&self, request: &FileRequest) -> bool {
+        if self.capabilities == Capabilities::FILE_DROP {
+            use nexdesk_files::Conflict::{KeepBoth, Skip};
+            return matches!(
+                request,
+                FileRequest::Directory {
+                    conflict: KeepBoth | Skip,
+                    ..
+                } | FileRequest::WriteOpen {
+                    conflict: KeepBoth | Skip,
+                    ..
+                } | FileRequest::WriteBlock { .. }
+                    | FileRequest::Commit { .. }
+                    | FileRequest::Cancel { id: 1.. }
+                    | FileRequest::Suspend { id: 1.. }
+            );
+        }
         match request {
             FileRequest::Stat { .. } | FileRequest::List { .. } | FileRequest::Cancel { .. } => {
                 self.capabilities.any_files()

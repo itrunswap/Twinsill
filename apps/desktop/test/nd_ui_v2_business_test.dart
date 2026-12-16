@@ -358,7 +358,7 @@ void main() {
       expect(rowFill(trustedRow), p.bgHover);
       await mouse.down(trustedRect.center);
       await mouse.up();
-      await tester.pump();
+      await tester.pump(kDoubleTapTimeout);
       expect(rowFill(trustedRow), p.bgActive);
       expect(tester.getRect(trustedRow), trustedRect);
       expect(tester.getRect(nearbyRow), nearbyRect);
@@ -378,13 +378,16 @@ void main() {
         isNull,
       );
       expect(find.text('远程终端'), findsNothing);
-      await tester.tap(find.widgetWithText(NdButton, '仅观看'));
+      await tester.tap(find.widgetWithText(NdButton, '更多'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('仅观看'));
+      await tester.pumpAndSettle();
       expect(opened, (trusted, DeviceConnectionMode.view));
 
       await mouse.moveTo(nearbyRect.center);
       await mouse.down(nearbyRect.center);
       await mouse.up();
-      await tester.pump();
+      await tester.pump(kDoubleTapTimeout);
       expect(rowFill(nearbyRow), p.bgActive);
       expect(tester.getRect(trustedRow), trustedRect);
       expect(tester.getRect(nearbyRow), nearbyRect);

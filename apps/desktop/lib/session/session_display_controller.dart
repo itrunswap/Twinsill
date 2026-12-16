@@ -49,6 +49,17 @@ abstract interface class SessionDisplayController {
   Future<VideoQuality> changeQuality(VideoQuality value);
 }
 
+extension SessionFileAccess on SessionDisplayController {
+  /// Opening the manager can ask the host for access. This is not a grant
+  /// for clipboard, drag-and-drop, or any file operation on the desktop.
+  bool get canOpenFileManager =>
+      launch.videoEnabled && displayAvailable && collaboration != null;
+
+  bool get hasFileGrant =>
+      allows(CollaborationCapability.fileRead) ||
+      allows(CollaborationCapability.fileWrite);
+}
+
 extension SessionInputMode on SessionDisplayController {
   bool get canLocalIme =>
       canControl &&
@@ -62,6 +73,36 @@ extension SessionInputMode on SessionDisplayController {
         ? RemoteImeMode.local
         : RemoteImeMode.remote;
   }
+}
+
+enum SessionControlAction {
+  pause('暂停操作', '可控制'),
+  resume('恢复操作', '操作已暂停'),
+  request('申请控制', '仅观看'),
+  view('仅观看', '仅观看');
+
+  const SessionControlAction(this.label, this.status);
+  final String label, status;
+}
+
+extension SessionControlState on SessionDisplayController {
+  SessionControlAction controlAction(bool paused) {
+    if (info.canInput) {
+      return paused ? SessionControlAction.resume : SessionControlAction.pause;
+    }
+    if (info.inputRestriction != null ||
+        collaboration == null ||
+        !launch.videoEnabled) {
+      return SessionControlAction.view;
+    }
+    return SessionControlAction.request;
+  }
+
+  bool get controlAvailable =>
+      displayAvailable && !switchingDisplay && !info.mediaInterrupted;
+
+  bool get canRequestControl =>
+      controlAvailable && controlAction(false) == SessionControlAction.request;
 }
 
 extension SessionDisplayMetrics on SessionDisplayController {

@@ -17,6 +17,8 @@ final class FileSession {
   DesktopInfo info = const DesktopInfo();
   int capabilities;
   bool inWindow = false;
+  bool _dispatched = false;
+  DateTime? _idleSince;
   Future<bool>? _opening;
 
   int get viewer => launch.viewer;
@@ -49,21 +51,36 @@ final class FileSessionManager extends ChangeNotifier {
   final ValueChanged<String?> onEnded;
   final ({String? name, String? code}) Function() localIdentity;
   final _sessions = <SessionTarget, FileSession>{};
+  // Each delivery belongs to one consented batch, even for the same peer.
+  final _deliveries = <int, FileSession>{};
   final _pending = <SessionTarget, _PendingCompanion>{};
   final _connectingViewers = <int>{};
   Timer? _poller;
   bool _disposed = false;
 
-  Iterable<FileSession> get sessions => _sessions.values;
-  bool get isFull => _sessions.length + _pending.length >= maxSessions;
+  Iterable<FileSession> get sessions =>
+      _sessions.values.followedBy(_deliveries.values);
+  bool get isFull => sessions.length + _pending.length >= maxSessions;
+  bool owns(FileSession session) =>
+      _sessions[session.target] == session ||
+      _deliveries[session.viewer] == session;
+
+  void finishDispatch(FileSession session) {
+    if (_deliveries[session.viewer] == session) session._dispatched = true;
+  }
+
   bool isConnecting(SessionTarget target) => _pending.containsKey(target);
   FileSession? sessionFor(SessionTarget target) => _sessions[target];
 
-  Future<FileSession?> add(SessionWindowLaunch launch) async {
+  Future<FileSession?> add(
+    SessionWindowLaunch launch, {
+    bool delivery = false,
+  }) async {
     final desktop = native;
     if (desktop == null || launch.videoEnabled) return null;
     final target = sessionTarget(launch.origin, launch.address, launch.port);
-    if (_sessions[target] case final existing?) {
+    if (!delivery && _sessions[target] != null) {
+      final existing = _sessions[target]!;
       if (existing.viewer != launch.viewer) {
         await desktop.preview.stop(launch.viewer);
       }
@@ -71,14 +88,20 @@ final class FileSessionManager extends ChangeNotifier {
     }
     final grant = desktop.collaboration?.toolbarState(launch.viewer).grant ?? 0;
     if (_disposed ||
-        _sessions.length >= maxSessions ||
-        !(canReadFiles(grant) || canWriteFiles(grant))) {
+        sessions.length >= maxSessions ||
+        (delivery
+            ? !isFileDelivery(grant)
+            : !(canReadFiles(grant) || canWriteFiles(grant)))) {
       await desktop.preview.stop(launch.viewer);
       return null;
     }
     final session = FileSession(launch, grant)
       ..info = desktop.inspect(launch.viewer);
-    _sessions[target] = session;
+    if (delivery) {
+      _deliveries[session.viewer] = session;
+    } else {
+      _sessions[target] = session;
+    }
     _poller ??= Timer.periodic(
       const Duration(milliseconds: 350),
       (_) => _poll(),
@@ -103,6 +126,7 @@ final class FileSessionManager extends ChangeNotifier {
     SessionWindowLaunch source,
     int viewer, {
     bool notify = true,
+    bool requestAccess = false,
     bool Function()? active,
   }) async {
     if (active != null && !active()) return (session: null, issue: null);
@@ -126,7 +150,12 @@ final class FileSessionManager extends ChangeNotifier {
     }
     final connection = _PendingCompanion()..consumers.add(active);
     _pending[target] = connection;
-    connection.result = _connectCompanion(source, viewer, connection);
+    connection.result = _connectCompanion(
+      source,
+      viewer,
+      connection,
+      requestAccess: requestAccess,
+    );
     try {
       final result = await connection.result;
       if (active != null && !active()) return (session: null, issue: null);
@@ -140,13 +169,19 @@ final class FileSessionManager extends ChangeNotifier {
   Future<CompanionConnectResult> _connectCompanion(
     SessionWindowLaunch source,
     int sourceViewer,
-    _PendingCompanion connection,
-  ) async {
+    _PendingCompanion connection, {
+    required bool requestAccess,
+  }) async {
     final desktop = native;
     if (desktop == null || desktop.collaboration == null) {
       return (session: null, issue: null);
     }
-    final viewer = desktop.connectCompanionFiles(sourceViewer);
+    final viewer = requestAccess
+        ? desktop.requestCompanionFiles(sourceViewer)
+        : desktop.connectCompanionFiles(sourceViewer);
+    if (viewer == null) {
+      return (session: null, issue: '当前核心不支持会话内申请文件权限，请升级或从文件中心连接。');
+    }
     if (viewer == 0) {
       return (
         session: null,
@@ -267,9 +302,11 @@ final class FileSessionManager extends ChangeNotifier {
   }
 
   Future<void> _remove(FileSession session, {String? issue}) async {
-    if (_sessions[session.target] != session) return;
-    _sessions.remove(session.target);
-    if (_sessions.isEmpty) {
+    if (!owns(session)) return;
+    if (_deliveries.remove(session.viewer) == null) {
+      _sessions.remove(session.target);
+    }
+    if (sessions.isEmpty) {
       _poller?.cancel();
       _poller = null;
     }
@@ -283,6 +320,20 @@ final class FileSessionManager extends ChangeNotifier {
     var changed = false;
     var identityChanged = false;
     for (final session in sessions.toList()) {
+      if (session._dispatched) {
+        final tasks = transfers.tasksFor(session.viewer);
+        if (tasks.every((task) => task.terminal)) {
+          session._idleSince ??= DateTime.now();
+          if (!tasks.any((task) => task.retryable) ||
+              DateTime.now().difference(session._idleSince!) >
+                  const Duration(minutes: 2)) {
+            unawaited(_remove(session));
+            continue;
+          }
+        } else {
+          session._idleSince = null;
+        }
+      }
       final status = desktop.preview.inspect(session.viewer).status;
       final issue = sessionError(status, byId: session.launch.origin != null);
       if (issue != null) {
@@ -329,6 +380,7 @@ final class FileSessionManager extends ChangeNotifier {
       }
     }
     _sessions.clear();
+    _deliveries.clear();
     transfers.setSessions(this, []);
     super.dispose();
   }

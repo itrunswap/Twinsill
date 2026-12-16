@@ -110,6 +110,7 @@ impl Target {
                 start_chroma_444: self.start_chroma_444,
                 native_diagnostics: None,
                 file_transfer_peer: None,
+                delivery: &[],
                 video_enabled: true,
             },
             async move |identity| pin.is_some() || confirm(identity).await,

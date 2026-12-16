@@ -3,7 +3,7 @@
 use std::{
     net::SocketAddr,
     ptr,
-    sync::{Arc, Mutex, atomic::Ordering::Relaxed},
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -22,7 +22,7 @@ use nexdesk_session::{
     controller::{ControllerIdentity, ControllerKey},
     native_ice::{NativeDiagnostic, NativeDiagnostics, NativeStartupStage},
     pairing::{ConnectionSecret, CredentialKind, HostIdentity, PairingError},
-    transport::NativeFallbackReason,
+    transport::{FileSessionIssue, NativeFallbackReason},
 };
 use nexdesk_store::{
     DesktopPreferences, HostPreferences, SessionPreset, Store, StoreError, TransferHistoryRecord,
@@ -78,6 +78,13 @@ const NATIVE_REMOTE_SOFTWARE_ENCODING: u32 = 41;
 const NATIVE_REMOTE_VP8: u32 = 42;
 const NATIVE_NEGOTIATION_FAILED: u32 = 43;
 const NATIVE_REMOTE_SCREEN_RECORDING_DENIED: u32 = 44;
+const FILE_SHARE_UNAVAILABLE: u32 = 45;
+const FILE_RECEIVE_UNAVAILABLE: u32 = 46;
+const FILE_ACCESS_DISABLED: u32 = 47;
+const FILE_TRUST_REQUIRED: u32 = 48;
+const FILE_DECLINED: u32 = 49;
+const FILE_APPROVAL_TIMEOUT: u32 = 50;
+const FILE_DROP_UNCONFIRMED: u32 = 51;
 const MAX_OUTPUT: usize = 64 * 1024;
 const DEVICE_AUTHORIZATION: u32 = 8;
 const AUTO_CONFIRM_IDENTITY: u32 = 16;
@@ -99,6 +106,11 @@ pub(crate) struct DesktopContext {
 }
 
 impl DesktopContext {
+    fn release_input(&self) {
+        self.release
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+    }
+
     pub(crate) fn transport_status(
         &self,
     ) -> (
@@ -186,6 +198,7 @@ struct DesktopSnapshot<'a> {
 }
 
 struct ConnectOptions {
+    delivery: Vec<(String, Option<u64>)>,
     credential_token: u64,
     target: Target,
     code: Option<ConnectionSecret>,
@@ -207,22 +220,39 @@ struct FileCompanion {
     identity: HostIdentity,
     code: ConnectionSecret,
     controller: Option<ControllerKey>,
-    capabilities: Capabilities,
+    desktop_grant: Capabilities,
     force_relay: bool,
     transport: TransportPreference,
 }
 
-fn file_capabilities(grant: Option<Capabilities>) -> Option<Capabilities> {
+fn companion_file_request(grant: Capabilities, request_access: bool) -> Option<Capabilities> {
+    if grant.includes(Capabilities::FILE_DROP) {
+        return None;
+    }
     let files = Capabilities::FILE_READ.with(Capabilities::FILE_WRITE);
-    grant
-        .map(|grant| grant.intersection(files))
-        .filter(|caps| caps.any_files())
+    let inherited = grant.intersection(files);
+    // Never widen a partial grant. With no file grant, an explicit menu action
+    // may *request* a separate session; the host still authorizes that session.
+    if inherited.any_files() {
+        Some(inherited)
+    } else {
+        request_access.then_some(files)
+    }
 }
 
-/// Open an independent file connection using the active, authenticated viewer.
-/// Credentials and the pinned identity stay in the native viewer registry.
+/// Silent reuse (including drag and drop) requires a live desktop file grant.
 #[unsafe(no_mangle)]
 pub extern "C" fn nexdesk_m4_connect_files(source: u64) -> u64 {
+    connect_companion_files(source, false)
+}
+
+/// User-initiated file manager. The desktop's grant remains unchanged.
+#[unsafe(no_mangle)]
+pub extern "C" fn nexdesk_m4_request_files(source: u64) -> u64 {
+    connect_companion_files(source, true)
+}
+
+fn connect_companion_files(source: u64, request_access: bool) -> u64 {
     crate::ffi_guard(0, || {
         let Some(viewer) = preview::lookup(source) else {
             return 0;
@@ -237,13 +267,18 @@ pub extern "C" fn nexdesk_m4_connect_files(source: u64) -> u64 {
         if preview::nexdesk_m1_status(source) != preview::STREAMING {
             return 0;
         }
+        let Some(requested) = companion_file_request(companion.desktop_grant, request_access)
+        else {
+            return 0;
+        };
         spawn_viewer(ConnectOptions {
+            delivery: Vec::new(),
             credential_token: credential_write_token(),
             target: companion.target,
             code: Some(companion.code),
             remember: false,
             control: false,
-            capabilities: Some(companion.capabilities),
+            capabilities: Some(requested),
             device_authorization: companion.controller.is_some(),
             auto_confirm_identity: false,
             renders_system_cursor: false,
@@ -420,6 +455,10 @@ pub unsafe extern "C" fn nexdesk_m3_connect(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DirectoryConnect<'a> {
+    #[serde(default)]
+    delivery: Vec<(String, Option<u64>)>,
+    #[serde(default)]
+    lan_port: Option<u16>,
     origin: &'a str,
     device: &'a str,
     code: &'a str,
@@ -434,7 +473,7 @@ struct DirectoryConnect<'a> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nexdesk_m4_connect(request: *const u8, length: usize) -> u64 {
     crate::ffi_guard(0, || {
-        if request.is_null() || !(1..=2048).contains(&length) {
+        if request.is_null() || !(1..=16384).contains(&length) {
             return 0;
         }
         // SAFETY: The caller provides the immutable request for the duration of this call.
@@ -443,19 +482,33 @@ pub unsafe extern "C" fn nexdesk_m4_connect(request: *const u8, length: usize) -
         }) else {
             return 0;
         };
-        let (Ok(origin), Ok(device), Some(capabilities)) = (
-            options.origin.parse(),
-            options.device.parse(),
-            Capabilities::from_bits(options.capabilities),
-        ) else {
+        let Some(capabilities) = Capabilities::from_bits(options.capabilities) else {
             return 0;
         };
+        let target = if let Some(port) = options.lan_port {
+            if !options.origin.is_empty()
+                || options.force_relay
+                || capabilities != Capabilities::FILE_DROP
+            {
+                return 0;
+            }
+            let Ok(endpoint) = LanEndpoint::parse(options.device, &port.to_string()) else {
+                return 0;
+            };
+            Target::Lan(endpoint.socket_addr())
+        } else {
+            let (Ok(origin), Ok(device)) = (options.origin.parse(), options.device.parse()) else {
+                return 0;
+            };
+            Target::Directory(origin, device)
+        };
         start_viewer(
-            Target::Directory(origin, device),
+            target,
             options.code,
             options.flags,
             Some(capabilities),
             options.force_relay,
+            options.delivery,
         )
     })
 }
@@ -476,6 +529,7 @@ fn connect_viewer(
         flags,
         capabilities,
         false,
+        Vec::new(),
     )
 }
 
@@ -485,7 +539,15 @@ fn start_viewer(
     flags: u32,
     capabilities: Option<Capabilities>,
     force_relay: bool,
+    delivery: Vec<(String, Option<u64>)>,
 ) -> u64 {
+    if capabilities == Some(Capabilities::FILE_DROP) {
+        if !nexdesk_files::TransferStore::valid_delivery(&delivery) {
+            return 0;
+        }
+    } else if !delivery.is_empty() {
+        return 0;
+    }
     if flags
         & !(15
             | AUTO_CONFIRM_IDENTITY
@@ -496,14 +558,10 @@ fn start_viewer(
             | FILES_ONLY)
         != 0
         || flags & DEVICE_AUTHORIZATION != 0 && capabilities.is_none()
+        || flags & FILES_ONLY == 0
+            && capabilities.is_some_and(|caps| caps.includes(Capabilities::FILE_DROP))
         || flags & FILES_ONLY != 0
-            && (flags & 1 != 0
-                || !capabilities.is_some_and(|caps| {
-                    caps.any_files()
-                        && Capabilities::FILE_READ
-                            .with(Capabilities::FILE_WRITE)
-                            .includes(caps)
-                }))
+            && (flags & 1 != 0 || !capabilities.is_some_and(Capabilities::is_file_request))
     {
         return 0;
     }
@@ -527,6 +585,7 @@ fn start_viewer(
         Some(code)
     };
     spawn_viewer(ConnectOptions {
+        delivery,
         credential_token: credential_write_token(),
         target,
         code: manual,
@@ -629,11 +688,14 @@ pub extern "C" fn nexdesk_m2_video_visible(id: u64, visible: bool) -> bool {
         let Some(desktop) = &viewer.desktop else {
             return false;
         };
-        desktop.video_visible.send_if_modified(|current| {
+        let changed = desktop.video_visible.send_if_modified(|current| {
             let changed = *current != visible;
             *current = visible;
             changed
         });
+        if changed && !visible {
+            desktop.release_input();
+        }
         true
     })
 }
@@ -660,9 +722,7 @@ pub unsafe extern "C" fn nexdesk_m2_action(
             return false;
         };
         if kind == ActionKind::Release as i32 {
-            desktop
-                .release
-                .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+            desktop.release_input();
             return true;
         }
         // SAFETY: No borrowed pointer survives the current call.
@@ -703,9 +763,7 @@ pub unsafe extern "C" fn nexdesk_m2_action(
         {
             return true;
         }
-        desktop
-            .release
-            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        desktop.release_input();
         false
     })
 }
@@ -1100,6 +1158,7 @@ async fn run_session(
                 start_chroma_444,
                 native_diagnostics: diagnostics.as_ref(),
                 file_transfer_peer: file_transfer_peer.as_ref(),
+                delivery: &options.delivery,
                 video_enabled: options.video_enabled,
             };
             let confirm = move |identity: HostIdentity| async move {
@@ -1180,16 +1239,17 @@ async fn run_session(
                 if options.video_enabled
                     && let Ok(mut companion) = context.file_companion.lock()
                 {
-                    *companion =
-                        file_capabilities(session.capabilities).map(|capabilities| FileCompanion {
-                            target: options.target.clone(),
-                            identity,
-                            code: code.clone(),
-                            controller: controller.clone(),
-                            capabilities,
-                            force_relay: options.force_relay,
-                            transport: transport_engine,
-                        });
+                    // Only negotiated desktop sessions can spawn file siblings.
+                    // Keep secrets and the verified peer identity inside native code.
+                    *companion = session.capabilities.map(|desktop_grant| FileCompanion {
+                        target: options.target.clone(),
+                        identity,
+                        code: code.clone(),
+                        controller: controller.clone(),
+                        desktop_grant,
+                        force_relay: options.force_relay,
+                        transport: transport_engine,
+                    });
                 }
                 let native = diagnostics.as_ref();
                 let outcome = drive(
@@ -1398,6 +1458,16 @@ fn resume_media(
     Some(RecoveryStage::MediaResumed)
 }
 
+fn can_request_control(video_enabled: bool, grant: Grant, state: &DesktopState) -> bool {
+    video_enabled
+        && grant == Grant::View
+        && state.generation != 0
+        && !matches!(
+            state.notice.as_str(),
+            "input_disabled" | "input_requires_screen" | "input_unavailable" | "input_view_only"
+        )
+}
+
 async fn drive(
     viewer: &Viewer,
     context: &DesktopContext,
@@ -1514,6 +1584,13 @@ async fn drive(
                     Some(ControlMessage::State(mut next)) => {
                         if let Ok(mut cursor) = context.cursor.lock() { cursor.update(next.cursor_kind); }
                         next.can_input &= session.grant == Grant::Control;
+                        if state.can_input && !next.can_input {
+                            context.release_input();
+                        }
+                        if let Some(attachment) = &attachment {
+                            attachment.allow_control_request(rendered && !stalled
+                                && can_request_control(video_enabled, session.grant, &next));
+                        }
                         if let Some(feature) = feature {
                             feature.note_session_security(next.security);
                         }
@@ -1542,13 +1619,6 @@ async fn drive(
                 }
             }
             _ = timer.tick() => {
-                if video_enabled && let Some(context) = feature
-                    && context.upgrade.swap(false, Relaxed) && session.grant == Grant::View
-                {
-                    let _ = channel.send(&ControlMessage::Action(Action::simple(ActionKind::Close)).pack());
-                    tokio::time::sleep(Duration::from_millis(120)).await;
-                    return Outcome::Upgrade;
-                }
                 let link = view.connection_state();
                 if matches!(link, PeerConnectionState::Failed | PeerConnectionState::Closed) {
                     return Outcome::Lost(RecoveryStage::PeerFailed);
@@ -1588,7 +1658,16 @@ async fn drive(
                     stalled = true;
                     if let Ok(mut info) = context.info.lock() { info.media_interrupted = true; }
                     record(if disconnected { RecoveryStage::IceInterrupted } else { RecoveryStage::MediaStalled });
-                    release_pending = true;
+                    context.release_input();
+                }
+                if let Some(attachment) = &attachment {
+                    attachment.allow_control_request(rendered && !stalled && channel.is_open()
+                        && can_request_control(video_enabled, session.grant, &state));
+                    if attachment.take_control_request() {
+                        let _ = channel.send(&ControlMessage::Action(Action::simple(ActionKind::Close)).pack());
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        return Outcome::Upgrade;
+                    }
                 }
                 if channel.is_open() {
                     if release_pending {
@@ -1664,6 +1743,16 @@ fn status(error: SessionError) -> u32 {
         SessionError::Pairing(PairingError::IdentityChanged) => HOST_CHANGED,
         SessionError::Rejected | SessionError::Pairing(_) => REJECTED,
         SessionError::Declined => DECLINED,
+        SessionError::Files(issue) => match issue {
+            FileSessionIssue::ShareUnavailable => FILE_SHARE_UNAVAILABLE,
+            FileSessionIssue::ReceiveUnavailable => FILE_RECEIVE_UNAVAILABLE,
+            FileSessionIssue::Disabled => FILE_ACCESS_DISABLED,
+            FileSessionIssue::TrustedOnly => FILE_TRUST_REQUIRED,
+            FileSessionIssue::Declined => FILE_DECLINED,
+            FileSessionIssue::ApprovalTimeout => FILE_APPROVAL_TIMEOUT,
+            FileSessionIssue::Unspecified => DECLINED,
+        },
+        SessionError::FileDropUnconfirmed => FILE_DROP_UNCONFIRMED,
         SessionError::Unconfirmed => STOPPED,
         SessionError::ResumeExpired => REVOKED,
         SessionError::Unreachable => UNREACHABLE,
@@ -2080,6 +2169,28 @@ pub(crate) unsafe fn write_json(value: &impl Serialize, output: *mut u8, capacit
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_ready_view_grants_can_request_control() {
+        let mut state = DesktopState::default();
+        assert!(!can_request_control(true, Grant::View, &state));
+        state.generation = 1;
+        assert!(can_request_control(true, Grant::View, &state));
+        assert!(!can_request_control(false, Grant::View, &state));
+        // A control grant with temporarily suspended input is not a view grant.
+        assert!(!can_request_control(true, Grant::Control, &state));
+        for reason in [
+            "input_disabled",
+            "input_requires_screen",
+            "input_unavailable",
+            "input_view_only",
+        ] {
+            state.notice = reason.into();
+            assert!(!can_request_control(true, Grant::View, &state));
+        }
+        state.notice = "display_changed".into();
+        assert!(can_request_control(true, Grant::View, &state));
+    }
+
     #[cfg(feature = "webrtc")]
     #[test]
     fn a_stale_viewer_cannot_reuse_or_save_a_password_after_opt_out()
@@ -2088,6 +2199,7 @@ mod tests {
         let pin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".parse()?;
         let code = ConnectionSecret::parse(b"test01", CredentialKind::Temporary)?;
         let request = |code| ConnectOptions {
+            delivery: Vec::new(),
             credential_token: credential_write_token(),
             target: Target::Lan(addr),
             code,
@@ -2389,19 +2501,35 @@ mod tests {
     }
 
     #[test]
-    fn companion_uses_only_granted_file_permissions() {
-        assert_eq!(file_capabilities(None), None);
-        assert_eq!(file_capabilities(Some(Capabilities::CLIPBOARD)), None);
-        let read_only = Capabilities::CLIPBOARD.with(Capabilities::FILE_READ);
-        assert_eq!(
-            file_capabilities(Some(read_only)),
-            Some(Capabilities::FILE_READ)
-        );
-        assert_eq!(
-            file_capabilities(Some(Capabilities::ALL)),
-            Some(Capabilities::FILE_READ.with(Capabilities::FILE_WRITE))
-        );
+    fn companion_requires_explicit_action_to_request_missing_file_access() {
+        let files = Capabilities::FILE_READ.with(Capabilities::FILE_WRITE);
+        for grant in [Capabilities::default(), Capabilities::CLIPBOARD] {
+            assert_eq!(companion_file_request(grant, false), None);
+            assert_eq!(companion_file_request(grant, true), Some(files));
+        }
         assert_eq!(nexdesk_m4_connect_files(0), 0);
+        assert_eq!(nexdesk_m4_request_files(0), 0);
+    }
+
+    #[test]
+    fn companion_preserves_partial_grants_and_never_inherits_non_file_capabilities() {
+        let files = Capabilities::FILE_READ.with(Capabilities::FILE_WRITE);
+        for request_access in [false, true] {
+            assert_eq!(
+                companion_file_request(Capabilities::FILE_DROP, request_access),
+                None
+            );
+            for granted in [Capabilities::FILE_READ, Capabilities::FILE_WRITE, files] {
+                let desktop = Capabilities::ALL
+                    .without(Capabilities::FILE_DROP)
+                    .without(files)
+                    .with(granted);
+                assert_eq!(
+                    companion_file_request(desktop, request_access),
+                    Some(granted)
+                );
+            }
+        }
     }
 
     #[test]
@@ -2463,6 +2591,26 @@ mod tests {
         let mut renewed = VideoLiveness::new(at(45));
         assert!(!renewed.observe_sender(at(44), 51));
         assert!(renewed.sender.is_none());
+    }
+
+    #[test]
+    fn file_approval_errors_have_distinct_non_retryable_statuses() {
+        for (issue, expected) in [
+            (FileSessionIssue::ShareUnavailable, 45),
+            (FileSessionIssue::ReceiveUnavailable, 46),
+            (FileSessionIssue::Disabled, 47),
+            (FileSessionIssue::TrustedOnly, 48),
+            (FileSessionIssue::Declined, 49),
+            (FileSessionIssue::ApprovalTimeout, 50),
+            (FileSessionIssue::Unspecified, 10),
+        ] {
+            let error = SessionError::Files(issue);
+            assert!(!retryable_resume_error(&error, false));
+            assert!(!retryable_resume_error(&error, true));
+            assert_eq!(status(error), expected);
+        }
+        assert_eq!(status(SessionError::FileDropUnconfirmed), 51);
+        assert_eq!(status(SessionError::Declined), 10);
     }
 
     #[test]

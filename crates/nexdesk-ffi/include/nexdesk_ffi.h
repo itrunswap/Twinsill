@@ -218,6 +218,10 @@ uint64_t nexdesk_m4_connect(const uint8_t *request, size_t length);
 /* Opens a file-only sibling of an authenticated desktop viewer. Returns 0
  * when the source is unavailable or has no file permissions. */
 uint64_t nexdesk_m4_connect_files(uint64_t source);
+/* Explicit file-manager action only. If the desktop has no file grant,
+ * request one on a separate connection subject to the host's approval policy.
+ * A partial grant remains partial. Does not modify the desktop grant. */
+uint64_t nexdesk_m4_request_files(uint64_t source);
 
 #ifdef __cplusplus
 }

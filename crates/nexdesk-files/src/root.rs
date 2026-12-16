@@ -12,6 +12,7 @@ use cap_std::{
     ambient_authority,
     fs::{Dir, File, Metadata, OpenOptions},
 };
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
 use crate::{Conflict, FileAccessScope, FileError, MAX_ITEMS};
@@ -21,6 +22,7 @@ const PAGE_SIZE: usize = 64;
 const PAGE_JSON_LIMIT: usize = 12 * 1024;
 const MAX_DEPTH: usize = 32;
 const MAX_PATH_BYTES: usize = 960;
+const INBOX_FOLDER: &str = "Twinsill";
 pub const MAX_DIRECTORY_ENTRIES: usize = 200_000;
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -312,6 +314,60 @@ impl Root {
             path: path.to_owned(),
             directory: Dir::open_ambient_dir(path, ambient_authority())?,
         }))
+    }
+
+    /// Pin the receiving location only after the user has chosen to receive.
+    /// Never create or fall back from a missing explicitly configured directory.
+    pub fn open_inbox(configured: &str) -> Result<Self, FileError> {
+        if configured.is_empty() {
+            return Self::open_default_inbox(None);
+        }
+        let path = Path::new(configured);
+        Self::writable_inbox(path.to_owned(), pin_inbox_folder(path, false)?)
+    }
+
+    /// A local download may supply the path shown for confirmation. Do not
+    /// write elsewhere if the OS download folder changed in the meantime.
+    pub fn open_default_inbox(expected: Option<&Path>) -> Result<Self, FileError> {
+        // On Windows UserDirs verifies the path, which loses the configured
+        // destination when a redirected drive is offline. Fail closed instead.
+        #[cfg(windows)]
+        let downloads = nexdesk_platform::downloads_directory();
+        #[cfg(not(windows))]
+        let downloads = directories::UserDirs::new().map(|user| {
+            user.download_dir()
+                .map_or_else(|| user.home_dir().join("Downloads"), Path::to_owned)
+        });
+        Self::inbox_under(downloads.as_deref(), expected)
+    }
+
+    fn inbox_under(downloads: Option<&Path>, expected: Option<&Path>) -> Result<Self, FileError> {
+        let downloads = downloads.ok_or(FileError::ChooseDirectory)?;
+        let path = downloads.join(INBOX_FOLDER);
+        if expected.is_some_and(|selected| selected != path) {
+            return Err(FileError::Changed);
+        }
+        let parent = pin_inbox_folder(downloads, true)?;
+        let directory = inbox_child(&parent, INBOX_FOLDER, true)?;
+        Self::writable_inbox(path, directory)
+    }
+
+    fn writable_inbox(path: PathBuf, directory: Dir) -> Result<Self, FileError> {
+        // Read-only flags do not account for ACLs, macOS privacy or network
+        // shares. Exercise the same exclusive creation needed by staging.
+        let mut nonce = [0; 16];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| FileError::Io)?;
+        let probe = format!(".nexdesk-{:032x}.probe", u128::from_le_bytes(nonce));
+        let mut options = OpenOptions::new();
+        options
+            .write(true)
+            .create_new(true)
+            .follow(FollowSymlinks::No);
+        drop(directory.open_with(&probe, &options)?);
+        directory.remove_file(&probe)?;
+        Ok(Self(Scope::Shared { path, directory }))
     }
 
     /// Only pass volumes discovered locally by the host, never paths from the wire.
@@ -724,6 +780,40 @@ fn file_identity(metadata: &Metadata) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
 }
 
+fn pin_inbox_folder(path: &Path, create: bool) -> Result<Dir, FileError> {
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(FileError::Invalid);
+    }
+    if let Some(parent) = path.parent() {
+        let folder = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(FileError::Invalid)?;
+        let parent = Dir::open_ambient_dir(parent, ambient_authority())?;
+        return inbox_child(&parent, folder, create);
+    }
+    // An explicitly selected volume root has no parent.
+    let directory = Dir::open_ambient_dir(path, ambient_authority())?;
+    if redirected(&directory.dir_metadata()?) {
+        return Err(FileError::Denied);
+    }
+    Ok(directory)
+}
+
+fn inbox_child(parent: &Dir, name: &str, create: bool) -> Result<Dir, FileError> {
+    match open_child(parent, name) {
+        Err(FileError::Missing) if create => {
+            match parent.create_dir(name) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+            open_child(parent, name)
+        }
+        result => result,
+    }
+}
+
 fn open_child(parent: &Dir, name: &str) -> Result<Dir, FileError> {
     let directory = parent.open_dir_nofollow(name).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
@@ -778,6 +868,86 @@ mod tests {
 
     fn path(parts: &[&str]) -> RelativePath {
         RelativePath(parts.iter().map(|part| (*part).to_owned()).collect())
+    }
+
+    #[test]
+    fn inbox_creates_only_the_default_and_pins_the_displayed_folder()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().join("Moved Downloads");
+        let target = base.join("Twinsill");
+        assert!(matches!(
+            Root::inbox_under(Some(&base), Some(&base)),
+            Err(FileError::Changed)
+        ));
+        assert!(!base.exists());
+        let inbox = Root::inbox_under(Some(&base), Some(&target))?;
+        assert_eq!(inbox.display_path(&path(&[])), target.to_string_lossy());
+        assert_eq!(std::fs::read_dir(&target)?.count(), 0);
+        std::fs::write(base.join("other.txt"), b"unrelated")?;
+        std::fs::write(target.join("received.txt"), b"test")?;
+        assert!(inbox.stat(&path(&["other.txt"])).is_err());
+        let reopened = Root::inbox_under(Some(&base), None)?;
+        assert_eq!(reopened.stat(&path(&["received.txt"]))?.size, 4);
+        assert_eq!(std::fs::read_dir(&target)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn inbox_never_substitutes_an_unknown_or_offline_downloads_location()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let redirected = temp.path().join("offline-volume").join("Downloads");
+        let expected = redirected.join("Twinsill");
+        for confirmation in [None, Some(expected.as_path())] {
+            assert!(matches!(
+                Root::inbox_under(None, confirmation),
+                Err(FileError::ChooseDirectory)
+            ));
+            assert!(Root::inbox_under(Some(&redirected), confirmation).is_err());
+        }
+        assert_eq!(std::fs::read_dir(temp.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn inbox_preserves_custom_path_and_refuses_unavailable_locations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let target = temp.path().join("Selected");
+        let selected = target.to_str().unwrap();
+        assert!(Root::open_inbox("relative").is_err());
+        assert!(Root::open_inbox(selected).is_err());
+        assert!(!target.exists());
+        std::fs::create_dir(&target)?;
+        let inbox = Root::open_inbox(selected)?;
+        assert_eq!(inbox.display_path(&path(&[])), selected);
+        assert_eq!(std::fs::read_dir(&target)?.count(), 0);
+        let occupied = target.join("Twinsill");
+        std::fs::write(&occupied, b"existing")?;
+        assert!(Root::inbox_under(Some(&target), None).is_err());
+        assert_eq!(std::fs::read(&occupied)?, b"existing");
+        Ok(())
+    }
+
+    #[test]
+    fn inbox_does_not_follow_linked_destinations() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let link = temp.path().join("Twinsill");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(other.path(), &link)?;
+        #[cfg(windows)]
+        if let Err(error) = std::os::windows::fs::symlink_dir(other.path(), &link) {
+            if error.raw_os_error() == Some(1314) {
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+        assert!(Root::inbox_under(Some(temp.path()), None).is_err());
+        assert!(Root::open_inbox(link.to_str().unwrap()).is_err());
+        assert_eq!(std::fs::read_dir(other.path())?.count(), 0);
+        Ok(())
     }
 
     #[test]

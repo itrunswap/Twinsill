@@ -4,8 +4,20 @@ final class SessionPermissions {
   const SessionPermissions({required this.control, required this.capabilities});
 
   static const viewing = SessionPermissions(control: false, capabilities: 1);
-  static const everyday = SessionPermissions(control: true, capabilities: 51);
-  static const full = SessionPermissions(control: true, capabilities: 63);
+  // The outgoing defaults and the approval ceiling are not user-facing modes.
+  static const defaultRequest = SessionPermissions(
+    control: true,
+    capabilities: 51,
+  );
+  static const approvalLimit = SessionPermissions(
+    control: true,
+    capabilities: 63,
+  );
+  // Incoming only. A file delivery is always a separate, scoped approval.
+  static const incomingDefault = SessionPermissions(
+    control: true,
+    capabilities: 63 | 128,
+  );
 
   final bool control;
   final int capabilities;
@@ -14,10 +26,19 @@ final class SessionPermissions {
       control ? capabilities : capabilities & ~CollaborationCapability.text.bit;
 
   String get summary {
+    final fileMask =
+        CollaborationCapability.fileRead.bit |
+        CollaborationCapability.fileWrite.bit;
+    final bothFiles = (effectiveCapabilities & fileMask) == fileMask;
     final labels = [
       if (control) '键鼠控制',
       for (final capability in CollaborationCapability.values)
-        if (effectiveCapabilities & capability.bit != 0) capability.label,
+        if (bothFiles && capability == CollaborationCapability.fileRead)
+          '浏览、下载、上传、修改和删除文件'
+        else if (!(bothFiles &&
+                capability == CollaborationCapability.fileWrite) &&
+            effectiveCapabilities & capability.bit != 0)
+          capability.label,
     ];
     return labels.isEmpty ? '仅观看画面' : labels.join('、');
   }
@@ -30,8 +51,8 @@ final class SessionPermissions {
 
 final class DesktopPermissions {
   const DesktopPermissions({
-    this.outgoing = SessionPermissions.everyday,
-    this.incoming = SessionPermissions.full,
+    this.outgoing = SessionPermissions.defaultRequest,
+    this.incoming = SessionPermissions.incomingDefault,
     this.deviceAuthorization = false,
   });
 
@@ -42,13 +63,13 @@ final class DesktopPermissions {
         control: value['request_control'] as bool? ?? true,
         capabilities:
             value['request_capabilities'] as int? ??
-            SessionPermissions.everyday.capabilities,
+            SessionPermissions.defaultRequest.capabilities,
       ),
       incoming: SessionPermissions(
         control: value['allow_control'] as bool? ?? true,
         capabilities:
             value['allowed_capabilities'] as int? ??
-            SessionPermissions.full.capabilities,
+            SessionPermissions.incomingDefault.capabilities,
       ),
       deviceAuthorization: value['device_authorization'] == true,
     );

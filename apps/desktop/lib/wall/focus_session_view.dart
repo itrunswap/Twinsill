@@ -118,8 +118,13 @@ class _FocusSessionViewState extends State<FocusSessionView> {
   }
 
   void _toggleControl() {
+    if (!session.controlAvailable || !session.info.canInput) return;
+    if (session.controlPaused && (_modes.busy || _modes.preview != null)) {
+      return;
+    }
     _release();
     session.toggleControl();
+    if (session.canControl) _requestRemoteFocus();
   }
 
   Future<void> _fullScreen(bool value, {bool remember = true}) async {
@@ -406,8 +411,11 @@ class _FocusSessionViewState extends State<FocusSessionView> {
               child: _FocusStatus(
                 session.info.mediaInterrupted
                     ? mediaRecoveryNotice
-                    : '${session.canControl ? '可控制' : '仅观看'} · ${frames.width} × ${frames.height} · ${session.preferredQuality.profile.label}',
-                persistent: session.info.mediaInterrupted,
+                    : '${session.controlAction(session.controlPaused).status} · ${frames.width} × ${frames.height} · ${session.preferredQuality.profile.label}',
+                persistent:
+                    session.info.mediaInterrupted ||
+                    !session.info.canInput ||
+                    session.controlPaused,
               ),
             ),
           ),

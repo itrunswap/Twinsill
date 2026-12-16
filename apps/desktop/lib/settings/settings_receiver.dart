@@ -272,6 +272,216 @@ class _SelfHostedSettingsState extends State<_SelfHostedSettings> {
   }
 }
 
+class _AdvancedFileManagement extends StatefulWidget {
+  const _AdvancedFileManagement({
+    required this.host,
+    required this.config,
+    required this.enabled,
+    required this.onChanged,
+  });
+
+  final HostController? host;
+  final DesktopSettings config;
+  final bool enabled;
+  final Future<void> Function(DesktopSettings) onChanged;
+
+  @override
+  State<_AdvancedFileManagement> createState() =>
+      _AdvancedFileManagementState();
+}
+
+class _AdvancedFileManagementState extends State<_AdvancedFileManagement> {
+  static final _read = CollaborationCapability.fileRead.bit;
+  static final _write = CollaborationCapability.fileWrite.bit;
+  static final _manage = _read | _write;
+  bool _expanded = false;
+
+  int _access(DesktopSettings config) =>
+      config.permissions.incoming.capabilities & _manage;
+
+  String _rights(int access) {
+    if (access == _read) return '仅可浏览和下载文件';
+    if (access == _write) return '可浏览、上传、修改和删除文件，不能下载';
+    return '可浏览、下载、上传、修改和删除文件';
+  }
+
+  String _summary(DesktopSettings config, int access) {
+    if (access == 0) return '已关闭。保留原有共享设置，不影响单独接收文件。';
+    if (config.fileAccessScope == FileAccessScope.fullSystem) {
+      return '全盘访问已开启。获准的设备${_rights(access)}。';
+    }
+    if (config.shareRoot.trim().isEmpty) {
+      return '尚未设置共享目录，对方无法浏览本机文件。';
+    }
+    return '共享目录为「${config.shareRoot}」。获准的设备${_rights(access)}。';
+  }
+
+  Future<void> _change({
+    int? access,
+    FileAccessScope? scope,
+    String? path,
+    bool retry = false,
+  }) async {
+    final previous = widget.config;
+    final oldAccess = _access(previous);
+    final level = access ?? oldAccess;
+    final target = scope ?? previous.fileAccessScope;
+    final root = path ?? previous.shareRoot;
+    if (!retry &&
+        level == oldAccess &&
+        target == previous.fileAccessScope &&
+        root == previous.shareRoot) {
+      return;
+    }
+
+    final full = target == FileAccessScope.fullSystem;
+    final expandsScope =
+        full && previous.fileAccessScope != target && level != 0;
+    final exposesFolder = path != null && path.isNotEmpty && level != 0;
+    final addsRights = level & ~oldAccess != 0;
+    if (retry || expandsScope || exposesFolder || addsRights) {
+      final detail = full
+          ? '范围包括本机账号可以访问的所有磁盘和目录。'
+          : root.trim().isEmpty
+          ? '尚未设置共享目录，保存目录后权限才会生效。'
+          : '范围为「$root」及其全部子目录。';
+      final confirmed = await NdModal.show<bool>(
+        context,
+        builder: (context) => NdModal(
+          title: full ? '允许浏览本机全部目录？' : '确认开放文件访问？',
+          actions: [
+            NdButton(
+              variant: NdButtonVariant.ghost,
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('取消'),
+            ),
+            NdButton(
+              variant: NdButtonVariant.danger,
+              onPressed: () => Navigator.pop(context, true),
+              child: Text(full ? '开启全盘访问' : '确认开放'),
+            ),
+          ],
+          child: Text('$detail获准的设备${_rights(level)}。新权限在重新连接后生效。'),
+        ),
+      );
+      if (!mounted || confirmed != true || !widget.enabled) return;
+    }
+
+    // Keep unrelated edits made during confirmation. A different effective
+    // scope or permission level needs a new confirmation.
+    final latest = widget.host?.settingsDraft ?? widget.config;
+    if (_access(latest) != oldAccess ||
+        latest.fileAccessScope != previous.fileAccessScope ||
+        (!full && latest.shareRoot != previous.shareRoot)) {
+      NdToastOverlay.show(context, '文件访问设置已变化，请重新确认。');
+      return;
+    }
+    final permissions = latest.permissions;
+    final incoming = permissions.incoming;
+    await widget.onChanged(
+      latest.withLanListener(
+        fileAccessScope: scope,
+        shareRoot: path,
+        permissions: DesktopPermissions(
+          outgoing: permissions.outgoing,
+          deviceAuthorization: permissions.deviceAuthorization,
+          incoming: SessionPermissions(
+            control: incoming.control,
+            capabilities: (incoming.capabilities & ~_manage) | level,
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final config = widget.config;
+    final access = _access(config);
+    final full = config.fileAccessScope == FileAccessScope.fullSystem;
+    final host = widget.host;
+    final issue = access != 0 && host != null && !host.hasDeferredSettings
+        ? host.shareIssue
+        : null;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _SettingRow(
+          title: '远程文件管理',
+          description: issue ?? _summary(config, access),
+          control: Wrap(
+            spacing: NdSpace.sm,
+            runSpacing: NdSpace.sm,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              if (issue != null)
+                NdButton(
+                  onPressed: widget.enabled ? () => _change(retry: true) : null,
+                  child: const Text('重试共享'),
+                )
+              else if (full && access != 0)
+                const NdBadge('全部目录', tone: NdBadgeTone.amber),
+              NdButton(
+                key: const ValueKey('receiver-file-management'),
+                onPressed: () => setState(() => _expanded = !_expanded),
+                child: Text(_expanded ? '收起' : '高级设置'),
+              ),
+            ],
+          ),
+        ),
+        if (_expanded) ...[
+          Divider(height: 1, color: context.nd.border),
+          _SettingRow(
+            title: '文件管理权限上限',
+            description: '只读允许浏览和下载。读写还允许上传、修改和删除文件。',
+            control: NdSegmented<int>(
+              key: const ValueKey('receiver-file-management-level'),
+              value: access,
+              options: {
+                0: '关闭',
+                _read: '只读',
+                if (access == _write) _write: '仅写入',
+                _manage: '读写',
+              },
+              onChanged: widget.enabled
+                  ? (value) => _change(access: value)
+                  : null,
+            ),
+          ),
+          _SettingRow(
+            title: '文件访问范围',
+            description: access == 0
+                ? '远程文件管理已关闭，保存范围不会开放访问。'
+                : '更改范围后，现有来访会话需要重新连接。',
+            control: NdSegmented<FileAccessScope>(
+              key: const ValueKey('receiver-file-access-scope'),
+              value: config.fileAccessScope,
+              options: {
+                for (final scope in FileAccessScope.values) scope: scope.label,
+              },
+              disabledOptions: access == 0
+                  ? const {FileAccessScope.fullSystem}
+                  : const {},
+              onChanged: widget.enabled
+                  ? (value) => _change(scope: value)
+                  : null,
+            ),
+          ),
+          if (!full)
+            _FolderSetting(
+              key: ValueKey(('share', config.shareRoot)),
+              initial: config.shareRoot,
+              label: '被控端文件共享目录',
+              description: '选择后请保存目录。清空并保存可停止共享。此目录与「基本设置」的文件接收位置相互独立。',
+              enabled: widget.enabled,
+              onSave: (path) => _change(path: path),
+            ),
+        ],
+      ],
+    );
+  }
+}
+
 class _FolderSetting extends StatefulWidget {
   const _FolderSetting({
     super.key,
@@ -344,12 +554,15 @@ class _FolderSettingState extends State<_FolderSetting> {
               onPressed: widget.enabled ? _browse : null,
               child: const Text('选择目录'),
             ),
-            NdButton(
-              variant: NdButtonVariant.accent,
-              onPressed: widget.enabled
-                  ? () => widget.onSave(_path.text.trim())
-                  : null,
-              child: const Text('保存目录'),
+            ValueListenableBuilder<TextEditingValue>(
+              valueListenable: _path,
+              builder: (_, value, _) => NdButton(
+                variant: NdButtonVariant.accent,
+                onPressed: widget.enabled && value.text.trim() != widget.initial
+                    ? () => widget.onSave(value.text.trim())
+                    : null,
+                child: const Text('保存目录'),
+              ),
             ),
           ],
         ),

@@ -596,6 +596,52 @@ void main() {
     },
   );
 
+  test(
+    'a failed explicit request leaves the desktop intact and can be retried',
+    () async {
+      final backend = _Files();
+      final preview = _ViewerPreview();
+      final native = _Desktop(backend, preview: preview);
+      final center = TransferCenter.withTransport(
+        backend.request,
+        backend.inspect,
+      );
+      final manager = FileSessionManager(
+        native,
+        center,
+        onEnded: (_) {},
+        localIdentity: () => (name: null, code: null),
+      );
+      addTearDown(center.dispose);
+      addTearDown(manager.dispose);
+      final desktop = _launch(77, video: true);
+      Future<CompanionConnectResult> request() => manager.companionResult(
+        desktop,
+        77,
+        notify: false,
+        requestAccess: true,
+      );
+      preview.statuses[7] = 49;
+      final denied = await request();
+      expect(denied.session, isNull);
+      expect(denied.issue, contains('拒绝'));
+      expect(preview.stopped, [7]);
+      expect(manager.sessions, isEmpty);
+      preview.statuses[7] = 2;
+      backend.grant = CollaborationCapability.fileRead.bit;
+      final approved = await request();
+      expect(
+        approved.session?.capabilities,
+        CollaborationCapability.fileRead.bit,
+      );
+      expect(approved.session?.launch.videoEnabled, isFalse);
+      expect((await request()).session, same(approved.session));
+      expect(native.explicitRequests, [77, 77]);
+      expect(native.companionRequests, isEmpty);
+      expect(preview.stopped, [7]);
+    },
+  );
+
   test('a full viewer pool reports a connection issue and releases the pending slot', () async {
     final backend = _Files();
     final native = _Desktop(backend)..full = true;
@@ -864,6 +910,13 @@ class _Desktop extends MenuDesktopFixture {
   _Desktop(_Files backend, {super.preview}) : super(collaboration: backend);
 
   final companionRequests = <int>[];
+  final explicitRequests = <int>[];
+  @override
+  int requestCompanionFiles(int viewer) {
+    explicitRequests.add(viewer);
+    return 7;
+  }
+
   bool full = false;
   bool hasHistory = true;
   @override

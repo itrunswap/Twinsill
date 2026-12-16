@@ -1,5 +1,12 @@
 import 'dart:async';
-import 'dart:io' show OSError, Platform;
+import 'dart:io'
+    show
+        OSError,
+        Platform,
+        FileSystemException,
+        FileSystemEntity,
+        FileSystemEntityType,
+        File;
 
 import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/material.dart';
@@ -27,7 +34,6 @@ import '../lan/host_controller.dart';
 import '../lan/native_collaboration.dart';
 import '../lan/native_desktop.dart';
 import '../lan/session_window.dart';
-import '../lan/session_tools.dart';
 import '../session/session_file_overlay.dart';
 import '../session/session_display_controller.dart';
 import '../settings/feedback_page.dart';
@@ -155,6 +161,7 @@ class _AppShellState extends State<AppShell> {
   bool _quickConnectOpen = false;
   int _wallGeneration = 0;
   bool _fileCenterVisited = false;
+  final _fileRecipient = ValueNotifier<FileRecipientRequest?>(null);
   late final OnKeyEventCallback _globalCommandHandler = _commandKey;
   ({bool id, bool lan})? _receiverModes;
   ({String origin, Completer<bool> result})? _directoryRequest;
@@ -167,6 +174,7 @@ class _AppShellState extends State<AppShell> {
     _wall,
     _externalWall,
     _files,
+    _fileRecipient,
     _connecting,
   ]);
   late final _sidebarUpdates = Listenable.merge([
@@ -192,6 +200,7 @@ class _AppShellState extends State<AppShell> {
       requestConnect: () => _quickConnect(mode: DeviceConnectionMode.wall),
       popOutSession: _popOutFromWall,
       requestFiles: _requestFiles,
+      openSender: _openLocalSender,
       sessionEnded: _sessionEnded,
       closed: () {
         _wallGeneration++;
@@ -204,6 +213,7 @@ class _AppShellState extends State<AppShell> {
         closed: _files.windowClosed,
         quickConnect: _quickConnectFromFileDeck,
         fromRemote: _requestFiles,
+        openSender: _openSender,
       );
       SessionWindow.onClosed(
         _wall.windowClosed,
@@ -259,6 +269,7 @@ class _AppShellState extends State<AppShell> {
     _externalWall.removeListener(_syncLiveIdentities);
     _files.removeListener(_syncLiveIdentities);
     _liveIdentities.dispose();
+    _fileRecipient.dispose();
     _files.dispose();
     _transfers.dispose();
     WallWindow.onHomeEvents();
@@ -386,11 +397,13 @@ class _AppShellState extends State<AppShell> {
     }
     if (request == null || host == null || _consentDialog != null) return;
     var decided = false;
+    String? saveTo;
     final dialog = NdModal.route<void>(
       context,
       barrierDismissible: false,
       builder: (_) => ConnectionApprovalDialog(
         request: request,
+        onSaveTo: (path) => saveTo = path,
         onDecision: (decision, capabilities, remember) {
           if (decided || !identical(_consentRequest, request)) return;
           decided = true;
@@ -399,6 +412,7 @@ class _AppShellState extends State<AppShell> {
             decision,
             capabilities: capabilities,
             rememberController: remember,
+            saveTo: saveTo,
           );
           final route = _consentDialog;
           if (route?.isCurrent == true) {
@@ -451,6 +465,7 @@ class _AppShellState extends State<AppShell> {
     RecentDevice? recent,
     AssistTarget? input,
     bool openFileWindow = true,
+    Map<String, bool>? batch,
     String? group,
   }) async {
     if (_connecting.value || (recent == null && input == null)) return null;
@@ -462,6 +477,7 @@ class _AppShellState extends State<AppShell> {
         mode,
         openFileWindow,
         group: group,
+        batch: batch,
       );
     } finally {
       if (mounted) _connecting.value = false;
@@ -473,11 +489,46 @@ class _AppShellState extends State<AppShell> {
     AssistTarget? input,
     DeviceConnectionMode mode,
     bool openFileWindow, {
+    Map<String, bool>? batch,
     String? group,
     WindowConnection? source,
   }) async {
     final notice = source?.report ?? _notice;
     final fileOnly = mode == DeviceConnectionMode.files;
+    final sending = batch != null;
+    final delivery = <(String, int?)>[];
+    if (sending) {
+      if (!fileOnly ||
+          openFileWindow ||
+          batch.isEmpty ||
+          batch.length > TransferCenter.maxFiles) {
+        notice('请选择要发送的文件或文件夹。');
+        return null;
+      }
+      try {
+        for (final item in batch.entries) {
+          final type = await FileSystemEntity.type(
+            item.key,
+            followLinks: false,
+          );
+          if (type !=
+              (item.value
+                  ? FileSystemEntityType.directory
+                  : FileSystemEntityType.file)) {
+            notice('文件已变化或不可访问，请重新选择。');
+            return null;
+          }
+          delivery.add((
+            fileName(item.key),
+            item.value ? null : await File(item.key).length(),
+          ));
+        }
+      } on FileSystemException {
+        notice('无法读取待发送文件，请检查文件和权限。');
+        return null;
+      }
+      if (!mounted) return null;
+    }
     final byIp = input?.lan ?? (recent?.origin == null);
     final host = _host;
     final validator = widget.validator;
@@ -487,7 +538,7 @@ class _AppShellState extends State<AppShell> {
       return null;
     }
     final recentKey = recent == null ? null : recentTarget(recent);
-    if (recentKey != null) {
+    if (recentKey != null && !sending) {
       if (fileOnly) {
         final file = await _reuseFileSession(recentKey, source: source);
         if (!mounted || source?.active() == false) return null;
@@ -546,7 +597,7 @@ class _AppShellState extends State<AppShell> {
     }
     final port = byIp ? int.parse(portText) : 0;
     final target = sessionTarget(origin, address, port);
-    if (fileOnly) {
+    if (fileOnly && !sending) {
       final file = await _reuseFileSession(
         target,
         source: source,
@@ -556,7 +607,8 @@ class _AppShellState extends State<AppShell> {
       if (file != null) {
         return _useFileSession(file, openFileWindow, source: source);
       }
-    } else if (source == null &&
+    } else if (!fileOnly &&
+        source == null &&
         await _useExistingDesktop(target, mode, group)) {
       return null;
     }
@@ -575,7 +627,11 @@ class _AppShellState extends State<AppShell> {
         ? LanTarget(address, portText).endpoint
         : address;
     final settings = host?.settings ?? const DesktopSettings();
-    final permissions = _outgoingPermissions(settings.permissions, mode: mode);
+    final permissions = _outgoingPermissions(
+      settings.permissions,
+      mode: mode,
+      delivery: sending,
+    );
     final collaboration = desktop.collaboration != null;
     if (fileOnly && !collaboration) {
       notice('当前构建缺少文件传输功能。');
@@ -622,6 +678,7 @@ class _AppShellState extends State<AppShell> {
       return null;
     }
     final dialog = ConnectDialog(
+      delivery: delivery,
       native: desktop,
       address: address,
       port: port,
@@ -648,7 +705,7 @@ class _AppShellState extends State<AppShell> {
       return null;
     }
     if (fileOnly) {
-      final file = await _files.add(launch);
+      final file = await _files.add(launch, delivery: sending);
       if (!mounted) return null;
       if (file == null) {
         notice(_files.isFull ? '文件连接数已达上限，请先断开一项。' : '被控端尚未授权文件传输。');
@@ -662,7 +719,7 @@ class _AppShellState extends State<AppShell> {
     } else if (source != null) {
       await _openInDeck(launch, source);
     } else if (_wall.add(launch, activate: false) case final session?) {
-      final result = await _openDeviceSession(session, mode, joined: true);
+      final result = await _openDeviceSession(session, mode);
       if (!result.succeeded) return null;
     } else {
       if (_wall.isFull) notice('已打开 16 路会话，请先断开一项。');
@@ -797,11 +854,7 @@ class _AppShellState extends State<AppShell> {
       await desktop?.preview.stop(launch.viewer);
       return false;
     }
-    final result = await _openDeviceSession(
-      session,
-      DeviceConnectionMode.wall,
-      joined: true,
-    );
+    final result = await _openDeviceSession(session, DeviceConnectionMode.wall);
     return result.succeeded;
   }
 
@@ -839,21 +892,28 @@ class _AppShellState extends State<AppShell> {
             !_files.isFull && widget.desktop?.viewerPoolFull != true)) {
       final remote = _wall.sessionFor(target);
       final launch = remote?.launch ?? _externalWallTargets[target];
+      // Passive reuse must never request new permissions. Without an existing
+      // grant the caller continues through its regular file-only connection.
+      final viewer = remote?.viewer ?? launch?.viewer;
       if (launch != null &&
-          widget.desktop?.preview
-                  .inspect(remote?.viewer ?? launch.viewer)
-                  .status ==
-              2) {
+          viewer != null &&
+          widget.desktop?.preview.inspect(viewer).status == 2 &&
+          (_files.isConnecting(target) || _desktopFiles(viewer) != 0)) {
         session = await _files.companion(
           launch,
-          remote?.viewer ?? launch.viewer,
+          viewer,
           notify: false,
           active: source?.active,
         );
       }
     }
-    return mounted ? session : null;
+    if (!mounted || session == null) return null;
+    return session.capabilities & _fileCapabilities != 0 ? session : null;
   }
+
+  int _desktopFiles(int viewer) =>
+      (widget.desktop?.collaboration?.toolbarState(viewer).grant ?? 0) &
+      _fileCapabilities;
 
   Future<FileSession?> _useFileSession(
     FileSession session,
@@ -917,10 +977,13 @@ class _AppShellState extends State<AppShell> {
   DesktopPermissions _outgoingPermissions(
     DesktopPermissions settings, {
     required DeviceConnectionMode mode,
+    bool delivery = false,
   }) {
     final clipboard = _preferences.get<bool>('clipboard');
     final bit = CollaborationCapability.clipboard.bit;
-    final capabilities = settings.outgoing.capabilities;
+    final capabilities =
+        settings.outgoing.capabilities &
+        SessionPermissions.approvalLimit.capabilities;
     final configured = switch (clipboard) {
       true => capabilities | bit,
       false => capabilities & ~bit,
@@ -937,7 +1000,9 @@ class _AppShellState extends State<AppShell> {
       ),
       DeviceConnectionMode.files => SessionPermissions(
         control: false,
-        capabilities: _fileCapabilities,
+        capabilities: delivery
+            ? CollaborationCapability.fileDrop.bit
+            : _fileCapabilities,
       ),
       DeviceConnectionMode.wall => SessionPermissions(
         control: settings.outgoing.control,
@@ -953,9 +1018,8 @@ class _AppShellState extends State<AppShell> {
 
   Future<_SessionReuse> _openDeviceSession(
     WallSession session,
-    DeviceConnectionMode mode, {
-    bool joined = false,
-  }) async {
+    DeviceConnectionMode mode,
+  ) async {
     if (session.handoff) return _SessionReuse.pending;
     if (mode == DeviceConnectionMode.files) return _SessionReuse.failed;
     if (session.inWindow) {
@@ -975,11 +1039,9 @@ class _AppShellState extends State<AppShell> {
           : _SessionReuse.failed;
     }
     session.poll(inspectHidden: true);
-    session.setControlPaused(mode == DeviceConnectionMode.view);
-    if (mode == DeviceConnectionMode.control &&
-        !joined &&
-        !session.info.canInput) {
-      await SessionToolActions(context, session).requestControl();
+    // Returning to a viewer must not resume input or silently start a reconnect.
+    if (mode == DeviceConnectionMode.view && session.info.canInput) {
+      session.setControlPaused(true);
     }
     if (!mounted || _wall.sessionFor(session.target) != session) {
       return _SessionReuse.failed;
@@ -1052,20 +1114,18 @@ class _AppShellState extends State<AppShell> {
     required bool discovered,
   }) {
     final file = _files.sessionFor(target);
-    final remote = _wall.sessionFor(target);
     return FileCenterDevice(
       _withMetadata(device),
       online: _deviceOnline(device, discovered: discovered),
       connected: file != null,
-      writable: file == null
-          ? (remote?.allows(CollaborationCapability.fileWrite) == true
-                ? true
-                : null)
-          : canWriteFiles(file.capabilities),
+      // A read-only manager grant says nothing about one-batch deliveries.
     );
   }
 
-  Future<FileSession?> _connectFileAddress(String text) async {
+  Future<FileSession?> _connectFileAddress(
+    String text,
+    Map<String, bool>? batch,
+  ) async {
     final validator = widget.validator;
     if (validator == null) {
       _notice('当前构建未加载远控核心。');
@@ -1101,6 +1161,7 @@ class _AppShellState extends State<AppShell> {
         recent: device,
         mode: DeviceConnectionMode.files,
         openFileWindow: false,
+        batch: batch,
       );
     }
     if (!isId && !isLan) {
@@ -1123,6 +1184,7 @@ class _AppShellState extends State<AppShell> {
       ),
       mode: DeviceConnectionMode.files,
       openFileWindow: false,
+      batch: batch,
     );
   }
 
@@ -1549,16 +1611,39 @@ class _AppShellState extends State<AppShell> {
   Future<int?> _requestLocalFiles(int viewer, List<String> paths) =>
       _requestFiles(viewer, viewer, paths);
 
-  Future<int?> _requestFiles(int tab, int viewer, List<String> paths) async {
+  SessionWindowLaunch? _fileSource(int tab, int viewer) {
     final remote = _wall.sessions
         .where((item) => item.viewer == tab)
         .firstOrNull;
-    final launch =
-        remote?.launch ??
+    return remote?.launch ??
         _externalWallTargets.values
             .where((item) => item.viewer == tab && tab == viewer)
             .firstOrNull;
-    if (launch == null) return null;
+  }
+
+  Future<bool> _openLocalSender(int viewer) => _openSender(viewer, viewer);
+
+  Future<bool> _openSender(int tab, int viewer) async {
+    if (!mounted) return false;
+    final launch = _fileSource(tab, viewer);
+    if (launch == null || !launch.videoEnabled) return false;
+    // Resolve the peer locally. A child window cannot supply a new destination.
+    final target = sessionTarget(launch.origin, launch.address, launch.port);
+    if (!_fileCenterDevices().any((d) => d.target == target && d.canSelect)) {
+      return false;
+    }
+    _fileRecipient.value = FileRecipientRequest(target);
+    _selectPage(WorkspaceDestination.transfer);
+    return true;
+  }
+
+  Future<int?> _requestFiles(int tab, int viewer, List<String> paths) async {
+    final launch = _fileSource(tab, viewer);
+    if (launch == null || !launch.videoEnabled) return null;
+    final granted = _desktopFiles(viewer);
+    if (paths.isNotEmpty && !canWriteFiles(granted)) {
+      throw PlatformException(code: 'denied', message: '本次远控未授权上传，请使用文件中心。');
+    }
     bool active() =>
         mounted &&
         (_wall.sessions.any((item) => item.viewer == tab) ||
@@ -1569,11 +1654,12 @@ class _AppShellState extends State<AppShell> {
       launch,
       viewer,
       notify: false,
+      requestAccess: paths.isEmpty && granted == 0,
       active: active,
     );
     if (!active()) return null;
     final file = result.session;
-    if (file == null) {
+    if (file == null || file.capabilities & _fileCapabilities == 0) {
       throw PlatformException(
         code: 'file_connect',
         message: result.issue ?? fileConnectionFailure,
@@ -1828,6 +1914,7 @@ class _AppShellState extends State<AppShell> {
                 connecting: _connecting.value,
                 recentDevices: _recentDevices(),
                 recentOnline: _deviceOnline,
+                recentConnected: _isOpen,
                 onConnectRecent: (device, mode) =>
                     _connect(recent: device, mode: mode),
                 onViewAllDevices: () =>
@@ -1849,16 +1936,19 @@ class _AppShellState extends State<AppShell> {
               child: ListenableBuilder(
                 listenable: _devicesUpdates,
                 builder: (_, _) => TransferPage(
+                  recipient: _fileRecipient.value,
                   files: _files,
                   transfers: _transfers,
                   devices: _fileCenterDevices(),
                   active: _page == WorkspaceDestination.transfer,
                   connecting: _connecting.value,
-                  connectDevice: (device, {required openWindow}) => _connect(
-                    recent: device,
-                    mode: DeviceConnectionMode.files,
-                    openFileWindow: openWindow,
-                  ),
+                  connectDevice: (device, {required openWindow, batch}) =>
+                      _connect(
+                        recent: device,
+                        batch: batch,
+                        mode: DeviceConnectionMode.files,
+                        openFileWindow: openWindow,
+                      ),
                   connectAddress: _connectFileAddress,
                 ),
               ),
@@ -1924,6 +2014,7 @@ class _AppShellState extends State<AppShell> {
             ),
             WorkspaceDestination.wall => RemoteFileTransferScope(
               request: _requestLocalFiles,
+              openSender: _openLocalSender,
               child: WallPage(
                 wall: _wall,
                 onConnect: (entry) => _quickConnect(

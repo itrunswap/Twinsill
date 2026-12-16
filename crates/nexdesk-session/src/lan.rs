@@ -22,7 +22,8 @@ use crate::{
         PairingScope, ProtectedAnswer, SignalKey,
     },
     transport::{
-        NATIVE_DESCRIPTION, NativeFallbackReason, TransportCapabilities, TransportRejection,
+        FileSessionIssue, NATIVE_DESCRIPTION, NativeFallbackReason, TransportCapabilities,
+        TransportRejection,
     },
 };
 
@@ -32,6 +33,10 @@ pub enum SessionError {
     Rejected,
     #[error("the host declined the desktop request")]
     Declined,
+    #[error(transparent)]
+    Files(#[from] FileSessionIssue),
+    #[error("the host did not confirm support for receive-only file transfers")]
+    FileDropUnconfirmed,
     #[error("the host no longer permits this session to resume")]
     ResumeExpired,
     #[error("the host does not expose the desktop LAN protocol")]
@@ -82,6 +87,9 @@ pub struct ConnectedViewer {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DesktopOffer {
+    /// Top-level display names and sizes (None for a directory). Included in the signed offer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivery: Vec<(String, Option<u64>)>,
     pub sdp: String,
     pub request_input: bool,
     pub resume: Option<String>,
@@ -96,6 +104,30 @@ pub struct DesktopOffer {
         skip_serializing_if = "video_enabled"
     )]
     pub video_enabled: bool,
+}
+
+impl DesktopOffer {
+    // Old controllers don't understand the new rejection enum. Keep 403 for
+    // them. Both native and WebRTC peers sign this attribute with the offer.
+    const FILE_ERRORS: &str = "a=x-nexdesk-file-errors:1";
+
+    fn advertise_file_errors(&mut self) {
+        if !self.video_enabled
+            && let Some(at) = self.sdp.find("\nm=")
+        {
+            self.sdp
+                .insert_str(at + 1, &format!("{}\r\n", Self::FILE_ERRORS));
+        }
+    }
+
+    pub fn supports_file_errors(&self) -> bool {
+        !self.video_enabled
+            && self
+                .sdp
+                .lines()
+                .take_while(|line| !line.starts_with("m="))
+                .any(|line| line == Self::FILE_ERRORS)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -204,6 +236,25 @@ mod file_profile_tests {
     use super::*;
 
     #[test]
+    fn file_errors_are_opt_in_and_only_for_file_offers() {
+        let mut offer: DesktopOffer = serde_json::from_str(
+            r#"{"sdp":"v=0\r\nm=application\r\n","request_input":false,"resume":null}"#,
+        )
+        .unwrap();
+        offer.advertise_file_errors();
+        assert_eq!(offer.sdp, "v=0\r\nm=application\r\n");
+        offer.video_enabled = false;
+        assert!(!offer.supports_file_errors());
+        offer.advertise_file_errors();
+        assert!(offer.supports_file_errors());
+        offer.video_enabled = true;
+        assert!(!offer.supports_file_errors());
+        offer.video_enabled = false;
+        offer.sdp = "v=0\r\nm=application\r\na=x-nexdesk-file-errors:1\r\n".into();
+        assert!(!offer.supports_file_errors());
+    }
+
+    #[test]
     fn file_operations_are_opt_in_and_do_not_change_the_answer_schema()
     -> Result<(), serde_json::Error> {
         let mut answer = DesktopAnswer {
@@ -273,6 +324,7 @@ pub struct DesktopConnection {
 
 #[derive(Clone, Copy)]
 pub struct DesktopRequest<'a> {
+    pub delivery: &'a [(String, Option<u64>)],
     pub input: bool,
     pub resume: Option<&'a str>,
     pub capabilities: Option<Capabilities>,
@@ -310,7 +362,16 @@ impl PreparedTransport {
         }
     }
 
-    fn offer_error(&self, error: SessionError) -> SessionError {
+    fn offer_error(&self, error: SessionError, options: DesktopRequest<'_>) -> SessionError {
+        // Legacy hosts reject unknown file-only capabilities as a malformed
+        // offer (400). Neither transport can prove the peer's version from
+        // that response. Report the unconfirmed mode and never retry as write.
+        if !options.video_enabled
+            && options.capabilities == Some(Capabilities::FILE_DROP)
+            && matches!(error, SessionError::InvalidResponse)
+        {
+            return SessionError::FileDropUnconfirmed;
+        }
         if matches!(self, Self::Native(_))
             && matches!(
                 error,
@@ -495,7 +556,7 @@ pub async fn connect_desktop<F: Future<Output = bool>>(
         Some(Duration::from_secs(40)),
     )
     .await
-    .map_err(|error| transport.offer_error(error))?;
+    .map_err(|error| transport.offer_error(error, options))?;
     finish_desktop(
         transport, native_key, answer_key, response, identity, options, None,
     )
@@ -587,7 +648,7 @@ pub async fn connect_via_directory<F: Future<Output = bool>>(
     } else {
         directory.pair(&route, PairStep::Finish, &proof).await
     }
-    .map_err(|error| transport.offer_error(directory_error(error)))?;
+    .map_err(|error| transport.offer_error(directory_error(error), options))?;
     finish_desktop(
         transport,
         native_key,
@@ -646,6 +707,7 @@ fn protect_desktop(
     remote: Option<&RemoteIdentity>,
 ) -> Result<(LoginConfirmation, SignalKey), SessionError> {
     let mut offer = DesktopOffer {
+        delivery: options.delivery.to_vec(),
         sdp: sdp.to_owned(),
         request_input: options.input,
         resume: options.resume.map(str::to_owned),
@@ -654,6 +716,7 @@ fn protect_desktop(
         controller_proof: None,
         video_enabled: options.video_enabled,
     };
+    offer.advertise_file_errors();
     if options.capabilities.is_some_and(Capabilities::any_files)
         && let Some(peer) = options.file_transfer_peer
     {
@@ -682,7 +745,7 @@ async fn finish_desktop(
 ) -> Result<ConnectedDesktop, SessionError> {
     let clear = Zeroizing::new(answer_key.open(&response.answer)?);
     let answer: DesktopAnswer = serde_json::from_str(&clear)
-        .map_err(|_| transport.offer_error(SessionError::InvalidResponse))?;
+        .map_err(|_| transport.offer_error(SessionError::InvalidResponse, options))?;
     if answer.remote.as_ref() != remote {
         return Err(SessionError::InvalidResponse);
     }
@@ -697,6 +760,8 @@ async fn finish_desktop(
             TransportRejection::WebRtcStartupFailed => MediaError::WebRtc.into(),
             TransportRejection::CaptureUnavailable => MediaError::CaptureUnavailable.into(),
             TransportRejection::Native(reason) => reason.into(),
+            TransportRejection::Files(reason) if !options.video_enabled => reason.into(),
+            TransportRejection::Files(_) => SessionError::InvalidResponse,
         });
     }
     if answer.video_enabled != options.video_enabled
@@ -960,6 +1025,7 @@ mod tests {
             start_chroma_444: true,
             native_diagnostics: None,
             file_transfer_peer: None,
+            delivery: &[],
             video_enabled: true,
         };
         for scope in [PairingScope::Legacy, PairingScope::Collaboration] {

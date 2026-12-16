@@ -37,6 +37,29 @@ pub enum TransportRejection {
     WebRtcStartupFailed,
     CaptureUnavailable,
     Native(NativeFallbackReason),
+    Files(FileSessionIssue),
+}
+
+/// Closed, path-free reasons sent only to file clients which opted in via SDP.
+/// Do not forward OS errors, usernames or the local directory through signaling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize, thiserror::Error)]
+#[serde(rename_all = "snake_case")]
+pub enum FileSessionIssue {
+    #[error("the shared file directory is unavailable")]
+    ShareUnavailable,
+    #[error("the file reception directory is unavailable")]
+    ReceiveUnavailable,
+    #[error("the host has disabled the requested file operation")]
+    Disabled,
+    #[error("the host requires a trusted device with file access")]
+    TrustedOnly,
+    #[error("the user declined this file request")]
+    Declined,
+    #[error("the file request expired while awaiting approval")]
+    ApprovalTimeout,
+    #[serde(other)]
+    #[error("the host did not grant file access")]
+    Unspecified,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize, thiserror::Error)]
@@ -292,6 +315,34 @@ mod tests {
     use super::*;
 
     const SDP: &str = "v=0\r\ns=-\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n";
+
+    #[test]
+    fn file_rejections_round_trip_inside_the_protected_description() {
+        for issue in [
+            FileSessionIssue::ShareUnavailable,
+            FileSessionIssue::ReceiveUnavailable,
+            FileSessionIssue::Disabled,
+            FileSessionIssue::TrustedOnly,
+            FileSessionIssue::Declined,
+            FileSessionIssue::ApprovalTimeout,
+        ] {
+            let mut sdp = SDP.to_owned();
+            let rejection = TransportRejection::Files(issue);
+            TransportCapabilities::rejected(rejection)
+                .advertise(&mut sdp)
+                .expect("advertise rejection");
+            let parsed = TransportCapabilities::from_sdp(&sdp).expect("decode rejection");
+            assert_eq!(parsed.rejection_reason(), Some(rejection));
+            assert!(parsed.native_transport.is_none());
+            assert!(parsed.transport_engines.is_empty());
+        }
+        let unknown: TransportRejection =
+            serde_json::from_str(r#"{"files":"future_reason"}"#).unwrap();
+        assert_eq!(
+            unknown,
+            TransportRejection::Files(FileSessionIssue::Unspecified)
+        );
+    }
 
     #[test]
     fn video_rejections_preserve_the_v1_reason_and_round_trip_detail() {

@@ -851,6 +851,9 @@ impl Store {
                 id INTEGER PRIMARY KEY CHECK (id=1), resolution INTEGER, max_mbps INTEGER,
                 codec INTEGER, software INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS desktop_inbox (
+                id INTEGER PRIMARY KEY CHECK (id=1), enabled INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS desktop_permissions (
                 id INTEGER PRIMARY KEY CHECK (id=1), request_control INTEGER NOT NULL,
                 request_capabilities INTEGER NOT NULL CHECK (request_capabilities BETWEEN 0 AND 63),

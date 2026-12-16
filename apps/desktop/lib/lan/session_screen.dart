@@ -497,7 +497,6 @@ class _LanSessionScreenState extends State<LanSessionScreen>
 
   void _refresh(int id) {
     if (_viewer != id) return;
-    final wasReadOnly = _session.ready && !_info.canInput;
     final update = _session.refresh(
       enableDefaultLock: _preferences.lockRemoteOnDisconnect,
     );
@@ -522,9 +521,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     }
     if (update.releaseInput) _release();
     if (update.changed) {
-      setState(() {
-        if (wasReadOnly && _info.canInput) _controlPaused = false;
-      });
+      setState(() {});
       _notifyDeck();
     }
     if (_active &&
@@ -966,9 +963,22 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   }
 
   void _toggleControl() {
+    final id = _viewer;
+    if (id == null || !_active || !controlAvailable || !_info.canInput) return;
+    if (_controlPaused) {
+      _refresh(id);
+      if (_viewer != id ||
+          !controlAvailable ||
+          !_info.canInput ||
+          _modes.busy ||
+          _modes.preview != null) {
+        return;
+      }
+    }
     _release();
     setState(() => _controlPaused = !_controlPaused);
     _notifyDeck();
+    if (!_controlPaused) _requestRemoteFocus();
   }
 
   void _setMenu(bool open) {
@@ -1046,6 +1056,8 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     final notice =
         _switching ||
         _info.mediaInterrupted ||
+        !_info.canInput ||
+        _controlPaused ||
         const {
           'display_changed',
           'capture_unavailable',
@@ -1121,7 +1133,8 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     String display = '',
   }) =>
       (!_closing || _ownsViewer) &&
-      (action == DesktopAction.release || _acceptsInput && _appFocused) &&
+      (action == DesktopAction.release ||
+          viewer == _viewer && _acceptsInput && _appFocused && canControl) &&
       widget.native.send(
         viewer,
         action,
@@ -1333,9 +1346,9 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     2 when _switching => '正在切换显示器…',
     2 when _info.notice == 'display_changed' => '显示器发生变化，已切换到可用来源',
     2 when _info.notice == 'capture_unavailable' => '无法切换到该显示器',
-    2 when _info.notice == 'input_unavailable' => '系统拒绝了键鼠权限，当前仅观看',
-    2 when _info.canInput && _controlPaused => '已连接 · 控制已暂停',
-    2 => _info.canInput ? '已连接 · 可控制' : '已连接 · 仅观看',
+    2 when !_info.canInput && _info.inputRestriction != null =>
+      '仅观看 · ${_info.inputRestriction}',
+    2 => '已连接 · ${controlAction(_controlPaused).status}',
     _ => sessionProgress(_frames.status),
   };
 

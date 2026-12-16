@@ -8,6 +8,7 @@ import '../connection/password_policy.dart';
 import '../connection/session_permissions.dart';
 import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
+import 'native_collaboration.dart' show isFileDelivery;
 
 final class ConnectionPassword {
   const ConnectionPassword({
@@ -236,6 +237,9 @@ class _PasswordDialogState extends State<_PasswordDialog> {
               ),
           ],
           Text(switch (widget.videoEnabled) {
+            false
+                when isFileDelivery(widget.permissions.outgoing.capabilities) =>
+              '仅请求对方接收所选文件或文件夹',
             false => '将请求文件传输权限',
             true when widget.permissions.outgoing.control => '将请求远程控制',
             true => '将请求观看桌面',

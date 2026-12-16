@@ -14,7 +14,6 @@ import '../ui/theme/nd_theme.dart';
 import 'file_session_manager.dart';
 import 'local_directories.dart';
 import 'transfer_center.dart';
-import 'transfer_conflicts.dart';
 import 'transfer_history.dart';
 import 'transfer_list.dart';
 import 'transfer_queue_drawer.dart';
@@ -58,9 +57,16 @@ final class FileCenterDevice {
 typedef FileCenterConnect = Future<FileSession?> Function(
   RecentDevice device, {
   required bool openWindow,
+  Map<String, bool>? batch,
 });
 
 enum _SendMode { devices, address }
+
+/// A fresh user action, including a second request for the same device.
+final class FileRecipientRequest {
+  FileRecipientRequest(this.target);
+  final SessionTarget target;
+}
 
 enum _DeviceFilter {
   all('全部'),
@@ -79,6 +85,7 @@ class TransferPage extends StatefulWidget {
     required this.devices,
     required this.connectDevice,
     required this.connectAddress,
+    this.recipient,
     this.active = true,
     this.connecting = false,
   });
@@ -88,7 +95,9 @@ class TransferPage extends StatefulWidget {
   final TransferCenter transfers;
   final List<FileCenterDevice> devices;
   final FileCenterConnect connectDevice;
-  final Future<FileSession?> Function(String) connectAddress;
+  final FileRecipientRequest? recipient;
+  final Future<FileSession?> Function(String, Map<String, bool>?)
+  connectAddress;
   final bool active, connecting;
 
   @override
@@ -114,12 +123,43 @@ class _TransferPageState extends State<TransferPage> {
   @override
   void initState() {
     super.initState();
+    _applyRecipient();
     unawaited(_history.refresh());
+  }
+
+  void _applyRecipient() {
+    final target = widget.recipient?.target;
+    if (target == null) return;
+    final hasOtherDraft =
+        _paths.isNotEmpty &&
+        (_mode == _SendMode.address
+            ? _address.text.trim().isNotEmpty
+            : _selected.any((item) => item != target));
+    if (_busy || hasOtherDraft) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _notice(
+          hasOtherDraft
+              ? '已保留其他设备的待发项目，请先完成或清空后再切换接收设备。'
+              : '正在建立连接，请稍后再选择接收设备。',
+        );
+      });
+      return;
+    }
+    _mode = _SendMode.devices;
+    _filter = _DeviceFilter.all;
+    _queueOpen = false;
+    _showHistory = false;
+    _search.clear();
+    _selected.clear();
+    if (widget.devices.any((d) => d.target == target && d.canSelect)) {
+      _selected.add(target);
+    }
   }
 
   @override
   void didUpdateWidget(TransferPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.recipient != oldWidget.recipient) _applyRecipient();
     if (_selected.isNotEmpty) {
       _selected.retainAll(
         widget.devices
@@ -210,44 +250,45 @@ class _TransferPageState extends State<TransferPage> {
     final deviceMode = _mode == _SendMode.devices;
     final recipients = _recipients.where((item) => item.canSelect).toList();
     final expected = deviceMode ? recipients.length : 1;
+    final batch = Map<String, bool>.unmodifiable(_paths);
+    final sessions = <FileSession>[];
+    final manager = widget.files;
     setState(() => _sending = true);
     try {
-      final sessions = <FileSession>[];
       if (deviceMode) {
         for (final item in recipients) {
           final session = await widget.connectDevice(
             item.device,
             openWindow: false,
+            batch: batch,
           );
-          if (!mounted) return;
           if (session != null) sessions.add(session);
+          if (!mounted) return;
         }
       } else {
-        final session = await widget.connectAddress(_address.text.trim());
-        if (!mounted) return;
+        final session = await widget.connectAddress(
+          _address.text.trim(),
+          batch,
+        );
         if (session != null) sessions.add(session);
+        if (!mounted) return;
       }
 
-      _selected.removeAll(
-        sessions
-            .where((session) => !canWriteFiles(session.capabilities))
-            .map((session) => session.target),
-      );
       final ready = sessions
           .where(
             (session) =>
-                widget.files.sessionFor(session.target) == session &&
+                manager.owns(session) &&
                 widget.transfers.tracks(session.viewer) &&
-                canWriteFiles(session.capabilities),
+                isFileDelivery(session.capabilities),
           )
           .toList();
       if (ready.isEmpty) {
-        if (sessions.isNotEmpty) _notice('接收设备尚未授权写入文件。');
+        if (sessions.isNotEmpty) _notice('接收设备未批准本次收件，未发送文件。');
         return;
       }
 
       widget.transfers.uploadPaths(
-        _paths.keys,
+        batch.keys,
         ready.map((session) => session.transferTarget),
         conflict: _conflict,
       );
@@ -263,12 +304,15 @@ class _TransferPageState extends State<TransferPage> {
       _notice(
         remaining == 0
             ? '已向 ${ready.length} 台设备添加发送任务。'
-            : '已向 ${ready.length} 台设备添加任务，另有 $remaining 台未建立可写文件连接。',
+            : '已向 ${ready.length} 台设备添加任务，另有 $remaining 台未接收，已保留待发项目。',
         tone: remaining == 0 ? NdBadgeTone.green : NdBadgeTone.amber,
       );
     } on CollaborationIssue catch (error) {
       _notice(error.message, tone: NdBadgeTone.danger);
     } finally {
+      for (final session in sessions) {
+        manager.finishDispatch(session);
+      }
       if (mounted) setState(() => _sending = false);
     }
   }
@@ -481,6 +525,12 @@ class _TransferPageState extends State<TransferPage> {
             item.device.address,
           ].any((value) => value.toLowerCase().contains(query));
     }).toList();
+    if (widget.recipient case final request?) {
+      final index = devices.indexWhere((item) => item.target == request.target);
+      if (index > 0 && _selected.contains(request.target)) {
+        devices.insert(0, devices.removeAt(index));
+      }
+    }
     final controls = [
       WindowFileDrop(
         key: const ValueKey('file-center-drop'),
@@ -641,14 +691,14 @@ class _TransferPageState extends State<TransferPage> {
           );
     final showPolicyLabel = width >= (chip == null ? 500 : 700);
     final policy = Tooltip(
-      message: '遇到同名项目 · ${transferConflictChoices[_conflict]}',
+      message: '仅发送所选项目，不覆盖对方现有文件',
       child: NdSelect<String>(
         value: _conflict,
         width: (width - 126).clamp(
           86.0,
           !split && chip != null && width < 680 ? 144.0 : 210.0,
         ),
-        options: transferConflictChoices,
+        options: const {'keep_both': '保留两份', 'skip': '跳过'},
         onChanged: _busy
             ? null
             : (value) => setState(() => _conflict = value ?? 'keep_both'),

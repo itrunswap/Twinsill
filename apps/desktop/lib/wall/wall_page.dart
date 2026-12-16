@@ -5,6 +5,7 @@ import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 
 import '../connection/add_device_dialogs.dart';
 import '../lan/session_window.dart';
+import '../session/session_display_controller.dart';
 import '../session/session_file_overlay.dart';
 import '../ui/anchored_popover.dart';
 import '../ui/components/nd_components.dart';
@@ -431,8 +432,10 @@ class _WallActions extends StatelessWidget {
       final session = selected;
       final current = session != null && !session.inWindow && !session.handoff;
       final transfer = onTransfer != null
-          ? () => onTransfer!(current && session.canSendFiles ? session : null)
-          : current && session.canSendFiles
+          ? () => onTransfer!(
+              current && session.canOpenFileManager ? session : null,
+            )
+          : current && session.canOpenFileManager
           ? () => requestSessionFiles(context, session)
           : null;
       final actions = [

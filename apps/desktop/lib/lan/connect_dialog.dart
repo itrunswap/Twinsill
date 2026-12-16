@@ -27,6 +27,7 @@ class ConnectDialog extends StatefulWidget {
     required this.settings,
     this.preferences = const WorkspacePreferences(),
     this.permissions,
+    this.delivery = const [],
     this.videoEnabled = true,
     this.joinWall = false,
     this.onAllocationFailed,
@@ -40,6 +41,7 @@ class ConnectDialog extends StatefulWidget {
   final DesktopSettings settings;
   final WorkspacePreferences preferences;
   final DesktopPermissions? permissions;
+  final List<(String, int?)> delivery;
   final bool videoEnabled;
   final bool joinWall;
   final ValueChanged<String>? onAllocationFailed;
@@ -52,6 +54,7 @@ class ConnectDialog extends StatefulWidget {
     forceRelay: settings.forceRelay,
     transportEngine: preferences.configuredTransportEngine,
     videoEnabled: videoEnabled,
+    delivery: delivery,
   );
 
   String get _allocationIssue => native.viewerPoolFull

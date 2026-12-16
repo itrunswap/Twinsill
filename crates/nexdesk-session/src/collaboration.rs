@@ -41,7 +41,14 @@ impl Capabilities {
     pub const DISPLAY: Self = Self(16);
     pub const TEXT: Self = Self(32);
     pub const SHELL: Self = Self(64);
-    pub const ALL: Self = Self(127);
+    /// Standalone, append-only delivery. Never combine with desktop or manager grants.
+    pub const FILE_DROP: Self = Self(128);
+    pub const ALL: Self = Self(255);
+
+    pub fn is_file_request(self) -> bool {
+        self == Self::FILE_DROP
+            || (self.any_files() && Self::FILE_READ.with(Self::FILE_WRITE).includes(self))
+    }
 
     pub fn from_bits(value: u32) -> Option<Self> {
         (value & !Self::ALL.0 == 0).then_some(Self(value))
@@ -60,7 +67,7 @@ impl Capabilities {
         self.intersection(other) == other
     }
     pub fn any_files(self) -> bool {
-        self.0 & (Self::FILE_READ.0 | Self::FILE_WRITE.0) != 0
+        self.0 & (Self::FILE_READ.0 | Self::FILE_WRITE.0 | Self::FILE_DROP.0) != 0
     }
 }
 

@@ -249,6 +249,7 @@ impl ManagedReceivers {
             });
         }
         desktop.configure_shared(target, share);
+        desktop.configure_inbox(&settings.download_root);
         desktop.configure_permissions(settings.permissions);
         desktop.configure_approval(settings.approval_policy);
         desktop.configure_encoding(settings.video.encoding);
