@@ -6,7 +6,6 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:twinsill_desktop/connection/add_device_dialogs.dart';
 import 'package:twinsill_desktop/connection/target_validator.dart';
-import 'package:twinsill_desktop/lan/connection_password.dart';
 import 'package:twinsill_desktop/lan/native_desktop.dart';
 import 'package:twinsill_desktop/ui/components/nd_components.dart';
 import 'package:twinsill_desktop/ui/nexdesk_theme.dart';
@@ -273,7 +272,7 @@ void main() {
     },
   );
   testWidgets(
-    'address tabs align, preserve group and remember but clear password and security',
+    'address tabs align, preserve group and remember but clear the single password field',
     (tester) async {
       AddDeviceSelection? result;
       await _show(
@@ -287,12 +286,11 @@ void main() {
       expect(_value(tester, 0), '731 048 295');
       await tester.enterText(_field(1), 'Ab12Cd');
       await tester.pumpAndSettle();
-      expect(find.byType(SecurityPasswordChoice), findsOneWidget);
+      expect(find.text('用安全密码验证'), findsNothing);
       expect(tester.widget<TextField>(_field(1)).obscureText, isTrue);
       await tester.tap(find.byTooltip('显示密码'));
       await tester.pumpAndSettle();
       expect(tester.widget<TextField>(_field(1)).obscureText, isFalse);
-      await tester.tap(find.text('用安全密码验证'));
       await tester.tap(find.text('记住密码'));
       await tester.enterText(_field(2), 'A\u0001\u0080${'组' * 52}');
       await tester.pump();
@@ -305,7 +303,6 @@ void main() {
       expect(_value(tester, 2), isEmpty);
       expect(_value(tester, 3), '  设计组  ');
       expect(tester.widget<NdCheckbox>(find.byType(NdCheckbox)).value, isFalse);
-      expect(find.byType(SecurityPasswordChoice), findsNothing);
       expect(tester.widget<TextField>(_field(2)).obscureText, isTrue);
       await tester.enterText(_field(0), '192.168.1.108:54001');
       expect(_value(tester, 0), '192.168.1.108');
@@ -315,12 +312,7 @@ void main() {
       expect(_value(tester, 1), '53980');
       await tester.enterText(_field(2), 'Ab12Cd');
       await tester.pumpAndSettle();
-      expect(
-        tester
-            .widget<SecurityPasswordChoice>(find.byType(SecurityPasswordChoice))
-            .value,
-        isFalse,
-      );
+      expect(find.text('用安全密码验证'), findsNothing);
       await tester.testTextInput.receiveAction(TextInputAction.done);
       await tester.pumpAndSettle();
       expect(result?.group, '设计组');
@@ -332,7 +324,6 @@ void main() {
           'lan': true,
           'group': '设计组',
           'code': 'Ab12Cd',
-          'security': false,
           'remember': false,
         },
       ]);

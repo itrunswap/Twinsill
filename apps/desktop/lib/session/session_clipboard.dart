@@ -8,8 +8,11 @@ import '../lan/clipboard_transfer.dart';
 import '../lan/local_clipboard_media.dart';
 import '../lan/native_collaboration.dart';
 import '../ui/components/nd_components.dart';
+import '../transfer/transfer_center.dart';
 import 'clipboard_downloads.dart';
+import 'native_file_offer.dart';
 import 'clipboard_image_transfer.dart';
+import 'quick_transfer_pill.dart';
 import 'session_display_controller.dart';
 import 'session_file_overlay.dart';
 import 'transfer_mini_pill.dart';
@@ -65,10 +68,41 @@ final class SessionClipboard extends ChangeNotifier {
   _ClipboardWatch? _watch;
   final _images = ClipboardImageTransfer();
   final _downloads = ClipboardDownloads();
+  final _fileOffer = NativeFileOffer();
+  ClipboardDownloads get transfers => _downloads;
+
+  // Keep queued copies bound to the grant that started this batch. Foreground
+  // input focus is transient and must not stop a transfer to the same viewer.
+  bool Function() quickAuthorization(
+    SessionDisplayController session, {
+    bool download = false,
+  }) {
+    final viewer = session.viewer;
+    final generation = session.info.generation;
+    final owner = WeakReference(session);
+    final source = WeakReference(this);
+    return () {
+      final current = owner.target;
+      final clipboard = source.target;
+      if (clipboard == null ||
+          clipboard._disposed ||
+          current == null ||
+          current.viewer != viewer ||
+          current.info.generation != generation ||
+          current.clipboard != clipboard) {
+        return false;
+      }
+      return download
+          ? current.info.quickFiles == 3 &&
+                current.allows(CollaborationCapability.clipboard)
+          : current.info.quickFiles & 1 != 0;
+    };
+  }
 
   void setEnabled(bool value) {
     if (_disposed || _enabled == value) return;
     _enabled = value;
+    if (!value) _fileOffer.revoke();
     notifyListeners();
   }
 
@@ -99,8 +133,16 @@ final class SessionClipboard extends ChangeNotifier {
         allowed() &&
         session.info.clipboardMediaSupported &&
         session.canControl &&
-        session.allows(CollaborationCapability.fileRead),
-    (transfer) => _downloads.download(context, transfer, session.launch.label),
+        (session.canReceiveCopiedFiles ||
+            session.allows(CollaborationCapability.fileRead)),
+    (transfer) => _downloads.download(
+      context,
+      transfer,
+      session.launch.label,
+      authorized: session.canReceiveCopiedFiles
+          ? quickAuthorization(session, download: true)
+          : null,
+    ),
   );
 
   /// Pause polling while the explicit menu action is in progress. The old
@@ -214,6 +256,7 @@ final class SessionClipboard extends ChangeNotifier {
     _watch?.stop();
     _watch = null;
     _images.dispose();
+    _fileOffer.revoke();
     _downloads.dispose();
     super.dispose();
   }
@@ -242,6 +285,79 @@ class _SessionClipboardBindingState extends State<SessionClipboardBinding>
   bool _foreground = true;
   SessionDisplayController get session => widget.session;
   _ClipboardWatch? _owned;
+  Timer? _outgoingCopy;
+  int _focusEpoch = 0;
+
+  void _cancelCopyProbe() {
+    _outgoingCopy?.cancel();
+    _outgoingCopy = null;
+    _focusEpoch++;
+  }
+
+  // Ctrl+C followed immediately by Alt+Tab can beat the 70 ms foreground
+  // poll. Finish only that explicit copy. No new local contents, file bytes
+  // or image data are sent or fetched while another app has focus.
+  void _finishFileCopy(_ClipboardWatch watch) {
+    final stamp = watch._local;
+    final before = watch._remote;
+    if (watch._copyIntent == null ||
+        before == null ||
+        stamp is! int ||
+        !watch.transfer.media ||
+        !_allowOffer) {
+      return;
+    }
+    _cancelCopyProbe();
+    final epoch = _focusEpoch;
+    bool eligible() =>
+        mounted &&
+        epoch == _focusEpoch &&
+        _owned == null &&
+        _allowOffer &&
+        session.clipboard._manual == null &&
+        session.viewer == watch.viewer &&
+        session.info.generation == watch.generation &&
+        LocalClipboardMedia.port?.sequence() == stamp;
+    final probe = ClipboardTransfer(
+      watch.transfer.backend,
+      watch.viewer,
+      eligible,
+      media: true,
+    );
+    Future<void> check(int remaining) async {
+      try {
+        if (!eligible()) return;
+        final next = await probe.probe();
+        if (!eligible()) return;
+        if (next.version == before.version) {
+          if (remaining > 0) {
+            _outgoingCopy = Timer(
+              const Duration(milliseconds: 180),
+              () => unawaited(check(remaining - 1)),
+            );
+          }
+        } else if (next.format == ClipboardFormat.files) {
+          final release = watch.offer.retireForReplacement(stamp);
+          try {
+            await watch.publish(next, stamp, true);
+          } finally {
+            release?.call();
+          }
+        }
+      } on CollaborationIssue {
+        // No implicit retry or content transfer after a failed handshake.
+      } on PlatformException {
+        // Clipboard ownership is best effort while the shell takes focus.
+      } on MissingPluginException {
+        // The window was closed.
+      }
+    }
+
+    _outgoingCopy = Timer(
+      const Duration(milliseconds: 90),
+      () => unawaited(check(2)),
+    );
+  }
 
   @override
   void initState() {
@@ -261,7 +377,9 @@ class _SessionClipboardBindingState extends State<SessionClipboardBinding>
   void _detach(SessionClipboardBinding old) {
     old.focus.removeListener(_sync);
     old.session.clipboard.removeListener(_sync);
+    _cancelCopyProbe();
     _stop(old.session.clipboard);
+    old.session.clipboard._fileOffer.revoke();
   }
 
   @override
@@ -303,13 +421,35 @@ class _SessionClipboardBindingState extends State<SessionClipboardBinding>
       session.info.clipboardSyncSupported &&
       session.allows(CollaborationCapability.clipboard);
 
+  bool get _allowOffer =>
+      mounted &&
+      widget.active &&
+      session.canReceiveCopiedFiles &&
+      session.clipboard.enabled &&
+      session.preferences.syncClipboard;
+
   void _sync() {
     final controller = session.clipboard;
     final backend = session.collaboration;
+    controller._fileOffer.revokeIfInactive();
+    if (!_allowOffer ||
+        _owned != null &&
+            (_owned!.viewer != session.viewer ||
+                _owned!.generation != session.info.generation)) {
+      controller._fileOffer.revoke();
+    }
     if (!_allowed || backend == null) {
+      final watch = _owned;
+      if (backend == null || !_allowOffer || controller._manual != null) {
+        _cancelCopyProbe();
+      } else if (watch != null &&
+          (!_foreground || !widget.focus.hasPrimaryFocus)) {
+        _finishFileCopy(watch);
+      }
       _stop(controller);
       return;
     }
+    _cancelCopyProbe();
     final viewer = session.viewer, generation = session.info.generation;
     if (_owned?.viewer == viewer &&
         _owned?.generation == generation &&
@@ -338,6 +478,38 @@ class _SessionClipboardBindingState extends State<SessionClipboardBinding>
       controller._images,
       (stamp) =>
           pasteSessionFiles(context, session, stamp, watch.transfer.active),
+      controller._fileOffer,
+      (revision, stamp, explicitCopy) async {
+        if (!_allowOffer ||
+            session.viewer != viewer ||
+            session.info.generation != generation ||
+            session.clipboard != controller) {
+          return false;
+        }
+        final center = TransferScope.of(context);
+        if (center == null) return false;
+        // After copying in the remote window, the user necessarily switches
+        // focus to the local shell. Keep only this specific offer alive.
+        final pipe = ClipboardTransfer(
+          backend,
+          viewer,
+          () =>
+              _allowOffer &&
+              session.viewer == viewer &&
+              session.info.generation == generation &&
+              session.clipboard == controller,
+          media: true,
+        );
+        return controller._fileOffer.install(
+          pipe: pipe,
+          revision: revision,
+          stamp: stamp,
+          explicitCopy: explicitCopy,
+          label: session.launch.label,
+          transfers: controller._downloads,
+          center: center,
+        );
+      },
     );
     controller._watch = _owned = watch;
     watch.start();
@@ -358,14 +530,20 @@ class _SessionClipboardBindingState extends State<SessionClipboardBinding>
       children: [
         widget.child,
         Positioned(
+          top: 0,
           left: 8,
           right: 8,
-          top: 10,
+          bottom: 10,
           child: ValueListenableBuilder(
             valueListenable: session.clipboard._downloads,
             builder: (context, center, _) =>
                 center == null || !center.tracks(session.viewer)
                 ? const SizedBox.shrink()
+                : session.info.quickFiles != 0 ||
+                      center
+                          .tasksFor(session.viewer)
+                          .any((t) => t.quickBatch != null)
+                ? QuickTransferPill(transfers: center, viewer: session.viewer)
                 : TransferMiniPill(
                     transfers: center,
                     viewer: session.viewer,
@@ -404,7 +582,11 @@ class _ClipboardWatch {
     this.notice,
     this.images,
     this.pasteFiles,
+    this.offer,
+    this.publish,
   );
+  final NativeFileOffer offer;
+  final Future<bool> Function(ClipboardRevision, int, bool) publish;
   final ClipboardImageTransfer images;
   final Future<void> Function(int stamp) pasteFiles;
   final ClipboardTransfer transfer;
@@ -460,6 +642,7 @@ class _ClipboardWatch {
   Future<bool> _exchange(bool paste) async {
     final previousLocal = _local;
     final previousRemote = _remote;
+    VoidCallback? release;
     try {
       transfer.check();
       final local = await _stamp();
@@ -475,7 +658,17 @@ class _ClipboardWatch {
       }
       _local = local;
       _remote = remote;
-      if (localChanged) _remoteCopy = false;
+      if (localChanged || remoteChanged) {
+        if (remoteChanged && !localChanged && offer.owns(local)) {
+          release = offer.retireForReplacement(local);
+        } else if (!offer.owns(local) || remoteChanged) {
+          offer.revoke();
+        }
+        _remoteCopy = offer.owns(local);
+      } else if (offer.owns(local)) {
+        // A paste back into the source application stays remote.
+        return transfer.active();
+      }
       if (localChanged || remoteChanged) _shared = false;
       // Baseline on entry. Never copy pre-existing text to a newly focused
       // machine unless the user explicitly asks to paste there.
@@ -484,13 +677,27 @@ class _ClipboardWatch {
           _remoteCopy = true;
           if (copyRequested &&
               remote.format == ClipboardFormat.png &&
+              transfer.media &&
               LocalClipboardMedia.port != null) {
-            await images.exchange(transfer, remote, local, _stamp, send: false);
+            await images.exchange(
+              transfer,
+              remote,
+              local,
+              _stamp,
+              send: false,
+              silent: true,
+            );
             _local = await _stamp();
             transfer.check();
             _shared = true;
-          } else if (copyRequested && remote.format == ClipboardFormat.files) {
-            notice('已在远端复制文件。获授权后可在「同步剪贴板」中取回。');
+          } else if (remote.format == ClipboardFormat.files && local is int) {
+            if (await publish(remote, local, copyRequested)) {
+              _local = await _stamp();
+              transfer.check();
+              _shared = true;
+            } else if (copyRequested) {
+              notice('可在「同步剪贴板」中取回已授权的文件。');
+            }
           }
           return transfer.active();
         }
@@ -530,6 +737,7 @@ class _ClipboardWatch {
             local,
             _stamp,
             send: true,
+            silent: true,
           );
           _shared = true;
           return transfer.active();
@@ -570,6 +778,8 @@ class _ClipboardWatch {
       if (paste && !_stopped) notice('无法访问本机剪贴板。');
     } on MissingPluginException {
       if (paste && !_stopped) notice('当前窗口无法访问剪贴板。');
+    } finally {
+      release?.call();
     }
     return false;
   }

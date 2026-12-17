@@ -4,20 +4,35 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:twinsill_desktop/assist/mac_permission_panel.dart';
+import 'package:twinsill_desktop/connection/desktop_maintenance.dart';
 import 'package:twinsill_desktop/connection/desktop_settings.dart';
+import 'package:twinsill_desktop/connection/session_permissions.dart';
 import 'package:twinsill_desktop/lan/host_controller.dart';
 import 'package:twinsill_desktop/lan/native_desktop.dart';
 import 'package:twinsill_desktop/lan/receiver_diagnostics.dart';
 import 'package:twinsill_desktop/settings/feedback_page.dart';
+import 'package:twinsill_desktop/ui/host_file_access_bar.dart';
+import 'package:twinsill_desktop/ui/theme/nd_theme.dart';
 
 class _Desktop extends Fake implements NativeDesktop {
   Map<String, Object?> settings = const DesktopSettings().toJson();
+  final trusted = <Map<String, Object?>>[];
 
   @override
   bool get supportsDirectory => true;
 
   @override
   Future<Object?> local(Map<String, Object?> request) async {
+    if (request['operation'] == 'trusted_devices') return trusted;
+    if (request['operation'] == 'revoke_trusted_device') {
+      trusted.removeWhere(
+        (device) =>
+            device['scope'] == request['scope'] &&
+            device['identity'] == request['identity'],
+      );
+      return null;
+    }
     if (request['operation'] == 'save_desktop_preferences') {
       settings = request['settings'] as Map<String, Object?>;
     }
@@ -43,24 +58,35 @@ class _Input extends Fake implements IOSink {
 class _Receiver extends Fake implements Process {
   _Receiver({
     bool ready = true,
+    this.permissions,
     this.crashOnApply = false,
     this.brokenInput = false,
   }) {
     if (ready) {
-      emit({'event': 'ready', 'managed': true, 'code': 'aBc123'});
+      emit({
+        'event': 'ready',
+        'managed': true,
+        'code': 'aBc123',
+        'supports_permission_status': permissions != null,
+      });
     }
   }
 
   final bool crashOnApply;
+  MacPermissionStatus? permissions;
+  int checks = 0;
   final bool brokenInput;
   final _events = StreamController<List<int>>();
   final _status = Completer<int>();
   bool stopped = false;
   final decisions = <Map<String, Object?>>[];
+  final stoppedFileSessions = <int>[];
+  final changes = <Map<String, Object?>>[];
   final applied = <Map<String, Object?>>[];
   final statusQueries = <int>[];
   final refreshed = <String>[];
   bool delaySave = false;
+  Completer<MacPermissionStatus>? nextPermissionCheck;
 
   void emit(Map<String, Object?> event) =>
       _events.add(utf8.encode('${jsonEncode(event)}\n'));
@@ -87,6 +113,32 @@ class _Receiver extends Fake implements Process {
       finish(0);
     } else if (command['command'] == 'decide') {
       decisions.add(command);
+    } else if (command['command'] == 'set_quick_files') {
+      changes.add(command);
+    } else if (command['command'] == 'stop_file_access') {
+      stoppedFileSessions.add(command['session'] as int);
+    } else if (command['command'] == 'permission_status') {
+      checks++;
+      if (nextPermissionCheck case final pending?) {
+        nextPermissionCheck = null;
+        unawaited(
+          pending.future.then(
+            (result) => emit({
+              'event': 'permission_status',
+              'request': command['request'],
+              'recording': result.recording,
+              'accessibility': result.accessibility,
+            }),
+          ),
+        );
+        return;
+      }
+      emit({
+        'event': 'permission_status',
+        'request': command['request'],
+        'recording': permissions?.recording,
+        'accessibility': permissions?.accessibility,
+      });
     } else if (command['command'] == 'settings_status') {
       statusQueries.add(command['request'] as int);
     } else if (command['command'] == 'refresh_source') {
@@ -111,6 +163,232 @@ class _Receiver extends Fake implements Process {
 }
 
 void main() {
+  const neither = (recording: false, accessibility: false);
+  const screenOnly = (recording: true, accessibility: false);
+  const both = (recording: true, accessibility: true);
+
+  Widget permissionPanel(HostController host, {bool settings = false}) =>
+      MaterialApp(
+        theme: buildNexDeskTheme(Brightness.light),
+        home: Scaffold(
+          body: SizedBox(
+            width: 305,
+            child: MacPermissionPanel(host: host, settings: settings),
+          ),
+        ),
+      );
+
+  testWidgets('Mac guides one grant at a time and rechecks on resume', (
+    tester,
+  ) async {
+    final receiver = _Receiver(permissions: neither);
+    final requests = <MacPermission?>[];
+    final opened = <MacPermission>[];
+    final host = HostController.withReceiver(
+      _Desktop(),
+      platform: 'macos',
+      startReceiver: () async => receiver,
+      listSources: () async => receiver.permissions!.recording
+          ? (
+              sources: const [HostSource('screen:7', 'Main')],
+              recordingDenied: false,
+            )
+          : (sources: const <HostSource>[], recordingDenied: true),
+      permissions: (permission) async {
+        requests.add(permission);
+        if (permission == MacPermission.recording) {
+          receiver.permissions = screenOnly;
+        }
+        return receiver.permissions!;
+      },
+      openPrivacy: (permission) async {
+        opened.add(permission);
+        return true;
+      },
+    );
+    await host.initialize();
+    await tester.pumpWidget(permissionPanel(host));
+    await tester.pump();
+    expect(receiver.checks, 1);
+    expect(requests, isEmpty);
+    expect(opened, isEmpty);
+    expect(find.text('设置录屏'), findsOneWidget);
+    expect(find.text('设置辅助功能'), findsOneWidget);
+    await tester.tap(find.text('稍后设置'));
+    await tester.pump();
+    expect(find.text('设置录屏'), findsNothing);
+    await tester.tap(find.text('继续设置'));
+    await tester.pump();
+    await tester.tap(find.text('设置录屏'));
+    await tester.pumpAndSettle();
+    expect(requests, [MacPermission.recording]);
+    expect(opened, isEmpty);
+    expect(find.text('设置录屏'), findsNothing);
+    expect(find.text('设置辅助功能'), findsOneWidget);
+    expect(receiver.refreshed, ['screen:7']);
+    await tester.tap(find.text('设置辅助功能'));
+    await tester.pumpAndSettle();
+    expect(requests, [MacPermission.recording, MacPermission.accessibility]);
+    expect(opened, [MacPermission.accessibility]);
+    expect(host.issue, isNull);
+    receiver.permissions = both;
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(host.permissionStatus, both);
+    expect(host.needsPermissionSetup, isFalse);
+    await host.checkSystemPermissions(request: MacPermission.recording);
+    await host.checkSystemPermissions(request: MacPermission.accessibility);
+    expect(requests, hasLength(2));
+    expect(find.text('设置辅助功能'), findsNothing);
+    await tester.pumpWidget(permissionPanel(host, settings: true));
+    expect(find.text('录屏与辅助功能均已授权。'), findsOneWidget);
+    receiver.permissions = neither;
+    await tester.tap(find.text('检查系统权限'));
+    await tester.pumpAndSettle();
+    expect(find.text('设置录屏'), findsOneWidget);
+    expect(receiver.refreshed.last, '');
+    expect(requests, hasLength(2));
+    host.dispose();
+    await tester.pump();
+  });
+
+  testWidgets('Mac uses the live receiver even after helper grants', (
+    tester,
+  ) async {
+    final receiver = _Receiver(permissions: screenOnly);
+    final host = HostController.withReceiver(
+      _Desktop(),
+      platform: 'macos',
+      startReceiver: () async => receiver,
+      permissions: (permission) async => both,
+    );
+    await host.initialize();
+    await tester.pump();
+    await host.checkSystemPermissions(request: MacPermission.accessibility);
+    expect(host.permissionStatus, screenOnly);
+    expect(host.permissionIssue, contains('重新打开'));
+    receiver.permissions = null;
+    await host.checkSystemPermissions();
+    expect(host.permissionStatus, isNull);
+    expect(host.permissionIssue, contains('无法确认'));
+    expect(host.issue, isNull);
+    receiver.permissions = both;
+    await host.checkSystemPermissions();
+    expect(host.permissionIssue, isNull);
+    expect(host.needsPermissionSetup, isFalse);
+    host.dispose();
+    await tester.pump();
+  });
+
+  testWidgets('Mac outgoing only stays passive until receiving is enabled', (
+    tester,
+  ) async {
+    final desktop = _Desktop()
+      ..settings = const DesktopSettings(
+        idReceiveDisabled: true,
+        lanAllowed: false,
+        permissions: DesktopPermissions(incoming: SessionPermissions.viewing),
+      ).toJson();
+    final receiver = _Receiver(permissions: screenOnly);
+    final requests = <MacPermission?>[];
+    final host = HostController.withReceiver(
+      desktop,
+      platform: 'macos',
+      startReceiver: () async => receiver,
+      permissions: (item) async {
+        requests.add(item);
+        return both;
+      },
+    );
+    await host.initialize();
+    await tester.pump();
+    expect(receiver.checks, 0);
+    expect(host.needsPermissionSetup, isFalse);
+    expect(
+      await host.saveSettings(host.settings.withLanListener(lanAllowed: true)),
+      isNull,
+    );
+    await tester.pump();
+    expect(receiver.checks, 1);
+    expect(host.needsPermissionSetup, isFalse);
+    await host.checkSystemPermissions(request: MacPermission.accessibility);
+    expect(requests, isEmpty);
+    expect(
+      await host.saveSettings(
+        host.settings.withLanListener(permissions: const DesktopPermissions()),
+      ),
+      isNull,
+    );
+    await tester.pump();
+    expect(host.needsPermissionSetup, isTrue);
+    expect(requests, isEmpty);
+    host.dispose();
+    await tester.pump();
+  });
+
+  testWidgets('Mac never attributes helper grants to an old live receiver', (
+    tester,
+  ) async {
+    final calls = <MacPermission?>[];
+    final host = HostController.withReceiver(
+      _Desktop(),
+      platform: 'macos',
+      startReceiver: () async => _Receiver(),
+      permissions: (request) async {
+        calls.add(request);
+        return both;
+      },
+    );
+    await host.initialize();
+    await tester.pumpWidget(permissionPanel(host));
+    await tester.pump();
+    expect(calls, isEmpty);
+    expect(host.permissionStatus, isNull);
+    expect(host.permissionIssue, contains('更新后请完全退出'));
+    expect(find.text('设置录屏'), findsNothing);
+    expect(find.text('设置辅助功能'), findsNothing);
+    expect(host.issue, isNull);
+    host.dispose();
+    await tester.pump();
+  });
+
+  testWidgets(
+    'Mac ignores a stale probe and a prompt completed after shutdown',
+    (tester) async {
+      final first = Completer<MacPermissionStatus>();
+      final requested = Completer<MacPermissionStatus>();
+      final receiver = _Receiver(permissions: screenOnly)
+        ..nextPermissionCheck = first;
+      final calls = <MacPermission?>[];
+      final host = HostController.withReceiver(
+        _Desktop(),
+        platform: 'macos',
+        startReceiver: () async => receiver,
+        permissions: (request) async {
+          calls.add(request);
+          return requested.future;
+        },
+      );
+      await host.initialize();
+      await host.checkSystemPermissions();
+      first.complete(both);
+      await tester.pump();
+      expect(host.permissionStatus, screenOnly);
+      final pending = host.checkSystemPermissions(
+        request: MacPermission.accessibility,
+      );
+      await host.checkSystemPermissions(request: MacPermission.accessibility);
+      expect(receiver.checks, 2);
+      expect(calls, [MacPermission.accessibility]);
+      host.dispose();
+      requested.complete(both);
+      await pending;
+      await tester.pump();
+      expect(calls, hasLength(1));
+    },
+  );
+
   for (final enabling in [true, false]) {
     testWidgets(
       'late LAN ${enabling ? 'enable' : 'disable'} reconciles only its own revision',
@@ -388,6 +666,437 @@ void main() {
     await tester.pump(const Duration(seconds: 30));
     expect(launches, 1);
   });
+
+  testWidgets('manual desktop viewing is bounded before saving a trust grant', (
+    tester,
+  ) async {
+    final receiver = _Receiver();
+    final host = HostController.withReceiver(
+      _Desktop(),
+      platform: 'macos',
+      startReceiver: () async => receiver,
+    );
+    await host.initialize();
+    const event = {
+      'event': 'request',
+      'peer': '10.0.0.1',
+      'request_input': true,
+      'can_input': false,
+      'displays': true,
+      'capabilities': 63,
+      'controller': 'trusted-candidate',
+    };
+    receiver.emit({...event, 'request': 1});
+    await tester.pump();
+    final unavailable = host.request!;
+    expect(unavailable.controlNotice, contains('辅助功能'));
+    expect(unavailable.canControl, isFalse);
+    host.decide(
+      unavailable,
+      'view',
+      capabilities: 255,
+      rememberController: true,
+    );
+    expect(receiver.decisions.single, {
+      'command': 'decide',
+      'request': 1,
+      'decision': 'view',
+      'capabilities': 1,
+      'remember_controller': true,
+    });
+    receiver.emit({'event': 'request_closed', 'request': 1});
+    receiver.emit({
+      ...event,
+      'request': 2,
+      'can_input': true,
+      'capabilities': 62,
+    });
+    await tester.pump();
+    expect(host.request!.canControl, isTrue);
+    host.decide(host.request!, 'view', capabilities: 63);
+    expect(receiver.decisions.last, {
+      'command': 'decide',
+      'request': 2,
+      'decision': 'view',
+    });
+    receiver.emit({'event': 'request_closed', 'request': 2});
+    host.settings = const DesktopSettings(
+      permissions: DesktopPermissions(incoming: SessionPermissions.viewing),
+    );
+    receiver.emit({...event, 'request': 3, 'can_input': true});
+    await tester.pump();
+    expect(host.request!.canControl, isFalse);
+    expect(host.request!.controlNotice, contains('本机已关闭'));
+    host.decide(
+      host.request!,
+      'control',
+      capabilities: 63,
+      rememberController: true,
+    );
+    expect(receiver.decisions.last, {
+      'command': 'decide',
+      'request': 3,
+      'decision': 'deny',
+    });
+    host.dispose();
+    await tester.pump();
+  });
+
+  testWidgets(
+    'approval uses the receiver input reason and supports older receivers',
+    (tester) async {
+      final receiver = _Receiver();
+      final host = HostController.withReceiver(
+        _Desktop(),
+        platform: 'macos',
+        startReceiver: () async => receiver,
+      );
+      await host.initialize();
+      for (final (request, reason, displays, expected) in [
+        (1, 'input_disabled', true, '本机已关闭'),
+        (2, 'input_requires_screen', false, '选择具体显示器'),
+        (3, 'input_unavailable', true, '辅助功能'),
+        (4, null, false, '选择具体显示器'),
+        (5, null, true, '辅助功能'),
+        (6, null, true, null),
+      ]) {
+        receiver.emit({
+          'event': 'request',
+          'request': request,
+          'peer': '127.0.0.1',
+          'request_input': expected != null,
+          'can_input': false,
+          'displays': displays,
+          'input_notice': ?reason,
+        });
+        await tester.pump();
+        expect(host.request!.canControl, isFalse);
+        expect(
+          host.request!.controlNotice,
+          expected == null ? isNull : contains(expected),
+        );
+        receiver.emit({'event': 'request_closed', 'request': request});
+      }
+      host.dispose();
+      await tester.pump();
+    },
+  );
+
+  testWidgets('file consent and terminal consent never inherit desktop trust', (
+    tester,
+  ) async {
+    final receiver = _Receiver();
+    final host = HostController.withReceiver(
+      _Desktop(),
+      platform: 'windows',
+      startReceiver: () async => receiver,
+    );
+    await host.initialize();
+    for (final (request, requested, granted) in [
+      (1, 12, 12),
+      (2, 128, 128),
+      (3, 66, 64),
+    ]) {
+      receiver.emit({
+        'event': 'request',
+        'request': request,
+        'peer': '127.0.0.1',
+        'video_enabled': request == 3,
+        'capabilities': requested,
+        'controller': 'candidate',
+        if (request == 1) 'share': '/Users/shared',
+        if (request == 2)
+          'delivery': [
+            ['hello.txt', 4],
+          ],
+      });
+      await tester.pump();
+      host.decide(
+        host.request!,
+        'view',
+        capabilities: 255,
+        rememberController: true,
+        saveTo: 'test-inbox',
+      );
+      expect(receiver.decisions.last, {
+        'command': 'decide',
+        'request': request,
+        'decision': 'view',
+        'capabilities': granted,
+        if (request == 2) 'save_to': 'test-inbox',
+      });
+      receiver.emit({'event': 'request_closed', 'request': request});
+    }
+    host.dispose();
+    await tester.pump();
+  });
+
+  testWidgets(
+    'file approval requires a scope, caps the decision and separates trust',
+    (tester) async {
+      final receiver = _Receiver();
+      final host = HostController.withReceiver(
+        _Desktop(),
+        platform: 'windows',
+        startReceiver: () async => receiver,
+      );
+      await host.initialize();
+      for (final id in [1, 2, 3, 4]) {
+        host.settings = DesktopSettings(
+          fileAccessScope: id == 2
+              ? FileAccessScope.fullSystem
+              : FileAccessScope.askEachTime,
+          permissions: const DesktopPermissions(
+            incoming: SessionPermissions(control: true, capabilities: 4 | 128),
+          ),
+        );
+        receiver.emit({
+          'event': 'request',
+          'request': id,
+          'peer': '127.0.0.1',
+          'video_enabled': false,
+          'capabilities': 12,
+          'controller': 'candidate',
+          'ask_file_access': id != 2,
+          'can_remember_files': true,
+          if (id != 3) 'share': '',
+        });
+        await tester.pump();
+        final request = host.request!;
+        expect(request.capabilities, 4);
+        expect(request.canRemember, id == 2);
+        host.decide(
+          request,
+          id == 4 ? 'deny' : 'view',
+          capabilities: 255,
+          rememberController: true,
+        );
+        expect(receiver.decisions.last, {
+          'command': 'decide',
+          'request': id,
+          'decision': id >= 3 ? 'deny' : 'view',
+          if (id < 3) 'capabilities': 4,
+          if (id == 1) 'confirm_file_access': true,
+          if (id == 2) 'remember_controller': true,
+        });
+        receiver.emit({'event': 'request_closed', 'request': id});
+      }
+      host.dispose();
+      await tester.pump();
+    },
+  );
+
+  testWidgets('direct file choices are bound to an active controlled desktop', (
+    tester,
+  ) async {
+    final receiver = _Receiver();
+    final host = HostController.withReceiver(
+      _Desktop(),
+      platform: 'windows',
+      startReceiver: () async => receiver,
+    );
+    await host.initialize();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(width: 430, child: HostFileAccessBar(host: host)),
+        ),
+      ),
+    );
+    const incoming = {
+      'event': 'request',
+      'peer': '测试设备',
+      'request_input': true,
+      'can_input': true,
+      'displays': true,
+      'capabilities': 51,
+      'quick_limit': 'both',
+    };
+    receiver.emit({...incoming, 'request': 4});
+    await tester.pump();
+    expect(host.request!.quickLimit, QuickFiles.both);
+    host.decide(
+      host.request!,
+      'view',
+      capabilities: 51,
+      quickFiles: QuickFiles.both,
+    );
+    expect(receiver.decisions.last.containsKey('quick_files'), isFalse);
+    receiver.emit({'event': 'request_closed', 'request': 4});
+    receiver.emit({...incoming, 'request': 5});
+    await tester.pump();
+    host.decide(
+      host.request!,
+      'control',
+      capabilities: 51,
+      quickFiles: QuickFiles.receive,
+    );
+    expect(receiver.decisions.last['quick_files'], 'receive');
+    const active = {
+      'event': 'active',
+      'peer': '设备',
+      'request': 5,
+      'grant': 'control',
+      'video_enabled': true,
+      'capabilities': 51,
+    };
+    receiver.emit(active);
+    receiver.emit({
+      'event': 'quick_request',
+      'request': 5,
+      'quick_limit': 'both',
+    });
+    await tester.pumpAndSettle();
+    expect(host.fileSessions, isEmpty);
+    expect(host.quickSessions.single.limit, QuickFiles.both);
+    await tester.tap(find.text('仅接收'));
+    expect(receiver.changes.single, {
+      'command': 'set_quick_files',
+      'session': 5,
+      'mode': 'receive',
+    });
+    receiver.emit({...active, 'quick_files': 'receive'});
+    await tester.pumpAndSettle();
+    expect(find.text('允许双向'), findsNothing);
+    host.setQuickFiles(5, QuickFiles.both);
+    expect(receiver.changes, hasLength(1));
+    await tester.tap(find.text('停止传文件'));
+    expect(receiver.changes.last['mode'], 'off');
+    receiver.emit({...active, 'quick_files': 'off'});
+    await tester.pumpAndSettle();
+    expect(host.quickSessions, isEmpty);
+    expect(host.peer, '设备');
+    expect(receiver.stoppedFileSessions, isEmpty);
+    host.dispose();
+    await tester.pump();
+  });
+
+  testWidgets(
+    'stop a single file manager while another, a delivery and desktop are open',
+    (tester) async {
+      final receiver = _Receiver();
+      final host = HostController.withReceiver(
+        _Desktop(),
+        platform: 'windows',
+        startReceiver: () async => receiver,
+      );
+      await host.initialize();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(width: 360, child: HostFileAccessBar(host: host)),
+          ),
+        ),
+      );
+      for (final (id, caps) in [(1, 51), (2, 128), (3, 4), (4, 12)]) {
+        receiver.emit({
+          'event': id == 3 ? 'starting' : 'active',
+          'request': id,
+          'peer': '设备$id',
+          'video_enabled': id == 1,
+          'grant': id == 1 ? 'control' : 'view',
+          'capabilities': caps,
+          'unattended': id == 4,
+          'share': id == 3 ? '/Users/shared' : '',
+        });
+      }
+      await tester.pumpAndSettle();
+      expect(host.peer, '设备1');
+      expect(host.fileSessions.map((s) => s.id), [3, 4]);
+      final restricted = host.settings.withLanListener(
+        fileAccessScope: FileAccessScope.shareRoot,
+        shareRoot: '/Users/sandbox',
+        permissions: const DesktopPermissions(
+          incoming: SessionPermissions(
+            control: true,
+            capabilities: 51 | 4 | 128,
+          ),
+        ),
+      );
+      expect(host.affectsCurrentSession(restricted), isTrue);
+      expect(
+        host.affectsCurrentSession(restricted, ignoreFileAccess: true),
+        isFalse,
+      );
+      expect(
+        host.affectsCurrentSession(
+          restricted.withLanListener(port: 54001),
+          ignoreFileAccess: true,
+        ),
+        isTrue,
+      );
+      expect(find.textContaining('只读 · /Users/shared'), findsOneWidget);
+      expect(find.textContaining('读写 · 免确认 · 本机全部可用目录'), findsOneWidget);
+      final stop = find.text('停止文件访问');
+      expect(stop, findsNWidgets(2));
+      host.stopFileAccess(1);
+      host.stopFileAccess(2);
+      host.stopFileAccess(99);
+      await tester.tap(stop.first);
+      receiver.emit({'event': 'ended', 'request': 3});
+      await tester.pumpAndSettle();
+      host.stopFileAccess(3);
+      expect(receiver.stoppedFileSessions, [3]);
+      expect(host.peer, '设备1');
+      expect(stop, findsOneWidget);
+      expect(find.textContaining('设备4'), findsOneWidget);
+      receiver.emit({'event': 'ended', 'request': 4});
+      await tester.pumpAndSettle();
+      expect(stop, findsNothing);
+      expect(host.peer, '设备1');
+      await tester.pumpWidget(const SizedBox.shrink());
+      host.dispose();
+      await tester.pump();
+    },
+  );
+
+  testWidgets(
+    'file-only trust shows scope and expires independently of desktop trust',
+    (tester) async {
+      final desktop = _Desktop();
+      desktop.trusted.addAll([
+        {
+          'identity': '0123456789abcdef',
+          'scope': 'lan',
+          'desktop_trusted': false,
+          'file_capabilities': 4,
+          'file_expires_at': 2208988800,
+          'file_access_scope': 'share_root',
+          'share_root': '/Users/shared',
+        },
+        {
+          'identity': '0123456789abcdef',
+          'scope': 'https://twinsill.example',
+          'desktop_trusted': true,
+          'input': true,
+          'expires_at': 2208988800,
+          'file_capabilities': 12,
+          'file_expires_at': 2240611200,
+          'file_access_scope': 'full_system',
+        },
+      ]);
+      final host = HostController(desktop, defaultDirectory: '');
+      addTearDown(host.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: TrustedDevicesDialog(host: host)),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('仅观看'), findsNothing);
+      expect(find.textContaining('桌面 · 可控制'), findsOneWidget);
+      expect(find.textContaining('文件 · 只读 · /Users/shared'), findsOneWidget);
+      expect(find.textContaining('文件 · 读写 · 本机全部可用目录'), findsOneWidget);
+      await tester.tap(find.text('撤销').first);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('全部桌面和文件授权'), findsOneWidget);
+      await tester.tap(find.text('撤销授权'));
+      await tester.pumpAndSettle();
+      expect(desktop.trusted.single['scope'], 'https://twinsill.example');
+      expect(find.textContaining('/Users/shared'), findsNothing);
+      expect(find.text('撤销'), findsOneWidget);
+    },
+  );
 
   testWidgets('only the current receiver can accept a recycled request ID', (
     tester,

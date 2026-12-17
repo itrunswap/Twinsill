@@ -33,7 +33,9 @@ void main() {
       expect(test.native.requests.last['operation'], 'target_conflicts');
       await test.press('保留两份');
       await test.press('替换同名文件，合并同名目录');
-      await test.press('开始传输');
+      expect(find.textContaining('原内容无法恢复'), findsOneWidget);
+      expect(test.native.submitted, isEmpty);
+      await test.press('确认替换并传输');
       final command = test.native.submitted.single['transfer'] as Map;
       expect(command['conflict'], 'replace');
       expect(command['items'], ['a.txt', 'z.txt', 'x.txt']);

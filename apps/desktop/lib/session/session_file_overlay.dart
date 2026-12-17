@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -17,20 +19,83 @@ class RemoteFileTransferScope extends InheritedWidget {
   const RemoteFileTransferScope({
     super.key,
     required this.request,
+    this.openSender,
     required super.child,
   });
 
   final RemoteFileTransfer request;
+  final Future<bool> Function(int viewer)? openSender;
 
   @override
   bool updateShouldNotify(RemoteFileTransferScope oldWidget) =>
-      oldWidget.request != request;
+      oldWidget.request != request || oldWidget.openSender != openSender;
+}
+
+/// Keep a send on the same approved video session. An unapproved or legacy
+/// connection can still explicitly start a separate delivery in File Center.
+void sendSessionPaths(
+  BuildContext context,
+  SessionDisplayController session,
+  List<String> paths,
+) {
+  if (!context.mounted || paths.isEmpty || !session.canSendQuickFiles) return;
+  try {
+    session.clipboard.transfers.upload(
+      context,
+      session.viewer,
+      session.launch.label,
+      paths,
+      authorized: session.clipboard.quickAuthorization(session),
+    );
+  } on CollaborationIssue catch (error) {
+    NdToastOverlay.show(
+      context,
+      error.code == 'limit' ? '一次最多发送 32 项，或等待当前队列完成后再试。' : error.message,
+    );
+  }
+}
+
+Future<void> openSessionSender(
+  BuildContext context,
+  SessionDisplayController session, {
+  bool folder = false,
+}) async {
+  if (!context.mounted || !session.canOpenFileManager) return;
+  session.release();
+  if (session.canSendQuickFiles) {
+    final viewer = session.viewer, generation = session.info.generation;
+    try {
+      final paths = folder
+          ? <String>[?await NativePreview.selectDirectory()]
+          : await NativePreview.selectFiles();
+      if (!context.mounted || paths.isEmpty) return;
+      if (session.viewer != viewer ||
+          session.info.generation != generation ||
+          !session.canSendQuickFiles) {
+        NdToastOverlay.show(context, '会话已变化，未发送所选文件。');
+        return;
+      }
+      sendSessionPaths(context, session, paths);
+    } on PlatformException {
+      if (context.mounted) NdToastOverlay.show(context, '无法打开文件选择器，请尝试拖入文件。');
+    } on MissingPluginException {
+      if (context.mounted) NdToastOverlay.show(context, '当前窗口不支持文件选择，请尝试拖入文件。');
+    }
+    return;
+  }
+  final local = context
+      .getInheritedWidgetOfExactType<RemoteFileTransferScope>();
+  final opened =
+      await (local?.openSender?.call(session.viewer) ??
+          FileTransferWindow.openSender(session.launch.viewer, session.viewer));
+  if (!opened && context.mounted) {
+    NdToastOverlay.show(context, '无法打开文件中心，请从主窗口选择接收设备。');
+  }
 }
 
 const fileConnectionFailure = '未能建立独立文件连接，请检查被控权限或尝试从文件中心连接。';
 
-/// Explorer/Finder copies go through the exact same companion viewer as a
-/// drop. Never send an OS path through the peer clipboard or replay a V key.
+/// Treat a file paste as a copy, never as text or a second V key.
 Future<void> pasteSessionFiles(
   BuildContext context,
   SessionDisplayController session,
@@ -49,7 +114,8 @@ Future<void> pasteSessionFiles(
       session.clipboard.enabled &&
       session.preferences.syncClipboard &&
       session.allows(CollaborationCapability.clipboard) &&
-      session.allows(CollaborationCapability.fileWrite);
+      (session.canSendQuickFiles ||
+          session.allows(CollaborationCapability.fileWrite));
   if (!active() || board == null) {
     if (context.mounted) NdToastOverlay.show(context, '本次会话未授权上传，请使用文件中心。');
     return;
@@ -63,9 +129,14 @@ Future<void> pasteSessionFiles(
     return;
   }
   if (paths.length > TransferCenter.maxFiles) {
-    throw const CollaborationIssue('limit');
+    NdToastOverlay.show(context, '一次最多发送 32 项，请分批复制。');
+    return;
   }
   session.release();
+  if (session.canSendQuickFiles) {
+    sendSessionPaths(context, session, paths);
+    return;
+  }
   final label = session.launch.label;
   final accepted = await confirmClipboardFiles(
     context,
@@ -132,14 +203,22 @@ Future<int?> requestSessionFiles(
   final local =
       request ??
       context.getInheritedWidgetOfExactType<RemoteFileTransferScope>()?.request;
+  final source = session.viewer;
+  // Existing file windows open immediately. Only surface a wait notice if
+  // the independent request is still pending on the same desktop.
+  final pending = paths.isEmpty && !session.hasFileGrant
+      ? Timer(const Duration(milliseconds: 450), () {
+          if (context.mounted &&
+              session.displayAvailable &&
+              session.viewer == source) {
+            NdToastOverlay.show(context, '正在申请文件传输，请等待对方授权。');
+          }
+        })
+      : null;
   try {
     final result = await (local != null
-        ? local(session.viewer, paths)
-        : FileTransferWindow.fromRemote(
-            session.launch.viewer,
-            session.viewer,
-            paths,
-          ));
+        ? local(source, paths)
+        : FileTransferWindow.fromRemote(session.launch.viewer, source, paths));
     if (result == null && context.mounted) {
       NdToastOverlay.show(context, fileConnectionFailure);
     }
@@ -149,6 +228,8 @@ Future<int?> requestSessionFiles(
       NdToastOverlay.show(context, error.message ?? '文件连接失败。');
     }
     return null;
+  } finally {
+    pending?.cancel();
   }
 }
 
@@ -222,9 +303,20 @@ class _SessionFileAreaState extends State<SessionFileArea> {
   Future<void> _upload(List<String> paths) async {
     final session = widget.session;
     final source = session.viewer;
+    if (widget.active &&
+        session.info.canRequestQuickFiles &&
+        session.canControl) {
+      NdToastOverlay.show(context, '对方尚未允许传文件。请在会话菜单中点「申请本次传文件」。');
+      return;
+    }
     if (!widget.active ||
         !session.displayAvailable ||
-        !session.allows(CollaborationCapability.fileWrite)) {
+        (!session.canSendQuickFiles &&
+            !session.allows(CollaborationCapability.fileWrite))) {
+      return;
+    }
+    if (session.canSendQuickFiles) {
+      sendSessionPaths(context, session, paths);
       return;
     }
     final viewer = await requestSessionFiles(context, session, paths: paths);
@@ -244,16 +336,33 @@ class _SessionFileAreaState extends State<SessionFileArea> {
       children: [
         WindowFileDrop(
           acceptLegacyDrop: widget.acceptLegacyDrop,
+          requireHover: session.canSendQuickFiles,
+          onRejectedDrop: () =>
+              NdToastOverlay.show(context, '无法确认拖放目标，未发送。请重新拖入或从会话菜单发送。'),
+          identity: (
+            session.viewer,
+            session.info.generation,
+            session.info.quickFiles,
+          ),
           enabled:
               widget.active &&
               session.displayAvailable &&
-              session.allows(CollaborationCapability.fileWrite),
+              (session.canSendQuickFiles ||
+                  session.info.canRequestQuickFiles && session.canControl ||
+                  session.allows(CollaborationCapability.fileWrite)),
           onDrop: _upload,
           builder: (context, hovering) => Stack(
             fit: StackFit.expand,
             children: [
               widget.child,
-              if (hovering) const NdDropZone.overlay(label: '松开上传到当前设备'),
+              if (hovering)
+                NdDropZone.overlay(
+                  label: session.canSendQuickFiles
+                      ? '松开发送到「${session.launch.label}」的收件目录 · 同名保留两份'
+                      : session.info.canRequestQuickFiles
+                      ? '尚未授权，请在会话菜单中申请本次传文件'
+                      : '松开上传到当前设备',
+                ),
             ],
           ),
         ),

@@ -36,7 +36,7 @@ class _AddDeviceDialogState extends State<AddDeviceDialog> {
   late final _port = TextEditingController(text: widget.defaultPort.toString());
   final _password = TextEditingController();
   final _group = TextEditingController();
-  bool _security = false, _obscure = true;
+  bool _obscure = true;
   late bool _remember = widget.allowRememberPassword;
 
   @override
@@ -165,7 +165,7 @@ class _AddDeviceDialogState extends State<AddDeviceDialog> {
   AssistTarget? get _target {
     final validator = widget.validator;
     if (validator == null ||
-        widget.requestPassword && !isSecurityPassword(_password.text)) {
+        widget.requestPassword && !isConnectionPassword(_password.text)) {
       return null;
     }
     final target = LanTarget.fromFields(_ip.text, _port.text);
@@ -185,7 +185,6 @@ class _AddDeviceDialogState extends State<AddDeviceDialog> {
       address: address,
       port: _lan ? target.port : '0',
       code: _password.text,
-      security: _security,
       remember:
           widget.requestPassword && widget.allowRememberPassword && _remember,
     );
@@ -270,7 +269,6 @@ class _AddDeviceDialogState extends State<AddDeviceDialog> {
                 _pasteRevision++;
                 _lan = lan;
                 _password.clear();
-                _security = false;
                 _obscure = true;
               });
             },
@@ -308,35 +306,24 @@ class _AddDeviceDialogState extends State<AddDeviceDialog> {
               enableSuggestions: false,
               autocorrect: false,
               label: '密码',
-              hint: '设备连接密码',
+              hint: '请输入连接密码',
               suffix: NdIconButton(
                 size: NdButtonSize.sm,
                 tooltip: _obscure ? '显示密码' : '隐藏密码',
                 glyph: _obscure ? NdGlyph.eye : NdGlyph.eyeOff,
                 onPressed: () => setState(() => _obscure = !_obscure),
               ),
-              onChanged: (_) => setState(() => _security = false),
+              onChanged: (_) => setState(() {}),
               onSubmitted: (_) => _submit(),
             ),
           if (widget.showGroup) _GroupInput(_group, _submit),
           if (widget.requestPassword)
-            Row(
-              children: [
-                Expanded(
-                  child: NdCheckbox(
-                    label: '记住密码',
-                    value: widget.allowRememberPassword && _remember,
-                    onChanged: widget.allowRememberPassword
-                        ? (value) => setState(() => _remember = value)
-                        : null,
-                  ),
-                ),
-                if (isTemporaryPassword(_password.text))
-                  SecurityPasswordChoice(
-                    value: _security,
-                    onChanged: (value) => setState(() => _security = value),
-                  ),
-              ],
+            NdCheckbox(
+              label: '记住密码',
+              value: widget.allowRememberPassword && _remember,
+              onChanged: widget.allowRememberPassword
+                  ? (value) => setState(() => _remember = value)
+                  : null,
             ),
         ],
       ),

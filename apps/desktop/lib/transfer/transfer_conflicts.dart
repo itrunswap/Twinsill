@@ -30,9 +30,11 @@ Future<String?> chooseTransferConflict(
             child: const Text('取消'),
           ),
           NdButton(
-            variant: NdButtonVariant.accent,
+            variant: policy == 'replace'
+                ? NdButtonVariant.danger
+                : NdButtonVariant.accent,
             onPressed: () => Navigator.pop(context, policy),
-            child: const Text('开始传输'),
+            child: Text(policy == 'replace' ? '确认替换并传输' : '开始传输'),
           ),
         ],
         child: Column(
@@ -40,13 +42,7 @@ Future<String?> chooseTransferConflict(
           mainAxisSize: MainAxisSize.min,
           spacing: NdSpace.sm,
           children: [
-            Text(
-              '目标目录  $destination',
-              maxLines: clipboardItems == null ? 2 : null,
-              overflow: clipboardItems == null
-                  ? TextOverflow.ellipsis
-                  : TextOverflow.visible,
-            ),
+            Text('目标目录  $destination'),
             if (clipboardItems != null) ...[
               Text(
                 '从剪贴板上传 ${clipboardItems.length} 个项目',
@@ -76,7 +72,12 @@ Future<String?> chooseTransferConflict(
                     update(() => policy = value ?? 'keep_both'),
               ),
               if (policy == 'replace')
-                const Text('仅替换以上项目，合并目录时会替换其中的同名文件。其他新增冲突将保留两份。'),
+                Text(
+                  '将替换以上项目和合并目录中的同名文件，原内容无法恢复。其他新增冲突将保留两份。',
+                  style: NdTextStyle.body.copyWith(
+                    color: context.nd.dangerText,
+                  ),
+                ),
             ],
           ],
         ),

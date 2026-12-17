@@ -11,7 +11,7 @@ use nexdesk_session::{
     DesktopRequest,
     collaboration::Capabilities,
     connect_routed,
-    pairing::{AccessCode, HostIdentity},
+    pairing::{ConnectionSecret, HostIdentity},
 };
 use zeroize::Zeroizing;
 
@@ -88,7 +88,7 @@ struct Target {
 impl Target {
     async fn connect(
         self,
-        code: AccessCode,
+        code: ConnectionSecret,
         confirm: impl AsyncFnOnce(HostIdentity) -> bool,
         waiting: impl FnOnce(),
     ) -> Result<nexdesk_session::ConnectedDesktop> {
@@ -110,6 +110,7 @@ impl Target {
                 start_chroma_444: self.start_chroma_444,
                 native_diagnostics: None,
                 file_transfer_peer: None,
+                delivery: &[],
                 video_enabled: true,
             },
             async move |identity| pin.is_some() || confirm(identity).await,
@@ -170,8 +171,8 @@ async fn run(command: &str, server: &str, device: &str, flags: &[String]) -> Res
     let backend = backend.unwrap_or_else(render::Backend::detect);
     target.start_chroma_444 = command == "view" && backend != render::Backend::Ansi;
     let code = tokio::task::spawn_blocking(|| {
-        let temporary = Zeroizing::new(rpassword::prompt_password("Connection password: ")?);
-        AccessCode::parse(temporary.as_bytes()).map_err(|_| invalid("enter six letters or digits"))
+        let input = Zeroizing::new(rpassword::prompt_password("Connection password: ")?);
+        parse_password(&input)
     })
     .await??;
     let connected = target
@@ -195,6 +196,11 @@ async fn run(command: &str, server: &str, device: &str, flags: &[String]) -> Res
     } else {
         desktop::run(connected, backend).await
     }
+}
+
+fn parse_password(input: &str) -> io::Result<ConnectionSecret> {
+    ConnectionSecret::entered(input.as_bytes())
+        .map_err(|_| invalid("enter 6 to 24 printable ASCII characters without spaces"))
 }
 
 fn invalid(message: &'static str) -> io::Error {

@@ -141,7 +141,7 @@ mod tests {
 
         let other = select(screen, offer, false, missing).await;
         assert!(other.updates.is_none() && other.fallback.is_none());
-        let (_sender, receiver) = watch::channel(CursorKind::Hand);
+        let (samples, receiver) = watch::channel(CursorKind::TemporarilyHidden);
         let live = select(
             screen,
             offer,
@@ -149,11 +149,13 @@ mod tests {
             std::future::ready(Some(Arc::new(receiver))),
         )
         .await;
-        assert_eq!(
-            live.updates.as_ref().map(|c| *c.borrow()),
-            Some(CursorKind::Hand)
-        );
         assert!(live.fallback.is_none());
+        let current = || live.updates.as_ref().map(|c| *c.borrow());
+        assert_eq!(current(), Some(CursorKind::TemporarilyHidden));
+        publish_sample(&samples, None);
+        assert_eq!(current(), Some(CursorKind::TemporarilyHidden));
+        publish_sample(&samples, Some(CursorKind::Hand));
+        assert_eq!(current(), Some(CursorKind::Hand));
 
         for (target, sdp) in [
             (screen, ""),

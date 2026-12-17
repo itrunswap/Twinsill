@@ -207,6 +207,272 @@ void main() {
   );
 
   testWidgets(
+    'an authorized Mac opens Downloads, then goes up to the real parent and volume',
+    (tester) async {
+      final paths = <List<String>>[];
+      final native = _PagedLocations((path, after) {
+        paths.add(path);
+        if (path.isEmpty) {
+          return after == null
+              ? _mountPage({'filesystem': '/'}, next: 'filesystem')
+              : _mountPage(
+                  {'downloads': '下载', 'home': '主目录'},
+                  paths: {
+                    'downloads': '/Users/dev/Downloads',
+                    'home': '/Users/dev',
+                  },
+                );
+        }
+        return _systemFiles(['sample.txt']);
+      });
+      await _showBrowser(tester, native);
+      expect(paths, [
+        [],
+        [],
+        ['downloads'],
+      ]);
+      expect(_remoteBar(tester).path, '/Users/dev/Downloads');
+      expect(_remoteBar(tester).volumes.single.label, '/');
+      for (final target in ['/Users/dev', '/Users', '/', '']) {
+        await tester.tap(find.byTooltip('上一级').last);
+        await tester.pumpAndSettle();
+        expect(_remoteBar(tester).path, target);
+      }
+      expect(paths[3], ['filesystem', 'Users', 'dev']);
+      expect(find.text('请先打开磁盘或文件夹'), findsOneWidget);
+      await tester.tap(
+        find.byKey(const ValueKey('file-row-false-drawing.png')),
+      );
+      await tester.pumpAndSettle();
+      for (final name in ['file-create-true', 'file-paste-true']) {
+        expect(
+          tester.widget<NdIconButton>(find.byKey(ValueKey(name))).onPressed,
+          isNull,
+        );
+      }
+      expect(
+        tester
+            .widget<NdButton>(find.byKey(const ValueKey('file-send-false')))
+            .onPressed,
+        isNull,
+      );
+      await tester.tap(find.byTooltip('后退').last);
+      await tester.pumpAndSettle();
+      expect(_remoteBar(tester).path, '/');
+    },
+  );
+
+  testWidgets(
+    'Windows falls back to home, and inaccessible directories do not expose stale files',
+    (tester) async {
+      var removed = false;
+      final native = _PagedLocations((path, _) {
+        if (path.isEmpty) {
+          return _mountPage(
+            {'drive-D': r'D:\', 'downloads': '下载', 'home': '主目录'},
+            paths: {'home': r'D:\Users\dev'},
+          );
+        }
+        if (path.first == 'downloads') throw const CollaborationIssue('denied');
+        if (path.first == 'home' && removed) {
+          throw const CollaborationIssue('missing');
+        }
+        return _systemFiles(['old.txt']);
+      });
+      await _showBrowser(tester, native);
+      expect(_remoteBar(tester).path, r'D:\Users\dev');
+      await tester.tap(find.byKey(const ValueKey('file-row-true-old.txt')));
+      await tester.pumpAndSettle();
+      removed = true;
+      await tester.tap(find.byTooltip('刷新').last);
+      await tester.pumpAndSettle();
+      expect(find.text('old.txt'), findsNothing);
+      expect(find.text('该文件或目录已不存在。'), findsOneWidget);
+      expect(
+        tester
+            .widget<NdIconButton>(
+              find.byKey(const ValueKey('file-create-true')),
+            )
+            .onPressed,
+        isNull,
+      );
+      await tester.tap(find.byTooltip('上一级').last);
+      await tester.pumpAndSettle();
+      expect(_remoteBar(tester).path, r'D:\Users');
+      expect(find.text('该文件或目录已不存在。'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'inaccessible shortcuts fall back to Computer, a drive remains available',
+    (tester) async {
+      final paths = <List<String>>[];
+      final native = _PagedLocations((path, _) {
+        paths.add(path);
+        if (path.isEmpty) {
+          return _mountPage({
+            'drive-C': r'C:\',
+            'downloads': '下载',
+            'home': '主目录',
+          });
+        }
+        if (path.first == 'drive-C') return _systemFiles(['available.txt']);
+        throw const CollaborationIssue('denied');
+      });
+      await _showBrowser(tester, native);
+      expect(paths, [
+        [],
+        ['downloads'],
+        ['home'],
+      ]);
+      expect(_remoteBar(tester).path, isEmpty);
+      await tester.tap(find.byKey(const ValueKey('file-row-true-drive-C')));
+      await tester.pumpAndSettle();
+      expect(_remoteBar(tester).path, r'C:\');
+      expect(find.text('available.txt'), findsOneWidget);
+    },
+  );
+
+  test(
+    'missing and invalid shortcut hints cannot invent an unlisted drive',
+    () {
+      const mounts = {'drive-D': r'D:\', 'downloads': '下载'};
+      for (final hint in [
+        r'C:\Users\dev',
+        r'D:\bad\..\secret',
+        r'\\host\share',
+        '',
+      ]) {
+        expect(
+          parentRemoteFilePath(
+            ['downloads'],
+            fullSystem: true,
+            mounts: mounts,
+            mountPaths: {'downloads': hint},
+          ),
+          isEmpty,
+        );
+      }
+      expect(
+        parentRemoteFilePath(
+          ['downloads'],
+          fullSystem: false,
+          mounts: mounts,
+          mountPaths: {'downloads': r'D:\Users\dev'},
+        ),
+        isEmpty,
+      );
+    },
+  );
+
+  testWidgets(
+    'reconnect validates a remembered directory only after a fresh grant and mount listing',
+    (tester) async {
+      const peer = (identity: 'verified-fingerprint', origin: 'directory');
+      final paths = <List<String>>[];
+      var shared = false;
+      var missing = false;
+      final native = _PagedLocations((path, _) {
+        paths.add(path);
+        if (shared) return _filePage(['limited.txt']);
+        if (path.isEmpty) {
+          return _mountPage({'filesystem': '/', 'downloads': '下载'});
+        }
+        if (path.first == 'filesystem' && missing) {
+          throw const CollaborationIssue('missing');
+        }
+        return _systemFiles([
+          path.first == 'filesystem' ? 'restored.txt' : 'download.txt',
+        ]);
+      });
+      final center =
+          TransferCenter.withTransport(native.request, native.inspect)
+            ..setSessions(tester, [(viewer: 1, label: '文件设备')])
+            ..setDownloadRoot(r'C:\Downloads');
+      Future<void> show(int grant) => _showBrowser(
+        tester,
+        native,
+        capabilities: grant,
+        transfers: center,
+        peer: peer,
+      );
+      final read = CollaborationCapability.fileRead.bit;
+      try {
+        center.rememberRemoteDirectory(1, peer, ['filesystem', 'project']);
+        await show(CollaborationCapability.fileDrop.bit);
+        expect(paths, isEmpty);
+        await show(read);
+        expect(paths, [
+          [],
+          ['filesystem', 'project'],
+        ]);
+        expect(find.text('restored.txt'), findsOneWidget);
+        expect(_remoteBar(tester).path, '/project');
+        await tester.tap(find.text('restored.txt'));
+        await tester.pumpAndSettle();
+        expect(find.byTooltip('管理 restored.txt'), findsNothing);
+        expect(
+          tester
+              .widget<NdButton>(find.byKey(const ValueKey('file-send-true')))
+              .onPressed,
+          isNotNull,
+        );
+        expect(
+          tester
+              .widget<NdIconButton>(
+                find.byKey(const ValueKey('file-paste-true')),
+              )
+              .onPressed,
+          isNull,
+        );
+        await show(0);
+        expect(find.text('restored.txt'), findsNothing);
+        paths.clear();
+        missing = true;
+        await show(read);
+        expect(paths, [
+          [],
+          ['filesystem', 'project'],
+          ['downloads'],
+        ]);
+        expect(find.text('download.txt'), findsOneWidget);
+        await show(0);
+        paths.clear();
+        shared = true;
+        await show(read);
+        expect(paths, [[]]);
+        expect(find.text('limited.txt'), findsOneWidget);
+        expect(_remoteBar(tester).rootLabel, '共享目录');
+        expect(_remoteBar(tester).volumes, isEmpty);
+        expect(await center.lastRemoteDirectory(1, peer), isNull);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        center.dispose();
+      }
+    },
+  );
+
+  testWidgets('a revoked grant invalidates any delayed initial listing', (
+    tester,
+  ) async {
+    final delayed = Completer<Map<String, Object?>>();
+    final native = _PagedLocations((path, _) {
+      if (path.isEmpty) return _mountPage({'downloads': '下载'});
+      return delayed.future;
+    });
+    final center = TransferCenter.withTransport(native.request, native.inspect)
+      ..setDownloadRoot(r'C:\Downloads');
+    addTearDown(center.dispose);
+    await _showBrowser(tester, native, transfers: center, settle: false);
+    expect(native.remoteCursors, [null, null]);
+    await _showBrowser(tester, native, transfers: center, capabilities: 0);
+    delayed.complete(_systemFiles(['private.txt']));
+    await tester.pumpAndSettle();
+    expect(find.text('尚未获得文件访问权限'), findsOneWidget);
+    expect(find.text('private.txt'), findsNothing);
+  });
+
+  testWidgets(
     'directory prefetches three pages and scrolls for more without a button',
     (tester) async {
       final lastPage = Completer<Map<String, Object?>>();
@@ -321,6 +587,7 @@ void main() {
       await tester.pump();
       final top = headerTop();
       expect(find.text('current-008.txt'), findsOneWidget);
+      expect(tester.widget<NdIconButton>(create).onPressed, isNotNull);
       _expectSendButton(tester, send, enabled: false, opacity: .42);
       await tester.tap(
         find.byKey(const ValueKey('file-row-false-drawing.png')),
@@ -333,7 +600,8 @@ void main() {
       expect(scroll.offset, 96);
       expect(find.text('current-008.txt'), findsOneWidget);
       expect(tester.widget<TextField>(input).enabled, isTrue);
-      expect(tester.widget<NdIconButton>(create).onPressed, isNotNull);
+      // The target is changing, so opening a write dialog would be ambiguous.
+      expect(tester.widget<NdIconButton>(create).onPressed, isNull);
       _expectSendButton(tester, send, enabled: false, opacity: 1);
       await tester.tap(send);
       await tester.pump();
@@ -355,6 +623,7 @@ void main() {
       await submit('最新目录');
       await tester.pumpAndSettle();
       expect(path(), '最新目录');
+      expect(tester.widget<NdIconButton>(create).onPressed, isNotNull);
       expect(find.text('latest-001.txt'), findsOneWidget);
       expect(find.text('current-008.txt'), findsNothing);
       expect(scroll.offset, 0);
@@ -513,6 +782,28 @@ Map<String, Object?> _filePage(Iterable<String> names, {String? next}) => {
   'next': ?next,
 };
 
+NdPathBar _remoteBar(WidgetTester tester) =>
+    tester.widget<NdPathBar>(find.byKey(const ValueKey('file-path-true')));
+
+Map<String, Object?> _mountPage(
+  Map<String, String> labels, {
+  Map<String, String> paths = const {},
+  String? next,
+}) => {
+  'scope': 'full_system',
+  'next': ?next,
+  'mount_paths': paths,
+  'entries': [
+    for (final entry in labels.entries)
+      {'name': entry.key, 'kind': 'directory', 'size': 0, 'label': entry.value},
+  ],
+};
+
+Map<String, Object?> _systemFiles(List<String> names) => {
+  ..._filePage(names),
+  'scope': 'full_system',
+};
+
 class _PagedLocations extends _Locations {
   _PagedLocations(this.remotePage);
 
@@ -560,6 +851,10 @@ Future<void> _showBrowser(
   WidgetTester tester,
   _Locations native, {
   Brightness brightness = Brightness.light,
+  int? capabilities,
+  TransferCenter? transfers,
+  RemoteFilePeer? peer,
+  bool settle = true,
 }) async {
   const texture = MethodChannel('dev.nexdesk/m1_texture');
   final messenger = tester.binding.defaultBinaryMessenger;
@@ -578,9 +873,11 @@ Future<void> _showBrowser(
   addTearDown(() => messenger.setMockMethodCallHandler(texture, null));
   await tester.binding.setSurfaceSize(const Size(1080, 720));
   addTearDown(() => tester.binding.setSurfaceSize(null));
-  final center = TransferCenter.withTransport(native.request, native.inspect)
-    ..setDownloadRoot(r'C:\Downloads');
-  addTearDown(center.dispose);
+  final center =
+      transfers ??
+      (TransferCenter.withTransport(native.request, native.inspect)
+        ..setDownloadRoot(r'C:\Downloads'));
+  if (transfers == null) addTearDown(center.dispose);
   await tester.pumpWidget(
     MaterialApp(
       theme: buildNexDeskTheme(brightness),
@@ -591,13 +888,15 @@ Future<void> _showBrowser(
           transfers: center,
           target: (viewer: 1, label: '文件设备'),
           capabilities:
-              CollaborationCapability.fileRead.bit |
-              CollaborationCapability.fileWrite.bit,
+              capabilities ??
+              (CollaborationCapability.fileRead.bit |
+                  CollaborationCapability.fileWrite.bit),
+          remotePeer: peer,
         ),
       ),
     ),
   );
-  await tester.pumpAndSettle();
+  if (settle) await tester.pumpAndSettle();
 }
 
 class _Locations extends MenuCollaborationFixture {

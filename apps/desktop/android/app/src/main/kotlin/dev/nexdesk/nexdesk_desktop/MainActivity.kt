@@ -35,6 +35,7 @@ import java.net.URI
 
 class MainActivity : FlutterActivity() {
     private var chooser: ValueCallback<Array<Uri>>? = null
+    private var saving: ((Uri?) -> Unit)? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -60,7 +61,7 @@ class MainActivity : FlutterActivity() {
                 override fun create(context: Context, id: Int, args: Any?): PlatformView {
                     val origin = ((args as? Map<*, *>)?.get("origin") as? String)
                         ?.let(::directoryOrigin)
-                    return ControllerView(context, messenger, id, origin, ::chooseFile)
+                    return ControllerView(context, messenger, id, origin, ::chooseFile, ::saveDocument)
                 }
             },
         )
@@ -68,7 +69,10 @@ class MainActivity : FlutterActivity() {
 
     @Suppress("DEPRECATION")
     private fun chooseFile(callback: ValueCallback<Array<Uri>>, intent: Intent): Boolean {
-        chooser?.onReceiveValue(null)
+        if (chooser != null || saving != null) {
+            callback.onReceiveValue(null)
+            return true
+        }
         chooser = callback
         return try {
             startActivityForResult(intent, FILE_PICKER)
@@ -80,21 +84,60 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun saveDocument(name: String, receive: (Uri?) -> Unit) {
+        if (saving != null || chooser != null || isFinishing || isDestroyed) {
+            receive(null)
+            return
+        }
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("application/octet-stream")
+            .putExtra(Intent.EXTRA_TITLE, name)
+        saving = receive
+        try {
+            startActivityForResult(intent, SAVE_DOCUMENT)
+        } catch (_: android.content.ActivityNotFoundException) {
+            saving = null
+            receive(null)
+        }
+    }
+
     @Deprecated("The WebView file chooser returns an activity result.")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == SAVE_DOCUMENT) {
+            val receive = saving
+            saving = null
+            receive?.invoke(data?.data?.takeIf {
+                resultCode == Activity.RESULT_OK && it.scheme == "content"
+            })
+            return
+        }
         if (requestCode != FILE_PICKER) {
             super.onActivityResult(requestCode, resultCode, data)
             return
         }
-        val files = if (resultCode == Activity.RESULT_OK) {
-            WebChromeClient.FileChooserParams.parseResult(resultCode, data)
-        } else null
+        // The system picker returns ClipData rather than Intent.data when
+        // multiple files are selected. Reject the entire choice on an invalid URI.
+        val files = if (resultCode == Activity.RESULT_OK) runCatching {
+            val clip = data?.clipData
+            val selected = if (clip == null) {
+                WebChromeClient.FileChooserParams.parseResult(resultCode, data)
+            } else {
+                Array(clip.itemCount) { requireNotNull(clip.getItemAt(it).uri) }
+            }
+            selected?.takeIf { choices -> choices.isNotEmpty() && choices.all { uri ->
+                uri.scheme == "content" && !uri.authority.isNullOrBlank()
+            } }
+        }.getOrNull() else null
         val callback = chooser
         chooser = null
         callback?.onReceiveValue(files)
     }
 
     override fun onDestroy() {
+        saving?.invoke(null)
+        saving = null
         chooser?.onReceiveValue(null)
         chooser = null
         super.onDestroy()
@@ -102,6 +145,7 @@ class MainActivity : FlutterActivity() {
 
     private companion object {
         const val FILE_PICKER = 1407
+        const val SAVE_DOCUMENT = 1408
     }
 }
 
@@ -132,6 +176,7 @@ private class ControllerView(
     id: Int,
     private val origin: URI?,
     private val chooseFile: (ValueCallback<Array<Uri>>, Intent) -> Boolean,
+    private val saveDocument: (String, (Uri?) -> Unit) -> Unit,
 ) : PlatformView {
     private val panel = object : FrameLayout(context) {
         override fun onConfigurationChanged(newConfig: Configuration) {
@@ -144,6 +189,8 @@ private class ControllerView(
     private val retry = Button(context, null, android.R.attr.borderlessButtonStyle)
     private val events = MethodChannel(messenger, "dev.nexdesk/mobile_web/$id")
     private var web: WebView? = null
+    private var pageId = 0L
+    private var export: DocumentExport? = null
     private var foreground = true
     private var observingLoad = false
     private var loadProgress: Int? = null
@@ -216,6 +263,11 @@ private class ControllerView(
             }
 
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                if (view === web) {
+                    pageId++
+                    export?.close()
+                    export = null
+                }
                 if (view === web && sameOrigin(origin, url) && errorPanel.visibility == View.GONE) {
                     setProgress(0)
                 }
@@ -223,6 +275,9 @@ private class ControllerView(
 
             override fun onPageFinished(view: WebView, url: String?) {
                 if (view === web && sameOrigin(origin, url) && errorPanel.visibility == View.GONE) {
+                    if (origin != null && export == null && sameOrigin(origin, view.url)) {
+                        export = DocumentExport(view, origin, saveDocument)
+                    }
                     setProgress(null)
                     notifyActivity()
                 }
@@ -278,7 +333,19 @@ private class ControllerView(
                 view: WebView,
                 callback: ValueCallback<Array<Uri>>,
                 parameters: FileChooserParams,
-            ): Boolean = chooseFile(callback, parameters.createIntent())
+            ): Boolean {
+                if (view !== web || !sameOrigin(origin, view.url)) return false
+                val intent = parameters.createIntent()
+                if (parameters.mode == FileChooserParams.MODE_OPEN_MULTIPLE) {
+                    intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                }
+                val page = pageId
+                return chooseFile(ValueCallback { uris ->
+                    val current = view === web && page == pageId &&
+                        errorPanel.visibility == View.GONE && sameOrigin(origin, view.url)
+                    callback.onReceiveValue(if (current) uris else null)
+                }, intent)
+            }
         }
     }
 
@@ -304,6 +371,8 @@ private class ControllerView(
     }
 
     private fun showError(text: String) {
+        export?.close()
+        export = null
         setProgress(null)
         web?.visibility = View.INVISIBLE
         message.text = text
@@ -311,6 +380,8 @@ private class ControllerView(
     }
 
     private fun releaseWeb(stop: Boolean = true) {
+        export?.close()
+        export = null
         val view = web ?: return
         web = null
         if (stop) view.stopLoading()

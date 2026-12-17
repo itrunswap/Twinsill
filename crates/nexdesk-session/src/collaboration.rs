@@ -18,6 +18,28 @@ pub const CLIPBOARD_PNG_LIMIT: usize = 8 * 1024 * 1024;
 pub const CLIPBOARD_PNG_CHUNK: usize = 9 * 1024;
 pub const CLIPBOARD_PNG_WINDOW: usize = 5;
 
+/// Session-scoped file consent is deliberately separate from Capabilities:
+/// neither a video connection nor an inbox can grant directory management.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u32)]
+pub enum QuickFiles {
+    #[default]
+    Off = 0,
+    Receive = 1,
+    Both = 3,
+}
+
+impl QuickFiles {
+    pub fn limited(self, maximum: Self) -> Self {
+        match (self, maximum) {
+            (Self::Off, _) | (_, Self::Off) => Self::Off,
+            (Self::Both, Self::Both) => Self::Both,
+            _ => Self::Receive,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct Capabilities(u32);
@@ -41,7 +63,14 @@ impl Capabilities {
     pub const DISPLAY: Self = Self(16);
     pub const TEXT: Self = Self(32);
     pub const SHELL: Self = Self(64);
-    pub const ALL: Self = Self(127);
+    /// Standalone, append-only delivery. Never combine with desktop or manager grants.
+    pub const FILE_DROP: Self = Self(128);
+    pub const ALL: Self = Self(255);
+
+    pub fn is_file_request(self) -> bool {
+        self == Self::FILE_DROP
+            || (self.any_files() && Self::FILE_READ.with(Self::FILE_WRITE).includes(self))
+    }
 
     pub fn from_bits(value: u32) -> Option<Self> {
         (value & !Self::ALL.0 == 0).then_some(Self(value))
@@ -60,13 +89,14 @@ impl Capabilities {
         self.intersection(other) == other
     }
     pub fn any_files(self) -> bool {
-        self.0 & (Self::FILE_READ.0 | Self::FILE_WRITE.0) != 0
+        self.0 & (Self::FILE_READ.0 | Self::FILE_WRITE.0 | Self::FILE_DROP.0) != 0
     }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    AskQuickFiles,
     Quality {
         quality: Quality,
     },

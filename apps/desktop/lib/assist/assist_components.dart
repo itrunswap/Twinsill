@@ -199,15 +199,17 @@ class _RemoteCard extends StatelessWidget {
 
 class _RecentDeviceCard extends StatefulWidget {
   const _RecentDeviceCard({
+    super.key,
     required this.device,
     required this.online,
+    required this.connected,
     required this.canRequestFiles,
     required this.connect,
   });
 
   final RecentDevice device;
   final bool? online;
-  final bool canRequestFiles;
+  final bool canRequestFiles, connected;
   final void Function(RecentDevice, DeviceConnectionMode)? connect;
 
   @override
@@ -225,37 +227,46 @@ class _RecentDeviceCardState extends State<_RecentDeviceCard> {
     final display = DeviceDisplayInfo.resolve(device);
     final group = device.group;
     final online = widget.online;
+    final control = connect == null
+        ? null
+        : () => connect(device, DeviceConnectionMode.control);
     return MouseRegion(
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
-      child: NdDeviceCard(
-        display: display,
-        hovered: _hovered,
-        compact: compact,
-        fallback: group.isEmpty
-            ? display.channel
-            : '${display.channel} · $group',
-        cover: NdDeviceCover(
-          os: display.os,
-          isLan: display.isLan,
-          online: online,
-          height: compact ? 54 : 62,
-          statusLabel: switch (online) {
-            true => '在线',
-            false => '离线',
-            null => '未知',
-          },
-          statusTone: online == true ? NdBadgeTone.green : NdBadgeTone.neutral,
-          topTrailing: display.isLan ? const NdDeviceTag('局域网') : null,
-        ),
-        actions: NdQuickConnectCapsule(
+      child: NdDeviceActivation(
+        onActivate: control,
+        child: NdDeviceCard(
+          display: display,
+          hovered: _hovered,
           compact: compact,
-          onControl: connect == null
-              ? null
-              : () => connect(device, DeviceConnectionMode.control),
-          onFiles: connect == null || !widget.canRequestFiles
-              ? null
-              : () => connect(device, DeviceConnectionMode.files),
+          fallback: group.isEmpty
+              ? display.channel
+              : '${display.channel} · $group',
+          cover: NdDeviceCover(
+            os: display.os,
+            isLan: display.isLan,
+            online: online,
+            height: compact ? 54 : 62,
+            statusLabel: switch (online) {
+              true => '在线',
+              false => '离线',
+              null => '未知',
+            },
+            statusTone: online == true
+                ? NdBadgeTone.green
+                : NdBadgeTone.neutral,
+            topTrailing: display.isLan ? const NdDeviceTag('局域网') : null,
+          ),
+          actions: NdDeviceActivation.shortcut(
+            NdQuickConnectCapsule(
+              compact: compact,
+              returnToSession: widget.connected,
+              onControl: control,
+              onFiles: connect == null || !widget.canRequestFiles
+                  ? null
+                  : () => connect(device, DeviceConnectionMode.files),
+            ),
+          ),
         ),
       ),
     );

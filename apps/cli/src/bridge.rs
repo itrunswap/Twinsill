@@ -6,10 +6,7 @@ use std::{
     time::Duration,
 };
 
-use nexdesk_session::{
-    control::{Action, ActionKind},
-    pairing::AccessCode,
-};
+use nexdesk_session::control::{Action, ActionKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -84,7 +81,7 @@ pub(crate) async fn run(target: Target) -> Result<()> {
         None | Some(Command::Close) => return Ok(()),
         _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid bridge start").into()),
     };
-    let secret = AccessCode::parse(code.as_bytes())?;
+    let secret = crate::parse_password(&code)?;
     drop(code);
     let mut trust_error = None;
     let connected = target
@@ -239,6 +236,40 @@ fn emit(value: Value) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bridge_and_terminal_share_the_same_lossless_password_parser() -> io::Result<()> {
+        for (password, valid) in [
+            ("aB1!0", false),
+            ("000AbC", true),
+            ("abc123!", true),
+            ("A!%+|@:4\\\".0123456789012", true),
+            ("0123456789012345678901234", false),
+            (" 000AbC", false),
+            ("000AbC ", false),
+            ("abc中文", false),
+        ] {
+            let payload = json!({"kind":"start","version":1,"cols":80,"rows":24,"code":password});
+            let line = payload.to_string();
+            let mut bytes = Vec::new();
+            let Some(Command::Start { code, .. }) = read_command(&mut line.as_bytes(), &mut bytes)?
+            else {
+                panic!("expected bridge start");
+            };
+            assert!(bytes.iter().all(|byte| *byte == 0));
+            assert_eq!(code, password);
+            let result = crate::parse_password(&code);
+            assert_eq!(result.is_ok(), valid);
+            if let Ok(secret) = result {
+                let stored = secret.keyring_bytes();
+                assert_eq!(
+                    stored.strip_prefix(&[0]).unwrap_or(&stored),
+                    password.as_bytes()
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn distinguishes_bad_input_from_eof_and_erases_input_buffer() {

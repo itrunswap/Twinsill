@@ -77,6 +77,7 @@ enum SessionQualityPreset {
     bool lowLatency = false,
     bool? chroma444,
   }) => VideoQuality(
+    selectedPreset: this,
     profile: profile,
     resolution: resolution,
     fps: fps,
@@ -86,28 +87,47 @@ enum SessionQualityPreset {
     chroma444: chroma444,
   );
 
-  static SessionQualityPreset? of(VideoQuality quality) => values
-      .where(
-        (item) =>
-            item.profile == quality.profile &&
-            item.resolution == quality.resolution &&
-            (quality.maxMbps == null || item.mbps == quality.maxMbps),
-      )
-      .firstOrNull;
+  // Only infer a missing selection from a known, unmodified legacy setting.
+  // A manual bandwidth cap alone doesn't identify the original mode.
+  static SessionQualityPreset? of(VideoQuality quality) =>
+      quality.selectedPreset ??
+      values
+          .where(
+            (item) =>
+                item.profile == quality.profile &&
+                item.resolution == quality.resolution &&
+                (quality.maxMbps == null || item.mbps == quality.maxMbps),
+          )
+          .firstOrNull;
 }
 
 final class VideoQuality {
   static const maxFps = 240;
+  static const frameRates = [0, 30, 60, 144, 160, maxFps];
+  static const bandwidthLimits = [1, 3, 5, 10, 20, 30, 40, 50];
+
+  static String frameRateLabel(int fps) => fps == 0 ? '自动' : '$fps FPS';
+
+  static Map<int, String> frameRateOptions(int selected, {int? limit}) => {
+    for (final fps in <int>{
+      ...frameRates,
+      if (selected >= 10 && selected <= maxFps) selected,
+      if (limit != null && limit >= 10 && limit <= maxFps) limit,
+    }.toList()..sort())
+      if (limit == null || fps <= limit || fps == selected)
+        fps: frameRateLabel(fps),
+  };
 
   const VideoQuality({
+    this.selectedPreset,
     this.profile = VideoProfile.auto,
     this.fps = 30,
     this.resolution = StreamResolution.native,
     this.maxMbps,
-    this.fixedFps = false,
+    bool fixedFps = false,
     this.lowLatency = false,
     this.chroma444,
-  });
+  }) : fixedFps = fps != 0 && fixedFps;
 
   factory VideoQuality.fromJson(Map<String, Object?> json) {
     final fps = json['fps'];
@@ -123,6 +143,31 @@ final class VideoQuality {
     );
   }
 
+  // selected_preset is local UI state. Keep local persistence distinct from
+  // the quality request and from a remote peer's acknowledgment.
+  factory VideoQuality.fromPreference(Map<String, Object?> json) {
+    final quality = VideoQuality.fromJson(json);
+    final selected = SessionQualityPreset.values
+        .where(
+          (item) =>
+              item.name == json['selected_preset'] &&
+              item.profile == quality.profile,
+        )
+        .firstOrNull;
+    if (selected == null) return quality;
+    return VideoQuality(
+      selectedPreset: selected,
+      profile: quality.profile,
+      fps: quality.fps,
+      resolution: quality.resolution,
+      maxMbps: quality.maxMbps,
+      fixedFps: quality.fixedFps,
+      lowLatency: quality.lowLatency,
+      chroma444: quality.chroma444,
+    );
+  }
+
+  final SessionQualityPreset? selectedPreset;
   final VideoProfile profile;
   final int fps;
   final StreamResolution resolution;
@@ -131,6 +176,26 @@ final class VideoQuality {
   final bool? chroma444;
 
   bool get wantsChroma444 => chroma444 ?? profile != VideoProfile.smooth;
+  String get presetLabel => SessionQualityPreset.of(this)?.label ?? '已手动调整';
+  bool get manualBandwidth => maxMbps != SessionQualityPreset.of(this)?.mbps;
+
+  VideoQuality selectPreset(SessionQualityPreset preset) => preset.at(
+    fps,
+    fixedFps: fixedFps,
+    lowLatency: lowLatency,
+    chroma444: chroma444,
+  );
+
+  // A negotiated FPS is expected when auto was requested. It is a target,
+  // separate from measured decode FPS and from the persisted preference.
+  bool accepts(VideoQuality applied) =>
+      (fps == 0 ? withCaps(fps: applied.fps) : this).matches(applied);
+
+  int? confirmedLimit(VideoQuality? applied) {
+    final rate = applied?.fps;
+    if (rate == null || rate <= 0) return null;
+    return fps == 0 || rate < fps ? rate : null;
+  }
 
   bool get isDefault =>
       profile == VideoProfile.auto &&
@@ -148,6 +213,7 @@ final class VideoQuality {
     bool? lowLatency,
     bool? chroma444,
   }) => VideoQuality(
+    selectedPreset: SessionQualityPreset.of(this),
     profile: profile,
     fps: fps ?? this.fps,
     resolution: resolution ?? this.resolution,
@@ -158,6 +224,7 @@ final class VideoQuality {
   );
 
   VideoQuality withMaxMbps(int? maxMbps) => VideoQuality(
+    selectedPreset: SessionQualityPreset.of(this),
     profile: profile,
     fps: fps,
     resolution: resolution,
@@ -175,6 +242,12 @@ final class VideoQuality {
       other.fixedFps == fixedFps &&
       other.lowLatency == lowLatency &&
       other.chroma444 == chroma444;
+
+  Map<String, Object?> toPreference() => {
+    ...toJson(),
+    if (SessionQualityPreset.of(this) case final preset?)
+      'selected_preset': preset.name,
+  };
 
   Map<String, Object?> toJson() => {
     'preset': profile.name,

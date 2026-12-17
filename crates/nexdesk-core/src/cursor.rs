@@ -14,15 +14,29 @@ pub enum CursorKind {
     SizeNESW,
     SizeAll,
     No,
-    Hidden,
+    /// Keep the overlay off, including when capture embeds its own cursor.
+    Hidden = 11,
+    /// A separate cursor is currently invisible. Movement may restore the overlay.
+    TemporarilyHidden = 12,
 }
 
 impl CursorKind {
     pub fn from_wire(value: u32) -> Self {
         use CursorKind::*;
         [
-            Arrow, IBeam, Hand, Wait, Cross, SizeNS, SizeWE, SizeNWSE, SizeNESW, SizeAll, No,
+            Arrow,
+            IBeam,
+            Hand,
+            Wait,
+            Cross,
+            SizeNS,
+            SizeWE,
+            SizeNWSE,
+            SizeNESW,
+            SizeAll,
+            No,
             Hidden,
+            TemporarilyHidden,
         ]
         .get(value as usize)
         .copied()

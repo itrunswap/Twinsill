@@ -22,7 +22,7 @@ use crate::root::require_listed_name;
 use crate::{
     BLOCK, Conflict, FileError, FileReply, FileRequest, MAX_FILE_SIZE, MAX_ITEMS,
     MAX_TRANSFER_TASKS, RelativePath, Root,
-    root::{collision_name, regular},
+    root::{collision_name, file_identity, open_child, regular},
 };
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -127,10 +127,19 @@ impl Incoming {
         stamp: Stamp,
         conflict: Conflict,
     ) -> Result<Option<Self>, FileError> {
+        let (parent, target) = root.parent(path)?;
+        Self::open_in(parent, target, stamp, conflict)
+    }
+
+    fn open_in(
+        parent: Dir,
+        target: &str,
+        stamp: Stamp,
+        conflict: Conflict,
+    ) -> Result<Option<Self>, FileError> {
         if stamp.size > MAX_FILE_SIZE {
             return Err(FileError::Limit);
         }
-        let (parent, target) = root.parent(path)?;
         match parent.symlink_metadata(target) {
             Ok(existing) => {
                 #[cfg(windows)]
@@ -322,6 +331,7 @@ struct CreatedDirectory {
 /// This state belongs to a single approved receiver, including its short reconnect window.
 #[derive(Default)]
 pub struct TransferStore {
+    delivery: Option<Delivery>,
     reader: Option<Outgoing>,
     writer: Option<(Destination, Incoming)>,
     suspended: BTreeMap<u64, (Destination, Incoming)>,
@@ -331,7 +341,145 @@ pub struct TransferStore {
     directories: BTreeMap<u64, CreatedDirectory>,
 }
 
+/// One consent covers exactly the submitted top-level names and file sizes.
+/// Directory entries permit a subtree only below a folder this session created.
+#[derive(Default)]
+struct Delivery {
+    session_inbox: bool,
+    entries: Vec<(String, Option<u64>)>,
+    claims: BTreeMap<u64, DeliveryClaim>,
+    published: BTreeMap<u64, Option<String>>,
+    // Actual names after conflict resolution, pinned by filesystem identity.
+    // A folder that replaces one created by this delivery is unrelated.
+    folders: BTreeMap<Vec<String>, (u64, u64)>,
+}
+
+struct DeliveryClaim {
+    path: RelativePath,
+    stamp: Option<Stamp>,
+    conflict: Conflict,
+}
+
 impl TransferStore {
+    /// Append-only inbox for a single, explicitly consented live session.
+    /// Keep the same path, child-directory and idempotency guards as a
+    /// standalone delivery. No browsing, replacing, resuming in another
+    /// session or writing inside a directory we did not create.
+    pub fn session_inbox() -> Self {
+        Self {
+            delivery: Some(Delivery {
+                session_inbox: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    pub fn valid_delivery(entries: &[(String, Option<u64>)]) -> bool {
+        (1..=32).contains(&entries.len())
+            && entries.iter().all(|(name, size)| {
+                RelativePath::default().child(name.clone()).is_ok()
+                    && size.is_none_or(|size| size <= MAX_FILE_SIZE)
+                    && !name
+                        .chars()
+                        .any(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+            })
+    }
+
+    pub fn bind_delivery(&mut self, entries: &[(String, Option<u64>)]) -> Result<(), FileError> {
+        if !Self::valid_delivery(entries) {
+            return Err(FileError::Invalid);
+        }
+        if let Some(existing) = &self.delivery {
+            return if existing.entries == entries {
+                Ok(())
+            } else {
+                Err(FileError::Denied)
+            };
+        }
+        self.delivery = Some(Delivery {
+            entries: entries.to_owned(),
+            ..Default::default()
+        });
+        Ok(())
+    }
+
+    fn check_delivery(&mut self, request: &FileRequest) -> Result<(), FileError> {
+        let Some(drop) = &mut self.delivery else {
+            return Ok(());
+        };
+        let (id, path, stamp, conflict) = match request {
+            FileRequest::Directory { id, path, conflict } => (*id, path, None, *conflict),
+            FileRequest::WriteOpen {
+                id,
+                path,
+                stamp,
+                conflict,
+            } => (*id, path, Some(stamp), *conflict),
+            FileRequest::WriteBlock { .. }
+            | FileRequest::Commit { .. }
+            | FileRequest::Cancel { id: 1.. }
+            | FileRequest::Suspend { id: 1.. } => return Ok(()),
+            _ => return Err(FileError::Denied),
+        };
+        if conflict == Conflict::Replace {
+            return Err(FileError::Denied);
+        }
+        path.validate()?;
+        let (name, parent) = path.0.split_last().ok_or(FileError::Denied)?;
+        if let Some(prior) = drop.claims.get(&id) {
+            return if &prior.path == path
+                && prior.stamp.as_ref() == stamp
+                && prior.conflict == conflict
+            {
+                Ok(())
+            } else {
+                Err(FileError::Denied)
+            };
+        }
+        if id == 0 || drop.claims.len() >= MAX_ITEMS {
+            return Err(FileError::Limit);
+        }
+        if drop.session_inbox
+            && (conflict != Conflict::KeepBoth
+                || !Self::valid_delivery(&[(name.clone(), stamp.map(|s| s.size))]))
+        {
+            return Err(FileError::Denied);
+        }
+        if parent.is_empty() {
+            if !drop.session_inbox {
+                let size = stamp.map(|s| s.size);
+                let approved = drop
+                    .entries
+                    .iter()
+                    .filter(|(n, len)| n == name && *len == size)
+                    .count();
+                if drop
+                    .claims
+                    .values()
+                    .filter(|claim| {
+                        &claim.path == path && claim.stamp.as_ref().map(|s| s.size) == size
+                    })
+                    .count()
+                    >= approved
+                {
+                    return Err(FileError::Denied);
+                }
+            }
+        } else if !drop.folders.contains_key(parent) {
+            return Err(FileError::Denied);
+        }
+        drop.claims.insert(
+            id,
+            DeliveryClaim {
+                path: path.clone(),
+                stamp: stamp.cloned(),
+                conflict,
+            },
+        );
+        Ok(())
+    }
+
     pub fn install_reader(&mut self, reader: Outgoing) -> FileReply {
         let stamp = reader.stamp().clone();
         self.reader = Some(reader);
@@ -407,6 +555,7 @@ impl TransferStore {
         if !matches!(request, FileRequest::WriteBlock { .. }) && !bytes.is_empty() {
             return Err(FileError::Invalid);
         }
+        self.check_delivery(&request)?;
         if let FileRequest::WriteOpen { id, .. }
         | FileRequest::WriteBlock { id, .. }
         | FileRequest::Commit { id }
@@ -519,6 +668,26 @@ impl TransferStore {
         Ok((reply, Vec::new()))
     }
 
+    // Use the verified handle for creation as well, so another name lookup
+    // cannot switch destinations after the identity check.
+    fn destination_parent<'a>(
+        &self,
+        root: &Root,
+        path: &'a RelativePath,
+    ) -> Result<(Dir, &'a str), FileError> {
+        let (parent, target) = root.parent(path)?;
+        if let Some(delivery) = &self.delivery
+            && let Some((_, parts)) = path.0.split_last()
+            && !parts.is_empty()
+        {
+            let expected = delivery.folders.get(parts).ok_or(FileError::Denied)?;
+            if file_identity(&parent.dir_metadata()?) != *expected {
+                return Err(FileError::Changed);
+            }
+        }
+        Ok((parent, target))
+    }
+
     fn directory(
         &mut self,
         root: &Root,
@@ -535,7 +704,16 @@ impl TransferStore {
         if self.directories.len() >= MAX_ITEMS {
             self.directories.pop_first();
         }
-        let name = root.create_directory(&path, conflict)?;
+        let (parent, basename) = self.destination_parent(root, &path)?;
+        let name = Root::create_directory_in(&parent, basename, conflict)?;
+        if let Some(delivery) = &mut self.delivery
+            && let Some(actual) = &name
+        {
+            let mut output = path.0.clone();
+            *output.last_mut().ok_or(FileError::Invalid)? = actual.clone();
+            let identity = file_identity(&open_child(&parent, actual)?.dir_metadata()?);
+            delivery.folders.insert(output, identity);
+        }
         self.directories.insert(
             id,
             CreatedDirectory {
@@ -548,6 +726,13 @@ impl TransferStore {
     }
 
     fn write_open(&mut self, root: &Root, request: Destination) -> Result<Opened, FileError> {
+        if let Some(name) = self
+            .delivery
+            .as_ref()
+            .and_then(|drop| drop.published.get(&request.id))
+        {
+            return Ok(Opened::Complete { name: name.clone() });
+        }
         if let Some((target, name)) = &self.committed
             && target.id == request.id
         {
@@ -583,13 +768,14 @@ impl TransferStore {
         if self.suspended.len() >= MAX_TRANSFER_TASKS {
             return Err(FileError::Limit);
         }
-        match Incoming::open(root, &request.path, request.stamp.clone(), request.conflict)? {
+        let (parent, target) = self.destination_parent(root, &request.path)?;
+        match Incoming::open_in(parent, target, request.stamp.clone(), request.conflict)? {
             Some(writer) => {
                 self.writer = Some((request, writer));
                 Ok(Opened::Writing { offset: 0 })
             }
             None => {
-                self.committed = Some((request, None));
+                self.record_commit(request, None);
                 Ok(Opened::Complete { name: None })
             }
         }
@@ -605,6 +791,13 @@ impl TransferStore {
     }
 
     fn completed(&self, id: u64) -> Option<FileReply> {
+        if let Some(name) = self
+            .delivery
+            .as_ref()
+            .and_then(|drop| drop.published.get(&id))
+        {
+            return Some(FileReply::Complete { name: name.clone() });
+        }
         let (target, name) = self.committed.as_ref()?;
         (target.id == id).then(|| FileReply::Complete { name: name.clone() })
     }
@@ -621,6 +814,9 @@ impl TransferStore {
     }
 
     fn record_commit(&mut self, target: Destination, name: Option<String>) -> FileReply {
+        if let Some(drop) = &mut self.delivery {
+            drop.published.insert(target.id, name.clone());
+        }
         self.committed = Some((target, name.clone()));
         FileReply::Complete { name }
     }
@@ -640,6 +836,162 @@ mod tests {
             },
             conflict: Conflict::Skip,
         }
+    }
+
+    #[test]
+    fn delivery_replays_the_same_file_but_denies_new_claims_and_changed_content()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = Root::open(directory.path())?;
+        let mut store = TransferStore::default();
+        let entries = [("first".into(), Some(0)), ("second".into(), Some(0))];
+        store.bind_delivery(&entries)?;
+        for (id, name) in [(1, "first"), (2, "second")] {
+            store.execute(&root, open(id, name), &[], || false)?;
+            store.execute(&root, FileRequest::Commit { id }, &[], || false)?;
+        }
+        store.bind_delivery(&entries)?;
+        assert!(store.bind_delivery(&[("third".into(), Some(0))]).is_err());
+        assert!(
+            matches!(store.execute(&root, FileRequest::Commit { id: 1 }, &[], || false)?,
+            (FileReply::Complete { name: Some(name) }, _) if name == "first")
+        );
+        let mut changed = open(1, "first");
+        if let FileRequest::WriteOpen { stamp, .. } = &mut changed {
+            stamp.sha256[0] ^= 1;
+        }
+        for request in [
+            changed,
+            open(1, "second"),
+            open(3, "first"),
+            open(4, "third"),
+        ] {
+            assert!(matches!(
+                store.execute(&root, request, &[], || false),
+                Err(FileError::Denied)
+            ));
+        }
+        assert_eq!(std::fs::read_dir(directory.path())?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn session_inbox_keeps_copies_and_blocks_unrelated_operations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let root = Root::open(dir.path())?;
+        let mut store = TransferStore::session_inbox();
+        std::fs::write(dir.path().join("说明.txt"), "original")?;
+        let make = |id, conflict| {
+            let mut request = open(id, "说明.txt");
+            if let FileRequest::WriteOpen { conflict: c, .. } = &mut request {
+                *c = conflict
+            }
+            request
+        };
+        for id in 1..=3 {
+            store.execute(&root, make(id, Conflict::KeepBoth), &[], || false)?;
+            store.execute(&root, FileRequest::Commit { id }, &[], || false)?;
+        }
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 4);
+        let path = RelativePath(vec!["说明.txt".into()]);
+        for req in [
+            make(4, Conflict::Replace),
+            make(5, Conflict::Skip),
+            FileRequest::Stat { path: path.clone() },
+            FileRequest::Delete { path },
+        ] {
+            assert!(matches!(
+                store.execute(&root, req, &[], || false),
+                Err(FileError::Denied)
+            ));
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("说明.txt"))?,
+            "original"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn delivery_only_writes_below_created_directories() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        std::fs::create_dir(directory.path().join("photos"))?;
+        let root = Root::open(directory.path())?;
+        let mut store = TransferStore::default();
+        store.bind_delivery(&[("photos".into(), None)])?;
+        let folder = FileRequest::Directory {
+            id: 1,
+            path: RelativePath(vec!["photos".into()]),
+            conflict: Conflict::KeepBoth,
+        };
+        let (FileReply::Directory { name: Some(name) }, _) =
+            store.execute(&root, folder, &[], || false)?
+        else {
+            panic!("expected a new folder")
+        };
+        assert_ne!(name, "photos");
+        let child = |target: &str, policy| {
+            let mut entry = open(2, "image");
+            if let FileRequest::WriteOpen { path, conflict, .. } = &mut entry {
+                path.0.insert(0, target.into());
+                *conflict = policy;
+            }
+            entry
+        };
+        for entry in [
+            child("photos", Conflict::KeepBoth),
+            child(&name, Conflict::Replace),
+        ] {
+            assert!(matches!(
+                store.execute(&root, entry, &[], || false),
+                Err(FileError::Denied)
+            ));
+        }
+        store.execute(&root, child(&name, Conflict::KeepBoth), &[], || false)?;
+        store.execute(&root, FileRequest::Commit { id: 2 }, &[], || false)?;
+        assert!(directory.path().join(name).join("image").exists());
+        assert!(!directory.path().join("photos/image").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn replaced_delivery_folder_cannot_receive_late_files_or_subfolders()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for quick in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let root = Root::open(dir.path())?;
+            let mut store = if quick {
+                TransferStore::session_inbox()
+            } else {
+                let mut store = TransferStore::default();
+                store.bind_delivery(&[("photos".into(), None)])?;
+                store
+            };
+            let create = |id, path| FileRequest::Directory {
+                id,
+                path: RelativePath(path),
+                conflict: Conflict::KeepBoth,
+            };
+            store.execute(&root, create(1, vec!["photos".into()]), &[], || false)?;
+            let folder = dir.path().join("photos");
+            std::fs::rename(&folder, dir.path().join("moved"))?;
+            std::fs::create_dir(&folder)?;
+            let mut write = open(2, "late.txt");
+            if let FileRequest::WriteOpen { path, conflict, .. } = &mut write {
+                *conflict = Conflict::KeepBoth;
+                path.0.insert(0, "photos".into());
+            }
+            for request in [write, create(3, vec!["photos".into(), "subfolder".into()])] {
+                assert!(matches!(
+                    store.execute(&root, request, &[], || false),
+                    Err(FileError::Changed)
+                ));
+            }
+            assert_eq!(std::fs::read_dir(&folder)?.count(), 0);
+            assert_eq!(std::fs::read_dir(dir.path().join("moved"))?.count(), 0);
+        }
+        Ok(())
     }
 
     #[test]

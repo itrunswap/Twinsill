@@ -34,9 +34,9 @@ class FileAccessBadge extends StatelessWidget {
     final writable = canWriteFiles(capabilities);
     final access = writable
         ? (canReadFiles(capabilities) ? '读写' : '仅上传')
-        : '仅只读';
+        : '只读';
     return NdBadge(
-      '${scope == FileAccessScope.fullSystem ? '全盘访问' : '共享目录'} · $access',
+      '${scope == FileAccessScope.fullSystem ? '可用目录' : '共享目录'} · $access',
       tone: writable ? NdBadgeTone.blue : NdBadgeTone.neutral,
     );
   }
@@ -54,6 +54,7 @@ class DualPaneFileBrowser extends StatefulWidget {
     this.localName,
     this.localDeviceCode,
     this.remoteDeviceCode,
+    this.remotePeer,
     this.onFileEvent,
   });
 
@@ -64,6 +65,7 @@ class DualPaneFileBrowser extends StatefulWidget {
   final String initialDirectory;
   final bool visible;
   final String? localName, localDeviceCode, remoteDeviceCode;
+  final RemoteFilePeer? remotePeer;
   final ValueChanged<String>? onFileEvent;
 
   @override
@@ -88,6 +90,7 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
   int get _viewer => widget.target.viewer;
   bool get _canUpload => canWriteFiles(widget.capabilities);
   bool get _canDownload => canReadFiles(widget.capabilities);
+  bool get _canBrowse => _canUpload || _canDownload;
   bool get _localReady => _root != null && _rootChange == null;
 
   @override
@@ -97,17 +100,18 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
     widget.transfers.addListener(_tasksChanged);
     _busy = _hasTasks;
     unawaited(_refreshLocations());
-    unawaited(_open(_remote, const []));
+    if (_canBrowse) unawaited(_open(_remote, const []));
     unawaited(_initializeRoot());
   }
 
   @override
   void didUpdateWidget(DualPaneFileBrowser oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final switched =
-        oldWidget.visible != widget.visible ||
+    final peerChanged =
         oldWidget.target != widget.target ||
+        oldWidget.remotePeer != widget.remotePeer ||
         oldWidget.remoteDeviceCode != widget.remoteDeviceCode;
+    final switched = oldWidget.visible != widget.visible || peerChanged;
     if (switched) {
       for (final side in [_local, _remote]) {
         side.selected.clear();
@@ -117,6 +121,22 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
     if (switched || oldWidget.capabilities != widget.capabilities) {
       _tabEpoch++;
       _copied = null;
+    }
+    final hadAccess =
+        canWriteFiles(oldWidget.capabilities) ||
+        canReadFiles(oldWidget.capabilities);
+    if (peerChanged || hadAccess != _canBrowse) {
+      _remote
+        ..reset()
+        ..clearScope();
+      if (_canBrowse) unawaited(_open(_remote, const []));
+    }
+    if (oldWidget.target.viewer != _viewer) {
+      _busy = _hasTasks;
+      _root = null;
+      _local.reset();
+      _local.history.clear();
+      unawaited(_downloadRoot());
     }
   }
 
@@ -138,7 +158,9 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
       if (_localReady && !_local.loading && !_local.virtualRoot) {
         unawaited(_open(_local, _local.path));
       }
-      if (!_remote.loading) unawaited(_open(_remote, _remote.path));
+      if (_canBrowse && !_remote.loading) {
+        unawaited(_open(_remote, _remote.path));
+      }
     }
     _busy = busy;
   }
@@ -149,7 +171,7 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
     final configured =
         widget.transfers.downloadRoot.value ?? widget.initialDirectory;
     final existing = widget.transfers.localRoot(_viewer);
-    if (existing != null && (configured.isEmpty || existing == configured)) {
+    if (existing != null && existing == configured) {
       _root = existing;
       await _open(_local, const []);
     } else {
@@ -166,24 +188,40 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
   }
 
   Future<void> _downloadRoot([String? configured]) async {
-    final current = configured ?? widget.transfers.downloadRoot.value ?? '';
-    final version = _rootEpoch;
+    final current =
+        configured ??
+        widget.transfers.downloadRoot.value ??
+        widget.initialDirectory;
+    final version = ++_rootEpoch;
     final path = current.isNotEmpty
         ? current
         : await defaultDownloadDirectory();
-    if (mounted && version == _rootEpoch && path != null) {
-      await _setRoot(path);
+    if (!mounted || version != _rootEpoch) return;
+    if (path == null) {
+      _clearUnavailableRoot();
+      return;
     }
+    await _setRoot(path, fromSettings: true, defaultInbox: current.isEmpty);
+  }
+
+  void _clearUnavailableRoot() {
+    setState(() {
+      _root = null;
+      _local.reset();
+      _local.issue = '接收文件夹不可用，请在基本设置中更改接收位置。';
+    });
   }
 
   Future<bool> _setRoot(
     String path, {
+    bool fromSettings = false,
+    bool defaultInbox = false,
     bool remember = false,
     List<String> openPath = const [],
     bool toastFailure = false,
   }) async {
     if (!mounted || path.isEmpty) return false;
-    if (_rootChange == null && _root == path) {
+    if (!fromSettings && _rootChange == null && _root == path) {
       return _open(
         _local,
         openPath,
@@ -203,8 +241,8 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
     var changed = false;
     var loaded = false;
     try {
-      if (path != previous.root) {
-        await _setNativeRoot(path);
+      if (fromSettings || path != previous.root) {
+        await _setNativeRoot(path, defaultInbox: defaultInbox);
         changed = true;
         if (!mounted || revision != _local.revision) return false;
       }
@@ -224,12 +262,20 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
       loaded = true;
       return true;
     } on CollaborationIssue catch (error) {
-      if (revision == _local.revision) {
-        _reportPathError(_local, error, toastFailure);
+      if (mounted && revision == _local.revision) {
+        if (fromSettings) {
+          _clearUnavailableRoot();
+        } else {
+          _reportPathError(_local, error, toastFailure);
+        }
       }
       return false;
     } finally {
-      if (mounted && changed && !loaded && previous.root != null) {
+      if (mounted &&
+          changed &&
+          !loaded &&
+          previous.root != null &&
+          _root != null) {
         try {
           await _setNativeRoot(previous.root!);
         } on CollaborationIssue {
@@ -250,10 +296,11 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
     }
   }
 
-  Future<void> _setNativeRoot(String path) async {
+  Future<void> _setNativeRoot(String path, {bool defaultInbox = false}) async {
     await widget.native.request(_viewer, {
       'operation': 'local_root',
       'path': path,
+      if (defaultInbox) 'default_inbox': true,
     });
   }
 
@@ -362,8 +409,13 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
     final page = result['ok'];
     if (page is! Map) throw const CollaborationIssue('invalid');
     final scope = FileAccessScope.fromValue(page['scope']);
+    // A request policy is never a directory listing or an access grant.
+    if (scope == FileAccessScope.askEachTime) {
+      throw const CollaborationIssue('denied');
+    }
     final mounts =
         side.remote && scope == FileAccessScope.fullSystem && path.isEmpty;
+    final hints = page['mount_paths'];
     return (
       scope: scope,
       management: page['management'] == true,
@@ -371,18 +423,24 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
       entries: [
         if (page case {'entries': final List entries})
           for (final entry in entries.whereType<Map>())
-            _Entry.fromJson(entry, mount: mounts),
+            _Entry.fromJson(
+              entry,
+              mount: mounts,
+              mountPaths: hints is Map ? hints : null,
+            ),
       ],
     );
   }
 
   void _applyPage(_Browser side, List<String> path, _DirectoryPage page) {
     side.scrollToStart();
+    if (side.remote && side.scope != page.scope) side.clearScope();
     side
       ..path = List.of(path)
       ..computer = false
       ..scope = page.scope
       ..management = page.management
+      ..listed = true
       ..issue = null
       ..anchor = null
       ..openMenu = null
@@ -391,6 +449,13 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
     if (side.virtualRoot) side.mounts.clear();
     _appendPage(side, page);
     side.finishOpening();
+    if (widget.remotePeer case final peer? when side.remote) {
+      widget.transfers.rememberRemoteDirectory(
+        _viewer,
+        peer,
+        side.fullSystem ? path : const [],
+      );
+    }
   }
 
   void _appendPage(_Browser side, _DirectoryPage page) {
@@ -406,10 +471,13 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
 
   void _reportPathError(_Browser side, CollaborationIssue error, bool toast) {
     if (!mounted) return;
+    final message = side.remote && side.listed && error.code == 'denied'
+        ? '无法访问此远端目录，请检查目录权限或选择其他位置。'
+        : error.message;
     if (toast) {
-      _notice(error.message);
+      _notice(message);
     } else {
-      setState(() => side.issue = error.message);
+      setState(() => side.issue = message);
     }
   }
 
@@ -430,6 +498,60 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
     return revision;
   }
 
+  /// The root request is always first, including on reconnect. A directory
+  /// hint never grants access, and is never sent to a shared-folder peer.
+  Future<({List<String> path, _DirectoryPage page})?> _initialRemoteDirectory(
+    _DirectoryPage root,
+    int revision,
+  ) async {
+    bool current() => mounted && _remote.revision == revision && _canBrowse;
+    final peer = widget.remotePeer;
+    final previous = peer == null
+        ? null
+        : await widget.transfers.lastRemoteDirectory(_viewer, peer);
+    if (!current()) return null;
+    final mounts = root.entries
+        .where((entry) => entry.folder)
+        .map((e) => e.name)
+        .toSet();
+    final candidates = <List<String>>[
+      if (previous != null &&
+          previous.isNotEmpty &&
+          mounts.contains(previous.first))
+        previous,
+      for (final id in ['downloads', 'home'])
+        if (mounts.contains(id) && !listEquals(previous, [id])) [id],
+    ];
+    for (final path in candidates) {
+      final _DirectoryPage page;
+      try {
+        page = await _readPage(_remote, path);
+      } on CollaborationIssue catch (error) {
+        if (!current()) return null;
+        if (!const {
+          'denied',
+          'missing',
+          'unavailable',
+          'limit',
+          'changed',
+        }.contains(error.code)) {
+          rethrow;
+        }
+        continue;
+      }
+      if (!current()) return null;
+      if (page.scope != root.scope) throw const CollaborationIssue('denied');
+      if (previous != null && !listEquals(path, previous)) {
+        _notice('上次访问的目录已不可用，已切换到其他位置。');
+      } else if (path.first == 'home' && mounts.contains('downloads')) {
+        _notice('无法打开远端下载目录，已切换到主目录。');
+      }
+      return (path: path, page: page);
+    }
+    if (candidates.isNotEmpty) _notice('无法打开远端起始目录，请选择其他位置。');
+    return (path: const <String>[], page: root);
+  }
+
   Future<bool> _open(
     _Browser side,
     List<String> path, {
@@ -437,6 +559,9 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
     bool toastFailure = false,
   }) async {
     if (!mounted) return false;
+    if (side.remote && (!_canBrowse || (!side.listed && path.isNotEmpty))) {
+      return false;
+    }
     if (!side.remote) {
       final root = _root;
       if (root == null) return false;
@@ -451,8 +576,51 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
     }
     final revision = _beginOpening(side);
     try {
-      final page = await _readPage(side, path);
+      var page = await _readPage(side, path);
       if (!mounted || revision != side.revision) return false;
+      if (side.remote &&
+          page.scope == FileAccessScope.fullSystem &&
+          path.isEmpty) {
+        // A virtual root is small, but older peers may split it across pages.
+        // Resolve all advertised drives before interpreting shortcut paths.
+        final cursors = <String>{};
+        while (page.next != null) {
+          final cursor = page.next!;
+          if (!cursors.add(cursor) || cursors.length > 64) {
+            throw const CollaborationIssue('invalid');
+          }
+          final next = await _readPage(side, path, after: cursor);
+          if (!mounted || revision != side.revision) return false;
+          if (page.scope != next.scope) {
+            throw const CollaborationIssue('denied');
+          }
+          page = (
+            scope: page.scope,
+            management: page.management,
+            next: next.next,
+            entries: [...page.entries, ...next.entries],
+          );
+        }
+        if (!side.listed) {
+          final start = await _initialRemoteDirectory(page, revision);
+          if (start == null || !mounted || revision != side.revision) {
+            return false;
+          }
+          setState(() {
+            _applyPage(side, start.path, start.page);
+            if (start.path.isNotEmpty) {
+              side.mounts
+                ..clear()
+                ..addEntries(page.entries.map((e) => MapEntry(e.name, e)));
+            }
+          });
+          unawaited(_loadMore(side, pages: _prefetchPages));
+          return true;
+        }
+      }
+      if (side.remote && path.isNotEmpty && page.scope != side.scope) {
+        throw const CollaborationIssue('denied');
+      }
       setState(() {
         if (remember && (side.computer || !listEquals(side.path, path))) {
           side.remember(_location(side));
@@ -463,7 +631,17 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
       return true;
     } on CollaborationIssue catch (error) {
       if (mounted && revision == side.revision) {
-        _reportPathError(side, error, toastFailure);
+        final same = listEquals(side.path, path);
+        if (side.remote && same) {
+          // Do not leave deleted or inaccessible entries actionable on refresh.
+          setState(() {
+            side.entries.clear();
+            side.selected.clear();
+            side.cursor = side.anchor = side.openMenu = null;
+            if (side.virtualRoot) side.mounts.clear();
+          });
+        }
+        _reportPathError(side, error, !same && (toastFailure || side.listed));
       }
       return false;
     } finally {
@@ -525,7 +703,14 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
     if (side.path.isNotEmpty) {
       await _open(
         side,
-        side.path.sublist(0, side.path.length - 1),
+        side.remote
+            ? parentRemoteFilePath(
+                side.path,
+                fullSystem: side.fullSystem,
+                mounts: side.mountLabels,
+                mountPaths: side.mountPaths,
+              )
+            : side.path.sublist(0, side.path.length - 1),
         remember: true,
       );
       return;
@@ -545,6 +730,8 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
   }
 
   Future<void> _newFolder(_Browser side) async {
+    if (!_canCreate(side)) return;
+    final epoch = _tabEpoch;
     final path = List<String>.of(side.path);
     final revision = side.revision;
     final root = side.remote ? null : _root;
@@ -557,12 +744,13 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
       await pending.future;
     }
     if (!mounted ||
+        epoch != _tabEpoch ||
         revision != side.revision ||
         !side.remote && root != _root ||
         !listEquals(path, side.path)) {
       return;
     }
-    if (side.virtualRoot || (side.remote ? !_canUpload : !_localReady)) return;
+    if (!_canCreate(side)) return;
     try {
       final created = await (side.remote
           ? widget.transfers.createRemoteDirectory(_viewer, [
@@ -608,10 +796,15 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
     if (mounted) NdToastOverlay.show(context, message);
   }
 
-  bool _canManage(_Browser side) =>
+  bool _canCreate(_Browser side) =>
+      widget.visible &&
+      side.issue == null &&
       !side.loading &&
       !side.virtualRoot &&
-      (side.remote ? _canUpload && side.management : _localReady);
+      (side.remote ? _canUpload && side.listed : _localReady);
+
+  bool _canManage(_Browser side) =>
+      _canCreate(side) && (!side.remote || side.management);
 
   Future<void> _manage(
     _Browser side,
@@ -619,6 +812,7 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
     required bool deleting,
   }) async {
     if (!_canManage(side) || _confirming) return;
+    final epoch = _tabEpoch;
     final parent = List<String>.of(side.path);
     final revision = side.revision;
     final path = [...parent, entry.name];
@@ -626,6 +820,8 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
     _confirming = true;
     try {
       if (deleting) {
+        final device = _identity(side);
+        final fullPath = _pathText(side, path);
         final confirmed = await NdModal.show<bool>(
           context,
           builder: (context) => NdModal(
@@ -642,15 +838,30 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
                 child: const Text('删除'),
               ),
             ],
-            child: Text(
-              entry.folder
-                  ? '将永久删除「${entry.title}」及其中的文件和子目录。'
-                  : '将永久删除「${entry.title}」。',
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              spacing: NdSpace.sm,
+              children: [
+                Text('目标设备  $device'),
+                Text(
+                  '目标路径  ${side.remote && !side.fullSystem ? '共享目录/' : ''}$fullPath',
+                ),
+                Text(
+                  entry.folder
+                      ? '将永久删除 1 个文件夹及其中的所有内容，无法恢复。'
+                      : '将永久删除 1 个文件，无法恢复。',
+                  style: NdTextStyle.body.copyWith(
+                    color: context.nd.dangerText,
+                  ),
+                ),
+              ],
             ),
           ),
         );
         if (!mounted ||
             confirmed != true ||
+            epoch != _tabEpoch ||
             revision != side.revision ||
             !_canManage(side)) {
           return;
@@ -671,6 +882,7 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
         );
         if (!mounted ||
             name == null ||
+            epoch != _tabEpoch ||
             revision != side.revision ||
             !_canManage(side)) {
           return;
@@ -707,6 +919,7 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
 
   bool _canPaste(_Browser side) =>
       widget.visible &&
+      _remote.listed &&
       !side.loading &&
       !side.virtualRoot &&
       side.issue == null &&
@@ -846,6 +1059,9 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
 
   bool _hasTransferAccess(_Browser source, _Browser destination) =>
       _root != null &&
+      _remote.listed &&
+      source.issue == null &&
+      destination.issue == null &&
       !source.virtualRoot &&
       !destination.virtualRoot &&
       (source.remote ? _canDownload : _canUpload);
@@ -897,9 +1113,8 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
           : await chooseTransferConflict(
               context,
               title: selected.remote ? '下载到主控端' : '上传到被控端',
-              destination: confirmPaste
-                  ? '${widget.target.label} · ${label.isEmpty ? '共享目录' : label}'
-                  : '/${path.join('/')}',
+              destination:
+                  '${_identity(destination)} · ${label.isEmpty ? '共享目录' : label}',
               matches: collisions?.toList() ?? const [],
               incomplete: collisions == null,
               clipboardItems: confirmPaste ? selected.items : null,
@@ -959,6 +1174,8 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
       final local = _pane(_local);
       final remote = WindowFileDrop(
         enabled: _canPaste(_remote),
+        identity: (_viewer, _remote.revision),
+        onRejectedDrop: () => _notice('目标目录已变化，请重新拖入文件。'),
         onDrop: (paths) => _send(_Selection.files(paths), _remote),
         builder: (context, hovering) => Stack(
           fit: StackFit.expand,
@@ -1003,14 +1220,10 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
   );
 
   Widget _pane(_Browser side) {
-    final receiving = side.remote ? _canUpload : _canDownload;
     return DragTarget<_Selection>(
       onWillAcceptWithDetails: (details) =>
           details.data.remote != side.remote &&
-          receiving &&
-          _localReady &&
-          !side.loading &&
-          !side.virtualRoot,
+          _canSend(side.remote ? _local : _remote, side),
       onAcceptWithDetails: (details) => _send(details.data, side),
       builder: (context, candidates, _) => Stack(
         fit: StackFit.expand,
@@ -1023,6 +1236,14 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
     );
   }
 
+  String _identity(_Browser side) {
+    final name = side.remote ? widget.target.label : widget.localName ?? '主控端';
+    final code = side.remote ? widget.remoteDeviceCode : widget.localDeviceCode;
+    return code == null || code.isEmpty || code == name
+        ? name
+        : '$name ($code)';
+  }
+
   Widget _browser(_Browser side) {
     final palette = context.nd;
     final target = side.remote ? _local : _remote;
@@ -1030,11 +1251,12 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
     final selectable = !side.virtualRoot && (side.remote || _root != null);
     final entries = side.filtered;
     final role = side.remote ? '远端计算机' : '本地计算机';
-    final name = side.remote ? widget.target.label : widget.localName ?? '主控端';
-    final code = side.remote ? widget.remoteDeviceCode : widget.localDeviceCode;
-    final identity = code == null || code.isEmpty || code == name
-        ? name
-        : '$name ($code)';
+    final identity = _identity(side);
+    if (side.remote && !_canBrowse) {
+      return const Center(
+        child: NdEmptyState(glyph: NdGlyph.folder, title: '尚未获得文件访问权限'),
+      );
+    }
     return NdCard(
       active: side.tableFocus.hasFocus,
       padding: EdgeInsets.zero,
@@ -1087,7 +1309,7 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
                     ],
                   ),
                 ),
-                if (side.remote)
+                if (side.remote && side.listed)
                   FileAccessBadge(widget.capabilities, scope: side.scope),
               ],
             ),
@@ -1118,6 +1340,8 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
                       ? _refreshLocations
                       : side.remote || _root != null
                       ? () => _open(side, side.path)
+                      : side.issue != null
+                      ? _downloadRoot
                       : null,
                 ),
               ],
@@ -1172,11 +1396,11 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
                 Expanded(
                   child: Tooltip(
                     message: side.remote && !_canUpload
-                        ? '仅只读，无法上传或修改文件'
+                        ? '只读，无法上传或修改文件'
                         : '可按 Shift 连续选择',
                     child: Text(
                       side.virtualRoot
-                          ? '请选择磁盘或目录'
+                          ? '请先打开磁盘或文件夹'
                           : '已选 ${side.selected.length} 个对象（可按 Shift 多选）',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
@@ -1261,18 +1485,19 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
     );
   }
 
-  String _pathText(_Browser side) {
+  String _pathText(_Browser side, [List<String>? parts]) {
     if (side.remote) {
       return formatRemoteFilePath(
-        side.path,
+        parts ?? side.path,
         fullSystem: side.fullSystem,
         mounts: side.mountLabels,
+        mountPaths: side.mountPaths,
       );
     }
     final root = _root;
     return root == null || side.computer
         ? ''
-        : formatLocalFilePath(root, side.path);
+        : formatLocalFilePath(root, parts ?? side.path);
   }
 
   void _openEntry(_Browser side, _Entry entry) {
@@ -1292,8 +1517,7 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
   }
 
   Widget _toolbar(_Browser side, _Browser target, bool enabled) {
-    final canCreate =
-        !side.virtualRoot && (side.remote ? _canUpload : _root != null);
+    final canCreate = _canCreate(side);
     final create = NdIconButton(
       key: ValueKey('file-create-${side.remote}'),
       glyph: NdGlyph.folderPlus,
@@ -1784,6 +2008,7 @@ class _Browser {
   bool loadingMore = false, showProgress = false;
   Timer? progressTimer;
   bool computer = false, searchOpen = false;
+  bool listed = false;
   _FileColumn sort = _FileColumn.name;
   bool management = false;
   FileAccessScope scope = FileAccessScope.shareRoot;
@@ -1791,6 +2016,9 @@ class _Browser {
   bool get virtualRoot => remote ? fullSystem && path.isEmpty : computer;
   Map<String, String> get mountLabels => {
     for (final entry in mounts.values) entry.name: entry.title,
+  };
+  Map<String, String> get mountPaths => {
+    for (final entry in mounts.values) entry.name: ?entry.remotePath,
   };
   int revision = 0;
 
@@ -1833,10 +2061,18 @@ class _Browser {
     entries.clear();
     selected.clear();
     finishOpening();
-    loadingMore = computer = false;
+    loadingMore = computer = listed = false;
     cursor = issue = anchor = openMenu = null;
     path = const [];
     scrollToStart();
+  }
+
+  void clearScope() {
+    mounts.clear();
+    history.clear();
+    query.clear();
+    showHidden = searchOpen = management = false;
+    scope = FileAccessScope.shareRoot;
   }
 
   void scrollToStart() {
@@ -1867,19 +2103,24 @@ class _Entry {
     this.modified, {
     this.mountKind,
     this.localPath,
+    this.remotePath,
   });
-  factory _Entry.fromJson(Map json, {bool mount = false}) => _Entry(
-    json['name'] as String,
-    json['size'] as int,
-    json['kind'] == 'directory',
-    json['label'] as String?,
-    json['modified_secs'] as int?,
-    mountKind: mount ? fileMountKind(json['name'] as String) : null,
-  );
+  factory _Entry.fromJson(Map json, {bool mount = false, Map? mountPaths}) =>
+      _Entry(
+        json['name'] as String,
+        json['size'] as int,
+        json['kind'] == 'directory',
+        json['label'] as String?,
+        json['modified_secs'] as int?,
+        mountKind: mount ? fileMountKind(json['name'] as String) : null,
+        remotePath: mount && mountPaths?[json['name']] is String
+            ? mountPaths![json['name']] as String
+            : null,
+      );
   final String name;
   final int size;
   final bool folder;
-  final String? label, localPath;
+  final String? label, localPath, remotePath;
   final int? modified;
   final NdFileKind? mountKind;
   NdFileKind get icon =>

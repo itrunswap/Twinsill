@@ -63,14 +63,13 @@ interface class NativeDesktop {
       defaultTargetPlatform == TargetPlatform.macOS;
 
   static const _autoConfirmIdentity = 16;
-  static const _securityPassword = 32;
   static const _filesOnly = 512;
   static const _rendersSystemCursor = 64;
   static int _transportFlags(TransportEnginePreference? engine) =>
       switch (engine) {
         TransportEnginePreference.nativeUdp => 128,
         TransportEnginePreference.webRtc => 256,
-        null => 0,
+        TransportEnginePreference.automatic || null => 0,
       };
 
   NativeDesktop._(this.preview, ffi.DynamicLibrary library)
@@ -90,7 +89,8 @@ interface class NativeDesktop {
       _json = NativeJson.tryLoad(library),
       collaboration = NativeCollaboration.tryLoad(library),
       _directory = _loadDirectory(library),
-      _connectFiles = _loadConnectFiles(library),
+      _connectFiles = _loadConnectFiles(library, 'nexdesk_m4_connect_files'),
+      _requestFiles = _loadConnectFiles(library, 'nexdesk_m4_request_files'),
       _viewersFull = library.providesSymbol('nexdesk_m2_viewers_full')
           ? library.lookupFunction<ffi.Bool Function(), bool Function()>(
               'nexdesk_m2_viewers_full',
@@ -139,6 +139,7 @@ interface class NativeDesktop {
   final NativeCollaboration? collaboration;
   final _DirectoryConnect? _directory;
   final int Function(int)? _connectFiles;
+  final int Function(int)? _requestFiles;
   final bool Function()? _viewersFull;
   bool get viewerPoolFull => _viewersFull?.call() ?? false;
   static const viewerLimitMessage = '远控和文件连接总数已达上限，请先断开一项。';
@@ -148,11 +149,14 @@ interface class NativeDesktop {
   final _DownloadPort? _transferHistoryPort;
   final _Connect _connect;
 
-  static int Function(int)? _loadConnectFiles(ffi.DynamicLibrary library) {
+  static int Function(int)? _loadConnectFiles(
+    ffi.DynamicLibrary library,
+    String symbol,
+  ) {
     try {
       return library
           .lookupFunction<ffi.Uint64 Function(ffi.Uint64), int Function(int)>(
-            'nexdesk_m4_connect_files',
+            symbol,
           );
     } on ArgumentError {
       return null;
@@ -160,6 +164,9 @@ interface class NativeDesktop {
   }
 
   int connectCompanionFiles(int viewer) => _connectFiles?.call(viewer) ?? 0;
+
+  /// Explicit user action only. A missing symbol means an older local core.
+  int? requestCompanionFiles(int viewer) => _requestFiles?.call(viewer);
 
   static _CursorPort? _loadCursorPort(ffi.DynamicLibrary library) {
     if (!library.providesSymbol('nexdesk_m2_cursor_port')) return null;
@@ -268,7 +275,8 @@ interface class NativeDesktop {
     bool forceRelay = false,
     TransportEnginePreference? transportEngine,
     bool videoEnabled = true,
-  }) => origin == null
+    List<(String, int?)> delivery = const [],
+  }) => origin == null && delivery.isEmpty
       ? connect(
           address,
           port,
@@ -276,7 +284,6 @@ interface class NativeDesktop {
           control: password.control,
           remember: password.remember,
           stored: password.stored,
-          security: password.security,
           capabilities: password.capabilities,
           deviceAuthorization: password.deviceAuthorization,
           autoConfirmIdentity: true,
@@ -284,17 +291,18 @@ interface class NativeDesktop {
           videoEnabled: videoEnabled,
         )
       : connectDirectory(
-          origin,
+          origin ?? '',
           address,
           password.code,
+          lanPort: origin == null ? port : null,
+          delivery: delivery,
           control: password.control,
           remember: password.remember,
           stored: password.stored,
-          security: password.security,
           capabilities: password.capabilities,
           deviceAuthorization: password.deviceAuthorization,
           autoConfirmIdentity: true,
-          forceRelay: forceRelay,
+          forceRelay: origin != null && forceRelay,
           transportEngine: transportEngine,
           videoEnabled: videoEnabled,
         );
@@ -303,29 +311,31 @@ interface class NativeDesktop {
     String origin,
     String device,
     String code, {
+    int? lanPort,
+    List<(String, int?)> delivery = const [],
     required bool control,
     required bool remember,
     required bool stored,
     required int capabilities,
     bool deviceAuthorization = false,
     bool autoConfirmIdentity = false,
-    bool security = false,
     bool forceRelay = false,
     TransportEnginePreference? transportEngine,
     bool videoEnabled = true,
   }) {
     final connect = _directory;
-    if (connect == null ||
-        (!stored &&
-            !(security
-                ? isSecurityPassword(code)
-                : isTemporaryPassword(code)))) {
+    if (connect == null || (!stored && !isConnectionPassword(code))) {
       return 0;
     }
     final data = utf8.encode(
       jsonEncode({
         'origin': origin,
         'device': device,
+        'lan_port': ?lanPort,
+        if (delivery.isNotEmpty)
+          'delivery': [
+            for (final item in delivery) [item.$1, item.$2],
+          ],
         'code': code,
         'flags':
             (control ? 1 : 0) |
@@ -333,7 +343,6 @@ interface class NativeDesktop {
             (stored ? 4 : 0) |
             (deviceAuthorization ? 8 : 0) |
             (autoConfirmIdentity ? _autoConfirmIdentity : 0) |
-            (security ? _securityPassword : 0) |
             (_cursorPort == null ? 0 : _rendersSystemCursor) |
             (videoEnabled ? 0 : _filesOnly) |
             _transportFlags(transportEngine),
@@ -365,7 +374,6 @@ interface class NativeDesktop {
     int? capabilities,
     bool deviceAuthorization = false,
     bool autoConfirmIdentity = false,
-    bool security = false,
     TransportEnginePreference? transportEngine,
     bool videoEnabled = true,
   }) {
@@ -375,10 +383,7 @@ interface class NativeDesktop {
       if (endpoint.length > 128 ||
           port < 1 ||
           port > 65535 ||
-          (!stored &&
-              !(security
-                  ? isSecurityPassword(code)
-                  : isTemporaryPassword(code)))) {
+          (!stored && !isConnectionPassword(code))) {
         return 0;
       }
       return using((arena) {
@@ -390,7 +395,6 @@ interface class NativeDesktop {
               (stored ? 4 : 0) |
               (deviceAuthorization ? 8 : 0) |
               (autoConfirmIdentity ? _autoConfirmIdentity : 0) |
-              (security ? _securityPassword : 0) |
               (_cursorPort == null ? 0 : _rendersSystemCursor) |
               (videoEnabled ? 0 : _filesOnly) |
               _transportFlags(transportEngine);
@@ -612,12 +616,15 @@ final class DesktopInfo {
     this.identity,
     this.generation = 0,
     this.canInput = false,
+    this.canRequestControl,
     this.sessionSecuritySupported = false,
     this.lockOnDisconnect,
     this.powerActionsSupported = false,
     this.clipboardSyncSupported = false,
     this.clipboardMediaSupported = false,
     this.clipboardTextVariantSupported = false,
+    this.quickFiles = 0,
+    this.canRequestQuickFiles = false,
     this.mediaInterrupted = false,
     this.selected = '',
     this.displays = const [],
@@ -626,6 +633,8 @@ final class DesktopInfo {
     this.sourceHeight = 0,
     this.route,
     this.transportEngine,
+    this.connectionAttempt,
+    this.attemptedEngine,
     this.nativeDiagnosticCode,
     this.nativeStartupStage,
     this.fecRecoveredShards,
@@ -657,6 +666,7 @@ final class DesktopInfo {
       identity: json['identity'] as String?,
       generation: data['generation'] as int? ?? 0,
       canInput: data['can_input'] == true,
+      canRequestControl: json['can_request_control'] as bool?,
       sessionSecuritySupported: security is Map,
       lockOnDisconnect:
           security is Map && security['lock_on_disconnect'] is bool
@@ -670,6 +680,20 @@ final class DesktopInfo {
           security is Map &&
           security['clipboard_sync'] == true &&
           security['clipboard_media'] == true,
+      canRequestQuickFiles:
+          security is Map &&
+          data['can_input'] == true &&
+          security['quick_files'] == 0,
+      quickFiles: security is Map && data['can_input'] == true
+          ? switch (security['quick_files']) {
+              1 => 1,
+              3
+                  when security['clipboard_media'] == true &&
+                      security['clipboard_sync'] == true =>
+                3,
+              _ => 0,
+            }
+          : 0,
       clipboardTextVariantSupported:
           security is Map &&
           security['clipboard_sync'] == true &&
@@ -691,8 +715,12 @@ final class DesktopInfo {
       sourceHeight: data['height'] as int? ?? 0,
       route: json['route'] as String?,
       transportEngine: json['transport_engine'] as String?,
+      connectionAttempt: json['connection_attempt'] as int?,
+      attemptedEngine: json['attempted_engine'] as String?,
       nativeDiagnosticCode: json['native_diagnostic_code'] as String?,
-      nativeStartupStage: json['native_startup_stage'] as String?,
+      nativeStartupStage:
+          json['native_startup_stage'] as String? ??
+          (json['transport_engine'] == 'webrtc' ? 'accepted' : null),
       fecRecoveredShards: json['fec_recovered_shards'] as int?,
       rttMs: (json['rtt_ms'] as num?)?.toDouble(),
       decodeFps: (json['decode_fps'] as num?)?.toDouble(),
@@ -727,6 +755,8 @@ final class DesktopInfo {
   final int generation;
   final int sourceWidth, sourceHeight;
   final String? route, transportEngine, nativeDiagnosticCode;
+  final int? connectionAttempt;
+  final String? attemptedEngine;
   final String? nativeStartupStage;
   final int? fecRecoveredShards;
   final double? rttMs, decodeFps;
@@ -741,12 +771,25 @@ final class DesktopInfo {
   final String os, appVersion;
   final String? remoteOs, hostName;
   final bool canInput, storageFailed, mediaInterrupted;
+  final bool? canRequestControl;
+
+  String? get inputRestriction => switch (notice) {
+    'input_disabled' => '对方已关闭键鼠控制',
+    'input_view_only' => '对方仅允许此设备观看',
+    'input_requires_screen' => '当前共享来源仅支持观看',
+    'input_unavailable' when remoteOs == 'macOS' =>
+      '可以看画面，暂时不能操作。请对方在 Mac 的「隐私与安全性 → 辅助功能」中检查邻窗的权限。',
+    'input_unavailable' => '对方电脑暂时无法接受键鼠操作',
+    _ => canRequestControl == false && !canInput ? '当前会话无法申请控制' : null,
+  };
   final bool sessionSecuritySupported;
   final bool? lockOnDisconnect;
   final bool powerActionsSupported;
   final bool clipboardSyncSupported;
   final bool clipboardMediaSupported;
   final bool clipboardTextVariantSupported;
+  final int quickFiles;
+  final bool canRequestQuickFiles;
   final bool? savedCredentials;
   final String selected, notice;
   final List<DisplayChoice> displays;
@@ -755,11 +798,14 @@ final class DesktopInfo {
       identity == other.identity &&
       generation == other.generation &&
       canInput == other.canInput &&
+      canRequestControl == other.canRequestControl &&
       sessionSecuritySupported == other.sessionSecuritySupported &&
       lockOnDisconnect == other.lockOnDisconnect &&
       powerActionsSupported == other.powerActionsSupported &&
       clipboardSyncSupported == other.clipboardSyncSupported &&
       clipboardMediaSupported == other.clipboardMediaSupported &&
+      quickFiles == other.quickFiles &&
+      canRequestQuickFiles == other.canRequestQuickFiles &&
       clipboardTextVariantSupported == other.clipboardTextVariantSupported &&
       mediaInterrupted == other.mediaInterrupted &&
       storageFailed == other.storageFailed &&
@@ -770,6 +816,8 @@ final class DesktopInfo {
       sourceHeight == other.sourceHeight &&
       route == other.route &&
       transportEngine == other.transportEngine &&
+      connectionAttempt == other.connectionAttempt &&
+      attemptedEngine == other.attemptedEngine &&
       nativeDiagnosticCode == other.nativeDiagnosticCode &&
       nativeStartupStage == other.nativeStartupStage &&
       fecRecoveredShards == other.fecRecoveredShards &&

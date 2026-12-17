@@ -204,7 +204,9 @@ impl PendingNative {
         };
         let agent = Agent::new(AgentConfig {
             urls,
-            candidate_types: if relay_only {
+            candidate_types: if lan {
+                vec![CandidateType::Host]
+            } else if relay_only {
                 vec![CandidateType::Relay]
             } else {
                 vec![
@@ -527,6 +529,16 @@ impl PendingNative {
         let pair = agent.get_selected_candidate_pair().ok_or(IceFailed)?;
         let local_relay = pair.local.candidate_type() == CandidateType::Relay;
         let relayed = local_relay || pair.remote.candidate_type() == CandidateType::Relay;
+        // Keep the requested route invariant even if the ICE library learns
+        // additional candidates after the initial offer was filtered.
+        if (self.relay_only && !local_relay)
+            || (self.lan
+                && (relayed
+                    || !lan_address(pair.local.addr().ip(), self.loopback)
+                    || !lan_address(pair.remote.addr().ip(), self.loopback)))
+        {
+            return Err(IceFailed);
+        }
         let path = IcePathStats {
             protocol: "udp".into(),
             relay_protocol: local_relay.then(|| "udp".into()),
@@ -677,6 +689,16 @@ fn candidate_counts(candidates: &[UdpCandidate]) -> String {
     format!("host={host} srflx={reflexive} relay={relay}")
 }
 
+fn lan_address(ip: IpAddr, loopback: bool) -> bool {
+    let ip = ip.to_canonical();
+    (loopback || !ip.is_loopback())
+        && (nexdesk_core::local_listener_ip(ip)
+            || match ip {
+                IpAddr::V4(v4) => v4.is_link_local(),
+                IpAddr::V6(v6) => v6.is_unicast_link_local(),
+            })
+}
+
 fn select_candidates(
     candidates: impl IntoIterator<Item = UdpCandidate>,
     lan: bool,
@@ -692,12 +714,21 @@ fn select_candidates(
                 _ => return None,
             };
             let address = candidate.addr();
+            let ip = address.ip().to_canonical();
+            // Apply the same boundary to both local and advertised LAN
+            // candidates as the WebRTC path. Never dial a redirected relay.
+            if lan
+                && (candidate.candidate_type() != CandidateType::Host || !lan_address(ip, loopback))
+            {
+                return None;
+            }
             (candidate.network_type().is_udp()
                 && candidate.component() == 1
                 && address.port() != 0
-                && !address.ip().is_unspecified()
-                && !address.ip().is_multicast()
-                && (loopback || !address.ip().is_loopback()))
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && !matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
+                && (loopback || !ip.is_loopback()))
             .then_some((kind, candidate))
         })
         .collect();
@@ -814,6 +845,27 @@ mod tests {
 
     use super::*;
     use crate::pairing::{AccessCode, ClientPairing, HostPairing, PairingScope};
+
+    #[test]
+    fn lan_candidates_stay_local_and_never_use_a_relay() {
+        let candidates = [
+            "one 1 udp 123 192.168.1.101 9001 typ host",
+            "two 1 udp 123 127.0.0.1 9002 typ host",
+            "three 1 udp 123 192.0.2.19 9003 typ host",
+            "four 1 udp 123 10.0.0.123 9004 typ relay",
+            "five 1 udp 123 192.168.1.102 9005 typ srflx",
+            "six 1 udp 123 fd00::7 9006 typ host",
+        ]
+        .map(|line| Arc::new(unmarshal_candidate(line).unwrap()) as UdpCandidate);
+        assert_eq!(
+            candidate_counts(&select_candidates(candidates.clone(), true, false)),
+            "host=2 srflx=0 relay=0",
+        );
+        assert_eq!(
+            candidate_counts(&select_candidates(candidates, true, true)),
+            "host=3 srflx=0 relay=0",
+        );
+    }
 
     #[test]
     fn candidate_counts_exclude_addresses_duplicates_and_unusable_routes() {

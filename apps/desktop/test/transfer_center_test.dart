@@ -412,6 +412,55 @@ void main() {
     expect(formatTransferEta(3600), '1 小时 0 分');
   });
 
+  test('file windows share only recent navigation hints bound to a verified peer and origin', () async {
+    var now = Duration.zero;
+    TransferCenter window(bool workspace) => TransferCenter.withTransport(
+      (_, _) async => const {},
+      (_) => const {},
+      workspace: workspace,
+      elapsed: () => now,
+    );
+    const key = (identity: 'peer-key', origin: 'service');
+    final main = window(true);
+    final first = window(false);
+    final reopened = window(false);
+    try {
+      first.setSessions(first, [(viewer: 1, label: 'Mac')]);
+      first.rememberRemoteDirectory(1, key, ['filesystem', 'private']);
+      expect(await first.lastRemoteDirectory(1, key), [
+        'filesystem',
+        'private',
+      ]);
+      first.setSessions(first, []);
+      expect(await first.lastRemoteDirectory(1, key), isNull);
+      reopened.setSessions(reopened, [(viewer: 2, label: 'Mac')]);
+      expect(
+        await reopened.lastRemoteDirectory(2, (
+          identity: 'other-key',
+          origin: 'service',
+        )),
+        isNull,
+      );
+      expect(
+        await reopened.lastRemoteDirectory(2, (
+          identity: key.identity,
+          origin: null,
+        )),
+        isNull,
+      );
+      expect(await reopened.lastRemoteDirectory(2, key), [
+        'filesystem',
+        'private',
+      ]);
+      now += const Duration(minutes: 30);
+      expect(await reopened.lastRemoteDirectory(2, key), isNull);
+    } finally {
+      reopened.dispose();
+      first.dispose();
+      main.dispose();
+    }
+  });
+
   test(
     'detached viewers share the workspace poller and sidebar count',
     () async {

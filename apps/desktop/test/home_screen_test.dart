@@ -60,6 +60,18 @@ void main() {
       for (final mode in ['设备 ID', '局域网直连']) {
         await tester.tap(find.text(mode));
         await tester.pumpAndSettle();
+        expect(
+          find.descendant(of: remote, matching: find.text('发起远程控制')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: remote, matching: find.text('仅文件传输')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: remote, matching: find.text('仅观看')),
+          findsNothing,
+        );
         final localBounds = tester.getRect(local);
         final remoteBounds = tester.getRect(remote);
         expect(localBounds.width, remoteBounds.width);

@@ -18,6 +18,7 @@
 
 UINT TwinsillActivateMessage();
 class HostNoticeWindow;
+class WindowsFileOffer;
 
 // A window that does nothing but host a Flutter view.
 class FlutterWindow : public Win32Window {
@@ -70,6 +71,7 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       session_channel_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> file_channel_;
+  std::unique_ptr<WindowsFileOffer> file_offer_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> wall_channel_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       window_channel_;

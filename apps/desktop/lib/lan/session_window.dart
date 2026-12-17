@@ -176,8 +176,6 @@ abstract final class SessionWindow {
           ?imeModeOverride?.name,
         ]);
   static Future<bool> minimize() => _operation('minimize');
-  static Future<bool> fitFrame(int width, int height) =>
-      _operation('fitFrame', [width, height]);
 
   static Future<bool> deckReady() => _operation('deckReady');
   static Future<bool> updateTabLabels(bool showDeviceCode) =>

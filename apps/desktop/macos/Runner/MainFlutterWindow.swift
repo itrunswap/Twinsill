@@ -53,6 +53,7 @@ private final class WindowPlacement {
 
 class MainFlutterWindow: NSWindow {
   private let placement = WindowPlacement(.main)
+  private var fileOffers: SessionFileOfferChannel?
   private var remoteTexture: RemoteTextureChannel?
   private var background: NexDeskBackground?
   private var sessions: SessionWindows?
@@ -66,6 +67,7 @@ class MainFlutterWindow: NSWindow {
     RegisterGeneratedPlugins(registry: flutterViewController)
     remoteTexture = RemoteTextureChannel(flutterViewController.registrar(forPlugin: "NexDeskTexture"), window: self)
     let messenger = flutterViewController.engine.binaryMessenger
+    fileOffers = SessionFileOfferChannel(window: self, messenger: messenger)
     let sessions = SessionWindows(messenger: messenger, homeWindow: self)
     self.sessions = sessions
     hostNotices = HostNoticeWindows(messenger: messenger)
@@ -453,11 +455,50 @@ private final class SessionDeckWindow: NSWindow {
   }
 }
 
+private final class SessionFileOfferChannel {
+  private let channel: FlutterMethodChannel
+  private let banner: SessionFileOfferBanner
+
+  init(window: NSWindow, messenger: FlutterBinaryMessenger) {
+    let channel = FlutterMethodChannel(name: "dev.nexdesk/paste", binaryMessenger: messenger)
+    self.channel = channel
+    banner = SessionFileOfferBanner(window: window) { id, path, complete in
+      // The existing transfer service handles authorization, progress, conflict
+      // resolution and cancellation. This is a user destination, never a cache.
+      channel.invokeMethod("saveOffer", arguments: ["id": id, "directory": path]) { value in
+        complete(value as? Bool == true)
+      }
+    }
+    channel.setMethodCallHandler { [weak self, weak window] call, reply in
+      guard let self, let window else { reply(FlutterMethodNotImplemented); return }
+      switch call.method {
+      case "installFileOffer":
+        guard let offer = RemoteFileSelection(call.arguments, clipboardStamp: NSPasteboard.general.changeCount),
+              offer.canPresent(key: window.isKeyWindow, active: NSApp.isActive,
+                               visible: window.isVisible && !window.isMiniaturized),
+              self.banner.show(offer) else { reply(-1); return }
+        reply(offer.stamp)
+      case "revokeFileOffer":
+        guard let id = call.arguments as? String else { reply(false); return }
+        reply(self.banner.revoke(id))
+      default:
+        reply(FlutterMethodNotImplemented)
+      }
+    }
+  }
+
+  func close() {
+    channel.setMethodCallHandler(nil)
+    banner.dismiss()
+  }
+}
+
 private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDraggingDestination {
   private let window: SessionDeckWindow
   private let placement: WindowPlacement
   private let channel: FlutterMethodChannel
   private let windowChannel: FlutterMethodChannel
+  private let fileOffers: SessionFileOfferChannel
   private let homeChannel: FlutterMethodChannel
   private let fileChannel: FlutterMethodChannel
   private let wallChannel: FlutterMethodChannel?
@@ -504,6 +545,7 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
       name: files ? "dev.nexdesk/file_transfer_window" : "dev.nexdesk/session_window",
       binaryMessenger: messenger)
     windowChannel = FlutterMethodChannel(name: "dev.nexdesk/window", binaryMessenger: messenger)
+    fileOffers = SessionFileOfferChannel(window: window, messenger: messenger)
     super.init()
     window.title = title
     window.titlebarAppearsTransparent = true
@@ -532,8 +574,8 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
           self.closingWall = true
           reply(true)
           self.scheduleDockOrClose()
-        case "wallCountChanged", "requestConnect", "connectTargets", "popOutSession", "requestFiles", "sessionEnded":
-          if call.method == "requestConnect" { self.showHome() }
+        case "wallCountChanged", "requestConnect", "connectTargets", "popOutSession", "requestFiles", "openSender", "sessionEnded":
+          if call.method == "requestConnect" || call.method == "openSender" { self.showHome() }
           homeWall.invokeMethod(call.method, arguments: call.arguments, result: reply)
         default:
           reply(FlutterMethodNotImplemented)
@@ -574,12 +616,11 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
         reply(nil)
         return
       }
+      if args[2] as? String == "send" { showHome() }
       fileChannel.invokeMethod("fromRemote", arguments: args, result: reply)
     case "minimize":
       window.miniaturize(nil)
       reply(true)
-    case "fitFrame":
-      reply(fitFrame(call.arguments))
     case "deckReady":
       flushPending()
       reply(true)
@@ -633,23 +674,6 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
     default:
       reply(FlutterMethodNotImplemented)
     }
-  }
-
-  private func fitFrame(_ arguments: Any?) -> Bool {
-    guard let screen = window.screen, !window.styleMask.contains(.fullScreen),
-          let dims = arguments as? [Int], dims.count == 2,
-          dims.allSatisfy({ (1...8192).contains($0) }) else { return false }
-    let work = screen.visibleFrame
-    let area = window.contentRect(forFrameRect: work)
-    let w = CGFloat(dims[0]) / window.backingScaleFactor
-    let h = CGFloat(dims[1]) / window.backingScaleFactor
-    let factor = min(1, area.width / w, area.height / h)
-    let size = NSSize(width: ceil(w * factor), height: ceil(h * factor))
-    var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
-    frame.origin.x = max(work.minX, min(window.frame.minX, work.maxX - frame.width))
-    frame.origin.y = max(work.minY, min(window.frame.maxY - frame.height, work.maxY - frame.height))
-    window.setFrame(frame, display: true)
-    return true
   }
 
   func show() {
@@ -841,6 +865,7 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
     wallChannel?.setMethodCallHandler(nil)
     channel.setMethodCallHandler(nil)
     windowChannel.setMethodCallHandler(nil)
+    fileOffers.close()
     window.unregisterDraggedTypes()
     remoteTexture = nil
     for tab in pendingDock { tab.reply(false) }

@@ -466,12 +466,25 @@ class _SessionDiagnosticsCardState extends State<SessionDiagnosticsCard> {
           case final packets?)
         ('丢包与恢复', packets),
       if (_joined([
-            if (quality != null)
-              SessionQualityPreset.of(quality)?.label ?? '自定义',
+            if (session != null)
+              session.preferredQuality.presetLabel
+            else if (quality != null)
+              quality.presetLabel,
             if (mbps != null) '上限 ${_decimal(mbps)} Mbps',
           ])
           case final picture?)
         ('画面质量', picture),
+      if (session != null)
+        (
+          '目标帧率',
+          _joined([
+            VideoQuality.frameRateLabel(session.preferredQuality.fps),
+            if (quality != null &&
+                quality.fps > 0 &&
+                quality.fps != session.preferredQuality.fps)
+              '被控端确认 ${quality.fps} FPS',
+          ])!,
+        ),
       if (session != null)
         (
           '画面呈现',

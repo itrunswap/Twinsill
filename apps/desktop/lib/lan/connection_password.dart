@@ -8,6 +8,7 @@ import '../connection/password_policy.dart';
 import '../connection/session_permissions.dart';
 import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
+import 'native_collaboration.dart' show isFileDelivery;
 
 final class ConnectionPassword {
   const ConnectionPassword({
@@ -17,7 +18,6 @@ final class ConnectionPassword {
     required this.stored,
     required this.capabilities,
     this.deviceAuthorization = false,
-    this.security = false,
   });
 
   factory ConnectionPassword.request({
@@ -26,23 +26,24 @@ final class ConnectionPassword {
     String code = '',
     bool remember = false,
     bool stored = false,
-    bool security = false,
   }) => ConnectionPassword(
     code: stored ? '' : code,
     control: permissions.outgoing.control,
     remember: remember || stored,
     stored: stored,
-    security: !stored && (security || !isTemporaryPassword(code)),
-    capabilities: offersCollaboration
-        ? permissions.outgoing.effectiveCapabilities
-        : 0,
+    // Reconnects may come from an older session window's saved profile.
+    // Standalone file requests never request keyboard/mouse control.
+    capabilities: !offersCollaboration
+        ? 0
+        : permissions.outgoing.control
+        ? permissions.outgoing.desktopCapabilities
+        : permissions.outgoing.effectiveCapabilities,
     deviceAuthorization: offersCollaboration && permissions.deviceAuthorization,
   );
 
   final String code;
   final bool control, remember, stored;
   final bool deviceAuthorization;
-  final bool security;
   final int capabilities;
 
   // A stored request has no manual password to fall back to.
@@ -57,7 +58,6 @@ final class ConnectionPassword {
       stored: false,
       capabilities: capabilities,
       deviceAuthorization: deviceAuthorization,
-      security: security,
     );
   }
 }
@@ -116,8 +116,7 @@ class _PasswordDialogState extends State<_PasswordDialog> {
   late bool _stored = widget.saved;
   late bool _remember = widget.saved;
   bool _obscure = true;
-  bool _security = false;
-  bool get _valid => _stored || isSecurityPassword(_code.text);
+  bool get _valid => _stored || isConnectionPassword(_code.text);
 
   @override
   void didUpdateWidget(_PasswordDialog oldWidget) {
@@ -136,7 +135,6 @@ class _PasswordDialogState extends State<_PasswordDialog> {
         code: _code.text,
         remember: widget.allowRemember && _remember,
         stored: _stored,
-        security: _security,
       ),
     );
   }
@@ -200,7 +198,7 @@ class _PasswordDialogState extends State<_PasswordDialog> {
               autocorrect: false,
               enableSuggestions: false,
               inputFormatters: [LengthLimitingTextInputFormatter(24)],
-              label: '临时密码或安全密码',
+              label: '连接密码',
               mono: true,
               suffix: NdIconButton(
                 size: NdButtonSize.sm,
@@ -214,11 +212,6 @@ class _PasswordDialogState extends State<_PasswordDialog> {
               onChanged: (_) => setState(() {}),
               onSubmitted: (_) => _submit(),
             ),
-            if (isTemporaryPassword(_code.text))
-              SecurityPasswordChoice(
-                value: _security,
-                onChanged: (value) => setState(() => _security = value),
-              ),
             if (widget.allowRemember)
               NdCheckbox(
                 label: '记住密码',
@@ -236,37 +229,14 @@ class _PasswordDialogState extends State<_PasswordDialog> {
               ),
           ],
           Text(switch (widget.videoEnabled) {
+            false
+                when isFileDelivery(widget.permissions.outgoing.capabilities) =>
+              '仅请求对方接收所选文件或文件夹',
             false => '将请求文件传输权限',
             true when widget.permissions.outgoing.control => '将请求远程控制',
             true => '将请求观看桌面',
           }, style: Theme.of(context).textTheme.bodySmall),
         ],
-      ),
-    ),
-  );
-}
-
-class SecurityPasswordChoice extends StatelessWidget {
-  const SecurityPasswordChoice({
-    super.key,
-    required this.value,
-    required this.onChanged,
-  });
-
-  final bool value;
-  final ValueChanged<bool>? onChanged;
-
-  @override
-  Widget build(BuildContext context) => Align(
-    alignment: Alignment.centerLeft,
-    child: Semantics(
-      toggled: value,
-      child: NdButton(
-        size: NdButtonSize.sm,
-        active: value,
-        glyph: value ? NdGlyph.check : NdGlyph.lock,
-        onPressed: onChanged == null ? null : () => onChanged!(!value),
-        child: const Text('用安全密码验证'),
       ),
     ),
   );

@@ -10,7 +10,7 @@ enum ApprovalPolicy {
     '已信任设备免确认',
     '可信设备可在 30 天内按已批准的权限接入，其他设备仍可申请批准。',
   ),
-  password('password', '仅凭密码', '通过连接密码验证后，按本机允许的权限接入。'),
+  password('password', '仅凭密码', '通过连接密码验证后可接入桌面。文件管理、收件和终端仍需单独确认。'),
   trustedOnly('trusted_only', '仅可信设备', '只接受密码和设备身份均通过验证的可信设备，连接权限限于此前批准的范围。');
 
   const ApprovalPolicy(this.value, this.label, this.description);
@@ -23,14 +23,19 @@ enum ApprovalPolicy {
 }
 
 enum FileAccessScope {
-  shareRoot('share_root', '共享目录'),
-  fullSystem('full_system', '允许浏览本机全部目录');
+  askEachTime('ask_each_time', '每次询问'),
+  shareRoot('share_root', '指定文件夹'),
+  fullSystem('full_system', '全部目录');
 
   const FileAccessScope(this.value, this.label);
   final String value, label;
 
-  static FileAccessScope fromValue(Object? value) =>
-      value == fullSystem.value ? fullSystem : shareRoot;
+  // Older settings omit the scope when using a shared folder. Never change
+  // their mode or discard a previously selected folder while loading them.
+  static FileAccessScope fromValue(Object? value) => values.firstWhere(
+    (scope) => scope.value == value,
+    orElse: () => shareRoot,
+  );
 }
 
 final class DesktopSettings {
@@ -45,8 +50,8 @@ final class DesktopSettings {
     this.address = '',
     this.port = 53980,
     this.source = '',
-    this.shareRoot = '',
-    this.fileAccessScope = FileAccessScope.shareRoot,
+    String shareRoot = '',
+    FileAccessScope? fileAccessScope,
     bool allowShell = false,
     this.approvalPolicy = ApprovalPolicy.manual,
     this.downloadRoot = '',
@@ -57,7 +62,15 @@ final class DesktopSettings {
     this.videoCodec = DesktopVideoCodec.auto,
     this.softwareEncoding = false,
     this.permissions = const DesktopPermissions(),
-  }) : allowShell = allowShell && approvalPolicy != ApprovalPolicy.trustedOnly;
+  }) : shareRoot = fileAccessScope == FileAccessScope.askEachTime
+           ? ''
+           : shareRoot,
+       fileAccessScope =
+           fileAccessScope ??
+           (shareRoot == ''
+               ? FileAccessScope.askEachTime
+               : FileAccessScope.shareRoot),
+       allowShell = allowShell && approvalPolicy != ApprovalPolicy.trustedOnly;
 
   factory DesktopSettings.fromJson(Map<String, Object?> json) {
     final video = json['video'] as Map?;

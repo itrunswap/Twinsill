@@ -15,7 +15,7 @@ use serde_json::json;
 use tokio::{net::TcpListener, sync::watch};
 
 use crate::{
-    desktop_host::{DesktopHost, probe_capture_target, report},
+    desktop_host::{DesktopHost, FilePolicy, probe_capture_target, report},
     directory_host,
     server::{Host, serve_http},
 };
@@ -179,30 +179,21 @@ impl ManagedReceivers {
             },
         );
         let replace_share = self.share.as_ref() != Some(&share);
-        let narrowing_share = scope == FileAccessScope::ShareRoot
-            && self
-                .share
-                .as_ref()
-                .is_some_and(|(scope, _)| *scope == FileAccessScope::FullSystem);
+        let narrowing_share = scope == FileAccessScope::ShareRoot && replace_share;
         let source = request.source;
         let new_source = (self.source.as_ref() != Some(&source)).then(|| source.clone());
         let (settings, probe, share, share_issue) = tokio::task::spawn_blocking(move || {
             let target = new_source.as_deref().map(probe_capture_target);
             let mut warning = None;
             let share = if replace_share {
-                let root = match scope {
-                    FileAccessScope::ShareRoot => open_share(&share.1),
-                    FileAccessScope::FullSystem => {
-                        Root::full_system(nexdesk_platform::file_volumes())
-                            .map(|root| Some(Arc::new(root)))
-                            .map_err(|_| "file_access_scope")
-                    }
-                };
+                // A missing configured folder is never equivalent to a blank
+                // legacy preference. Mounts are opened only after approval.
+                let root = FilePolicy::managed(scope, share.1);
                 match root {
                     Ok(root) => Some(root),
                     Err(error) if !save || narrowing_share => {
                         warning = Some(error);
-                        Some(None)
+                        Some(FilePolicy::Unavailable)
                     }
                     Err(error) => return Err(error),
                 }
@@ -211,12 +202,13 @@ impl ManagedReceivers {
             };
             if save {
                 let store = Store::open().map_err(|_| "storage")?;
-                if !narrowing_share
-                    || store
-                        .desktop_preferences()
-                        .map_err(|_| "storage")?
-                        .download_root
-                        != settings.download_root
+                // An offline inbox cannot block revoking an unrelated file
+                // manager permission or changing the shared folder.
+                if store
+                    .desktop_preferences()
+                    .map_err(|_| "storage")?
+                    .download_root
+                    != settings.download_root
                 {
                     open_share(&settings.download_root).map_err(|_| "download_root")?;
                 }
@@ -248,7 +240,11 @@ impl ManagedReceivers {
                 )
             });
         }
-        desktop.configure_shared(target, share);
+        desktop.configure_shared(target, None);
+        if let Some(policy) = share {
+            desktop.configure_files(policy);
+        }
+        desktop.configure_inbox(&settings.download_root);
         desktop.configure_permissions(settings.permissions);
         desktop.configure_approval(settings.approval_policy);
         desktop.configure_encoding(settings.video.encoding);

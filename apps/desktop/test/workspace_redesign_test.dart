@@ -20,6 +20,7 @@ import 'package:twinsill_desktop/lan/session_window.dart';
 import 'package:twinsill_desktop/settings/feedback_page.dart';
 import 'package:twinsill_desktop/settings/settings_page.dart';
 import 'package:twinsill_desktop/settings/workspace_preferences.dart';
+import 'package:twinsill_desktop/transfer/file_paths.dart';
 import 'package:twinsill_desktop/ui/app_shell.dart';
 import 'package:twinsill_desktop/ui/nexdesk_theme.dart';
 import 'package:twinsill_desktop/ui/components/nd_components.dart';
@@ -247,6 +248,7 @@ void main() {
       final fallback = Platform.isWindows
           ? r'C:\Fixture\Downloads'
           : '/home/fixture/Downloads';
+      final inbox = formatLocalFilePath(fallback, ['Twinsill']);
       final custom = Platform.isWindows
           ? r'D:\Fixture\Received'
           : '/home/fixture/Received';
@@ -320,8 +322,10 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('系统运行'), findsOneWidget);
-      expect(find.text('文件默认存储路径'), findsOneWidget);
-      expect(find.text(fallback), findsOneWidget);
+      expect(find.text('文件接收位置'), findsOneWidget);
+      expect(find.text(inbox), findsOneWidget);
+      final restore = find.widgetWithText(NdButton, '恢复默认');
+      expect(tester.widget<NdButton>(restore).onPressed, isNull);
       Finder toggle(String label) =>
           find.byWidgetPredicate((w) => w is NdSwitch && w.label == label);
       await tester.tap(toggle('开机自动启动'));
@@ -334,8 +338,8 @@ void main() {
       await tester.ensureVisible(open);
       await tester.tap(open);
       await tester.pumpAndSettle();
-      expect(opened, [fallback]);
-      expect(find.text('已打开系统默认下载目录。'), findsOneWidget);
+      expect(opened, [inbox]);
+      expect(find.text('已打开默认接收文件夹。'), findsOneWidget);
 
       final change = find.widgetWithText(NdButton, '更改目录');
       await tester.ensureVisible(change);
@@ -345,7 +349,13 @@ void main() {
       expect(find.text(custom), findsOneWidget);
       await tester.tap(open);
       await tester.pumpAndSettle();
-      expect(opened, [fallback, custom]);
+      expect(opened, [inbox, custom]);
+      await tester.ensureVisible(restore);
+      await tester.tap(restore);
+      await tester.pumpAndSettle();
+      expect(savedPaths, [custom, '']);
+      expect(find.text(inbox), findsOneWidget);
+      expect(tester.widget<NdButton>(restore).onPressed, isNull);
 
       final autoOpen = find.byKey(
         const ValueKey('settings-auto-open-download-dir'),
@@ -525,16 +535,55 @@ void main() {
   );
 
   testWidgets(
+    'Mac settings allow checking only missing grants without requesting either',
+    (tester) async {
+      final probes = <MacPermission?>[];
+      final host = HostController.withReceiver(
+        MenuDesktopFixture(),
+        platform: 'macos',
+        startReceiver: () async => throw StateError('not expected'),
+        permissions: (grant) async {
+          probes.add(grant);
+          return (recording: false, accessibility: true);
+        },
+      )..loading = false;
+      addTearDown(host.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: _settingsPage(
+              SettingsCategory.security,
+              const WorkspacePreferences(),
+              host: host,
+            ),
+          ),
+        ),
+      );
+      expect(find.text('Mac 系统权限'), findsOneWidget);
+      expect(find.text('申请系统录屏与辅助功能权限'), findsNothing);
+      expect(probes, isEmpty);
+      final check = find.text('检查系统权限');
+      await tester.ensureVisible(check);
+      await tester.tap(check);
+      await tester.pumpAndSettle();
+      expect(probes, [null]);
+      expect(find.text('设置录屏'), findsOneWidget);
+      expect(find.text('设置辅助功能'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.macOS}),
+  );
+
+  testWidgets(
     'the four receiver permissions change only their intended settings',
     (tester) async {
-      final files =
-          CollaborationCapability.fileRead.bit |
-          CollaborationCapability.fileWrite.bit;
+      final receive = CollaborationCapability.fileDrop.bit;
       final clipboard = CollaborationCapability.clipboard.bit;
       final text = CollaborationCapability.text.bit;
       final initial =
-          SessionPermissions.full.capabilities &
-          ~CollaborationCapability.fileWrite.bit;
+          (SessionPermissions.approvalLimit.capabilities &
+              ~CollaborationCapability.fileWrite.bit) |
+          receive;
       const outgoing = SessionPermissions.viewing;
       final host = HostController(MenuDesktopFixture(), defaultDirectory: '')
         ..loading = false
@@ -588,7 +637,7 @@ void main() {
         find.descendant(of: row, matching: find.byType(NdSwitch)),
         findsNWidgets(4),
       );
-      expect(tester.widget<NdSwitch>(switchFor('允许远程文件传输')).value, isTrue);
+      expect(tester.widget<NdSwitch>(switchFor('允许接收文件')).value, isTrue);
       await toggle('允许远程键鼠控制');
       expect(changes.single.permissions.incoming.control, isFalse);
       expect(changes.last.permissions.incoming.capabilities, initial & ~text);
@@ -604,16 +653,13 @@ void main() {
       await toggle('允许同步剪贴板');
       expect(changes.last.permissions.incoming.capabilities, initial & ~text);
 
-      await toggle('允许远程文件传输');
+      await toggle('允许接收文件');
       expect(
         changes.last.permissions.incoming.capabilities,
-        initial & ~(text | files),
+        initial & ~(text | receive),
       );
-      await toggle('允许远程文件传输');
-      expect(
-        changes.last.permissions.incoming.capabilities,
-        (initial & ~text) | files,
-      );
+      await toggle('允许接收文件');
+      expect(changes.last.permissions.incoming.capabilities, initial & ~text);
 
       await toggle('允许远程终端（PTY）');
       expect(changes.last.allowShell, isTrue);
@@ -628,6 +674,140 @@ void main() {
           outgoing.capabilities,
         );
       }
+      await toggle('连接时提供本机设备身份');
+      expect(host.settings.permissions.deviceAuthorization, isFalse);
+      expect(host.settings.permissions.incoming.capabilities, initial & ~text);
+      await toggle('连接时提供本机设备身份');
+      expect(host.settings.permissions.deviceAuthorization, isTrue);
+      expect(host.settings.permissions.outgoing.control, outgoing.control);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'advanced sharing asks before widening access and keeps delivery isolated',
+    (tester) async {
+      final receive = CollaborationCapability.fileDrop.bit;
+      final read = CollaborationCapability.fileRead.bit;
+      final write = CollaborationCapability.fileWrite.bit;
+      final inbox = Platform.isWindows ? r'C:\Received' : '/home/received';
+      final shared = Platform.isWindows ? r'C:\Shared' : '/home/shared';
+      final host = HostController(MenuDesktopFixture(), defaultDirectory: '')
+        ..loading = false
+        ..settings = DesktopSettings(
+          downloadRoot: inbox,
+          fileAccessScope: FileAccessScope.shareRoot,
+          permissions: DesktopPermissions(
+            outgoing: SessionPermissions.viewing,
+            deviceAuthorization: true,
+            incoming: SessionPermissions(
+              control: false,
+              capabilities: read | receive,
+            ),
+          ),
+        );
+      addTearDown(host.dispose);
+      await tester.binding.setSurfaceSize(const Size(950, 720));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (_, update) => _settingsPage(
+                SettingsCategory.security,
+                const WorkspacePreferences(),
+                host: host,
+                onReceiverChanged: (value) async =>
+                    update(() => host.settings = value),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      Future<void> press(Finder item) async {
+        await tester.ensureVisible(item);
+        await tester.tap(item);
+        await tester.pumpAndSettle();
+      }
+
+      final level = find.byKey(
+        const ValueKey('receiver-file-management-level'),
+      );
+      Finder choice(String label) =>
+          find.descendant(of: level, matching: find.text(label));
+      int allowed() => host.settings.permissions.incoming.capabilities;
+
+      expect(level, findsNothing);
+      expect(find.textContaining('尚未设置共享目录'), findsOneWidget);
+      await press(find.byKey(const ValueKey('receiver-file-management')));
+      expect(tester.widget<NdSegmented<int>>(level).value, read);
+      final save = find.widgetWithText(NdButton, '保存目录');
+      expect(tester.widget<NdButton>(save).onPressed, isNull);
+      final folder = find.byType(EditableText).last;
+      await tester.ensureVisible(folder);
+      await tester.enterText(folder, shared);
+      await tester.pumpAndSettle();
+      await press(save);
+      expect(find.textContaining('仅可浏览和下载文件'), findsOneWidget);
+      await press(find.text('取消'));
+      expect(host.settings.shareRoot, isEmpty);
+      await press(save);
+      await press(find.text('确认开放'));
+      expect(host.settings.shareRoot, shared);
+      expect(allowed(), receive | read);
+      await press(choice('读写'));
+      expect(find.textContaining('可浏览、下载、上传、修改和删除文件'), findsOneWidget);
+      await press(find.text('取消'));
+      expect(allowed(), receive | read);
+      await press(choice('读写'));
+      await press(find.text('确认开放'));
+      expect(allowed(), receive | read | write);
+      await press(choice('只读'));
+      expect(allowed(), receive | read);
+      await press(choice('关闭'));
+      expect(allowed(), receive);
+      expect(find.textContaining('远程文件管理已关闭'), findsOneWidget);
+      expect(host.settings.shareRoot, shared);
+      await press(choice('只读'));
+      expect(find.textContaining('「$shared」'), findsOneWidget);
+      host.shareIssue = '无法打开被控端共享目录，请检查路径和权限。';
+      await press(find.text('确认开放'));
+      expect(allowed(), receive | read);
+      expect(find.text(host.shareIssue!), findsOneWidget);
+      await press(find.text('重试共享'));
+      expect(find.textContaining('「$shared」'), findsOneWidget);
+      host.shareIssue = null;
+      await press(find.text('确认开放'));
+      expect(find.text('重试共享'), findsNothing);
+      expect(host.settings.downloadRoot, inbox);
+      expect(host.settings.permissions.incoming.control, isFalse);
+      expect(host.settings.permissions.outgoing.control, isFalse);
+      expect(host.settings.permissions.deviceAuthorization, isTrue);
+      final currentFolder = find.byType(EditableText).last;
+      await tester.ensureVisible(currentFolder);
+      await tester.enterText(currentFolder, '');
+      await tester.pumpAndSettle();
+      await press(save);
+      expect(host.settings.shareRoot, isEmpty);
+      expect(host.settings.fileAccessScope, FileAccessScope.shareRoot);
+      expect(allowed(), receive);
+      expect(host.settings.downloadRoot, inbox);
+      final toggle = find.byKey(
+        const ValueKey('receiver-file-management-switch'),
+      );
+      expect(tester.widget<NdSwitch>(toggle).value, isFalse);
+      await press(find.text('每次询问'));
+      expect(host.settings.fileAccessScope, FileAccessScope.askEachTime);
+      expect(allowed(), receive);
+      expect(find.text('被控端文件共享目录'), findsNothing);
+      await press(toggle);
+      await press(find.text('启用询问'));
+      expect(allowed(), receive | read);
+      await press(find.text('指定文件夹'));
+      expect(host.settings.fileAccessScope, FileAccessScope.shareRoot);
+      expect(allowed(), receive);
+      expect(find.text('被控端文件共享目录'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );
@@ -666,13 +846,18 @@ void main() {
         ),
       );
       final access = find.byKey(const ValueKey('receiver-file-access-scope'));
+      expect(access, findsNothing);
+      final advanced = find.byKey(const ValueKey('receiver-file-management'));
+      await tester.ensureVisible(advanced);
+      await tester.tap(advanced);
+      await tester.pumpAndSettle();
       await tester.ensureVisible(access);
       await tester.pumpAndSettle();
       expect(
         tester.widget<NdSegmented<FileAccessScope>>(access).value,
         FileAccessScope.shareRoot,
       );
-      final full = find.text('允许浏览本机全部目录');
+      final full = find.text('全部目录');
       await tester.tap(full);
       await tester.pumpAndSettle();
       expect(find.text('允许浏览本机全部目录？'), findsOneWidget);
@@ -696,7 +881,23 @@ void main() {
       expect(applied.single.port, 54080);
       expect(applied.single.shareRoot, r'C:\Pending');
       expect(find.textContaining('全盘访问已开启'), findsOneWidget);
-      final share = find.descendant(of: access, matching: find.text('共享目录'));
+      final level = find.byKey(
+        const ValueKey('receiver-file-management-level'),
+      );
+      final off = find.descendant(of: level, matching: find.text('关闭'));
+      await tester.ensureVisible(off);
+      await tester.tap(off);
+      await tester.pumpAndSettle();
+      expect(host.settings.fileAccessScope, FileAccessScope.fullSystem);
+      expect(find.textContaining('全盘访问已开启'), findsNothing);
+      await tester.tap(find.descendant(of: level, matching: find.text('只读')));
+      await tester.pumpAndSettle();
+      expect(find.text('允许浏览本机全部目录？'), findsOneWidget);
+      expect(find.textContaining('仅可浏览和下载文件'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<NdSegmented<int>>(level).value, 0);
+      final share = find.descendant(of: access, matching: find.text('指定文件夹'));
       await tester.ensureVisible(share);
       await tester.tap(share);
       await tester.pumpAndSettle();
@@ -707,7 +908,7 @@ void main() {
   );
 
   testWidgets(
-    'trusted-only switches off terminal requests without restoring them implicitly',
+    'trusted-only pauses batch receipt and clears terminal approval',
     (tester) async {
       final host = HostController(MenuDesktopFixture(), defaultDirectory: '')
         ..loading = false
@@ -733,6 +934,11 @@ void main() {
       final shell = find.byWidgetPredicate(
         (w) => w is NdSwitch && w.label == '允许远程终端（PTY）',
       );
+      final receive = find.byWidgetPredicate(
+        (w) => w is NdSwitch && w.label == '允许接收文件',
+      );
+      final saved = host.settings.permissions.incoming.capabilities;
+      expect(tester.widget<NdSwitch>(receive).value, isTrue);
       expect(tester.widget<NdSwitch>(shell).value, isTrue);
       await tester.tap(find.text(ApprovalPolicy.manual.label));
       await tester.pumpAndSettle();
@@ -740,12 +946,17 @@ void main() {
       await tester.pumpAndSettle();
       expect(host.settings.allowShell, isFalse);
       expect(tester.widget<NdSwitch>(shell).onChanged, isNull);
+      expect(tester.widget<NdSwitch>(receive).value, isFalse);
+      expect(tester.widget<NdSwitch>(receive).onChanged, isNull);
+      expect(host.settings.permissions.incoming.capabilities, saved);
       await tester.tap(find.text(ApprovalPolicy.trustedOnly.label));
       await tester.pumpAndSettle();
       await tester.tap(find.text(ApprovalPolicy.manual.label).last);
       await tester.pumpAndSettle();
       expect(tester.widget<NdSwitch>(shell).onChanged, isNotNull);
       expect(tester.widget<NdSwitch>(shell).value, isFalse);
+      expect(tester.widget<NdSwitch>(receive).value, isTrue);
+      expect(tester.widget<NdSwitch>(receive).onChanged, isNotNull);
     },
   );
 
@@ -956,7 +1167,11 @@ void main() {
       );
       expect(find.text('画质模式'), findsOneWidget);
       expect(find.text('自动（推荐）'), findsOneWidget);
-      expect(find.text('自动缩放'), findsOneWidget);
+      await tester.tap(find.text('自动适应窗口'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('原始比例 (1:1)').last);
+      await tester.pumpAndSettle();
+      expect(prefs.enabled('actual_pixels'), isTrue);
       final trueColor = setting('真彩模式（4:4:4）');
       expect(tester.widget<NdSwitch>(trueColor).value, isTrue);
       await tester.ensureVisible(trueColor);
@@ -964,11 +1179,17 @@ void main() {
       await tester.pumpAndSettle();
       expect(prefs.get<bool>('chroma_444'), isFalse);
       expect(find.text('阶段 2'), findsNothing);
-      expect(find.text('即将支持'), findsNWidgets(3));
+      expect(find.text('计划支持'), findsNWidgets(3));
       for (final title in ['虚拟屏幕', '被控静音运行', '隐私屏']) {
-        final control = tester.widget<NdSwitch>(setting(title));
-        expect(control.value, isFalse);
-        expect(control.onChanged, isNull);
+        expect(find.text(title), findsOneWidget);
+        expect(setting(title), findsNothing);
+        expect(
+          find.byWidgetPredicate(
+            (w) =>
+                w is Tooltip && w.message?.startsWith('$title · 计划支持') == true,
+          ),
+          findsOneWidget,
+        );
       }
       expect(prefs.scaleCursor && prefs.hardwareDecode, isTrue);
       for (final label in ['缩放鼠标', '硬解优先']) {
@@ -1040,8 +1261,12 @@ void main() {
         (widget) => widget is NdSwitch && widget.label == '真彩模式（4:4:4）',
       );
       await tester.pumpWidget(settings(const WorkspacePreferences()));
-      expect(find.text('30Hz'), findsOneWidget);
-      expect(find.text('60Hz'), findsNothing);
+      expect(find.text('30 FPS'), findsOneWidget);
+      expect(find.text('60 FPS'), findsNothing);
+      final rates = tester.widget<NdSelect<int>>(
+        find.widgetWithText(NdSelect<int>, '30 FPS'),
+      );
+      expect(rates.options.keys, [0, 30, 60, 144, 160, 240]);
       expect(tester.widget<NdSwitch>(trueColor).value, isTrue);
       expect(find.text('兼容画质参数'), findsNothing);
       expect(find.text('被控端编码'), findsNothing);
@@ -1087,8 +1312,14 @@ void main() {
       await tester.pumpWidget(
         settings(const WorkspacePreferences({'quality': 1, 'fps': 144})),
       );
-      expect(find.text('144Hz'), findsOneWidget);
+      expect(find.text('144 FPS'), findsOneWidget);
       expect(tester.widget<NdSwitch>(trueColor).value, isFalse);
+      await tester.pumpWidget(settings(const WorkspacePreferences({'fps': 0})));
+      final fixed = tester.widget<NdSwitch>(
+        find.byWidgetPredicate((w) => w is NdSwitch && w.label == '固定帧率'),
+      );
+      expect(fixed.value, isFalse);
+      expect(fixed.onChanged, isNull);
     },
   );
 
@@ -1121,7 +1352,7 @@ void main() {
         ),
       );
       await show();
-      expect(find.textContaining('Native UDP 无法使用系统选屏窗口'), findsOneWidget);
+      expect(find.textContaining('当前连接方式无法使用系统选屏窗口'), findsOneWidget);
       host.settings = host.settings.withLanListener(source: '');
       await show();
       final selector = find.byWidgetPredicate(
@@ -1141,7 +1372,7 @@ void main() {
   );
 
   testWidgets(
-    'transport engine defaults to Native UDP and changes after save',
+    'transport policy defaults to automatic and changes only after save',
     (tester) async {
       await tester.binding.setSurfaceSize(const Size(1100, 730));
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -1183,23 +1414,23 @@ void main() {
       final selector = find.byKey(const ValueKey('settings-transport-engine'));
       NdSegmented<TransportEnginePreference> engineControl() =>
           tester.widget(selector);
-      expect(find.text('传输引擎'), findsOneWidget);
-      expect(engineControl().value, TransportEnginePreference.nativeUdp);
+      expect(find.text('连接方式'), findsOneWidget);
+      expect(engineControl().value, TransportEnginePreference.automatic);
 
       await tester.tap(
-        find.descendant(of: selector, matching: find.text('WebRTC')),
+        find.descendant(of: selector, matching: find.text('仅 WebRTC')),
       );
       await tester.pump();
-      expect(engineControl().value, TransportEnginePreference.nativeUdp);
+      expect(engineControl().value, TransportEnginePreference.automatic);
       expect(engineControl().onChanged, isNull);
       completion.complete(false);
       await tester.pumpAndSettle();
       expect(persisted, isEmpty);
-      expect(engineControl().value, TransportEnginePreference.nativeUdp);
+      expect(engineControl().value, TransportEnginePreference.automatic);
 
       completion = Completer<bool>();
       await tester.tap(
-        find.descendant(of: selector, matching: find.text('WebRTC')),
+        find.descendant(of: selector, matching: find.text('仅 WebRTC')),
       );
       completion.complete(true);
       await tester.pumpAndSettle();

@@ -16,10 +16,11 @@ use nexdesk_directory::RemoteIdentity;
 use nexdesk_files::{Root, TransferStore};
 use nexdesk_media::{CaptureKind, CaptureTarget, EncodingPreference, capture_sources};
 use nexdesk_session::{
-    collaboration::Capabilities,
+    collaboration::{Capabilities, QuickFiles},
     control::{Grant, RESUME_TIME},
     controller::ControllerIdentity,
     pairing::{AccessCode, ConnectionSecret, CredentialKind, HostPairing},
+    transport::FileSessionIssue,
 };
 use nexdesk_store::{ApprovalPolicy, Store, StoreError};
 use ring::{
@@ -40,15 +41,40 @@ use crate::{
 };
 
 pub(crate) mod events;
+mod file_access;
 pub(crate) use events::report;
+use file_access::FileGrant;
+pub(crate) use file_access::FilePolicy;
 
 const CONSENT_TIME: Duration = Duration::from_secs(24);
 const MAX_RESUMES: usize = 8;
+
+fn revoked_controller(epoch: &Option<watch::Receiver<()>>) -> bool {
+    epoch
+        .as_ref()
+        .is_some_and(|value| value.has_changed().unwrap_or(true))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ApprovalError {
+    Status(StatusCode),
+    Files(FileSessionIssue),
+    UserDeclined,
+    ApprovalTimeout,
+}
+
+impl From<StatusCode> for ApprovalError {
+    fn from(status: StatusCode) -> Self {
+        Self::Status(status)
+    }
+}
 
 pub(crate) struct DesktopHost {
     capture: watch::Sender<Option<CaptureTarget>>,
     encoding: watch::Sender<Option<EncodingPreference>>,
     share: watch::Sender<Option<Arc<Root>>>,
+    file_policy: watch::Sender<Option<FilePolicy>>,
+    inbox: watch::Sender<String>,
     permissions: watch::Sender<(bool, Capabilities)>,
     persistent: bool,
     approval_policy: watch::Sender<ApprovalPolicy>,
@@ -64,6 +90,10 @@ pub(crate) struct DesktopHost {
 
 #[derive(Default)]
 struct LocalState {
+    controllers: HashMap<(String, String), watch::Sender<()>>,
+    // Keep the previous session's stop action valid while a single-use
+    // resume token is in flight and neither session is in the active map.
+    file_handoffs: HashMap<u64, watch::Sender<()>>,
     pending: HashMap<u64, PendingApproval>,
     active: HashMap<u64, Active>,
     resume: HashMap<[u8; 32], Resume>,
@@ -105,11 +135,15 @@ impl SessionSlot {
 }
 
 struct Active {
+    quick: Option<Arc<crate::quick_files::QuickSession>>,
     digest: Option<[u8; 32]>,
     ip: IpAddr,
     access: Access,
     connected: bool,
     abort_file: watch::Sender<u64>,
+    // Closing this sender invalidates just this session, including
+    // workers that are already hashing or committing a transfer.
+    lifetime: watch::Sender<u64>,
 }
 
 impl Active {
@@ -121,6 +155,8 @@ impl Active {
             "mode": if access.remote.is_some() { "id" } else { "lan" },
             "unattended": access.approval != ApprovalPolicy::Manual,
             "video_enabled": access.video_enabled,
+            "quick_files": self.quick.as_ref().map(|q| q.mode()).unwrap_or_default(),
+            "share": access.file_grant.as_ref().map(FileGrant::label),
         }));
     }
 
@@ -151,14 +187,60 @@ struct Resume {
 #[derive(Clone)]
 pub(crate) struct Access {
     pub input: Grant,
+    pub trusted_view_only: bool,
     pub capabilities: Capabilities,
     pub clipboard_media: bool,
+    pub quick_files: QuickFiles,
+    quick_revision: Option<QuickRevision>,
     pub files: Option<Arc<Mutex<TransferStore>>>,
+    file_grant: Option<FileGrant>,
+    controller_epoch: Option<watch::Receiver<()>>,
+    pub inbox: Option<Arc<Root>>,
+    pub save_to: Option<String>,
     pub lock_on_disconnect: Option<bool>,
     video_enabled: bool,
     remote: Option<RemoteIdentity>,
     controller: Option<ControllerIdentity>,
     approval: ApprovalPolicy,
+}
+
+/// An approval may be followed by a slow transport handshake. A change
+/// to the destination, sharing policy or delivery permission retires the
+/// old decision even when the setting is immediately switched back.
+#[derive(Clone)]
+struct QuickRevision {
+    inbox: watch::Receiver<String>,
+    policy: watch::Receiver<Option<FilePolicy>>,
+}
+
+impl QuickRevision {
+    fn current(&self) -> bool {
+        !self.inbox.has_changed().unwrap_or(true) && !self.policy.has_changed().unwrap_or(true)
+    }
+
+    fn matches(&self, settings: &nexdesk_store::DesktopPreferences) -> bool {
+        use nexdesk_files::FileAccessScope;
+        let scope_matches = match self.policy.borrow().as_ref() {
+            Some(FilePolicy::Ask) => {
+                settings.file_access_scope == FileAccessScope::AskEachTime
+                    || (settings.file_access_scope == FileAccessScope::ShareRoot
+                        && settings.share_root.is_empty())
+            }
+            Some(FilePolicy::Folder(path, _)) => {
+                settings.file_access_scope == FileAccessScope::ShareRoot
+                    && path == &settings.share_root
+            }
+            Some(FilePolicy::Full) => settings.file_access_scope == FileAccessScope::FullSystem,
+            _ => false,
+        };
+        scope_matches && *self.inbox.borrow() == settings.download_root && self.current()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum InputRestriction {
+    TrustedViewOnly,
+    Unavailable,
 }
 
 impl Access {
@@ -183,7 +265,14 @@ fn access(
     };
     Access {
         input,
+        file_grant: None,
+        controller_epoch: None,
+        trusted_view_only: false,
+        inbox: None,
+        save_to: None,
         capabilities,
+        quick_files: QuickFiles::Off,
+        quick_revision: None,
         clipboard_media: video_enabled && capabilities.includes(Capabilities::CLIPBOARD),
         files: capabilities
             .any_files()
@@ -198,6 +287,7 @@ fn access(
 
 pub(crate) struct Incoming {
     pub ip: IpAddr,
+    pub quick_requested: bool,
     pub request_input: bool,
     pub can_input: bool,
     pub capabilities: Capabilities,
@@ -207,6 +297,8 @@ pub(crate) struct Incoming {
 }
 
 struct Approval {
+    quick_files: QuickFiles,
+    save_to: Option<String>,
     decision: Decision,
     capabilities: Capabilities,
     remember_controller: bool,
@@ -214,6 +306,9 @@ struct Approval {
 
 struct PendingApproval {
     directory: bool,
+    controller_epoch: Option<watch::Receiver<()>>,
+    file_manager: bool,
+    confirm_file_access: bool,
     send: oneshot::Sender<Approval>,
 }
 
@@ -232,11 +327,24 @@ enum LocalCommand {
         request: u64,
         decision: Decision,
         #[serde(default)]
+        save_to: Option<String>,
+        #[serde(default)]
         capabilities: Capabilities,
         #[serde(default)]
         remember_controller: bool,
+        #[serde(default)]
+        quick_files: QuickFiles,
+        #[serde(default)]
+        confirm_file_access: bool,
     },
     Revoke,
+    SetQuickFiles {
+        session: u64,
+        mode: QuickFiles,
+    },
+    StopFileAccess {
+        session: u64,
+    },
     AbortFileTransfer {
         session: u64,
     },
@@ -272,6 +380,10 @@ enum LocalCommand {
     SettingsStatus {
         request: u64,
     },
+    #[cfg(target_os = "macos")]
+    PermissionStatus {
+        request: u64,
+    },
     RevokeController {
         request: u64,
         scope: String,
@@ -293,6 +405,8 @@ impl DesktopHost {
             capture: watch::channel(Some(capture)).0,
             encoding: watch::channel(None).0,
             share: watch::channel(share).0,
+            file_policy: watch::channel(None).0,
+            inbox: watch::channel(String::new()).0,
             permissions: watch::channel((
                 permissions.allow_control,
                 permissions.allowed_capabilities,
@@ -332,6 +446,10 @@ impl DesktopHost {
             "identity":pairing.identity().to_string(), "code":code_text(code),
             "lan_discovery_label":lan_label,
             "password_mode":auth.mode, "security_configured":auth.security.is_some()});
+        #[cfg(target_os = "macos")]
+        {
+            event["supports_permission_status"] = json!(true);
+        }
         if let Some(address) = address {
             event["address"] = json!(address.ip().to_string());
             event["port"] = json!(address.port());
@@ -390,8 +508,90 @@ impl DesktopHost {
         self.share.borrow().clone()
     }
 
+    pub(crate) fn quick_session(&self, id: u64) -> Option<Arc<crate::quick_files::QuickSession>> {
+        self.local.lock().ok()?.active.get(&id)?.quick.clone()
+    }
+
+    fn set_quick_files(&self, id: u64, mode: QuickFiles) {
+        if let Ok(mut local) = self.local.lock()
+            && let Some(active) = local.active.get_mut(&id)
+            && active.connected
+            && active.digest.is_some()
+            && let Some(q) = &active.quick
+            && q.change(mode)
+        {
+            active.access.quick_files = mode;
+            if mode != QuickFiles::Both {
+                active
+                    .abort_file
+                    .send_modify(|stamp| *stamp = stamp.wrapping_add(1));
+            }
+            active.report("active", id);
+        }
+    }
+
+    fn retire_quick_files(local: &mut LocalState) {
+        for (id, active) in &mut local.active {
+            if let Some(q) = active.quick.take() {
+                q.stop();
+                active.access.quick_files = QuickFiles::Off;
+                active
+                    .abort_file
+                    .send_modify(|stamp| *stamp = stamp.wrapping_add(1));
+                if active.connected {
+                    active.report("active", *id)
+                }
+            }
+        }
+    }
+
+    pub(crate) fn configure_inbox(&self, path: &str) {
+        if self.inbox.send_if_modified(|previous| {
+            if previous == path {
+                return false;
+            }
+            path.clone_into(previous);
+            true
+        }) && let Ok(mut local) = self.local.lock()
+        {
+            Self::retire_quick_files(&mut local);
+        }
+    }
+
+    pub(crate) fn inbox(&self) -> String {
+        self.inbox.borrow().clone()
+    }
+
     pub(crate) fn allows_control(&self) -> bool {
         self.permissions.borrow().0
+    }
+
+    // The approval prompt and the connected viewer must agree on whether a
+    // fresh control request is meaningful. A view grant alone is not a fault.
+    pub(crate) fn input_notice(
+        &self,
+        screen: bool,
+        restriction: Option<InputRestriction>,
+    ) -> Option<&'static str> {
+        if !self.allows_control() {
+            Some("input_disabled")
+        } else if matches!(restriction, Some(InputRestriction::TrustedViewOnly)) {
+            Some("input_view_only")
+        } else if !screen {
+            Some("input_requires_screen")
+        } else if matches!(restriction, Some(InputRestriction::Unavailable)) {
+            Some("input_unavailable")
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn allows_files(&self, requested: Capabilities) -> bool {
+        self.permissions
+            .borrow()
+            .1
+            .intersection(requested)
+            .any_files()
     }
 
     pub(crate) async fn fixture_interruption(&self) {
@@ -404,13 +604,31 @@ impl DesktopHost {
         std::future::pending::<()>().await;
     }
 
+    // Existing desktop and resume tests exercise the status-only contract.
+    #[cfg(test)]
     pub(crate) async fn authorize(
         &self,
         incoming: Incoming,
         token: Option<&str>,
     ) -> Result<(u64, Access), StatusCode> {
+        self.authorize_request(incoming, token, &[])
+            .await
+            .map_err(|error| match error {
+                ApprovalError::Status(status) => status,
+                ApprovalError::Files(_)
+                | ApprovalError::UserDeclined
+                | ApprovalError::ApprovalTimeout => StatusCode::FORBIDDEN,
+            })
+    }
+
+    pub(crate) async fn authorize_request(
+        &self,
+        incoming: Incoming,
+        token: Option<&str>,
+        delivery: &[(String, Option<u64>)],
+    ) -> Result<(u64, Access), ApprovalError> {
         events::ready().await;
-        self.authorize_with_store(incoming, token, Store::open)
+        self.authorize_with_store(incoming, token, Store::open, delivery)
             .await
     }
 
@@ -419,8 +637,70 @@ impl DesktopHost {
         incoming: Incoming,
         token: Option<&str>,
         open_store: impl Fn() -> Result<Store, StoreError> + Clone + Send + 'static,
-    ) -> Result<(u64, Access), StatusCode> {
+        delivery: &[(String, Option<u64>)],
+    ) -> Result<(u64, Access), ApprovalError> {
+        // Register before reading storage so revocation also wins against a
+        // delayed trust lookup, unanswered prompt or pending handshake.
+        let epoch = if let Some(controller) = &incoming.controller {
+            let scope = incoming
+                .remote
+                .as_ref()
+                .map_or("lan", |peer| peer.origin.as_str());
+            let mut local = self
+                .local
+                .lock()
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            local
+                .controllers
+                .retain(|_, sender| sender.receiver_count() > 0);
+            Some(
+                local
+                    .controllers
+                    .entry((scope.to_owned(), controller.encoded()))
+                    .or_insert_with(|| watch::channel(()).0)
+                    .subscribe(),
+            )
+        } else {
+            None
+        };
+        let quick_revision = incoming.quick_requested.then(|| QuickRevision {
+            inbox: self.inbox.subscribe(),
+            policy: self.file_policy.subscribe(),
+        });
+        let (id, mut access) = self
+            .authorize_inner(
+                incoming,
+                token,
+                open_store,
+                delivery,
+                epoch.clone(),
+                quick_revision.clone(),
+            )
+            .await?;
+        if !quick_revision.as_ref().is_some_and(QuickRevision::current) {
+            access.quick_files = QuickFiles::Off;
+        }
+        access.quick_revision = quick_revision;
+        if token.is_none() {
+            access.controller_epoch = epoch;
+        }
+        if revoked_controller(&access.controller_epoch) {
+            return Err(StatusCode::FORBIDDEN.into());
+        }
+        Ok((id, access))
+    }
+
+    async fn authorize_inner(
+        &self,
+        incoming: Incoming,
+        token: Option<&str>,
+        open_store: impl Fn() -> Result<Store, StoreError> + Clone + Send + 'static,
+        delivery: &[(String, Option<u64>)],
+        controller_epoch: Option<watch::Receiver<()>>,
+        quick_revision: Option<QuickRevision>,
+    ) -> Result<(u64, Access), ApprovalError> {
         let Incoming {
+            quick_requested,
             ip,
             request_input,
             can_input,
@@ -429,7 +709,25 @@ impl DesktopHost {
             controller,
             video_enabled,
         } = incoming;
-        let requested = capabilities;
+        let revision = self.file_policy.subscribe();
+        let file_policy = revision.borrow().clone();
+        let managed = file_policy.is_some();
+        let requested = if video_enabled && managed {
+            capabilities.without(file_access::manager_bits())
+        } else {
+            capabilities
+        };
+        let deny = |issue| {
+            if video_enabled {
+                match issue {
+                    FileSessionIssue::ApprovalTimeout => ApprovalError::ApprovalTimeout,
+                    FileSessionIssue::Declined => ApprovalError::UserDeclined,
+                    _ => ApprovalError::Status(StatusCode::FORBIDDEN),
+                }
+            } else {
+                ApprovalError::Files(issue)
+            }
+        };
         let (allow_control, allowed) = *self.permissions.borrow();
         let can_input = video_enabled && can_input && allow_control;
         let grant = if request_input && can_input {
@@ -437,16 +735,32 @@ impl DesktopHost {
         } else {
             Grant::View
         };
-        let capabilities = capabilities.intersection(allowed.with(Capabilities::SHELL));
+        let capabilities = requested.intersection(allowed.with(Capabilities::SHELL));
         let capabilities = if can_input {
             capabilities
         } else {
             capabilities.without(Capabilities::TEXT)
         };
+        let quick_limit = if !quick_requested
+            || !managed
+            || grant != Grant::Control
+            || requested.any_files()
+            || requested.includes(Capabilities::SHELL)
+            || !allowed.includes(Capabilities::FILE_DROP)
+        {
+            QuickFiles::Off
+        } else if !matches!(file_policy, Some(FilePolicy::Unavailable))
+            && capabilities.includes(Capabilities::CLIPBOARD)
+            && nexdesk_platform::Clipboard::media_supported()
+        {
+            QuickFiles::Both
+        } else {
+            QuickFiles::Receive
+        };
         let id = self.next_request.fetch_add(1, Ordering::Relaxed);
         if let Some(token) = token {
             if token.len() != 43 {
-                return Err(StatusCode::GONE);
+                return Err(StatusCode::GONE.into());
             }
             let digest = token_digest(token);
             let mut local = self
@@ -454,17 +768,21 @@ impl DesktopHost {
                 .lock()
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             let now = Instant::now();
-            local.resume.retain(|_, resume| resume.expires > now);
+            local
+                .resume
+                .retain(|_, resume| resume.expires > now && resume.access.valid_file_access());
             let Some(resume) = local.resume.get(&digest) else {
-                return Err(StatusCode::GONE);
+                return Err(StatusCode::GONE.into());
             };
             if (remote.is_none() && resume.ip != ip)
                 || resume.access.remote != remote
                 || resume.access.controller.is_some() && resume.access.controller != controller
                 || resume.access.video_enabled != video_enabled
+                || resume.access.capabilities.includes(Capabilities::FILE_DROP)
+                    != capabilities.includes(Capabilities::FILE_DROP)
                 || !resume.access.permitted_by(*self.approval_policy.borrow())
             {
-                return Err(StatusCode::GONE);
+                return Err(StatusCode::GONE.into());
             }
             let mut access = resume.access.clone();
             let previous = access.capabilities;
@@ -478,17 +796,48 @@ impl DesktopHost {
             if access.input != Grant::Control {
                 access.capabilities = access.capabilities.without(Capabilities::TEXT);
             }
+            // The new connection cannot inherit the previous clipboard or
+            // per-connection decision, even during a concurrent revocation.
+            access.quick_files = QuickFiles::Off;
             access.clipboard_media &= access.capabilities.includes(Capabilities::CLIPBOARD);
             if !access.capabilities.any_files() {
                 access.files = None;
             } else if previous.without(access.capabilities).any_files() {
                 access.files = Some(Arc::new(Mutex::new(TransferStore::default())));
             }
+            let previous_id = resume.id;
             local.resume.remove(&digest);
+            if let Some(lease) = &mut access.file_grant {
+                let (stop, guard) = watch::channel(());
+                lease.handoff = Some(guard);
+                local
+                    .file_handoffs
+                    .retain(|_, stop| stop.receiver_count() > 0);
+                local.file_handoffs.insert(previous_id, stop);
+            }
             return Ok((id, access));
         }
+        if !video_enabled && !capabilities.any_files() {
+            return Err(ApprovalError::Files(FileSessionIssue::Disabled));
+        }
         let policy = *self.approval_policy.borrow();
-        if policy == ApprovalPolicy::Password && !capabilities.includes(Capabilities::SHELL) {
+        // Every new delivery requires approval of this manifest, even for a
+        // known controller or password. A validated resume returned above.
+        let delivery_only = capabilities.includes(Capabilities::FILE_DROP);
+        let file_manager = managed && !video_enabled && !delivery_only;
+        if file_manager && matches!(file_policy, Some(FilePolicy::Unavailable)) {
+            return Err(deny(FileSessionIssue::ShareUnavailable));
+        }
+        let mut file_grant = file_manager.then(|| FileGrant::new(revision));
+        let file_binding = file_policy
+            .as_ref()
+            .filter(|_| file_manager)
+            .and_then(FilePolicy::binding);
+        if policy == ApprovalPolicy::Password
+            && !file_manager
+            && !delivery_only
+            && !capabilities.includes(Capabilities::SHELL)
+        {
             return Ok((
                 id,
                 access(
@@ -502,6 +851,8 @@ impl DesktopHost {
             ));
         }
         if !video_enabled
+            && !file_manager
+            && !delivery_only
             && matches!(
                 policy,
                 ApprovalPolicy::Manual | ApprovalPolicy::TrustedDevices
@@ -531,7 +882,11 @@ impl DesktopHost {
             }
         }
         let trust_devices = policy == ApprovalPolicy::TrustedDevices;
-        let can_enroll = trust_devices && video_enabled;
+        let can_remember_files = self.persistent
+            && trust_devices
+            && file_binding.is_some()
+            && capabilities.includes(Capabilities::FILE_READ);
+        let can_enroll = (trust_devices && video_enabled && !delivery_only) || can_remember_files;
         let trusted_only = policy == ApprovalPolicy::TrustedOnly;
         let trust_epoch = self.revocation(remote.is_some());
         let scope = remote
@@ -539,15 +894,45 @@ impl DesktopHost {
             .map_or("lan", |identity| identity.origin.as_str());
         if self.persistent
             && (trust_devices || trusted_only)
+            && let Some((kind, path, pinned)) = file_binding.clone()
             && let Some(identity) = controller.clone()
         {
             let mode = scope.to_owned();
             let open_store = open_store.clone();
             let stored = tokio::task::spawn_blocking(move || {
-                open_store().and_then(|store| store.controller_grant_with_media(&mode, &identity))
+                open_store()?.file_controller_grant(
+                    &mode,
+                    &identity,
+                    kind,
+                    &path,
+                    pinned.as_deref(),
+                )
             })
             .await;
-            if let Ok(Ok(Some((control, permitted, clipboard_media)))) = stored
+            if let Ok(Ok(Some((permitted, expiry)))) = stored
+                && let granted = permitted.intersection(capabilities)
+                && granted.includes(Capabilities::FILE_READ)
+                && let Some(lease) = file_grant.clone().and_then(|g| g.with_expiry(expiry))
+                && lease.valid()
+            {
+                let mut approved = access(Grant::View, granted, remote, controller, policy, false);
+                approved.file_grant = Some(lease);
+                return Ok((id, approved));
+            }
+        }
+        if self.persistent
+            && !file_manager
+            && !delivery_only
+            && (trust_devices || trusted_only)
+            && let Some(identity) = controller.clone()
+        {
+            let mode = scope.to_owned();
+            let open_store = open_store.clone();
+            let stored = tokio::task::spawn_blocking(move || {
+                open_store().and_then(|store| store.session_grant(&mode, &identity))
+            })
+            .await;
+            if let Ok(Ok(Some((control, permitted, clipboard_media, quick_files)))) = stored
                 && (grant == Grant::View || control)
                 && permitted.includes(capabilities)
             {
@@ -559,26 +944,40 @@ impl DesktopHost {
                     policy,
                     video_enabled,
                 );
+                accepted.quick_files = quick_files.limited(quick_limit);
                 accepted.clipboard_media &= clipboard_media;
+                // In trusted-only mode a fresh request would be refused without
+                // a prompt. Preserve this restriction across view resumes.
+                accepted.trusted_view_only = video_enabled && trusted_only && !control;
                 return Ok((id, accepted));
             }
         }
         if trusted_only {
-            return Err(StatusCode::FORBIDDEN);
+            return Err(deny(FileSessionIssue::TrustedOnly));
         }
+        let ask_file_access = file_manager && matches!(file_policy, Some(FilePolicy::Ask));
         let (send, receive) = oneshot::channel();
         {
             let mut local = self
                 .local
                 .lock()
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            if revoked_controller(&controller_epoch) {
+                return Err(StatusCode::FORBIDDEN.into());
+            }
             if *self.approval_policy.borrow() == ApprovalPolicy::TrustedOnly {
-                return Err(StatusCode::FORBIDDEN);
+                return Err(deny(FileSessionIssue::TrustedOnly));
+            }
+            if file_grant.as_ref().is_some_and(|lease| !lease.valid()) {
+                return Err(deny(FileSessionIssue::ShareUnavailable));
             }
             local.pending.insert(
                 id,
                 PendingApproval {
                     directory: remote.is_some(),
+                    controller_epoch: controller_epoch.clone(),
+                    file_manager,
+                    confirm_file_access: ask_file_access,
                     send,
                 },
             );
@@ -595,15 +994,39 @@ impl DesktopHost {
         let mut event = json!({"event":"request", "request":id, "peer":ip.to_string(),
             "request_input":request_input, "can_input":can_input, "displays":displays, "capabilities":capabilities,
             "mode": if remote.is_some() {"id"} else {"lan"}, "video_enabled": video_enabled});
+        if video_enabled
+            && request_input
+            && !can_input
+            && let Some(notice) = self.input_notice(displays, Some(InputRestriction::Unavailable))
+        {
+            event["input_notice"] = json!(notice);
+        }
+        if quick_limit != QuickFiles::Off {
+            event["quick_limit"] = json!(quick_limit);
+        }
+        if !delivery.is_empty() {
+            event["delivery"] = json!(delivery);
+            event["inbox"] = json!(self.inbox());
+        } else if file_manager && let Some(files) = file_policy {
+            event["share"] = json!(files.label());
+            event["ask_file_access"] = json!(ask_file_access);
+            event["can_remember_files"] = json!(can_remember_files && controller.is_some());
+        } else if !video_enabled && let Some(root) = self.share() {
+            // This label is local only. An empty display path represents all mounts.
+            event["share"] = json!(root.display_path(&Default::default()));
+        }
         if can_enroll && let Some(identity) = &controller {
             event["controller"] = json!(identity.encoded());
         }
         report(event);
-        let Ok(Ok(approval)) = tokio::time::timeout(CONSENT_TIME, receive).await else {
-            return Err(StatusCode::FORBIDDEN);
+        let approval = match tokio::time::timeout(CONSENT_TIME, receive).await {
+            Ok(Ok(approval)) => approval,
+            // A prompt withdrawn by the host is neither a timeout nor an explicit denial.
+            Ok(Err(_)) => return Err(StatusCode::FORBIDDEN.into()),
+            Err(_) => return Err(deny(FileSessionIssue::ApprovalTimeout)),
         };
         let input = match approval.decision {
-            Decision::Deny => return Err(StatusCode::FORBIDDEN),
+            Decision::Deny => return Err(deny(FileSessionIssue::Declined)),
             Decision::Control => grant,
             Decision::View => Grant::View,
         };
@@ -611,51 +1034,105 @@ impl DesktopHost {
         if input != Grant::Control {
             accepted = accepted.without(Capabilities::TEXT);
         }
+        if !video_enabled && !accepted.any_files() {
+            return Err(deny(FileSessionIssue::Declined));
+        }
+        let quick_files = if input == Grant::Control {
+            let grant = approval.quick_files.limited(quick_limit);
+            if accepted.includes(Capabilities::CLIPBOARD) {
+                grant
+            } else {
+                grant.limited(QuickFiles::Receive)
+            }
+        } else {
+            QuickFiles::Off
+        };
         if can_enroll
             && approval.remember_controller
             && let Some(identity) = controller.clone()
         {
             let mode = scope.to_owned();
             let changes = self.trust_changes.clone();
+            let lease = file_grant.clone();
             let saved = tokio::task::spawn_blocking(move || {
                 let _guard = changes
                     .lock()
                     .map_err(|_| nexdesk_store::StoreError::Invalid)?;
-                if trust_epoch.has_changed().unwrap_or(true) {
-                    return Ok(());
+                if trust_epoch.has_changed().unwrap_or(true)
+                    || revoked_controller(&controller_epoch)
+                    || lease.as_ref().is_some_and(|grant| !grant.valid())
+                {
+                    return Err(StoreError::Invalid);
                 }
                 let store = open_store()?;
-                store.trust_controller_with_media(
-                    &mode,
-                    &identity,
-                    input == Grant::Control,
-                    accepted.without(Capabilities::SHELL),
-                    nexdesk_platform::Clipboard::media_supported(),
-                )
+                if let Some((kind, path, pinned)) = file_binding {
+                    return store
+                        .trust_file_controller(
+                            &mode,
+                            &identity,
+                            kind,
+                            &path,
+                            pinned.as_deref(),
+                            accepted,
+                        )
+                        .map(Some);
+                }
+                store
+                    .trust_session_checked(
+                        &mode,
+                        &identity,
+                        input == Grant::Control,
+                        accepted
+                            .without(Capabilities::SHELL)
+                            .without(file_access::manager_bits()),
+                        nexdesk_platform::Clipboard::media_supported(),
+                        |settings| {
+                            if quick_revision
+                                .as_ref()
+                                .is_some_and(|revision| revision.matches(settings))
+                            {
+                                quick_files
+                            } else {
+                                QuickFiles::Off
+                            }
+                        },
+                    )
+                    .map(|_| None)
             })
             .await;
-            if !matches!(saved, Ok(Ok(()))) {
-                report(json!({"event":"issue", "code":"trust_store"}));
+            match saved {
+                Ok(Ok(Some(end))) => {
+                    file_grant = Some(
+                        file_grant
+                            .and_then(|lease| lease.with_expiry(end))
+                            .ok_or(StatusCode::FORBIDDEN)?,
+                    );
+                }
+                Ok(Ok(None)) => {}
+                _ => report(json!({"event":"issue", "code":"trust_store"})),
             }
         }
-        Ok((
-            id,
-            access(
-                input,
-                accepted,
-                remote,
-                controller,
-                ApprovalPolicy::Manual,
-                video_enabled,
-            ),
-        ))
+        let mut granted = access(
+            input,
+            accepted,
+            remote,
+            controller,
+            ApprovalPolicy::Manual,
+            video_enabled,
+        );
+        granted.quick_files = quick_files;
+        granted.file_grant = file_grant;
+        if !delivery.is_empty() && accepted == Capabilities::FILE_DROP {
+            granted.save_to = approval.save_to.filter(|path| !path.is_empty());
+        }
+        Ok((id, granted))
     }
 
     pub(crate) fn begin(
         &self,
         id: u64,
         ip: IpAddr,
-        access: Access,
+        mut access: Access,
         epoch: u64,
     ) -> Result<Zeroizing<String>, StatusCode> {
         let mut local = self
@@ -664,6 +1141,8 @@ impl DesktopHost {
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let (allow_control, allowed) = *self.permissions.borrow();
         if *self.revoked[usize::from(access.remote.is_some())].borrow() != epoch
+            || revoked_controller(&access.controller_epoch)
+            || !access.valid_file_access()
             || !access.permitted_by(*self.approval_policy.borrow())
             || (!allow_control && access.input == Grant::Control)
             || !allowed
@@ -677,12 +1156,45 @@ impl DesktopHost {
             .fill(&mut *token)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let token = Zeroizing::new(BASE64.encode(token.as_slice()));
+        let managed = self.file_policy.subscribe();
+        let quick = if let Some(revision) = access.quick_revision.take()
+            && access.video_enabled
+            && access.input == Grant::Control
+            && !access.capabilities.any_files()
+            && !access.capabilities.includes(Capabilities::SHELL)
+            && managed.borrow().is_some()
+            && allowed.includes(Capabilities::FILE_DROP)
+        {
+            if !revision.current() {
+                access.quick_files = QuickFiles::Off;
+            }
+            let limit = if access.clipboard_media
+                && access.capabilities.includes(Capabilities::CLIPBOARD)
+                && nexdesk_platform::Clipboard::media_supported()
+                && !matches!(*managed.borrow(), Some(FilePolicy::Unavailable))
+            {
+                QuickFiles::Both
+            } else {
+                QuickFiles::Receive
+            };
+            Some(Arc::new(crate::quick_files::QuickSession::new(
+                id,
+                access.quick_files,
+                limit,
+                self.inbox.subscribe(),
+                managed,
+            )))
+        } else {
+            None
+        };
         let session = Active {
+            quick,
             digest: Some(token_digest(&token)),
             ip,
             access,
             connected: false,
             abort_file: watch::channel(0).0,
+            lifetime: watch::channel(0).0,
         };
         // Make startup revocable in the UI without announcing a working link.
         session.report("starting", id);
@@ -881,8 +1393,33 @@ impl DesktopHost {
     pub(crate) fn configure_permissions(&self, permissions: nexdesk_store::DesktopPermissions) {
         let next = (permissions.allow_control, permissions.allowed_capabilities);
         let (control, caps) = self.permissions.send_replace(next);
-        if (control && !next.0) || !next.1.includes(caps) {
+        let files = file_access::manager_bits();
+        let drop = Capabilities::FILE_DROP;
+        if caps.includes(drop) && !next.1.includes(drop) {
+            self.inbox.send_modify(|_| {});
+        }
+        if (control && !next.0) || !next.1.includes(caps.without(files.with(drop))) {
             self.revoke();
+            return;
+        }
+        if caps.includes(drop)
+            && !next.1.includes(drop)
+            && let Ok(mut local) = self.local.lock()
+        {
+            Self::retire_quick_files(&mut local);
+            local
+                .active
+                .retain(|_, s| !s.access.capabilities.includes(drop));
+            local
+                .resume
+                .retain(|_, s| !s.access.capabilities.includes(drop));
+        }
+        if !next.1.includes(caps.intersection(files)) {
+            if self.file_policy.borrow().is_some() {
+                self.invalidate_files();
+            } else {
+                self.revoke();
+            }
         }
     }
 
@@ -919,6 +1456,27 @@ impl DesktopHost {
         if let Ok(mut local) = self.local.lock() {
             self.revoke_mode_locked(&mut local, directory);
         }
+    }
+
+    fn revoke_controller(
+        &self,
+        scope: &str,
+        controller: &ControllerIdentity,
+    ) -> Result<(), StoreError> {
+        let mut local = self.local.lock().map_err(|_| StoreError::Invalid)?;
+        local
+            .controllers
+            .remove(&(scope.to_owned(), controller.encoded()));
+        local
+            .pending
+            .retain(|_, pending| !revoked_controller(&pending.controller_epoch));
+        local
+            .active
+            .retain(|_, active| !revoked_controller(&active.access.controller_epoch));
+        local
+            .resume
+            .retain(|_, resume| !revoked_controller(&resume.access.controller_epoch));
+        Ok(())
     }
 
     fn revoke_mode_locked(&self, local: &mut LocalState, directory: bool) {
@@ -1027,20 +1585,35 @@ impl DesktopHost {
                     Some(LocalCommand::Decide {
                         request,
                         decision,
+                        save_to,
                         capabilities,
                         remember_controller,
+                        quick_files,
+                        confirm_file_access,
                     }) => {
                         if let Ok(mut local) = self.local.lock()
                             && let Some(pending) = local.pending.remove(&request)
                         {
                             let _ = pending.send.send(Approval {
-                                decision,
+                                decision: if pending.confirm_file_access && !confirm_file_access {
+                                    Decision::Deny
+                                } else {
+                                    decision
+                                },
+                                save_to,
+                                quick_files,
                                 capabilities,
                                 remember_controller,
                             });
                         }
                     }
+                    Some(LocalCommand::SetQuickFiles { session, mode }) => {
+                        self.set_quick_files(session, mode)
+                    }
                     Some(LocalCommand::Revoke) => self.revoke(),
+                    Some(LocalCommand::StopFileAccess { session }) => {
+                        self.stop_file_access(session)
+                    }
                     Some(LocalCommand::AbortFileTransfer { session }) => {
                         self.abort_file_transfer(session);
                     }
@@ -1057,6 +1630,18 @@ impl DesktopHost {
                             report(status);
                         }
                     }
+                    #[cfg(target_os = "macos")]
+                    Some(LocalCommand::PermissionStatus { request }) => {
+                        if managed {
+                            // A slow TCC service must not hold up approval or revocation.
+                            tokio::task::spawn_blocking(move || {
+                                let mut event = crate::mac_permission_status();
+                                event["event"] = json!("permission_status");
+                                event["request"] = json!(request);
+                                report(event);
+                            });
+                        }
+                    }
                     Some(LocalCommand::RefreshSource { request, source }) => {
                         if let Some(receivers) = &mut receivers {
                             receivers.refresh_source(&self, request, source).await;
@@ -1067,7 +1652,6 @@ impl DesktopHost {
                         scope,
                         identity,
                     }) => {
-                        let id_mode = scope != "lan";
                         let owner = self.clone();
                         let result = tokio::task::spawn_blocking(move || {
                             let _guard = owner
@@ -1076,8 +1660,7 @@ impl DesktopHost {
                                 .map_err(|_| nexdesk_store::StoreError::Invalid)?;
                             let identity = ControllerIdentity::parse(&identity)?;
                             nexdesk_store::Store::open()?.revoke_controller(&scope, &identity)?;
-                            owner.revoke_mode(id_mode);
-                            Ok::<(), nexdesk_store::StoreError>(())
+                            owner.revoke_controller(&scope, &identity)
                         })
                         .await;
                         let ok = matches!(result, Ok(Ok(())));
@@ -1343,6 +1926,7 @@ mod tests {
     fn incoming(video_enabled: bool, capabilities: Capabilities) -> Incoming {
         Incoming {
             ip: IpAddr::from([127, 0, 0, 1]),
+            quick_requested: false,
             request_input: false,
             can_input: false,
             capabilities,
@@ -1350,6 +1934,535 @@ mod tests {
             controller: None,
             video_enabled,
         }
+    }
+
+    async fn approve_manager(
+        host: &DesktopHost,
+        controller: Option<ControllerIdentity>,
+    ) -> (u64, Access) {
+        let request = Incoming {
+            controller,
+            ..incoming(false, file_access::manager_bits())
+        };
+        let pending = host.authorize(request, None);
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        let prompt = {
+            let mut local = host.local.lock().unwrap();
+            let id = *local.pending.keys().next().unwrap();
+            local.pending.remove(&id).unwrap()
+        };
+        assert!(prompt.file_manager);
+        assert_eq!(
+            prompt.confirm_file_access,
+            matches!(*host.file_policy.borrow(), Some(FilePolicy::Ask))
+        );
+        assert!(
+            prompt
+                .send
+                .send(Approval {
+                    decision: Decision::View,
+                    save_to: None,
+                    capabilities: Capabilities::FILE_READ,
+                    quick_files: QuickFiles::Off,
+                    remember_controller: false,
+                })
+                .is_ok()
+        );
+        pending.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn password_does_not_grant_files_and_only_host_can_approve_once() -> Result<(), StatusCode>
+    {
+        let host = DesktopHost::new(CaptureTarget::Pattern, false, None);
+        host.configure_approval(ApprovalPolicy::Password);
+        host.configure_files(FilePolicy::Ask);
+        let video = Incoming {
+            quick_requested: true,
+            request_input: true,
+            can_input: true,
+            ..incoming(true, Capabilities::CLIPBOARD)
+        };
+        let ip = video.ip;
+        let (id, access) = host.authorize(video, None).await?;
+        assert_eq!(access.quick_files, QuickFiles::Off);
+        host.begin(id, ip, access, 0)?;
+        assert!(host.control_ready(id, true));
+        let q = host.quick_session(id).unwrap();
+        host.set_quick_files(id, QuickFiles::Receive);
+        assert!(!q.active());
+        assert!(q.ask().is_ok());
+        assert!(q.ask().is_err());
+        assert!(!q.active());
+        host.set_quick_files(id, QuickFiles::Receive);
+        assert!(q.active() && !q.can_export());
+        host.set_quick_files(id, QuickFiles::Both);
+        assert_eq!(q.mode(), QuickFiles::Receive);
+        host.set_quick_files(id, QuickFiles::Off);
+        assert!(!q.active() && q.ask().is_err());
+        assert!(host.control_ready(id, true));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn changing_the_inbox_retires_a_pending_or_connecting_quick_grant()
+    -> Result<(), StatusCode> {
+        for pending in [true, false] {
+            let host = DesktopHost::new(CaptureTarget::Pattern, false, None);
+            host.configure_files(FilePolicy::Ask);
+            let video = Incoming {
+                quick_requested: true,
+                request_input: true,
+                can_input: true,
+                ..incoming(true, Capabilities::CLIPBOARD)
+            };
+            let ip = video.ip;
+            let request = host.authorize(video, None);
+            tokio::pin!(request);
+            assert!(futures_util::poll!(&mut request).is_pending());
+            let prompt = host.local.lock().unwrap().pending.remove(&1).unwrap();
+            if pending {
+                host.configure_inbox("new");
+            }
+            assert!(
+                prompt
+                    .send
+                    .send(Approval {
+                        decision: Decision::Control,
+                        capabilities: Capabilities::CLIPBOARD,
+                        quick_files: QuickFiles::Receive,
+                        remember_controller: false,
+                        save_to: None,
+                    })
+                    .is_ok()
+            );
+            let (id, access) = request.await?;
+            if !pending {
+                assert_eq!(access.quick_files, QuickFiles::Receive);
+                host.configure_inbox("new");
+                host.configure_inbox("");
+            }
+            host.begin(id, ip, access, 0)?;
+            assert!(host.control_ready(id, true));
+            let quick = host.quick_session(id).unwrap();
+            assert_eq!(quick.mode(), QuickFiles::Off);
+            assert!(quick.ask().is_ok());
+            host.set_quick_files(id, QuickFiles::Receive);
+            assert!(quick.active());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delayed_approval_cannot_remember_a_different_inbox()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let db = tempfile::tempdir()?;
+        let folder = tempfile::tempdir()?;
+        let store = Store::open_in(db.path())?;
+        let identity = ControllerIdentity::parse(&BASE64.encode([8; 32]))?;
+        let host = DesktopHost::new(CaptureTarget::Pattern, true, None);
+        host.configure_files(FilePolicy::Ask);
+        let revision = QuickRevision {
+            inbox: host.inbox.subscribe(),
+            policy: host.file_policy.subscribe(),
+        };
+        let mut settings = nexdesk_store::DesktopPreferences {
+            approval_policy: ApprovalPolicy::TrustedDevices,
+            file_access_scope: nexdesk_files::FileAccessScope::AskEachTime,
+            ..Default::default()
+        };
+        let enroll = || {
+            store.trust_session_checked(
+                "lan",
+                &identity,
+                true,
+                Capabilities::CLIPBOARD,
+                true,
+                |current| {
+                    if revision.matches(current) {
+                        QuickFiles::Receive
+                    } else {
+                        QuickFiles::Off
+                    }
+                },
+            )
+        };
+        store.save_desktop_preferences(settings.clone())?;
+        enroll()?;
+        assert_eq!(
+            store.session_grant("lan", &identity)?.unwrap().3,
+            QuickFiles::Receive
+        );
+        settings.download_root = folder.path().to_string_lossy().into_owned();
+        store.save_desktop_preferences(settings)?;
+        // The live receiver has not yet seen the new setting.
+        enroll()?;
+        assert_eq!(
+            store.session_grant("lan", &identity)?.unwrap().3,
+            QuickFiles::Off
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disabling_delivery_retires_quick_files_without_ending_control()
+    -> Result<(), StatusCode> {
+        let host = DesktopHost::new(CaptureTarget::Pattern, false, None);
+        host.configure_approval(ApprovalPolicy::Password);
+        host.configure_files(FilePolicy::Ask);
+        let video = Incoming {
+            quick_requested: true,
+            request_input: true,
+            can_input: true,
+            ..incoming(true, Capabilities::CLIPBOARD)
+        };
+        let ip = video.ip;
+        let (id, access) = host.authorize(video, None).await?;
+        host.begin(id, ip, access, 0)?;
+        assert!(host.control_ready(id, true));
+        let q = host.quick_session(id).unwrap();
+        assert_eq!(q.advertised(), Some(0));
+        assert!(q.ask().is_ok());
+        host.set_quick_files(id, QuickFiles::Receive);
+        assert_eq!(q.mode(), QuickFiles::Receive);
+        let (allow_control, allowed) = *host.permissions.borrow();
+        host.configure_permissions(nexdesk_store::DesktopPermissions {
+            allow_control,
+            allowed_capabilities: allowed.without(Capabilities::FILE_DROP),
+            ..Default::default()
+        });
+        assert!(host.control_ready(id, true));
+        assert!(host.quick_session(id).is_none());
+        assert!(q.advertised().is_none() && !q.active() && q.ask().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_file_access_never_inherits_a_desktop_or_a_password() -> Result<(), StatusCode>
+    {
+        let host = DesktopHost::new(CaptureTarget::Pattern, false, None);
+        host.configure_approval(ApprovalPolicy::Password);
+        host.configure_files(
+            FilePolicy::managed(nexdesk_files::FileAccessScope::ShareRoot, String::new()).unwrap(),
+        );
+        assert!(!host.offers_file_manager(true));
+        assert!(host.offers_file_manager(false));
+        let video = incoming(
+            true,
+            file_access::manager_bits().with(Capabilities::CLIPBOARD),
+        );
+        let ip = video.ip;
+        let (screen, access) = host.authorize(video, None).await?;
+        assert_eq!(access.capabilities, Capabilities::CLIPBOARD);
+        host.begin(screen, ip, access, 0)?;
+        assert!(host.control_ready(screen, true));
+        let mut desktop = host.revocation(false);
+        host.watch_session(screen, &mut desktop)?;
+        let (first, read) = approve_manager(&host, None).await;
+        assert_eq!(read.capabilities, Capabilities::FILE_READ);
+        assert!(host.share().is_none());
+        let token = host.begin(first, ip, read, 0)?;
+        let mut first_end = host.revocation(false);
+        host.watch_session(first, &mut first_end)?;
+        let (second, read) = approve_manager(&host, None).await;
+        host.begin(second, ip, read, 0)?;
+        let mut second_end = host.revocation(false);
+        host.watch_session(second, &mut second_end)?;
+        host.stop_file_access(screen);
+        host.stop_file_access(first);
+        assert!(first_end.has_changed().is_err());
+        assert!(!second_end.has_changed().unwrap());
+        host.end(first, true, false, None, host.reserve(false)?, || false)
+            .await;
+        assert_eq!(
+            host.authorize(incoming(false, Capabilities::FILE_READ), Some(&token))
+                .await
+                .err(),
+            Some(StatusCode::GONE)
+        );
+        host.configure_permissions(nexdesk_store::DesktopPermissions {
+            allowed_capabilities: nexdesk_store::DesktopPermissions::default()
+                .allowed_capabilities
+                .without(Capabilities::FILE_WRITE),
+            ..Default::default()
+        });
+        assert!(second_end.has_changed().is_err());
+        assert!(!desktop.has_changed().unwrap());
+        assert!(host.control_ready(screen, true));
+        assert!(host.offers_file_manager(false));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_folder_resume_stays_pinned_and_cannot_outlive_a_scope_change()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().to_string_lossy().into_owned();
+        let host = DesktopHost::new(CaptureTarget::Pattern, false, None);
+        host.configure_files(
+            FilePolicy::managed(nexdesk_files::FileAccessScope::ShareRoot, path).unwrap(),
+        );
+        let ip = incoming(false, Capabilities::FILE_READ).ip;
+        let (first, mut grant) = approve_manager(&host, None).await;
+        let pinned = grant.approved_root(&host).await.unwrap();
+        let token = host.begin(first, ip, grant, 0).unwrap();
+        host.end(
+            first,
+            true,
+            false,
+            None,
+            host.reserve(false).unwrap(),
+            || false,
+        )
+        .await;
+        let request = || incoming(false, file_access::manager_bits());
+        let (second, mut resumed) = host.authorize(request(), Some(&token)).await.unwrap();
+        assert_eq!(resumed.capabilities, Capabilities::FILE_READ);
+        assert!(Arc::ptr_eq(
+            &pinned,
+            &resumed.approved_root(&host).await.unwrap()
+        ));
+        host.configure_files(FilePolicy::Ask);
+        assert!(resumed.approved_root(&host).await.is_none());
+        assert_eq!(
+            host.begin(second, ip, resumed, 0).err(),
+            Some(StatusCode::FORBIDDEN)
+        );
+        let pending = host.authorize(request(), None);
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        host.configure_files(FilePolicy::Unavailable);
+        assert_eq!(pending.await.err(), Some(StatusCode::FORBIDDEN));
+        assert!(!host.offers_file_manager(false));
+        assert_eq!(
+            host.authorize_request(request(), None, &[]).await.err(),
+            Some(ApprovalError::Files(FileSessionIssue::ShareUnavailable))
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_the_previous_file_session_also_cancels_its_inflight_resume()
+    -> Result<(), StatusCode> {
+        let host = DesktopHost::new(CaptureTarget::Pattern, false, None);
+        host.configure_files(FilePolicy::Ask);
+        let (id, grant) = approve_manager(&host, None).await;
+        let request = incoming(false, Capabilities::FILE_READ);
+        let ip = request.ip;
+        let token = host.begin(id, ip, grant, 0)?;
+        host.end(id, true, false, None, host.reserve(false)?, || false)
+            .await;
+        let (next, mut resumed) = host.authorize(request, Some(&token)).await?;
+        assert!(resumed.valid_file_access());
+        host.stop_file_access(id);
+        assert!(!resumed.valid_file_access());
+        assert!(resumed.approved_root(&host).await.is_none());
+        assert_eq!(
+            host.begin(next, ip, resumed, 0).err(),
+            Some(StatusCode::FORBIDDEN)
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revoking_one_controller_and_expiring_another_are_isolated() {
+        let host = DesktopHost::new(CaptureTarget::Pattern, false, None);
+        host.configure_files(FilePolicy::Full);
+        let ip = incoming(false, Capabilities::FILE_READ).ip;
+        let device = |byte| ControllerIdentity::parse(&BASE64.encode([byte; 32])).unwrap();
+        let (one, grant) = approve_manager(&host, Some(device(1))).await;
+        host.begin(one, ip, grant, 0).unwrap();
+        let mut first = host.revocation(false);
+        host.watch_session(one, &mut first).unwrap();
+        let (two, mut grant) = approve_manager(&host, Some(device(2))).await;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        grant.file_grant = grant
+            .file_grant
+            .unwrap()
+            .with_expiry(now.as_secs() as i64 + 3);
+        host.begin(two, ip, grant, 0).unwrap();
+        let mut second = host.revocation(false);
+        host.watch_session(two, &mut second).unwrap();
+        let (stale, lease) = approve_manager(&host, Some(device(1))).await;
+        host.revoke_controller("lan", &device(1)).unwrap();
+        assert_eq!(
+            host.begin(stale, ip, lease, 0).err(),
+            Some(StatusCode::FORBIDDEN)
+        );
+        assert!(first.has_changed().is_err());
+        assert!(!second.has_changed().unwrap());
+        tokio::time::advance(Duration::from_secs(4)).await;
+        tokio::task::yield_now().await;
+        assert!(second.has_changed().is_err());
+    }
+
+    #[tokio::test]
+    async fn viewing_never_inherits_control_on_resume_and_a_fresh_request_may_be_denied()
+    -> Result<(), StatusCode> {
+        let host = DesktopHost::new(CaptureTarget::Pattern, false, None);
+        let audio = Capabilities::AUDIO;
+        let request = |control| Incoming {
+            quick_requested: false,
+            request_input: control,
+            can_input: control,
+            ..incoming(
+                true,
+                if control {
+                    audio.with(Capabilities::TEXT)
+                } else {
+                    audio
+                },
+            )
+        };
+        let decide = |decision, capabilities| {
+            let mut local = host.local.lock().unwrap();
+            assert_eq!(local.pending.len(), 1);
+            let id = *local.pending.keys().next().unwrap();
+            assert!(
+                local
+                    .pending
+                    .remove(&id)
+                    .unwrap()
+                    .send
+                    .send(Approval {
+                        save_to: None,
+                        decision,
+                        capabilities,
+                        quick_files: QuickFiles::Off,
+                        remember_controller: false,
+                    })
+                    .is_ok()
+            );
+        };
+        for requested_control in [false, true] {
+            let viewing = host.authorize(request(requested_control), None);
+            tokio::pin!(viewing);
+            assert!(futures_util::poll!(&mut viewing).is_pending());
+            decide(Decision::View, audio.with(Capabilities::TEXT));
+            let (id, access) = viewing.await?;
+            assert_eq!(access.input, Grant::View);
+            assert_eq!(access.capabilities, audio);
+            let token = host.begin(id, request(true).ip, access, 0)?;
+            host.end(id, true, false, None, host.reserve(true)?, || false)
+                .await;
+            let (_, resumed) = host.authorize(request(true), Some(&token)).await?;
+            assert_eq!(resumed.input, Grant::View);
+            assert_eq!(resumed.capabilities, audio);
+
+            let upgrade = host.authorize(request(true), None);
+            tokio::pin!(upgrade);
+            assert!(futures_util::poll!(&mut upgrade).is_pending());
+            decide(Decision::Deny, Capabilities::default());
+            assert_eq!(upgrade.await.err(), Some(StatusCode::FORBIDDEN));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disabling_control_revokes_the_session_and_enabling_does_not_restore_it()
+    -> Result<(), StatusCode> {
+        let host = DesktopHost::new(CaptureTarget::Pattern, false, None);
+        host.configure_approval(ApprovalPolicy::Password);
+        let request = || Incoming {
+            quick_requested: false,
+            request_input: true,
+            can_input: true,
+            ..incoming(true, Capabilities::TEXT)
+        };
+        assert_eq!(host.input_notice(true, None), None);
+        assert_eq!(
+            host.input_notice(false, Some(InputRestriction::Unavailable)),
+            Some("input_requires_screen")
+        );
+        assert_eq!(
+            host.input_notice(true, Some(InputRestriction::Unavailable)),
+            Some("input_unavailable")
+        );
+        assert_eq!(
+            host.input_notice(true, Some(InputRestriction::TrustedViewOnly)),
+            Some("input_view_only")
+        );
+        let revoked = host.revocation(false);
+        let (id, access) = host.authorize(request(), None).await?;
+        let token = host.begin(id, request().ip, access, *revoked.borrow())?;
+        host.configure_permissions(nexdesk_store::DesktopPermissions {
+            allow_control: false,
+            ..Default::default()
+        });
+        assert!(revoked.has_changed().unwrap());
+        assert_eq!(
+            host.input_notice(false, Some(InputRestriction::TrustedViewOnly)),
+            Some("input_disabled")
+        );
+        let (_, viewing) = host.authorize(request(), None).await?;
+        assert_eq!(viewing.input, Grant::View);
+        assert!(!viewing.capabilities.includes(Capabilities::TEXT));
+        host.configure_permissions(Default::default());
+        assert_eq!(host.input_notice(true, None), None);
+        assert_eq!(
+            host.authorize(request(), Some(&token)).await.err(),
+            Some(StatusCode::GONE)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn file_policy_disables_unavailable_operations_before_prompting() {
+        let host = DesktopHost::new(CaptureTarget::Pattern, true, None);
+        host.configure_permissions(nexdesk_store::DesktopPermissions {
+            allowed_capabilities: Capabilities::FILE_READ,
+            ..Default::default()
+        });
+        assert!(host.allows_files(Capabilities::FILE_READ.with(Capabilities::FILE_WRITE)));
+        assert!(!host.allows_files(Capabilities::FILE_WRITE));
+        let request = incoming(false, Capabilities::FILE_WRITE);
+        assert_eq!(
+            host.authorize_request(request, None, &[]).await.err(),
+            Some(ApprovalError::Files(FileSessionIssue::Disabled))
+        );
+        assert!(host.local.lock().unwrap().pending.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn file_approval_distinguishes_denial_timeout_and_withdrawal() {
+        let host = DesktopHost::new(CaptureTarget::Pattern, false, None);
+        let request =
+            || host.authorize_request(incoming(false, Capabilities::FILE_READ), None, &[]);
+        let timed = request();
+        tokio::pin!(timed);
+        assert!(futures_util::poll!(&mut timed).is_pending());
+        tokio::time::advance(CONSENT_TIME).await;
+        assert_eq!(
+            timed.await.err(),
+            Some(ApprovalError::Files(FileSessionIssue::ApprovalTimeout))
+        );
+        assert!(host.local.lock().unwrap().pending.is_empty());
+        let denied = request();
+        tokio::pin!(denied);
+        assert!(futures_util::poll!(&mut denied).is_pending());
+        let pending = host.local.lock().unwrap().pending.remove(&2).unwrap();
+        let _ = pending.send.send(Approval {
+            save_to: None,
+            decision: Decision::Deny,
+            capabilities: Capabilities::default(),
+            quick_files: QuickFiles::Off,
+            remember_controller: false,
+        });
+        assert_eq!(
+            denied.await.err(),
+            Some(ApprovalError::Files(FileSessionIssue::Declined))
+        );
+        let withdrawn = request();
+        tokio::pin!(withdrawn);
+        assert!(futures_util::poll!(&mut withdrawn).is_pending());
+        host.local.lock().unwrap().pending.clear();
+        assert_eq!(
+            withdrawn.await.err(),
+            Some(ApprovalError::Status(StatusCode::FORBIDDEN))
+        );
     }
 
     #[tokio::test]
@@ -1695,7 +2808,7 @@ mod tests {
                 let host = DesktopHost::new(CaptureTarget::Pattern, true, None);
                 host.configure_approval(policy);
                 let (_, grant) = host
-                    .authorize_with_store(request(), None, open_store.clone())
+                    .authorize_with_store(request(), None, open_store.clone(), &[])
                     .await
                     .unwrap();
                 assert_eq!(grant.capabilities, clipboard);
@@ -1712,6 +2825,129 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn trusted_view_can_reapply_unless_the_saved_grant_is_a_hard_limit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open_in(directory.path())?;
+        let controller = ControllerIdentity::parse(&BASE64.encode([5; 32]))?;
+        let path = directory.path().to_owned();
+        let open_store = move || Store::open_in(&path);
+        let request = |control| Incoming {
+            controller: Some(controller.clone()),
+            quick_requested: false,
+            request_input: control,
+            can_input: control,
+            ..incoming(true, Capabilities::AUDIO)
+        };
+        for control in [false, true] {
+            let mut settings = nexdesk_store::DesktopPreferences {
+                approval_policy: ApprovalPolicy::TrustedDevices,
+                ..Default::default()
+            };
+            store.save_desktop_preferences(settings.clone())?;
+            store.trust_controller("lan", &controller, control, Capabilities::AUDIO)?;
+            for policy in [ApprovalPolicy::TrustedDevices, ApprovalPolicy::TrustedOnly] {
+                settings.approval_policy = policy;
+                store.save_desktop_preferences(settings.clone())?;
+                let host = DesktopHost::new(CaptureTarget::Pattern, true, None);
+                host.configure_approval(policy);
+                let (_, viewing) = host
+                    .authorize_with_store(request(false), None, open_store.clone(), &[])
+                    .await
+                    .unwrap();
+                assert_eq!(viewing.input, Grant::View);
+                let blocked = !control && policy == ApprovalPolicy::TrustedOnly;
+                assert_eq!(viewing.trusted_view_only, blocked);
+                if blocked {
+                    assert_eq!(
+                        host.authorize_with_store(request(true), None, open_store.clone(), &[])
+                            .await
+                            .err(),
+                        Some(ApprovalError::Status(StatusCode::FORBIDDEN))
+                    );
+                    assert!(host.local.lock().unwrap().pending.is_empty());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remember_file_approval_only_reuses_the_approved_read_access()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let folder = tempfile::tempdir()?;
+        let store = Store::open_in(directory.path())?;
+        let controller = ControllerIdentity::parse(&BASE64.encode([8; 32]))?;
+        let mut settings = nexdesk_store::DesktopPreferences {
+            approval_policy: ApprovalPolicy::TrustedDevices,
+            file_access_scope: nexdesk_files::FileAccessScope::ShareRoot,
+            share_root: folder.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        store.save_desktop_preferences(settings.clone())?;
+        let host = DesktopHost::new(CaptureTarget::Pattern, true, None);
+        host.configure_files(
+            FilePolicy::managed(settings.file_access_scope, settings.share_root.clone()).unwrap(),
+        );
+        host.configure_approval(settings.approval_policy);
+        let path = directory.path().to_owned();
+        let open = move || Store::open_in(&path);
+        let request = || Incoming {
+            controller: Some(controller.clone()),
+            ..incoming(false, file_access::manager_bits())
+        };
+        let decide = async {
+            loop {
+                let prompt = host.local.lock().unwrap().pending.remove(&1);
+                if let Some(prompt) = prompt {
+                    assert!(prompt.file_manager && !prompt.confirm_file_access);
+                    assert!(
+                        prompt
+                            .send
+                            .send(Approval {
+                                decision: Decision::View,
+                                capabilities: Capabilities::FILE_READ,
+                                quick_files: QuickFiles::Off,
+                                remember_controller: true,
+                                save_to: None,
+                            })
+                            .is_ok()
+                    );
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        let first = host.authorize_with_store(request(), None, open.clone(), &[]);
+        let (first, decision) =
+            tokio::join!(first, tokio::time::timeout(Duration::from_secs(5), decide));
+        decision?;
+        let (_, grant) = first.unwrap();
+        assert_eq!(grant.capabilities, Capabilities::FILE_READ);
+        assert!(store.controller_grant("lan", &controller)?.is_none());
+        settings.approval_policy = ApprovalPolicy::TrustedOnly;
+        store.save_desktop_preferences(settings)?;
+        host.configure_approval(ApprovalPolicy::TrustedOnly);
+        let (_, mut second) = host
+            .authorize_with_store(request(), None, open.clone(), &[])
+            .await
+            .unwrap();
+        assert_eq!(second.approval, ApprovalPolicy::TrustedOnly);
+        assert_eq!(second.capabilities, Capabilities::FILE_READ);
+        assert!(second.approved_root(&host).await.is_some());
+        host.configure_files(FilePolicy::Ask);
+        assert_eq!(
+            host.authorize_with_store(request(), None, open, &[])
+                .await
+                .err(),
+            Some(ApprovalError::Files(FileSessionIssue::TrustedOnly))
+        );
+        assert!(host.local.lock().unwrap().pending.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn trusted_only_checks_the_stored_grant_with_a_live_desktop()
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
@@ -1719,16 +2955,26 @@ mod tests {
         let controller = ControllerIdentity::parse(&BASE64.encode([4; 32]))?;
         let mut settings = nexdesk_store::DesktopPreferences {
             approval_policy: ApprovalPolicy::TrustedDevices,
+            file_access_scope: nexdesk_files::FileAccessScope::FullSystem,
             ..Default::default()
         };
         let read = Capabilities::FILE_READ;
         let files = read.with(Capabilities::FILE_WRITE);
         store.save_desktop_preferences(settings.clone())?;
-        store.trust_controller("lan", &controller, false, files)?;
+        store.trust_controller("lan", &controller, false, Capabilities::default())?;
+        store.trust_file_controller(
+            "lan",
+            &controller,
+            settings.file_access_scope,
+            "",
+            None,
+            files,
+        )?;
         settings.approval_policy = ApprovalPolicy::TrustedOnly;
         store.save_desktop_preferences(settings)?;
 
         let host = DesktopHost::new(CaptureTarget::Pattern, true, None);
+        host.configure_files(FilePolicy::Full);
         host.configure_approval(ApprovalPolicy::TrustedOnly);
         let _slot = host.reserve(true).unwrap();
         let request = || Incoming {
@@ -1738,6 +2984,7 @@ mod tests {
         host.local.lock().unwrap().active.insert(
             0,
             Active {
+                quick: None,
                 digest: Some([0; 32]),
                 ip: request().ip,
                 access: access(
@@ -1750,12 +2997,13 @@ mod tests {
                 ),
                 connected: true,
                 abort_file: watch::channel(0).0,
+                lifetime: watch::channel(0).0,
             },
         );
         let path = directory.path().to_owned();
         let open_store = move || Store::open_in(&path);
         let (_, grant) = host
-            .authorize_with_store(request(), None, open_store.clone())
+            .authorize_with_store(request(), None, open_store.clone(), &[])
             .await
             .unwrap();
         assert_eq!(grant.capabilities, files);
@@ -1763,10 +3011,10 @@ mod tests {
         assert!(host.local.lock().unwrap().pending.is_empty());
         store.revoke_controller("lan", &controller)?;
         assert_eq!(
-            host.authorize_with_store(request(), None, open_store)
+            host.authorize_with_store(request(), None, open_store, &[])
                 .await
                 .err(),
-            Some(StatusCode::FORBIDDEN)
+            Some(ApprovalError::Files(FileSessionIssue::TrustedOnly))
         );
         Ok(())
     }
@@ -1840,8 +3088,10 @@ mod tests {
                 pending
                     .send
                     .send(Approval {
+                        save_to: None,
                         decision: Decision::View,
                         capabilities: requested,
+                        quick_files: QuickFiles::Off,
                         remember_controller: false,
                     })
                     .is_ok()
@@ -1865,8 +3115,10 @@ mod tests {
                 pending
                     .send
                     .send(Approval {
+                        save_to: None,
                         decision,
                         capabilities,
+                        quick_files: QuickFiles::Off,
                         remember_controller: false
                     })
                     .is_ok()
@@ -1889,6 +3141,7 @@ mod tests {
         host.configure_approval(ApprovalPolicy::Password);
         let request = |video_enabled| Incoming {
             ip: IpAddr::from([127, 0, 0, 1]),
+            quick_requested: false,
             request_input: false,
             can_input: false,
             capabilities: Capabilities::FILE_READ,
@@ -1929,9 +3182,12 @@ mod tests {
         host.configure_approval(ApprovalPolicy::Password);
         let request = |can_input| Incoming {
             ip,
+            quick_requested: false,
             request_input: true,
             can_input,
-            capabilities: Capabilities::ALL.without(Capabilities::SHELL),
+            capabilities: Capabilities::ALL
+                .without(Capabilities::SHELL)
+                .without(Capabilities::FILE_DROP),
             remote: None,
             controller: None,
             video_enabled: true,
@@ -1981,6 +3237,7 @@ mod tests {
         );
         let request = || Incoming {
             ip,
+            quick_requested: false,
             request_input: true,
             can_input: true,
             capabilities: Capabilities::default(),
@@ -2001,11 +3258,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn new_deliveries_never_inherit_password_or_trusted_device_approval() {
+        let controller = ControllerIdentity::parse(&BASE64.encode([9; 32])).unwrap();
+        let manifest = [("offer.txt".to_owned(), Some(8))];
+        for policy in [
+            ApprovalPolicy::Manual,
+            ApprovalPolicy::Password,
+            ApprovalPolicy::TrustedDevices,
+            ApprovalPolicy::TrustedOnly,
+        ] {
+            let host = DesktopHost::new(CaptureTarget::Pattern, true, None);
+            host.configure_approval(policy);
+            let request = Incoming {
+                controller: Some(controller.clone()),
+                ..incoming(false, Capabilities::FILE_DROP)
+            };
+            let approval = host.authorize_with_store(
+                request,
+                None,
+                || panic!("A one-time delivery must never use the trust store"),
+                &manifest,
+            );
+            tokio::pin!(approval);
+            if policy == ApprovalPolicy::TrustedOnly {
+                assert_eq!(
+                    approval.await.err(),
+                    Some(ApprovalError::Files(FileSessionIssue::TrustedOnly))
+                );
+                assert!(host.local.lock().unwrap().pending.is_empty());
+            } else {
+                assert!(futures_util::poll!(&mut approval).is_pending());
+                assert_eq!(host.local.lock().unwrap().pending.len(), 1);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn approved_delivery_resumes_only_the_same_batch() -> Result<(), StatusCode> {
+        let host = DesktopHost::new(CaptureTarget::Pattern, false, None);
+        host.configure_approval(ApprovalPolicy::Password);
+        let caps = Capabilities::FILE_DROP;
+        let manifest = [("offer.txt".to_owned(), Some(8))];
+        let slot = host.reserve(false)?;
+        let grant = access(Grant::View, caps, None, None, ApprovalPolicy::Manual, false);
+        let files = grant.files.clone().unwrap();
+        files.lock().unwrap().bind_delivery(&manifest).unwrap();
+        let token = host.begin(0, incoming(false, caps).ip, grant, 0)?;
+        host.control_ready(0, true);
+        host.end(0, true, false, None, slot, || false).await;
+        let (_, resumed) = host
+            .authorize_request(incoming(false, caps), Some(&token), &manifest)
+            .await
+            .unwrap();
+        assert_eq!(resumed.capabilities, caps);
+        let resumed_files = resumed.files.unwrap();
+        assert!(Arc::ptr_eq(&files, &resumed_files));
+        let mut transfer = resumed_files.lock().unwrap();
+        assert!(transfer.bind_delivery(&manifest).is_ok());
+        assert!(
+            transfer
+                .bind_delivery(&[("another.txt".to_owned(), Some(8))])
+                .is_err()
+        );
+        assert!(host.local.lock().unwrap().pending.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn password_policy_still_requires_shell_approval() {
         let host = DesktopHost::new(CaptureTarget::Pattern, true, None);
         host.configure_approval(ApprovalPolicy::Password);
         let request = Incoming {
             ip: IpAddr::from([127, 0, 0, 1]),
+            quick_requested: false,
             request_input: false,
             can_input: false,
             capabilities: Capabilities::SHELL,
@@ -2026,8 +3351,10 @@ mod tests {
         let pending = host.local.lock().unwrap().pending.remove(&1).unwrap();
         assert!(pending.directory);
         let _ = pending.send.send(Approval {
+            save_to: None,
             decision: Decision::Deny,
             capabilities: Capabilities::default(),
+            quick_files: QuickFiles::Off,
             remember_controller: false,
         });
         assert_eq!(approval.await.err(), Some(StatusCode::FORBIDDEN));
@@ -2039,9 +3366,16 @@ mod tests {
         let ip = IpAddr::from([127, 0, 0, 1]);
         let caps = Capabilities::TEXT.with(Capabilities::CLIPBOARD);
         let access = |input| Access {
+            quick_revision: None,
+            file_grant: None,
+            controller_epoch: None,
+            inbox: None,
+            save_to: None,
             input,
+            trusted_view_only: false,
             capabilities: caps,
             clipboard_media: false,
+            quick_files: QuickFiles::Off,
             files: None,
             lock_on_disconnect: None,
             video_enabled: true,
@@ -2051,6 +3385,7 @@ mod tests {
         };
         let request = |ip, can_input| Incoming {
             ip,
+            quick_requested: false,
             request_input: true,
             can_input,
             capabilities: caps,
@@ -2156,6 +3491,7 @@ mod tests {
             .await;
         let request = |origin: RemoteIdentity| Incoming {
             ip: IpAddr::from([192, 168, 3, 10]),
+            quick_requested: false,
             request_input: true,
             can_input: true,
             capabilities: Capabilities::CLIPBOARD.with(Capabilities::SHELL),
