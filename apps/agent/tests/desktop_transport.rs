@@ -225,6 +225,7 @@ impl Fixture {
             code,
             Some(pin),
             DesktopRequest {
+                file_parent: None,
                 input: false,
                 resume: None,
                 capabilities: Some(capabilities),
@@ -285,6 +286,7 @@ async fn file_only_session(engine: TransportPreference) {
     let mut session = fixture.attempt_session(engine, true, false).await.unwrap();
     assert!(!session.connection.video_enabled);
     assert!(session.file_ops_v2);
+    assert!(session.file_changes);
     let view = &mut session.connection.view;
     assert!(view.next_frame().await.unwrap().is_none());
     let mut pipes = view.take_pipes().unwrap();
@@ -396,6 +398,129 @@ async fn offline_inbox_does_not_block_disabling_the_manager() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn password_file_session_without_a_display_creates_but_cannot_mutate() {
+    let share = tempfile::tempdir().unwrap();
+    std::fs::write(share.path().join("kept.txt"), b"keep").unwrap();
+    let engine = TransportPreference::NativeUdp;
+    let mut fixture = Fixture::start("h264", &["--managed"]);
+    let mut ready = fixture.event("ready").await;
+    let address = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    fixture.send(json!({
+        "command": "apply_settings",
+        "config": {
+            "request": 1, "save": false, "default_directory": "", "source": "",
+            "lan_address": address.ip().to_string(),
+            "settings": {
+                "port": address.port(), "transport_engine": engine,
+                "lan_discovery_disabled": true, "id_receive_disabled": true,
+                "approval_policy":"password_access", "file_access_scope":"share_root", "share_root":share.path()
+            }
+        }
+    }));
+    let settings = fixture.event("settings_result").await;
+    assert_eq!(settings["endpoint"], address.to_string(), "{settings}");
+    ready["port"] = json!(address.port());
+    fixture.ready = Some(ready);
+    fixture.set_transport(engine);
+
+    let (address, code, pin) = fixture.credentials().await;
+    let files = Capabilities::FILE_READ.with(Capabilities::FILE_WRITE);
+    let request = connect_desktop(
+        address,
+        code,
+        Some(pin),
+        DesktopRequest {
+            file_parent: None,
+            input: false,
+            resume: None,
+            capabilities: Some(files),
+            controller: None,
+            force_relay: false,
+            system_cursor: false,
+            transport_engine: engine,
+            prefer_hardware_decode: true,
+            start_chroma_444: false,
+            native_diagnostics: None,
+            file_transfer_peer: None,
+            delivery: &[],
+            video_enabled: false,
+        },
+        |_| async { true },
+        || {},
+    );
+    // No request/decide exchange is performed here.
+    let mut session = tokio::time::timeout(Duration::from_secs(12), request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!session.connection.video_enabled && !session.file_changes);
+    assert_eq!(session.capabilities, Some(files));
+    let mut pipes = session.connection.view.take_pipes().unwrap();
+    let pipe = pipes.files.as_mut().unwrap();
+    assert_eq!(
+        tokio::join!(pipe.wait_open(), pipes.control.wait_open()),
+        (true, true)
+    );
+    assert!(
+        pipes
+            .control
+            .send(&ControlMessage::Action(Action::heartbeat(false)).pack())
+    );
+    let path = RelativePath(vec!["kept.txt".into()]);
+    for (i, operation) in [
+        FileRequest::Rename {
+            from: path.clone(),
+            to: RelativePath(vec!["moved.txt".into()]),
+        },
+        FileRequest::Delete { path: path.clone() },
+        FileRequest::Directory {
+            id: 1,
+            path: path.clone(),
+            conflict: Conflict::Replace,
+        },
+        FileRequest::WriteOpen {
+            id: 2,
+            path: path.clone(),
+            stamp: Stamp {
+                size: 1,
+                sha256: [0; 32],
+            },
+            conflict: Conflict::Replace,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (reply, _) = exchange_file(pipe, i as u64 + 1, operation, vec![]).await;
+        assert!(matches!(reply, Err(FileError::Denied)), "{reply:?}");
+    }
+    let (created, _) = exchange_file(
+        pipe,
+        5,
+        FileRequest::Directory {
+            id: 3,
+            path: RelativePath(vec!["output".into()]),
+            conflict: Conflict::KeepBoth,
+        },
+        vec![],
+    )
+    .await;
+    assert!(
+        matches!(created, Ok(FileReply::Directory { .. })),
+        "{created:?}"
+    );
+    assert!(share.path().join("output").is_dir());
+    assert_eq!(
+        std::fs::read(share.path().join("kept.txt")).unwrap(),
+        b"keep"
+    );
+    session.connection.view.close_native().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_empty_share_requires_informed_approval_and_stops_independently() {
     let engine = TransportPreference::NativeUdp;
     let mut fixture = Fixture::start("h264", &["--managed"]);
@@ -434,6 +559,7 @@ async fn managed_empty_share_requires_informed_approval_and_stops_independently(
         code,
         Some(pin),
         DesktopRequest {
+            file_parent: None,
             input: false,
             resume: None,
             capabilities: Some(files),
@@ -878,6 +1004,7 @@ async fn native_desktop_and_companion_files_have_independent_lifetimes() {
             code.clone(),
             Some(pin),
             DesktopRequest {
+                file_parent: None,
                 input: false,
                 resume: None,
                 capabilities: Some(capabilities),
@@ -989,6 +1116,7 @@ async fn declined_companion_does_not_interrupt_desktop_or_prevent_retry() {
         code,
         Some(pin),
         DesktopRequest {
+            file_parent: None,
             input: false,
             resume: None,
             capabilities: Some(files),
@@ -1564,6 +1692,7 @@ async fn true_color_can_switch_without_reconnecting() {
         code,
         Some(pin),
         DesktopRequest {
+            file_parent: None,
             input: false,
             resume: None,
             capabilities: Some(Capabilities::CLIPBOARD),

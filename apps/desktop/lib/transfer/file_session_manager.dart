@@ -18,6 +18,9 @@ final class FileSession {
   int capabilities;
   bool inWindow = false;
   bool _dispatched = false;
+  bool Function()? quickAuthorization;
+  bool Function()? _parentLive;
+  bool _disconnecting = false;
   DateTime? _idleSince;
   Future<bool>? _opening;
 
@@ -32,7 +35,8 @@ final class FileSession {
 typedef CompanionConnectResult = ({FileSession? session, String? issue});
 
 final class _PendingCompanion {
-  _PendingCompanion(this.identity);
+  _PendingCompanion(this.identity, this.viewer, this.generation);
+  final int viewer, generation;
   final String? identity;
   final consumers = <bool Function()?>[];
   late final Future<CompanionConnectResult> result;
@@ -56,6 +60,8 @@ final class FileSessionManager extends ChangeNotifier {
   final _sessions = <SessionTarget, FileSession>{};
   // Each delivery belongs to one consented batch, even for the same peer.
   final _deliveries = <int, FileSession>{};
+  // Borrowed video viewers are never stopped by the file manager.
+  final _quick = <int, FileSession>{};
   final _pending = <SessionTarget, _PendingCompanion>{};
   final _connectingViewers = <int>{};
   Timer? _poller;
@@ -66,7 +72,73 @@ final class FileSessionManager extends ChangeNotifier {
   bool get isFull => sessions.length + _pending.length >= maxSessions;
   bool owns(FileSession session) =>
       _sessions[session.target] == session ||
-      _deliveries[session.viewer] == session;
+      _deliveries[session.viewer] == session ||
+      _quick[session.viewer] == session;
+
+  FileSession? quickDelivery(
+    SessionWindowLaunch source,
+    int viewer,
+    String? expected,
+  ) {
+    final desktop = native;
+    if (_disposed ||
+        desktop == null ||
+        !source.videoEnabled ||
+        desktop.preview.inspect(viewer).status != 2) {
+      return null;
+    }
+    final info = desktop.inspect(viewer);
+    final identity = info.identity;
+    if (identity == null ||
+        identity.isEmpty ||
+        info.quickFiles & 1 == 0 ||
+        expected != null && identity != expected ||
+        source.identity != null && identity != source.identity) {
+      return null;
+    }
+    final key = sessionTarget(source.origin, source.address, source.port);
+    bool valid() {
+      if (_disposed || desktop.preview.inspect(viewer).status != 2) {
+        return false;
+      }
+      final now = desktop.inspect(viewer);
+      return now.identity == identity &&
+          now.generation == info.generation &&
+          now.quickFiles & 1 != 0;
+    }
+
+    final previous = _quick[viewer];
+    if (previous != null &&
+        previous.target == key &&
+        previous.quickAuthorization!()) {
+      return previous;
+    }
+    final session =
+        FileSession(
+            SessionWindowLaunch(
+              viewer: viewer,
+              address: source.address,
+              port: source.port,
+              origin: source.origin,
+              settings: source.settings,
+              preferences: source.preferences,
+              saved: source.saved,
+              identity: identity,
+              displayName: source.displayName,
+              videoEnabled: true,
+            ),
+            0,
+          )
+          ..info = info
+          ..quickAuthorization = valid;
+    _quick[viewer] = session;
+    _poller ??= Timer.periodic(
+      const Duration(milliseconds: 350),
+      (_) => _poll(),
+    );
+    _publish();
+    return session;
+  }
 
   void finishDispatch(FileSession session) {
     if (_deliveries[session.viewer] == session) session._dispatched = true;
@@ -96,6 +168,7 @@ final class FileSessionManager extends ChangeNotifier {
     final desktop = native;
     if (_disposed ||
         desktop == null ||
+        session._parentLive?.call() == false ||
         _sessions[session.target] != session ||
         desktop.preview.inspect(session.viewer).status != 2) {
       return false;
@@ -184,7 +257,9 @@ final class FileSessionManager extends ChangeNotifier {
       return (session: null, issue: issue);
     }
 
-    final identity = native?.inspect(viewer).identity;
+    final info = native?.inspect(viewer);
+    final identity = info?.identity;
+    final generation = info?.generation ?? 0;
     if (source.identity != null && source.identity != identity) {
       return mismatch();
     }
@@ -198,7 +273,9 @@ final class FileSessionManager extends ChangeNotifier {
     if (pending != null) {
       if (identity == null ||
           identity.isEmpty ||
-          pending.identity != identity) {
+          pending.identity != identity ||
+          pending.viewer != viewer ||
+          pending.generation != generation) {
         return mismatch();
       }
       pending.consumers.add(active);
@@ -215,7 +292,8 @@ final class FileSessionManager extends ChangeNotifier {
       if (notify) onEnded(issue);
       return (session: null, issue: issue);
     }
-    final connection = _PendingCompanion(identity)..consumers.add(active);
+    final connection = _PendingCompanion(identity, viewer, generation)
+      ..consumers.add(active);
     _pending[target] = connection;
     connection.result = _connectCompanion(
       source,
@@ -243,6 +321,24 @@ final class FileSessionManager extends ChangeNotifier {
     if (desktop == null || desktop.collaboration == null) {
       return (session: null, issue: null);
     }
+    bool parentLive() {
+      if (_disposed || desktop.preview.inspect(sourceViewer).status != 2) {
+        return false;
+      }
+      final info = desktop.inspect(sourceViewer);
+      return info.identity == connection.identity &&
+          info.generation == connection.generation;
+    }
+
+    final linked = hasManagerLink(
+      desktop.collaboration!.toolbarState(sourceViewer).grant ?? 0,
+    );
+    if (linked &&
+        (connection.identity == null ||
+            connection.identity!.isEmpty ||
+            !parentLive())) {
+      return (session: null, issue: '当前远控连接已变化，请重新验证文件连接。');
+    }
     final viewer = requestAccess
         ? desktop.requestCompanionFiles(sourceViewer)
         : desktop.connectCompanionFiles(sourceViewer);
@@ -263,7 +359,7 @@ final class FileSessionManager extends ChangeNotifier {
       while (!_disposed) {
         // Only the newly allocated viewer is provisional. Existing sessions
         // and companions with another live consumer must survive a tab close.
-        if (!connection.needed) {
+        if (!connection.needed || linked && !parentLive()) {
           _pending.remove(
             sessionTarget(source.origin, source.address, source.port),
           );
@@ -288,9 +384,12 @@ final class FileSessionManager extends ChangeNotifier {
               videoEnabled: false,
             ),
           );
+          if (linked && session != null && session.viewer == viewer) {
+            session._parentLive = parentLive;
+          }
           if (session != null &&
               session.viewer == viewer &&
-              !connection.needed &&
+              (!connection.needed || linked && !parentLive()) &&
               !session.inWindow &&
               session._opening == null) {
             await _remove(session);
@@ -355,7 +454,16 @@ final class FileSessionManager extends ChangeNotifier {
   void windowClosed(int viewer) {
     if (_disposed) return;
     final session = sessions.where((item) => item.viewer == viewer).firstOrNull;
-    if (session != null) unawaited(_remove(session));
+    if (session == null) return;
+    session.inWindow = false;
+    if (!session._disconnecting &&
+        session._parentLive?.call() == true &&
+        _isLive(session) &&
+        transfers.tasksFor(viewer).every((task) => task.terminal)) {
+      notifyListeners();
+      return;
+    }
+    unawaited(_remove(session));
   }
 
   Future<void> disconnect(
@@ -364,7 +472,9 @@ final class FileSessionManager extends ChangeNotifier {
   }) async {
     if (_disposed || _sessions[session.target] != session) return;
     if (session.inWindow) {
+      session._disconnecting = true;
       if (await FileTransferWindow.requestClose(session.viewer)) return;
+      session._disconnecting = false;
       if (_disposed || _sessions[session.target] != session) return;
       session.inWindow = false;
       notifyListeners();
@@ -377,7 +487,7 @@ final class FileSessionManager extends ChangeNotifier {
     if (_deliveries.remove(session.viewer) == null) {
       _sessions.remove(session.target);
     }
-    if (sessions.isEmpty) {
+    if (sessions.isEmpty && _quick.isEmpty) {
       _poller?.cancel();
       _poller = null;
     }
@@ -388,9 +498,22 @@ final class FileSessionManager extends ChangeNotifier {
 
   void _poll() {
     final desktop = native!;
-    var changed = false;
+    final previous = _quick.length;
+    _quick.removeWhere((_, s) => !s.quickAuthorization!());
+    if (_quick.isEmpty && sessions.isEmpty) {
+      _poller?.cancel();
+      _poller = null;
+    }
+    var changed = _quick.length != previous;
     var identityChanged = false;
     for (final session in sessions.toList()) {
+      if (session._parentLive?.call() == false) {
+        if (session.inWindow) {
+          unawaited(FileTransferWindow.requestClose(session.viewer));
+        }
+        unawaited(_remove(session));
+        continue;
+      }
       if (session._dispatched) {
         final tasks = transfers.tasksFor(session.viewer);
         if (tasks.every((task) => task.terminal)) {
@@ -449,7 +572,10 @@ final class FileSessionManager extends ChangeNotifier {
   }
 
   void _publish() {
-    transfers.setSessions(this, sessions.map((item) => item.transferTarget));
+    transfers.setSessions(
+      this,
+      sessions.followedBy(_quick.values).map((item) => item.transferTarget),
+    );
     notifyListeners();
   }
 
@@ -467,6 +593,7 @@ final class FileSessionManager extends ChangeNotifier {
     }
     _sessions.clear();
     _deliveries.clear();
+    _quick.clear();
     transfers.setSessions(this, []);
     super.dispose();
   }

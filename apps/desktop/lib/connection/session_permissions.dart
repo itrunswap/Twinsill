@@ -13,7 +13,7 @@ final class SessionPermissions {
     control: true,
     capabilities: 63,
   );
-  // Incoming only. A file delivery is always a separate, scoped approval.
+  // Incoming only. Deliveries are always scoped to their own manifest.
   static const incomingDefault = SessionPermissions(
     control: true,
     capabilities: 63 | 128,
@@ -39,7 +39,7 @@ final class SessionPermissions {
       if (control) '键鼠控制',
       for (final capability in CollaborationCapability.values)
         if (bothFiles && capability == CollaborationCapability.fileRead)
-          '浏览、下载、上传、修改和删除文件'
+          '浏览、下载和上传文件'
         else if (!(bothFiles &&
                 capability == CollaborationCapability.fileWrite) &&
             effectiveCapabilities & capability.bit != 0)
@@ -59,6 +59,7 @@ final class DesktopPermissions {
     this.outgoing = SessionPermissions.defaultRequest,
     this.incoming = SessionPermissions.incomingDefault,
     this.deviceAuthorization = false,
+    this.allowFileChanges = false,
   });
 
   factory DesktopPermissions.fromJson(Object? value) {
@@ -77,11 +78,22 @@ final class DesktopPermissions {
             SessionPermissions.incomingDefault.capabilities,
       ),
       deviceAuthorization: value['device_authorization'] == true,
+      allowFileChanges: value['allow_file_changes'] == true,
     );
   }
 
   final SessionPermissions outgoing, incoming;
-  final bool deviceAuthorization;
+  final bool deviceAuthorization, allowFileChanges;
+
+  DesktopPermissions withIncoming(SessionPermissions value, {bool? changes}) =>
+      DesktopPermissions(
+        outgoing: outgoing,
+        incoming: value,
+        deviceAuthorization: deviceAuthorization,
+        allowFileChanges:
+            (changes ?? allowFileChanges) &&
+            value.capabilities & CollaborationCapability.fileWrite.bit != 0,
+      );
 
   Map<String, Object?> toJson() => {
     'request_control': outgoing.control,
@@ -89,5 +101,6 @@ final class DesktopPermissions {
     'allow_control': incoming.control,
     'allowed_capabilities': incoming.effectiveCapabilities,
     'device_authorization': deviceAuthorization,
+    'allow_file_changes': allowFileChanges,
   };
 }

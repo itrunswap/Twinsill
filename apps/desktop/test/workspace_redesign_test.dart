@@ -575,7 +575,7 @@ void main() {
   );
 
   testWidgets(
-    'the four receiver permissions change only their intended settings',
+    'receiver permission switches change only their intended settings',
     (tester) async {
       final receive = CollaborationCapability.fileDrop.bit;
       final clipboard = CollaborationCapability.clipboard.bit;
@@ -635,7 +635,7 @@ void main() {
       );
       expect(
         find.descendant(of: row, matching: find.byType(NdSwitch)),
-        findsNWidgets(4),
+        findsNWidgets(5),
       );
       expect(tester.widget<NdSwitch>(switchFor('允许接收文件')).value, isTrue);
       await toggle('允许远程键鼠控制');
@@ -666,6 +666,19 @@ void main() {
       await toggle('允许远程终端（PTY）');
       expect(changes.last.allowShell, isFalse);
       expect(changes, hasLength(8));
+      final mask = HostRequest.fileMask | receive;
+      await toggle('允许文件传输');
+      expect(host.settings.permissions.incoming.capabilities & mask, 0);
+      expect(switchFor('允许覆盖、重命名和删除'), findsNothing);
+      await toggle('允许文件传输');
+      expect(host.settings.permissions.incoming.capabilities & mask, mask);
+      expect(host.settings.permissions.allowFileChanges, isFalse);
+      await toggle('允许覆盖、重命名和删除');
+      expect(host.settings.permissions.allowFileChanges, isTrue);
+      await toggle('允许文件传输');
+      expect(host.settings.permissions.allowFileChanges, isFalse);
+      await toggle('允许文件传输');
+      expect(host.settings.permissions.allowFileChanges, isFalse);
       for (final settings in changes) {
         expect(settings.permissions.deviceAuthorization, isTrue);
         expect(settings.permissions.outgoing.control, outgoing.control);
@@ -676,7 +689,10 @@ void main() {
       }
       await toggle('连接时提供本机设备身份');
       expect(host.settings.permissions.deviceAuthorization, isFalse);
-      expect(host.settings.permissions.incoming.capabilities, initial & ~text);
+      expect(
+        host.settings.permissions.incoming.capabilities,
+        (initial & ~text) | mask,
+      );
       await toggle('连接时提供本机设备身份');
       expect(host.settings.permissions.deviceAuthorization, isTrue);
       expect(host.settings.permissions.outgoing.control, outgoing.control);
@@ -757,7 +773,7 @@ void main() {
       expect(host.settings.shareRoot, shared);
       expect(allowed(), receive | read);
       await press(choice('读写'));
-      expect(find.textContaining('可浏览、下载、上传、修改和删除文件'), findsOneWidget);
+      expect(find.textContaining('可浏览、下载、上传新文件和新建文件夹'), findsOneWidget);
       await press(find.text('取消'));
       expect(allowed(), receive | read);
       await press(choice('读写'));
@@ -880,7 +896,7 @@ void main() {
       expect(applied.single.toJson()['file_access_scope'], 'full_system');
       expect(applied.single.port, 54080);
       expect(applied.single.shareRoot, r'C:\Pending');
-      expect(find.textContaining('全盘访问已开启'), findsOneWidget);
+      expect(find.textContaining('可访问本机账号可用的目录'), findsOneWidget);
       final level = find.byKey(
         const ValueKey('receiver-file-management-level'),
       );
@@ -889,7 +905,7 @@ void main() {
       await tester.tap(off);
       await tester.pumpAndSettle();
       expect(host.settings.fileAccessScope, FileAccessScope.fullSystem);
-      expect(find.textContaining('全盘访问已开启'), findsNothing);
+      expect(find.textContaining('可访问本机账号可用的目录'), findsNothing);
       await tester.tap(find.descendant(of: level, matching: find.text('只读')));
       await tester.pumpAndSettle();
       expect(find.text('允许浏览本机全部目录？'), findsOneWidget);
@@ -912,7 +928,10 @@ void main() {
     (tester) async {
       final host = HostController(MenuDesktopFixture(), defaultDirectory: '')
         ..loading = false
-        ..settings = const DesktopSettings(allowShell: true);
+        ..settings = const DesktopSettings(
+          allowShell: true,
+          approvalPolicy: ApprovalPolicy.manual,
+        );
       addTearDown(host.dispose);
       await tester.binding.setSurfaceSize(const Size(1100, 980));
       addTearDown(() => tester.binding.setSurfaceSize(null));

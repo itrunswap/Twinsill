@@ -1,7 +1,7 @@
 part of 'host_controller.dart';
 
 enum MacPermission {
-  recording('录屏', 'Privacy_ScreenCapture'),
+  recording('录屏与系统录音', 'Privacy_ScreenCapture'),
   accessibility('辅助功能', 'Privacy_Accessibility');
 
   const MacPermission(this.label, this._pane);
@@ -89,9 +89,44 @@ extension MacHostPermissions on HostController {
     return _parsePermissions(event);
   }
 
+  Future<void> _setupMacPermissions() async {
+    final receiver = _current;
+    await checkSystemPermissions();
+    bool ready() =>
+        !_disposed &&
+        receiver != null &&
+        identical(receiver, _current) &&
+        _receiving(settings) &&
+        !_permissionsDeferred &&
+        _permissionStatus != null &&
+        !_checkingPermissions;
+    if (!ready()) return;
+    try {
+      if (await native.local({'operation': 'claim_mac_permission_setup'}) !=
+          true) {
+        return;
+      }
+    } on Object {
+      // An older core still has the explicit, user-initiated setup panel.
+      return;
+    }
+    for (final permission in MacPermission.values) {
+      if (!ready()) return;
+      if (_permissionStatus!.granted(permission) ||
+          permission == MacPermission.accessibility &&
+              !settings.permissions.incoming.control) {
+        continue;
+      }
+      await checkSystemPermissions(request: permission, initial: true);
+    }
+  }
+
   // An active receiver, rather than the short-lived helper, determines which
   // permissions are effective. Never conflate a failed probe with a denial.
-  Future<void> checkSystemPermissions({MacPermission? request}) async {
+  Future<void> checkSystemPermissions({
+    MacPermission? request,
+    bool initial = false,
+  }) async {
     if (_disposed || !supportsMacPermissions) return;
     if (_requestingPermission != null) {
       if (request == null) _recheckAfterPermissionRequest = true;
@@ -129,7 +164,7 @@ extension MacHostPermissions on HostController {
       if (request != null && !status.granted(request)) {
         if (helper!.granted(request)) {
           _permissionIssue = '${request.label}权限尚未生效，请退出并重新打开邻窗。';
-        } else if (!await _openPrivacy(request)) {
+        } else if (!initial && !await _openPrivacy(request)) {
           if (!current()) return;
           _permissionIssue = '请打开「系统设置 → 隐私与安全性 → ${request.label}」，允许邻窗访问。';
         }
@@ -168,7 +203,7 @@ extension MacHostPermissions on HostController {
         _notify();
         if (_recheckAfterPermissionRequest) {
           _recheckAfterPermissionRequest = false;
-          unawaited(checkSystemPermissions());
+          await checkSystemPermissions();
         }
       }
     }

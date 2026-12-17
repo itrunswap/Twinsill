@@ -33,7 +33,11 @@ class FileAccessBadge extends StatelessWidget {
   Widget build(BuildContext context) {
     final writable = canWriteFiles(capabilities);
     final access = writable
-        ? (canReadFiles(capabilities) ? '读写' : '仅上传')
+        ? (canChangeFiles(capabilities)
+              ? '可修改和删除'
+              : canReadFiles(capabilities)
+              ? '下载与新建'
+              : '仅上传')
         : '只读';
     return NdBadge(
       '${scope == FileAccessScope.fullSystem ? '可用目录' : '共享目录'} · $access',
@@ -804,7 +808,8 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
       (side.remote ? _canUpload && side.listed : _localReady);
 
   bool _canManage(_Browser side) =>
-      _canCreate(side) && (!side.remote || side.management);
+      _canCreate(side) &&
+      (!side.remote || side.management && canChangeFiles(widget.capabilities));
 
   Future<void> _manage(
     _Browser side,
@@ -1115,6 +1120,8 @@ class _DualPaneFileBrowserState extends State<DualPaneFileBrowser> {
               title: selected.remote ? '下载到主控端' : '上传到被控端',
               destination:
                   '${_identity(destination)} · ${label.isEmpty ? '共享目录' : label}',
+              allowReplace:
+                  !destination.remote || canChangeFiles(widget.capabilities),
               matches: collisions?.toList() ?? const [],
               incomplete: collisions == null,
               clipboardItems: confirmPaste ? selected.items : null,

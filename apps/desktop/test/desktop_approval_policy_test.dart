@@ -11,32 +11,75 @@ import 'package:twinsill_desktop/ui/components/nd_components.dart';
 import '../test_support/session_menu_fixture.dart';
 
 void main() {
-  test('only a fresh profile defaults to ask-each-time file access', () {
-    final fresh = const DesktopSettings().toJson();
-    expect(fresh['file_access_scope'], 'ask_each_time');
-    expect(
-      DesktopSettings.fromJson(fresh).fileAccessScope,
-      FileAccessScope.askEachTime,
-    );
-    for (final root in ['', '/Users/shared']) {
-      final old = Map<String, Object?>.from(fresh)
-        ..remove('file_access_scope')
-        ..['share_root'] = root;
-      final restored = DesktopSettings.fromJson(old);
-      expect(restored.fileAccessScope, FileAccessScope.shareRoot);
-      expect(restored.shareRoot, root);
+  test(
+    'fresh settings allow authenticated access without expanding legacy scopes',
+    () {
+      final fresh = const DesktopSettings().toJson();
+      expect(fresh['file_access_scope'], 'full_system');
+      expect(fresh['approval_policy'], 'password_access');
+      expect(const DesktopSettings().permissions.allowFileChanges, isFalse);
       expect(
-        restored.withLanListener(port: 54001).toJson()['file_access_scope'],
-        isNull,
+        DesktopSettings.fromJson(fresh).fileAccessScope,
+        FileAccessScope.fullSystem,
       );
-      final explicit = restored.withLanListener(
-        fileAccessScope: FileAccessScope.askEachTime,
+      for (final root in ['', '/Users/shared']) {
+        final old = Map<String, Object?>.from(fresh)
+          ..remove('file_access_scope')
+          ..['share_root'] = root;
+        final restored = DesktopSettings.fromJson(old);
+        expect(restored.fileAccessScope, FileAccessScope.shareRoot);
+        expect(restored.shareRoot, root);
+        expect(
+          restored.withLanListener(port: 54001).toJson()['file_access_scope'],
+          isNull,
+        );
+        final explicit = restored.withLanListener(
+          fileAccessScope: FileAccessScope.askEachTime,
+        );
+        expect(explicit.shareRoot, isEmpty);
+        expect(explicit.toJson()['file_access_scope'], 'ask_each_time');
+      }
+      expect(
+        FileAccessScope.fromValue('future-mode'),
+        FileAccessScope.shareRoot,
       );
-      expect(explicit.shareRoot, isEmpty);
-      expect(explicit.toJson()['file_access_scope'], 'ask_each_time');
-    }
-    expect(FileAccessScope.fromValue('future-mode'), FileAccessScope.shareRoot);
-  });
+    },
+  );
+
+  test(
+    'recommended settings preserve local storage, addressing and opt-outs',
+    () {
+      const legacy = DesktopSettings(
+        approvalPolicy: ApprovalPolicy.manual,
+        fileAccessScope: FileAccessScope.shareRoot,
+        shareRoot: r'C:\Shared',
+        downloadRoot: r'D:\Received',
+        port: 55201,
+        allowShell: true,
+        idReceiveDisabled: true,
+        lanAllowed: false,
+        permissions: DesktopPermissions(
+          incoming: SessionPermissions.viewing,
+          outgoing: SessionPermissions.viewing,
+          deviceAuthorization: true,
+        ),
+      );
+      final recommended = legacy.recommendedAccess();
+      expect(recommended.approvalPolicy, ApprovalPolicy.passwordAccess);
+      expect(recommended.fileAccessScope, FileAccessScope.fullSystem);
+      expect(recommended.shareRoot, legacy.shareRoot);
+      expect(recommended.downloadRoot, legacy.downloadRoot);
+      expect(recommended.port, legacy.port);
+      expect(recommended.idReceiveDisabled, isTrue);
+      expect(recommended.lanAllowed, isFalse);
+      expect(recommended.permissions.outgoing, legacy.permissions.outgoing);
+      expect(recommended.permissions.deviceAuthorization, isTrue);
+      expect(recommended.permissions.allowFileChanges, isFalse);
+      expect(recommended.allowShell, isFalse);
+      expect(recommended.accessNotice, contains('上传文件'));
+      expect(recommended.accessNotice, isNot(contains('删除')));
+    },
+  );
 
   test(
     'restores previous approval choices and preserves password approval',
@@ -74,6 +117,10 @@ void main() {
     tester,
   ) async {
     final host = HostController(MenuDesktopFixture(), defaultDirectory: '')
+      ..settings = const DesktopSettings(
+        approvalPolicy: ApprovalPolicy.manual,
+        fileAccessScope: FileAccessScope.askEachTime,
+      )
       ..loading = false;
     addTearDown(host.dispose);
     await tester.binding.setSurfaceSize(const Size(1040, 770));
@@ -88,6 +135,7 @@ void main() {
           .map((card) => card.title),
       ['验证与接入审批', '本机被控权限', '隐私与锁屏', '屏幕共享', '文件传输'],
     );
+    expect(find.widgetWithText(NdButton, '使用推荐设置'), findsOneWidget);
     final approval = _card('验证与接入审批');
     expect(
       find.descendant(of: approval, matching: find.text('管理可信设备')),

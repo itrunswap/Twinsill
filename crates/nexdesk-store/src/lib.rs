@@ -780,6 +780,13 @@ impl Store {
         if mode != "wal" && mode != "memory" {
             db.pragma_update(None, "journal_mode", "WAL")?;
         }
+        // An upgraded database may never have saved a settings row. It is
+        // still an existing installation and must retain the manual default.
+        let fresh: bool = db.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table')",
+            [],
+            |row| row.get(0),
+        )?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS lan_recent (
                 endpoint TEXT PRIMARY KEY, label TEXT NOT NULL, identity TEXT NOT NULL,
@@ -821,6 +828,12 @@ impl Store {
                 port INTEGER NOT NULL, source TEXT NOT NULL, share_root TEXT NOT NULL,
                 allow_shell INTEGER NOT NULL, download_root TEXT NOT NULL,
                 quality TEXT NOT NULL, fps INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS desktop_first_run (
+                id INTEGER PRIMARY KEY CHECK(id=1)
+             );
+             CREATE TABLE IF NOT EXISTS desktop_file_changes (
+                id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL CHECK(enabled IN (0,1))
              );
              CREATE TABLE IF NOT EXISTS desktop_access_policy (
                 id INTEGER PRIMARY KEY CHECK (id=1), unattended INTEGER NOT NULL
@@ -936,7 +949,7 @@ impl Store {
             "ask_version",
             "INTEGER NOT NULL DEFAULT 0 CHECK (ask_version IN (0,1))",
         )?;
-        preferences::initialize_file_access(&db)?;
+        preferences::initialize_file_access(&db, fresh)?;
         workspace::split_inline_keyboard_preferences(&db)?;
         let credential_lock_path =
             (path != Path::new(":memory:")).then(|| path.with_file_name("credentials.lock"));

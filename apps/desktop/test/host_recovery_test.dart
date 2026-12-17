@@ -17,6 +17,7 @@ import 'package:twinsill_desktop/ui/theme/nd_theme.dart';
 
 class _Desktop extends Fake implements NativeDesktop {
   Map<String, Object?> settings = const DesktopSettings().toJson();
+  bool firstRun = false;
   final trusted = <Map<String, Object?>>[];
 
   @override
@@ -24,6 +25,11 @@ class _Desktop extends Fake implements NativeDesktop {
 
   @override
   Future<Object?> local(Map<String, Object?> request) async {
+    if (request['operation'] == 'claim_mac_permission_setup') {
+      final claimed = firstRun;
+      firstRun = false;
+      return claimed;
+    }
     if (request['operation'] == 'trusted_devices') return trusted;
     if (request['operation'] == 'revoke_trusted_device') {
       trusted.removeWhere(
@@ -177,6 +183,50 @@ void main() {
           ),
         ),
       );
+
+  testWidgets(
+    'fresh Mac requests only missing permissions once, even on resume',
+    (tester) async {
+      final native = _Desktop()..firstRun = true;
+      final requested = <MacPermission?>[];
+      for (final initial in [neither, neither, screenOnly, both]) {
+        final receiver = _Receiver(permissions: initial);
+        if (initial.recording) native.firstRun = true;
+        late final HostController host;
+        host = HostController.withReceiver(
+          native,
+          platform: 'macos',
+          startReceiver: () async => receiver,
+          listSources: () async => (
+            sources: const [HostSource('screen:7', 'Main')],
+            recordingDenied: false,
+          ),
+          permissions: (permission) async {
+            requested.add(permission);
+            await host.checkSystemPermissions();
+            if (permission == MacPermission.recording) {
+              receiver.permissions = screenOnly;
+            }
+            return receiver.permissions!;
+          },
+          openPrivacy: (permission) async =>
+              throw StateError('unexpected settings redirect'),
+        );
+        await host.initialize();
+        await tester.pump();
+        await tester.pump();
+        expect(native.firstRun, isFalse);
+        expect(host.permissionStatus, receiver.permissions);
+        host.dispose();
+        await tester.pump();
+      }
+      expect(requested, [
+        MacPermission.recording,
+        MacPermission.accessibility,
+        MacPermission.accessibility,
+      ]);
+    },
+  );
 
   testWidgets('Mac guides one grant at a time and rechecks on resume', (
     tester,
@@ -997,6 +1047,7 @@ void main() {
           'grant': id == 1 ? 'control' : 'view',
           'capabilities': caps,
           'unattended': id == 4,
+          'allow_file_changes': false,
           'share': id == 3 ? '/Users/shared' : '',
         });
       }
@@ -1026,7 +1077,7 @@ void main() {
         isTrue,
       );
       expect(find.textContaining('只读 · /Users/shared'), findsOneWidget);
-      expect(find.textContaining('读写 · 免确认 · 本机全部可用目录'), findsOneWidget);
+      expect(find.textContaining('下载与新建 · 免确认 · 本机全部可用目录'), findsOneWidget);
       final stop = find.text('停止文件访问');
       expect(stop, findsNWidgets(2));
       host.stopFileAccess(1);

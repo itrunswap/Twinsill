@@ -369,6 +369,7 @@ void main() {
   ) async {
     final backend = _FileBackend()..grant = _read | _write;
     final native = _FileOnlyDesktop(backend)
+      ..info = const DesktopInfo(identity: 'verified')
       ..companionViewer = 17
       ..recent = [
         {
@@ -446,8 +447,9 @@ void main() {
     await tester.tap(files);
     await tester.pumpAndSettle();
     expect(native.companionRequests, [7, 7]);
-    expect(find.byKey(const ValueKey('connection-password')), findsOneWidget);
-    expect(find.textContaining('无法建立独立文件连接'), findsNothing);
+    expect(native.connections, 0);
+    expect(find.byKey(const ValueKey('connection-password')), findsNothing);
+    expect(find.textContaining('无法建立独立文件连接'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -569,6 +571,9 @@ void main() {
         expect(name, findsOneWidget);
         expect(find.byTooltip('管理 远端样本.txt'), findsNothing);
         capabilities.value |= _write;
+        await tester.pumpAndSettle();
+        expect(find.byTooltip('管理 远端样本.txt'), findsNothing);
+        capabilities.value |= 0x100;
         await tester.pumpAndSettle();
         await tester.tap(name);
         await tester.pumpAndSettle();
@@ -694,7 +699,8 @@ void main() {
                 ],
                 connectDevice: (device, {required openWindow, batch}) async {
                   expect(openWindow, isFalse);
-                  expect(batch?.length, 2);
+                  expect(batch?.paths.length, 2);
+                  expect(batch?.conflict, 'skip');
                   expect(files.sessionFor(recentTarget(device)), isNull);
                   return files.sessions.singleWhere(
                     (s) => s.target == recentTarget(device),

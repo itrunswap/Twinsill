@@ -104,7 +104,7 @@ class HostFileAccessBar extends StatelessWidget {
     final status = session.starting ? '正在连接文件管理' : '正在访问本机文件';
     final label = '${session.peer} · $status';
     final detail = [
-      fileAccessLabel(session.capabilities),
+      fileAccessLabel(session.capabilities, changes: session.changes),
       if (session.unattended) '免确认',
       scope,
     ].join(' · ');

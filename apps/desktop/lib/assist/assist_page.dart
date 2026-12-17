@@ -55,6 +55,7 @@ class AssistPage extends StatefulWidget {
     this.canRequestFiles = false,
     required this.onReceiverChanged,
     required this.onSettings,
+    this.onPermissions,
     this.rememberPasswords = true,
   });
 
@@ -71,6 +72,7 @@ class AssistPage extends StatefulWidget {
   final bool canRequestFiles;
   final Future<void> Function(DesktopSettings) onReceiverChanged;
   final VoidCallback onSettings;
+  final VoidCallback? onPermissions;
 
   @override
   State<AssistPage> createState() => _AssistPageState();
@@ -459,6 +461,11 @@ class _AssistPageState extends State<AssistPage> {
         issue == null &&
         (_lan || host?.directoryStatus == 'online');
     final checkPermissions = ready && host?.needsPermissionSetup == true;
+    final compactNotice =
+        _compactHeight(context) && width >= 568 && !sideBySide;
+    final notice = code == null
+        ? settings?.accessNotice
+        : '${settings?.accessNotice}临时密码不会自动到期，可点击刷新更换。';
     return _LocalCard(
       lan: _lan,
       sideBySide: sideBySide,
@@ -515,6 +522,40 @@ class _AssistPageState extends State<AssistPage> {
       ),
       address: addressBox,
       password: passwordBox,
+      access: enabled && notice != null
+          ? compactNotice
+                ? Tooltip(
+                    message: notice,
+                    child: InkWell(
+                      onTap: widget.onPermissions ?? widget.onSettings,
+                      child: Text(
+                        '${settings.compactAccessNotice} · 修改权限',
+                        style: NdTextStyle.caption.copyWith(
+                          color: context.nd.accentText,
+                        ),
+                      ),
+                    ),
+                  )
+                : Row(
+                    spacing: NdSpace.xs,
+                    children: [
+                      Expanded(
+                        child: Text(
+                          notice,
+                          style: NdTextStyle.caption.copyWith(
+                            color: context.nd.textSecondary,
+                          ),
+                        ),
+                      ),
+                      NdButton(
+                        size: NdButtonSize.sm,
+                        variant: NdButtonVariant.ghost,
+                        onPressed: widget.onPermissions ?? widget.onSettings,
+                        child: const Text('修改权限'),
+                      ),
+                    ],
+                  )
+          : null,
       issue: issue,
     );
   }

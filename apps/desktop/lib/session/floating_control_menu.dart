@@ -188,7 +188,12 @@ class _FloatingControlMenuState extends State<FloatingControlMenu> {
         width: 232,
       ),
       widget.displayBranch,
-      NdSubmenu('文件传输', tools.fileItems(), glyph: NdGlyph.folder),
+      NdMenuItem(
+        '文件传输',
+        glyph: NdGlyph.folder,
+        hint: '打开双栏文件管理',
+        onPressed: tools.canOpenFileManager ? tools.files : null,
+      ),
       NdMenuItem(
         '远程终端',
         glyph: NdGlyph.terminal,

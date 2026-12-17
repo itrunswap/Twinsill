@@ -193,8 +193,11 @@ pub(crate) async fn finish_session(
         return Err(StatusCode::BAD_REQUEST);
     }
     let video_enabled = offer.video_enabled;
+    let file_parent = offer.file_parent().map_err(|_| StatusCode::BAD_REQUEST)?;
     let drop_only = offer.capabilities == Some(Capabilities::FILE_DROP);
-    if (drop_only && !nexdesk_files::TransferStore::valid_delivery(&offer.delivery))
+    if (drop_only
+        && (file_parent.is_some()
+            || !nexdesk_files::TransferStore::valid_delivery(&offer.delivery)))
         || (!drop_only && !offer.delivery.is_empty())
     {
         return Err(StatusCode::BAD_REQUEST);
@@ -390,6 +393,9 @@ pub(crate) async fn finish_session(
     if !video_enabled && !access.capabilities.any_files() {
         return reject_file(key, remote, &offer, FileSessionIssue::Declined);
     }
+    desktop.bind_manager(&mut access, file_parent, ip)?;
+    access.allow_file_changes &= offer.supports_file_changes();
+    let allow_file_changes = access.allow_file_changes;
     // Do not create directories (or trigger macOS file-access prompts) until
     // the user has approved. Reconnects retain the exact root and manifest.
     let share = if let Some(path) = inbox {
@@ -550,6 +556,9 @@ pub(crate) async fn finish_session(
         video_enabled,
     };
     answer.advertise_file_ops();
+    if offer.supports_file_changes() {
+        answer.advertise_file_policy(allow_file_changes, desktop.manager_hint(id));
+    }
     let answer = serde_json::to_string(&answer)
         .ok()
         .and_then(|answer| key.seal(&Zeroizing::new(answer)).ok());
@@ -606,6 +615,7 @@ pub(crate) async fn finish_session(
             .zip(desktop.file_abort(id))
             .map(|(pipe, abort_file)| {
                 let service = FileService {
+                    allow_file_changes,
                     scope: file_scope,
                     quick: quick.clone(),
                     capabilities,

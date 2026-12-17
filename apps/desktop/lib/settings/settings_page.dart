@@ -541,12 +541,26 @@ class SettingsPage extends StatelessWidget {
     final incoming = permissions.incoming;
     final clipboard = CollaborationCapability.clipboard.bit;
     final receive = CollaborationCapability.fileDrop.bit;
+    final fileMask = HostRequest.transferMask;
+    final recommended = config.approvalPolicy == ApprovalPolicy.passwordAccess;
+    final usesDefaults =
+        recommended &&
+        incoming.control &&
+        incoming.effectiveCapabilities ==
+            SessionPermissions.incomingDefault.effectiveCapabilities &&
+        config.fileAccessScope == FileAccessScope.fullSystem &&
+        !permissions.allowFileChanges &&
+        !config.allowShell;
+    final filesOn = incoming.capabilities & fileMask != 0;
     final trustedOnly = config.approvalPolicy == ApprovalPolicy.trustedOnly;
 
     Future<void> setIncoming(bool control, int capabilities) =>
         onReceiverChanged(
           config.withLanListener(
             permissions: DesktopPermissions(
+              allowFileChanges:
+                  permissions.allowFileChanges &&
+                  capabilities & CollaborationCapability.fileWrite.bit != 0,
               outgoing: permissions.outgoing,
               deviceAuthorization: permissions.deviceAuthorization,
               incoming: SessionPermissions(
@@ -567,7 +581,7 @@ class SettingsPage extends StatelessWidget {
         _VerificationModes(host),
         _row(
           '临时密码',
-          '分别管理设备 ID 和局域网的六位访问码。',
+          '设备 ID 和局域网各有一个六位密码，不会定时失效。使用后可在远程协助页点击刷新，使旧密码失效。',
           NdButton(
             onPressed: enabled ? onTemporaryPassword : null,
             child: const Text('设置临时密码'),
@@ -593,6 +607,44 @@ class SettingsPage extends StatelessWidget {
                 : null,
           ),
         ),
+        if (!usesDefaults)
+          _row(
+            '使用推荐设置',
+            '按密码直接连接，允许键鼠、声音、剪贴板和双向文件传输。保留接收开关和存储路径。',
+            NdButton(
+              onPressed: !enabled
+                  ? null
+                  : () async {
+                      final ok = await NdModal.show<bool>(
+                        context,
+                        builder: (context) => NdModal(
+                          title: '使用推荐设置？',
+                          actions: [
+                            NdButton(
+                              onPressed: () => Navigator.pop(context, false),
+                              child: const Text('取消'),
+                            ),
+                            NdButton(
+                              variant: NdButtonVariant.accent,
+                              onPressed: () => Navigator.pop(context, true),
+                              child: const Text('应用设置'),
+                            ),
+                          ],
+                          child: const Text(
+                            '持有连接密码的人可直接控制本机、同步剪贴板、浏览当前账号可访问的全部目录并收发文件。现有文件管理授权会失效，远程终端和文件通道覆盖、改名、删除将关闭。',
+                          ),
+                        ),
+                      );
+                      if (ok == true &&
+                          context.mounted &&
+                          (host == null ||
+                              identical(host.settingsDraft, config))) {
+                        await onReceiverChanged(config.recommendedAccess());
+                      }
+                    },
+              child: const Text('使用推荐设置'),
+            ),
+          ),
         _row(
           '可信设备',
           '可查看和撤销远控、文件管理授权。文件管理设为「每次询问」时无法免确认。',
@@ -615,6 +667,7 @@ class SettingsPage extends StatelessWidget {
                   config.withLanListener(
                     permissions: DesktopPermissions(
                       deviceAuthorization: value,
+                      allowFileChanges: permissions.allowFileChanges,
                       incoming: incoming,
                       outgoing: permissions.outgoing,
                     ),
@@ -645,6 +698,14 @@ class SettingsPage extends StatelessWidget {
               : null,
         ),
         _receiverToggle(
+          '允许共享系统声音',
+          '允许对方收听本机播放的声音。',
+          value: incoming.capabilities & CollaborationCapability.audio.bit != 0,
+          onChanged: enabled
+              ? (on) => setCapability(CollaborationCapability.audio.bit, on)
+              : null,
+        ),
+        _receiverToggle(
           '允许同步剪贴板',
           '同步文字和图片。文件粘贴还需要远控传文件授权，关闭同步后仍能拖入文件。',
           value: incoming.capabilities & clipboard != 0,
@@ -656,7 +717,9 @@ class SettingsPage extends StatelessWidget {
           '允许接收文件',
           trustedOnly
               ? '仅可信设备模式下暂停独立收件。已信任设备的远控传文件权限可在「可信设备」中撤销。'
-              : '远控中可按次授权传文件，获准后直接保存到「基本设置」的接收位置，不开放目录浏览或删除。文件中心单独发送仍逐批确认。',
+              : recommended
+              ? '验证密码后直接收件，保存到基本设置的接收位置。同名保留两份。'
+              : '收件保存到基本设置的接收位置。独立发送需逐批确认。',
           value: !trustedOnly && incoming.capabilities & receive != 0,
           onChanged: enabled && !trustedOnly
               ? (allow) => setCapability(receive, allow)
@@ -719,7 +782,38 @@ class SettingsPage extends StatelessWidget {
           ),
         ),
       ]),
-      _group('文件传输', '仅接收文件无需共享目录。远程文件管理需要单独授权。', [
+      _group('文件传输', '远控拖入使用接收目录，双栏上传使用当前目录。文件权限不限制对方通过远程键鼠进行的操作。', [
+        _receiverToggle(
+          '允许文件传输',
+          filesOn ? '关闭后停用拖放、文件粘贴、双栏和独立收件。' : '开启后允许双向传输及浏览所选范围，默认不允许修改已有文件。',
+          value: filesOn,
+          onChanged: !enabled
+              ? null
+              : (on) => setCapability(
+                  on &&
+                          config.fileAccessScope == FileAccessScope.shareRoot &&
+                          config.shareRoot.trim().isEmpty
+                      ? receive
+                      : fileMask,
+                  on,
+                ),
+        ),
+        if (incoming.capabilities & CollaborationCapability.fileWrite.bit != 0)
+          _receiverToggle(
+            '允许覆盖、重命名和删除',
+            '仅适用于文件管理通道。开启后可永久删除文件，已有文件管理授权将失效。',
+            value: permissions.allowFileChanges,
+            onChanged: enabled
+                ? (on) => onReceiverChanged(
+                    config.withLanListener(
+                      permissions: permissions.withIncoming(
+                        incoming,
+                        changes: on,
+                      ),
+                    ),
+                  )
+                : null,
+          ),
         _toggle(
           '文件传入/传出时显示桌面提示',
           '本机接收或被下载文件时在右下角显示进度与完成通知，支持一键中止。',

@@ -191,7 +191,7 @@ void main() {
     );
     await tester.pumpWidget(MaterialApp(home: Scaffold(body: dialog)));
     await tester.pump(const Duration(milliseconds: 110));
-    expect(find.textContaining('等待对方允许'), findsOneWidget);
+    expect(find.textContaining('正在验证连接'), findsOneWidget);
     for (final (stage, hint) in const [
       ('accepted', '正在连接…'),
       ('ice_selected', '正在打开画面'),
@@ -201,7 +201,7 @@ void main() {
       native.info = DesktopInfo.fromJson({'native_startup_stage': stage});
       await tester.pump(const Duration(milliseconds: 110));
       expect(find.textContaining(hint), findsOneWidget);
-      expect(find.textContaining('等待对方允许'), findsNothing);
+      expect(find.textContaining('正在验证连接'), findsNothing);
       expect(
         sessionProgress(9, nativeStage: stage, videoEnabled: false),
         isNot(contains('首帧')),
@@ -845,7 +845,7 @@ void main() {
     expect(find.text('信任此设备 30 天'), findsNothing);
     expect(find.textContaining('/Users/shared'), findsOneWidget);
     expect(find.text('允许观看'), findsNothing);
-    expect(find.textContaining('永久删除'), findsOneWidget);
+    expect(find.textContaining('不能覆盖'), findsOneWidget);
     await tester.tap(find.text('仅浏览和下载'));
     expect(decision, ('view', 4, false));
     await tester.tap(find.text('允许读写'));

@@ -405,6 +405,8 @@ class _AppShellState extends State<AppShell> {
       barrierDismissible: false,
       builder: (_) => ConnectionApprovalDialog(
         request: request,
+        simple: host.settings.approvalPolicy == ApprovalPolicy.manual,
+        allowFileChanges: host.settings.permissions.allowFileChanges,
         onSaveTo: (path) => saveTo = path,
         onQuickFiles: (mode) => quickFiles = mode,
         onDecision: (decision, capabilities, remember) {
@@ -469,7 +471,7 @@ class _AppShellState extends State<AppShell> {
     RecentDevice? recent,
     AssistTarget? input,
     bool openFileWindow = true,
-    Map<String, bool>? batch,
+    FileCenterBatch? batch,
     String? group,
   }) async {
     if (_connecting.value || (recent == null && input == null)) return null;
@@ -493,7 +495,7 @@ class _AppShellState extends State<AppShell> {
     AssistTarget? input,
     DeviceConnectionMode mode,
     bool openFileWindow, {
-    Map<String, bool>? batch,
+    FileCenterBatch? batch,
     String? group,
     WindowConnection? source,
   }) async {
@@ -504,13 +506,13 @@ class _AppShellState extends State<AppShell> {
     if (sending) {
       if (!fileOnly ||
           openFileWindow ||
-          batch.isEmpty ||
-          batch.length > TransferCenter.maxFiles) {
+          batch.paths.isEmpty ||
+          batch.paths.length > TransferCenter.maxFiles) {
         notice('请选择要发送的文件或文件夹。');
         return null;
       }
       try {
-        for (final item in batch.entries) {
+        for (final item in batch.paths.entries) {
           final type = await FileSystemEntity.type(
             item.key,
             followLinks: false,
@@ -544,14 +546,18 @@ class _AppShellState extends State<AppShell> {
     final recentKey = recent == null ? null : recentTarget(recent);
     if (recentKey != null && !sending) {
       if (fileOnly) {
-        final file = await _reuseFileSession(
+        final (:session, :issue) = await _reuseFileSession(
           recentKey,
           source: source,
           identity: recent?.identity,
         );
         if (!mounted || source?.active() == false) return null;
-        if (file != null) {
-          return _useFileSession(file, openFileWindow, source: source);
+        if (issue != null) {
+          notice(issue);
+          return null;
+        }
+        if (session != null) {
+          return _useFileSession(session, openFileWindow, source: source);
         }
       } else if (source == null &&
           await _useExistingDesktop(recentKey, mode, group)) {
@@ -605,16 +611,46 @@ class _AppShellState extends State<AppShell> {
     }
     final port = byIp ? int.parse(portText) : 0;
     final target = sessionTarget(origin, address, port);
+    if (sending) {
+      final remote = _wall.sessionFor(target);
+      final launch = remote?.launch ?? _externalWallTargets[target];
+      if (launch != null) {
+        final viewer = remote?.viewer ?? launch.viewer;
+        final expected =
+            recent?.identity ??
+            _history.devices
+                .where((device) => recentTarget(device) == target)
+                .firstOrNull
+                ?.identity;
+        if (batch.conflict == 'keep_both') {
+          final borrowed = _files.quickDelivery(launch, viewer, expected);
+          if (borrowed != null) return borrowed;
+        }
+        final info = desktop.inspect(viewer);
+        if (desktop.preview.inspect(viewer).status != 2 ||
+            info.identity == null ||
+            info.identity!.isEmpty ||
+            expected != null && info.identity != expected ||
+            launch.identity != null && launch.identity != info.identity) {
+          notice('设备身份已变化，请重新核对接收设备。');
+          return null;
+        }
+      }
+    }
     if (fileOnly && !sending) {
-      final file = await _reuseFileSession(
+      final (:session, :issue) = await _reuseFileSession(
         target,
         source: source,
         identity: recent?.identity,
         tryCompanion: target != recentKey,
       );
       if (!mounted || source?.active() == false) return null;
-      if (file != null) {
-        return _useFileSession(file, openFileWindow, source: source);
+      if (issue != null) {
+        notice(issue);
+        return null;
+      }
+      if (session != null) {
+        return _useFileSession(session, openFileWindow, source: source);
       }
     } else if (!fileOnly &&
         source == null &&
@@ -886,7 +922,7 @@ class _AppShellState extends State<AppShell> {
     return opened;
   }
 
-  Future<FileSession?> _reuseFileSession(
+  Future<CompanionConnectResult> _reuseFileSession(
     SessionTarget target, {
     WindowConnection? source,
     String? identity,
@@ -897,9 +933,7 @@ class _AppShellState extends State<AppShell> {
     final viewer = remote?.viewer ?? launch?.viewer;
     final connected =
         viewer != null && widget.desktop?.preview.inspect(viewer).status == 2;
-    final live = connected
-        ? widget.desktop?.inspect(viewer).identity ?? launch?.identity
-        : null;
+    final live = connected ? widget.desktop?.inspect(viewer).identity : null;
     // An endpoint may now belong to another machine. Only the authenticated
     // peer and its matching history entry can identify a reusable manager.
     final expected =
@@ -908,11 +942,17 @@ class _AppShellState extends State<AppShell> {
             .where((device) => recentTarget(device) == target)
             .firstOrNull
             ?.identity;
-    if (live != null && expected != null && live != expected) return null;
+    if (connected &&
+        (live == null ||
+            live.isEmpty ||
+            expected != null && live != expected ||
+            launch?.identity != null && launch?.identity != live)) {
+      return (session: null, issue: '设备身份已变化，请核对设备后重连。');
+    }
     // A discovered address may have no history yet. Opening its already-live
     // file tab still requires the same pinned and currently verified identity.
     final current = launch == null ? _files.sessionFor(target)?.identity : null;
-    var session = _files.reusableSessionFor(
+    final session = _files.reusableSessionFor(
       target,
       identity: live ?? expected ?? current,
     );
@@ -927,17 +967,25 @@ class _AppShellState extends State<AppShell> {
       if (launch != null &&
           connected &&
           (expected == null || expected == live) &&
-          (_files.isConnecting(target) || _desktopFiles(viewer) != 0)) {
-        session = await _files.companion(
+          (_files.isConnecting(target) ||
+              _desktopFiles(viewer) != 0 ||
+              hasManagerLink(
+                widget.desktop?.collaboration?.toolbarState(viewer).grant ?? 0,
+              ))) {
+        final result = await _files.companionResult(
           launch,
           viewer,
           notify: false,
           active: source?.active,
         );
+        // A rejected or expired linked request must not be retried as an
+        // independent file connection in the same user action.
+        return result.session == null && result.issue == null
+            ? (session: null, issue: '远控会话已变化，请重新打开文件传输。')
+            : result;
       }
     }
-    if (!mounted || session == null) return null;
-    return session.capabilities & _fileCapabilities != 0 ? session : null;
+    return (session: session, issue: null);
   }
 
   int _desktopFiles(int viewer) =>
@@ -1039,6 +1087,7 @@ class _AppShellState extends State<AppShell> {
     return DesktopPermissions(
       deviceAuthorization: settings.deviceAuthorization,
       incoming: settings.incoming,
+      allowFileChanges: settings.allowFileChanges,
       outgoing: outgoing,
     );
   }
@@ -1151,7 +1200,7 @@ class _AppShellState extends State<AppShell> {
 
   Future<FileSession?> _connectFileAddress(
     String text,
-    Map<String, bool>? batch,
+    FileCenterBatch? batch,
   ) async {
     final validator = widget.validator;
     if (validator == null) {
@@ -1641,6 +1690,17 @@ class _AppShellState extends State<AppShell> {
     final remote = _wall.sessions
         .where((item) => item.viewer == tab)
         .firstOrNull;
+    // A reconnected tab can have a new viewer handle. It must still
+    // identify the original authenticated device.
+    if (tab != viewer) {
+      final pinned =
+          remote?.launch.identity ?? widget.desktop?.inspect(tab).identity;
+      if (pinned == null ||
+          pinned.isEmpty ||
+          widget.desktop?.inspect(viewer).identity != pinned) {
+        return null;
+      }
+    }
     return remote?.launch ??
         _externalWallTargets.values
             .where((item) => item.viewer == tab && tab == viewer)
@@ -1670,12 +1730,18 @@ class _AppShellState extends State<AppShell> {
     if (paths.isNotEmpty && !canWriteFiles(granted)) {
       throw PlatformException(code: 'denied', message: '本次远控未授权上传，请使用文件中心。');
     }
-    bool active() =>
-        mounted &&
-        (_wall.sessions.any((item) => item.viewer == tab) ||
-            _externalWallTargets.values.any(
-              (item) => item.viewer == tab && tab == viewer,
-            ));
+    final initial = widget.desktop?.inspect(viewer);
+    bool active() {
+      if (!mounted ||
+          _fileSource(tab, viewer) == null ||
+          widget.desktop?.preview.inspect(viewer).status != 2) {
+        return false;
+      }
+      final info = widget.desktop?.inspect(viewer);
+      return initial?.identity == info?.identity &&
+          initial?.generation == info?.generation;
+    }
+
     final result = await _files.companionResult(
       launch,
       viewer,
@@ -1959,6 +2025,7 @@ class _AppShellState extends State<AppShell> {
                 canRequestFiles: _canRequestFiles,
                 onReceiverChanged: _changeReceiver,
                 onSettings: () => _settings(SettingsCategory.network),
+                onPermissions: () => _settings(SettingsCategory.security),
               ),
             ),
           ),

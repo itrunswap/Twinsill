@@ -481,6 +481,7 @@ final class TransferCenter extends ChangeNotifier {
     Iterable<TransferTarget> targets, {
     List<String> destination = const [],
     String conflict = 'keep_both',
+    Map<int, bool Function()> quickGuards = const {},
     // The file center explicitly chooses one policy for the entire batch.
     // A pane confirmation instead supplies the exact destinations shown.
     Set<String>? replaceNames,
@@ -498,6 +499,14 @@ final class TransferCenter extends ChangeNotifier {
       throw const CollaborationIssue('denied');
     }
     final batch = authorized == null ? null : QuickTransferBatch._(authorized);
+    final quick = {
+      for (final entry in quickGuards.entries)
+        entry.key: QuickTransferBatch._(entry.value),
+    };
+    if (quick.isNotEmpty && conflict != 'keep_both' ||
+        quick.values.any((batch) => !batch.authorized())) {
+      throw const CollaborationIssue('denied');
+    }
     final added = [
       for (final target in peers.values)
         for (final file in files)
@@ -513,7 +522,7 @@ final class TransferCenter extends ChangeNotifier {
               _epoch(target.viewer),
               fileName(file),
               uploadPath: file,
-              quickBatch: batch,
+              quickBatch: quick[target.viewer] ?? batch,
               destination: folder,
               conflict:
                   conflict == 'replace' &&

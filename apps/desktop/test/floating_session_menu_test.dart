@@ -1110,7 +1110,6 @@ void main() {
       messenger.setMockMethodCallHandler(_channel, (call) async {
         if (call.method == 'fileTransfer') {
           requests.add(call.arguments);
-          if ((call.arguments as List).last == 'send') return true;
           throw PlatformException(
             code: 'file_connect',
             message: '对方已拒绝本次文件传输请求。',
@@ -1123,16 +1122,10 @@ void main() {
       await _tap(tester, _ball);
       expect(requests, isEmpty);
       await _tap(tester, find.text('文件传输'));
-      expect(requests, isEmpty);
-      await _tap(tester, find.text('发送文件'));
+      for (final item in ['申请本次传文件', '发送文件', '浏览对方文件']) {
+        expect(find.text(item), findsNothing);
+      }
       expect(requests, [
-        [7, 7, 'send'],
-      ]);
-      await _tap(tester, _ball);
-      await _tap(tester, find.text('文件传输'));
-      await _tap(tester, find.text('浏览对方文件'));
-      expect(requests, [
-        [7, 7, 'send'],
         [7, 7, []],
       ]);
       expect(find.text('对方已拒绝本次文件传输请求。'), findsOneWidget);
@@ -1167,15 +1160,12 @@ void main() {
       });
       await _open(tester, native);
       await _tap(tester, _ball);
-      await _tap(tester, find.text('文件传输'));
-      for (final label in ['发送文件', '浏览对方文件']) {
-        expect(
-          tester
-              .widget<NdMenuItem>(find.widgetWithText(NdMenuItem, label))
-              .onPressed,
-          isNotNull,
-        );
-      }
+      expect(
+        tester
+            .widget<NdMenuItem>(find.widgetWithText(NdMenuItem, '文件传输'))
+            .onPressed,
+        isNull,
+      );
       await _tap(tester, find.text('控制'));
       expect(
         tester

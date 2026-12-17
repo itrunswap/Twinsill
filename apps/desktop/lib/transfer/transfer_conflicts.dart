@@ -16,6 +16,7 @@ Future<String?> chooseTransferConflict(
   required List<String> matches,
   List<String>? clipboardItems,
   bool incomplete = false,
+  bool allowReplace = true,
 }) {
   var policy = 'keep_both';
   return NdModal.show<String>(
@@ -67,7 +68,11 @@ Future<String?> chooseTransferConflict(
               NdSelect<String>(
                 value: policy,
                 label: '遇到同名项目',
-                options: transferConflictChoices,
+                options: {
+                  for (final entry in transferConflictChoices.entries)
+                    if (allowReplace || entry.key != 'replace')
+                      entry.key: entry.value,
+                },
                 onChanged: (value) =>
                     update(() => policy = value ?? 'keep_both'),
               ),

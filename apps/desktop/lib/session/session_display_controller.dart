@@ -53,7 +53,10 @@ extension SessionFileAccess on SessionDisplayController {
   /// Opening the manager can ask the host for access. This is not a grant
   /// for clipboard, drag-and-drop, or any file operation on the desktop.
   bool get canOpenFileManager =>
-      launch.videoEnabled && displayAvailable && collaboration != null;
+      launch.videoEnabled &&
+      displayAvailable &&
+      collaboration != null &&
+      (canControl || hasFileGrant);
 
   bool get canSendQuickFiles =>
       info.quickFiles & 1 != 0 && canControl && canOpenFileManager;

@@ -1,5 +1,6 @@
 //! A desktop file manager has its own approval, mount and revocation lifetime.
-//! Neither the desktop login nor a delivery manifest authorizes a filesystem.
+//! A password-authorized companion reauthenticates and is bounded by the
+//! currently active parent. Neither a session ID nor a manifest is a grant.
 use std::{
     path::Path,
     sync::Arc,
@@ -11,7 +12,55 @@ use nexdesk_files::{FileAccessScope, Root};
 use nexdesk_session::collaboration::Capabilities;
 use tokio::{sync::watch, time::Instant};
 
+use super::Grant;
 use super::{Access, DesktopHost, LocalState};
+use nexdesk_store::ApprovalPolicy;
+
+/// Opaque per-connection reference. It cannot replace the password proof.
+pub(super) struct ManagerLink {
+    key: u64,
+    ceiling: Capabilities,
+    lifetime: watch::Sender<()>,
+}
+
+impl ManagerLink {
+    pub(super) fn new(
+        access: &Access,
+        allowed: Capabilities,
+        managed: &watch::Receiver<Option<FilePolicy>>,
+        token: &str,
+    ) -> Result<Option<Self>, StatusCode> {
+        let Some((ceiling, revision)) = &access.manager_scope else {
+            return Ok(None);
+        };
+        let ceiling = ceiling.intersection(allowed);
+        if revision.has_changed().unwrap_or(true)
+            || !access.video_enabled
+            || access.input != Grant::Control
+            || access.approval != ApprovalPolicy::PasswordAccess
+            || access.capabilities.includes(Capabilities::SHELL)
+            || !ceiling.any_files()
+            || managed
+                .borrow()
+                .as_ref()
+                .and_then(FilePolicy::binding)
+                .is_none()
+        {
+            return Ok(None);
+        }
+        // A truncated fingerprint is not a usable resume token.
+        let key = u64::from_be_bytes(
+            super::token_digest(token)[..8]
+                .try_into()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        );
+        Ok(Some(Self {
+            key,
+            ceiling,
+            lifetime: watch::channel(()).0,
+        }))
+    }
+}
 
 #[derive(Clone)]
 pub(crate) enum FilePolicy {
@@ -54,6 +103,7 @@ impl FilePolicy {
 
 #[derive(Clone)]
 pub(super) struct FileGrant {
+    parent: Option<(u64, watch::Receiver<()>)>,
     revision: watch::Receiver<Option<FilePolicy>>,
     pub(super) handoff: Option<watch::Receiver<()>>,
     root: Option<Arc<Root>>,
@@ -64,6 +114,7 @@ impl FileGrant {
     pub(super) fn new(revision: watch::Receiver<Option<FilePolicy>>) -> Self {
         Self {
             revision,
+            parent: None,
             handoff: None,
             root: None,
             expiry: None,
@@ -78,7 +129,10 @@ impl FileGrant {
     }
 
     pub(super) fn valid(&self) -> bool {
-        !self.revision.has_changed().unwrap_or(true)
+        self.parent
+            .as_ref()
+            .is_none_or(|(_, p)| !p.has_changed().unwrap_or(true))
+            && !self.revision.has_changed().unwrap_or(true)
             && self
                 .handoff
                 .as_ref()
@@ -98,7 +152,10 @@ impl FileGrant {
 
 impl Access {
     pub(super) fn valid_file_access(&self) -> bool {
-        self.file_grant.as_ref().is_none_or(FileGrant::valid)
+        self.delivery_revision
+            .as_ref()
+            .is_none_or(|revision| !revision.has_changed().unwrap_or(true))
+            && self.file_grant.as_ref().is_none_or(FileGrant::valid)
     }
 
     /// Resumes keep their original handles. Never rebuild a broader mount from
@@ -133,6 +190,59 @@ impl Access {
 }
 
 impl DesktopHost {
+    pub(crate) fn manager_hint(&self, id: u64) -> Option<(u64, Capabilities)> {
+        let local = self.local.lock().ok()?;
+        let link = local.active.get(&id)?.manager.as_ref()?;
+        Some((link.key, link.ceiling))
+    }
+
+    pub(crate) fn bind_manager(
+        &self,
+        access: &mut Access,
+        parent: Option<u64>,
+        ip: std::net::IpAddr,
+    ) -> Result<(), StatusCode> {
+        let Some(grant) = access.file_grant.as_mut() else {
+            return if parent.is_some() {
+                Err(StatusCode::FORBIDDEN)
+            } else {
+                Ok(())
+            };
+        };
+        if let Some((original, _)) = &grant.parent {
+            return if Some(*original) == parent && grant.valid() {
+                Ok(())
+            } else {
+                Err(StatusCode::FORBIDDEN)
+            };
+        }
+        let Some(key) = parent else {
+            return Ok(());
+        };
+        let local = self
+            .local
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let link = local
+            .active
+            .values()
+            .find_map(|active| {
+                let link = active.manager.as_ref()?;
+                (link.key == key
+                    && active.connected
+                    && active.digest.is_some()
+                    && active.access.remote == access.remote
+                    && (access.remote.is_some() || active.ip == ip)
+                    && active.access.controller == access.controller
+                    && access.approval == ApprovalPolicy::PasswordAccess
+                    && link.ceiling.includes(access.capabilities))
+                .then_some(link)
+            })
+            .ok_or(StatusCode::FORBIDDEN)?;
+        grant.parent = Some((key, link.lifetime.subscribe()));
+        Ok(())
+    }
+
     pub(crate) fn offers_file_manager(&self, video: bool) -> bool {
         match self.file_policy.borrow().as_ref() {
             None => self.share().is_some(), // Standalone fixed-share agent.
@@ -204,6 +314,21 @@ impl DesktopHost {
         let Some(lease) = &active.access.file_grant else {
             return Ok(());
         };
+        if !lease.valid() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if let Some((_, mut parent)) = lease.parent.clone() {
+            let owner = Arc::downgrade(self);
+            let mut stopped = revoked.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = stopped.changed() => {}
+                    _ = parent.changed() => if let Some(owner) = owner.upgrade() {
+                        owner.stop_file_access(id);
+                    }
+                }
+            });
+        }
         if let Some((end, limit)) = lease.expiry {
             let owner = Arc::downgrade(self);
             let mut stopped = revoked.clone();

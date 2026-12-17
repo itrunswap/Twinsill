@@ -301,6 +301,9 @@ class _AdvancedFileManagementState extends State<_AdvancedFileManagement> {
 
   String _rights(int access) {
     if (access == _read) return '仅可浏览和下载文件';
+    if (!widget.config.permissions.allowFileChanges) {
+      return access == _write ? '可浏览和新建文件' : '可浏览、下载、上传新文件和新建文件夹';
+    }
     if (access == _write) return '可浏览、上传、修改和删除文件，不能下载';
     return '可浏览、下载、上传、修改和删除文件';
   }
@@ -315,7 +318,7 @@ class _AdvancedFileManagementState extends State<_AdvancedFileManagement> {
                 '${access == _manage ? '' : '获准的设备${_rights(access)}。'}';
     }
     if (config.fileAccessScope == FileAccessScope.fullSystem) {
-      return '全盘访问已开启。获准的设备${_rights(access)}。';
+      return '可访问本机账号可用的目录。获准的设备${_rights(access)}。';
     }
     if (config.shareRoot.trim().isEmpty) {
       return trustedOnly
@@ -408,6 +411,7 @@ class _AdvancedFileManagementState extends State<_AdvancedFileManagement> {
         fileAccessScope: scope,
         shareRoot: path,
         permissions: DesktopPermissions(
+          allowFileChanges: permissions.allowFileChanges && level & _write != 0,
           outgoing: permissions.outgoing,
           deviceAuthorization: permissions.deviceAuthorization,
           incoming: SessionPermissions(
@@ -479,7 +483,7 @@ class _AdvancedFileManagementState extends State<_AdvancedFileManagement> {
           Divider(height: 1, color: context.nd.border),
           _SettingRow(
             title: '文件管理权限上限',
-            description: '只读允许浏览和下载。读写还允许上传、覆盖、改名和永久删除文件。',
+            description: '只读允许浏览和下载。读写可上传新文件和创建文件夹，修改已有文件由独立开关控制。',
             control: NdSegmented<int>(
               key: const ValueKey('receiver-file-management-level'),
               value: access,
@@ -633,9 +637,12 @@ Future<bool> applyReceiverSettings(
   final fileSettingsChanged =
       settings.fileAccessScope != previous.fileAccessScope ||
       settings.shareRoot != previous.shareRoot ||
+      settings.downloadRoot != previous.downloadRoot ||
+      settings.permissions.allowFileChanges !=
+          previous.permissions.allowFileChanges ||
       (settings.permissions.incoming.capabilities ^
                   previous.permissions.incoming.capabilities) &
-              HostRequest.fileMask !=
+              HostRequest.transferMask !=
           0;
   // A file boundary change takes effect immediately. If an older draft also
   // contains a disruptive listener change, still ask before applying both.

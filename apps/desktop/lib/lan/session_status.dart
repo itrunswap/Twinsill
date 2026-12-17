@@ -223,7 +223,7 @@ String sessionProgress(
     9 => switch (nativeStage) {
       'accepted' => '正在连接…',
       'ice_selected' || 'first_frame_wait' || 'first_frame_decoded' => opening,
-      _ => '等待对方允许…',
+      _ => '正在验证连接…',
     },
     11 => '连接已中断，正在恢复…',
     12 => '等待确认设备身份',

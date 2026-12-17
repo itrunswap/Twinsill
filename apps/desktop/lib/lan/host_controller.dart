@@ -84,6 +84,8 @@ final class HostRequest {
       CollaborationCapability.fileRead.bit |
       CollaborationCapability.fileWrite.bit;
 
+  static final transferMask = fileMask | CollaborationCapability.fileDrop.bit;
+
   // The transport also uses 'view' for a dedicated file or terminal session.
   // A desktop viewing decision grants only the requested system audio.
   int approvedCapabilities(String decision) {
@@ -103,7 +105,13 @@ final class HostRequest {
   }
 }
 
-String fileAccessLabel(int capabilities) {
+String fileAccessLabel(int capabilities, {bool? changes}) {
+  if (canWriteFiles(capabilities) && changes != null) {
+    if (changes) {
+      return canReadFiles(capabilities) ? '可下载、新建、覆盖、改名和删除' : '可新建、覆盖、改名和删除';
+    }
+    return canReadFiles(capabilities) ? '下载与新建' : '仅新建';
+  }
   if (canReadFiles(capabilities)) {
     return canWriteFiles(capabilities) ? '读写' : '只读';
   }
@@ -112,6 +120,7 @@ String fileAccessLabel(int capabilities) {
 
 typedef HostFileAccess = ({
   int id,
+  bool? changes,
   String peer,
   String? share,
   int capabilities,
@@ -141,6 +150,7 @@ final class HostSource {
 
 typedef _IncomingSession = ({
   QuickFiles quick,
+  bool? changes,
   String peer,
   String? share,
   String grant,
@@ -283,6 +293,7 @@ final class HostController extends ChangeNotifier {
   MacPermission? _requestingPermission;
   bool _checkingPermissions = false;
   bool _permissionsDeferred = false;
+  bool _initialPermissionCheck = false;
   bool _recheckAfterPermissionRequest = false;
   int _permissionRevision = 0;
   bool get _recordingUnavailable =>
@@ -328,6 +339,7 @@ final class HostController extends ChangeNotifier {
         peer: session.peer,
         share: session.share,
         capabilities: session.capabilities,
+        changes: session.changes,
         starting: session.starting,
         unattended: session.unattended,
       );
@@ -692,7 +704,7 @@ final class HostController extends ChangeNotifier {
     if (modes.isEmpty) return false;
     final approvalChanges = config.approvalPolicy != settings.approvalPolicy;
     final previous = settings.permissions.incoming;
-    final fileMask = ignoreFileAccess ? HostRequest.fileMask : 0;
+    final fileMask = ignoreFileAccess ? HostRequest.transferMask : 0;
     final requiredPermissions = SessionPermissions(
       control: previous.control,
       capabilities: previous.capabilities & ~fileMask,
@@ -700,7 +712,10 @@ final class HostController extends ChangeNotifier {
     if (_sourceFor(config) != _sourceFor(settings) ||
         !ignoreFileAccess &&
             (config.fileAccessScope != settings.fileAccessScope ||
-                config.shareRoot != settings.shareRoot) ||
+                config.shareRoot != settings.shareRoot ||
+                config.downloadRoot != settings.downloadRoot ||
+                config.permissions.allowFileChanges !=
+                    settings.permissions.allowFileChanges) ||
         !config.permissions.incoming.permits(requiredPermissions) ||
         approvalChanges &&
             (unattendedSession ||
@@ -891,9 +906,14 @@ final class HostController extends ChangeNotifier {
       } else if (!wasReceiving ||
           inputEnabled != settings.permissions.incoming.control ||
           !receiver.checkedPermissions) {
+        if (!receiver.checkedPermissions && !_initialPermissionCheck) {
+          _initialPermissionCheck = true;
+          unawaited(_setupMacPermissions());
+        } else {
+          unawaited(checkSystemPermissions());
+        }
         receiver.checkedPermissions = true;
         _permissionsDeferred = false;
-        unawaited(checkSystemPermissions());
       }
     }
   }
@@ -1290,6 +1310,7 @@ final class HostController extends ChangeNotifier {
         _quickRequests.remove(id);
         _incoming[id] = (
           quick: QuickFiles.parse(event['quick_files']),
+          changes: event['allow_file_changes'] as bool?,
           peer: event['peer'] as String,
           share: event['share'] as String? ?? _incoming[id]?.share,
           grant: event['grant'] as String,
