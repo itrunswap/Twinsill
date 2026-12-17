@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:twinsill_desktop/assist/assist_page.dart';
 import 'package:twinsill_desktop/assist/mac_permission_panel.dart';
 import 'package:twinsill_desktop/connection/desktop_maintenance.dart';
 import 'package:twinsill_desktop/connection/desktop_settings.dart';
@@ -225,6 +226,62 @@ void main() {
         MacPermission.accessibility,
         MacPermission.accessibility,
       ]);
+    },
+  );
+
+  testWidgets(
+    'security password card keeps only the mode and invitation controls',
+    (tester) async {
+      final native = _Desktop()
+        ..settings = const DesktopSettings(
+          approvalPolicy: ApprovalPolicy.password,
+        ).toJson();
+      final receiver = _Receiver();
+      final host = HostController.withReceiver(
+        native,
+        platform: 'windows',
+        startReceiver: () async => receiver,
+      );
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await host.initialize();
+      receiver.emit({
+        'event': 'password_policy',
+        'directory': true,
+        'mode': 'security_only',
+        'configured': true,
+      });
+      await tester.pump();
+      host.directoryDevice = '123456789';
+      for (final size in [const Size(800, 550), const Size(1120, 770)]) {
+        await tester.binding.setSurfaceSize(size);
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildNexDeskTheme(Brightness.light),
+            home: Scaffold(
+              body: AssistPage(
+                host: host,
+                validator: null,
+                connecting: false,
+                active: true,
+                onConnect: (_, _) async {},
+                onReceiverChanged: (_) async {},
+                onSettings: () {},
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('连接模式-安全密码'), findsOneWidget);
+        expect(find.text('仅支持安全密码连接'), findsNothing);
+        expect(find.textContaining('修改权限'), findsNothing);
+        expect(find.text(host.settings.accessNotice), findsNothing);
+        expect(find.byTooltip('显示临时密码'), findsNothing);
+        expect(find.text('复制邀请信息'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+      host.dispose();
+      await tester.pump();
     },
   );
 

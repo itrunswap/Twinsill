@@ -1039,8 +1039,14 @@ impl DesktopHost {
             if revoked_controller(&controller_epoch) {
                 return Err(StatusCode::FORBIDDEN.into());
             }
-            if *self.approval_policy.borrow() == ApprovalPolicy::TrustedOnly {
+            let current = *self.approval_policy.borrow();
+            if current == ApprovalPolicy::TrustedOnly {
                 return Err(deny(FileSessionIssue::TrustedOnly));
+            }
+            // A concurrent settings change can retire the old prompt before
+            // this request is registered. Do not enqueue it under a new rule.
+            if (file_manager || delivery_only) && current != policy {
+                return Err(StatusCode::FORBIDDEN.into());
             }
             if file_grant.as_ref().is_some_and(|lease| !lease.valid()) {
                 return Err(deny(FileSessionIssue::ShareUnavailable));
@@ -1458,9 +1464,15 @@ impl DesktopHost {
             policy
         };
         if let Ok(mut local) = self.local.lock() {
-            self.approval_policy.send_replace(policy);
+            let previous = self.approval_policy.send_replace(policy);
             if policy == ApprovalPolicy::TrustedOnly {
                 local.pending.clear();
+            } else if previous != policy {
+                // Close stale file dialogs even with no active desktop. A new
+                // request must authenticate under the new policy.
+                local
+                    .pending
+                    .retain(|_, pending| !pending.file_manager && !pending.delivery_only);
             }
             for directory in [false, true] {
                 if local
@@ -2151,6 +2163,69 @@ mod tests {
         host.configure_permissions(Default::default());
         assert!(!host.control_ready(new_id, true));
         assert!(host.control_ready(next, true));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn enabling_password_files_retires_old_prompts_and_covers_all_three_paths()
+    -> Result<(), StatusCode> {
+        for directory in [false, true] {
+            let host = DesktopHost::new(CaptureTarget::Pattern, false, None);
+            host.configure_files(FilePolicy::Full);
+            host.configure_approval(ApprovalPolicy::Password);
+            let request = |video, capabilities| Incoming {
+                remote: directory.then(|| RemoteIdentity {
+                    origin: "https://directory.test".into(),
+                    device: "162534897".into(),
+                }),
+                quick_requested: video,
+                request_input: video,
+                can_input: video,
+                ..incoming(video, capabilities)
+            };
+            let manager = || request(false, file_access::manager_bits());
+            let batch = || request(false, Capabilities::FILE_DROP);
+            let control = || request(true, Capabilities::CLIPBOARD);
+            let manifest = [("example.txt".into(), Some(5))];
+            let (_, old) = host.authorize(control(), None).await?;
+            assert_eq!(old.quick_files, QuickFiles::Off);
+            let old_manager = host.authorize(manager(), None);
+            let old_batch = host.authorize_request(batch(), None, &manifest);
+            tokio::pin!(old_manager, old_batch);
+            assert!(futures_util::poll!(&mut old_manager).is_pending());
+            assert!(futures_util::poll!(&mut old_batch).is_pending());
+            host.configure_approval(ApprovalPolicy::Password);
+            assert_eq!(host.local.lock().unwrap().pending.len(), 2);
+            host.configure_approval(ApprovalPolicy::PasswordAccess);
+            assert!(host.local.lock().unwrap().pending.is_empty());
+            assert!(old_manager.await.is_err());
+            assert!(old_batch.await.is_err());
+
+            let (id, video) = host.authorize(control(), None).await?;
+            let ip = control().ip;
+            host.begin(id, ip, video, 0)?;
+            assert!(host.control_ready(id, true));
+            let quick = host.quick_session(id).unwrap();
+            assert!(quick.active());
+            assert!(quick.ask().is_err());
+            let (key, _) = host.manager_hint(id).unwrap();
+            let (_, mut files) = host.authorize(manager(), None).await?;
+            host.bind_manager(&mut files, Some(key), ip)?;
+            assert_eq!(files.capabilities, file_access::manager_bits());
+            assert!(!files.allow_file_changes);
+            let (_, delivery) = host
+                .authorize_request(batch(), None, &manifest)
+                .await
+                .unwrap();
+            assert_eq!(delivery.capabilities, Capabilities::FILE_DROP);
+            assert!(delivery.file_grant.is_none());
+            assert!(host.local.lock().unwrap().pending.is_empty());
+
+            host.configure_approval(ApprovalPolicy::Password);
+            assert!(!files.valid_file_access());
+            assert!(host.manager_hint(id).is_none());
+            assert!(host.quick_session(id).is_none());
+        }
         Ok(())
     }
 

@@ -635,6 +635,8 @@ Future<bool> applyReceiverSettings(
   var afterSession = false;
   final previous = host.settings;
   final fileSettingsChanged =
+      (settings.approvalPolicy == ApprovalPolicy.passwordAccess) !=
+          (previous.approvalPolicy == ApprovalPolicy.passwordAccess) ||
       settings.fileAccessScope != previous.fileAccessScope ||
       settings.shareRoot != previous.shareRoot ||
       settings.downloadRoot != previous.downloadRoot ||

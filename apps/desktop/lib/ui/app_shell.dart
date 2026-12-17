@@ -2025,7 +2025,6 @@ class _AppShellState extends State<AppShell> {
                 canRequestFiles: _canRequestFiles,
                 onReceiverChanged: _changeReceiver,
                 onSettings: () => _settings(SettingsCategory.network),
-                onPermissions: () => _settings(SettingsCategory.security),
               ),
             ),
           ),

@@ -542,9 +542,13 @@ class SettingsPage extends StatelessWidget {
     final clipboard = CollaborationCapability.clipboard.bit;
     final receive = CollaborationCapability.fileDrop.bit;
     final fileMask = HostRequest.transferMask;
-    final recommended = config.approvalPolicy == ApprovalPolicy.passwordAccess;
+    final admission = config.approvalPolicy.desktopAdmission;
+    final directFiles = config.approvalPolicy == ApprovalPolicy.passwordAccess;
+    final asksForManager =
+        config.fileManagerRequiresApproval &&
+        incoming.capabilities & HostRequest.fileMask != 0;
     final usesDefaults =
-        recommended &&
+        directFiles &&
         incoming.control &&
         incoming.effectiveCapabilities ==
             SessionPermissions.incomingDefault.effectiveCapabilities &&
@@ -589,16 +593,17 @@ class SettingsPage extends StatelessWidget {
         ),
         _row(
           '被控接入审批策略',
-          config.approvalPolicy.description,
+          config.accessNotice,
           NdSelect<ApprovalPolicy>(
             width: 216,
-            value: config.approvalPolicy,
+            value: admission,
             options: {
-              for (final item in ApprovalPolicy.values) item: item.label,
+              for (final item in ApprovalPolicy.values)
+                if (item == item.desktopAdmission) item: item.label,
             },
             onChanged: enabled
                 ? (value) {
-                    if (value != null && value != config.approvalPolicy) {
+                    if (value != null && value != admission) {
                       onReceiverChanged(
                         config.withLanListener(approvalPolicy: value),
                       );
@@ -707,7 +712,7 @@ class SettingsPage extends StatelessWidget {
         ),
         _receiverToggle(
           '允许同步剪贴板',
-          '同步文字和图片。文件粘贴还需要远控传文件授权，关闭同步后仍能拖入文件。',
+          '同步文字和图片。文件粘贴遵循文件传输设置，关闭同步后仍能拖入文件。',
           value: incoming.capabilities & clipboard != 0,
           onChanged: enabled
               ? (allow) => setCapability(clipboard, allow)
@@ -717,7 +722,7 @@ class SettingsPage extends StatelessWidget {
           '允许接收文件',
           trustedOnly
               ? '仅可信设备模式下暂停独立收件。已信任设备的远控传文件权限可在「可信设备」中撤销。'
-              : recommended
+              : directFiles
               ? '验证密码后直接收件，保存到基本设置的接收位置。同名保留两份。'
               : '收件保存到基本设置的接收位置。独立发送需逐批确认。',
           value: !trustedOnly && incoming.capabilities & receive != 0,
@@ -798,6 +803,27 @@ class SettingsPage extends StatelessWidget {
                   on,
                 ),
         ),
+        if (filesOn && admission == ApprovalPolicy.passwordAccess)
+          _receiverToggle(
+            '密码验证后直接传文件',
+            [
+              directFiles
+                  ? '新连接按已开放的文件权限直接传输。'
+                  : '当前仅桌面免确认。开启后，持有连接密码的人可直接使用已开放的文件权限。',
+              if (asksForManager) '双栏仍需确认，请在「高级设置」选择全部目录或指定有效文件夹。',
+              if (permissions.allowFileChanges) '当前权限包括覆盖、重命名和删除已有文件。',
+            ].join(),
+            value: directFiles,
+            onChanged: enabled
+                ? (on) => onReceiverChanged(
+                    config.withLanListener(
+                      approvalPolicy: on
+                          ? ApprovalPolicy.passwordAccess
+                          : ApprovalPolicy.password,
+                    ),
+                  )
+                : null,
+          ),
         if (incoming.capabilities & CollaborationCapability.fileWrite.bit != 0)
           _receiverToggle(
             '允许覆盖、重命名和删除',

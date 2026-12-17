@@ -17,11 +17,20 @@ enum ApprovalPolicy {
     '已信任设备免确认',
     '可信设备可在 30 天内按已批准的权限接入，其他设备仍可申请批准。',
   ),
-  password('password', '密码直连，仅限桌面', '通过连接密码验证后可接入桌面。文件管理、收件和终端仍需单独确认。'),
+  password(
+    'password',
+    '密码直连，仅限桌面',
+    '密码验证后可直接远控。收件、拖放和双栏仍需确认，可在下方「文件传输」开启「密码验证后直接传文件」。',
+  ),
   trustedOnly('trusted_only', '仅可信设备', '只接受密码和设备身份均通过验证的可信设备，连接权限限于此前批准的范围。');
 
   const ApprovalPolicy(this.value, this.label, this.description);
   final String value, label, description;
+
+  // The two wire values share desktop admission. Only their file consent
+  // differs. Preserve the saved value until the owner changes that choice.
+  ApprovalPolicy get desktopAdmission =>
+      this == password ? passwordAccess : this;
 
   static ApprovalPolicy fromValue(Object? value) => values.firstWhere(
     (policy) => policy.value == value,
@@ -175,32 +184,23 @@ final class DesktopSettings {
     ),
   );
 
-  String get compactAccessNotice {
-    if (approvalPolicy != ApprovalPolicy.passwordAccess) {
-      return approvalPolicy.label;
-    }
-    final caps = permissions.incoming.capabilities;
-    final actions = [
-      permissions.incoming.control ? '控制本机' : '观看屏幕',
-      if (caps & CollaborationCapability.fileDrop.bit != 0) '发文件',
-      if (canReadFiles(caps) || canWriteFiles(caps))
-        if (fileAccessScope == FileAccessScope.askEachTime ||
-            fileAccessScope == FileAccessScope.shareRoot && shareRoot.isEmpty)
-          '申请浏览'
-        else if (permissions.allowFileChanges && canWriteFiles(caps))
-          '管理和删除文件'
-        else
-          '浏览文件',
-    ];
-    return '凭密码可${actions.join("、")}';
-  }
+  bool get fileManagerRequiresApproval =>
+      fileAccessScope == FileAccessScope.askEachTime ||
+      fileAccessScope == FileAccessScope.shareRoot && shareRoot.trim().isEmpty;
 
   String get accessNotice {
-    if (approvalPolicy != ApprovalPolicy.passwordAccess) {
-      return approvalPolicy.description;
-    }
     final incoming = permissions.incoming;
     final caps = incoming.capabilities;
+    final hasFiles =
+        caps & CollaborationCapability.fileDrop.bit != 0 ||
+        canReadFiles(caps) ||
+        canWriteFiles(caps);
+    if (approvalPolicy != ApprovalPolicy.passwordAccess) {
+      if (approvalPolicy == ApprovalPolicy.password && !hasFiles) {
+        return '密码验证后可直接连接桌面。文件传输已关闭。';
+      }
+      return approvalPolicy.description;
+    }
     final scope = fileAccessScope == FileAccessScope.fullSystem
         ? '可用目录'
         : '共享目录';
@@ -209,8 +209,7 @@ final class DesktopSettings {
       if (caps & CollaborationCapability.clipboard.bit != 0) '同步剪贴板',
       if (caps & CollaborationCapability.fileDrop.bit != 0) '发送文件',
       if (canReadFiles(caps) || canWriteFiles(caps))
-        if (fileAccessScope == FileAccessScope.askEachTime ||
-            fileAccessScope == FileAccessScope.shareRoot && shareRoot.isEmpty)
+        if (fileManagerRequiresApproval)
           '申请浏览文件'
         else ...[
           '浏览$scope',

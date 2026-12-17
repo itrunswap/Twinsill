@@ -14,13 +14,12 @@ class _LocalCard extends StatelessWidget {
     this.settings,
     required this.address,
     required this.password,
-    this.access,
     required this.issue,
   });
 
   final bool lan, sideBySide, inlineCredentials;
   final Widget status, address, password, copy, receiver;
-  final Widget? settings, access;
+  final Widget? settings;
   final String? issue;
 
   @override
@@ -107,32 +106,17 @@ class _LocalCard extends StatelessWidget {
             if (sideBySide) Divider(height: 1, thickness: 1, color: p.border),
             password,
           ],
-          if (compact &&
-              inlineCredentials &&
-              !sideBySide &&
-              access != null &&
-              notice != null)
+          if (sideBySide && settings != null && notice != null)
             Row(
-              spacing: NdSpace.sm,
+              spacing: NdSpace.xs,
               children: [
-                Flexible(child: notice),
-                Flexible(flex: 3, child: access!),
+                Expanded(child: notice),
+                Flexible(child: settings!),
               ],
             )
           else ...[
-            ?access,
-            if (sideBySide && settings != null && notice != null)
-              Row(
-                spacing: NdSpace.xs,
-                children: [
-                  Expanded(child: notice),
-                  Flexible(child: settings!),
-                ],
-              )
-            else ...[
-              ?notice,
-              if (sideBySide && settings != null) settings!,
-            ],
+            ?notice,
+            if (sideBySide && settings != null) settings!,
           ],
           if (sideBySide) copy,
         ],

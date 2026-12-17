@@ -177,11 +177,87 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text(ApprovalPolicy.trustedDevices.label), findsWidgets);
     expect(find.text(ApprovalPolicy.trustedOnly.label), findsWidgets);
-    expect(find.text(ApprovalPolicy.password.label), findsWidgets);
+    expect(find.text(ApprovalPolicy.passwordAccess.label), findsWidgets);
+    expect(find.text(ApprovalPolicy.password.label), findsNothing);
+    expect(_switch('密码验证后直接传文件'), findsNothing);
     await tester.tap(find.text(ApprovalPolicy.manual.label).last);
     await tester.pumpAndSettle();
     expect(find.text(ApprovalPolicy.manual.description), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+    'password file consent can change without resetting the receiver',
+    (tester) async {
+      const legacy = DesktopSettings(
+        approvalPolicy: ApprovalPolicy.password,
+        fileAccessScope: FileAccessScope.shareRoot,
+        shareRoot: '/Users/shared',
+        downloadRoot: '/Users/inbox',
+        permissions: DesktopPermissions(
+          outgoing: SessionPermissions.viewing,
+          incoming: SessionPermissions(control: true, capabilities: 4 | 128),
+        ),
+      );
+      final host = HostController(MenuDesktopFixture(), defaultDirectory: '')
+        ..settings = legacy
+        ..loading = false;
+      addTearDown(host.dispose);
+      final changes = <DesktopSettings>[];
+      await tester.binding.setSurfaceSize(const Size(1040, 770));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(_settings(host, changes: changes));
+      await _tap(
+        tester,
+        find.byKey(const ValueKey('settings-category-security')),
+      );
+      expect(find.text(legacy.accessNotice), findsOneWidget);
+      final select = find.byWidgetPredicate(
+        (w) => w is NdSelect<ApprovalPolicy>,
+      );
+      await _tap(tester, select);
+      await _tap(tester, find.text(ApprovalPolicy.passwordAccess.label).last);
+      expect(
+        changes,
+        isEmpty,
+        reason: 'Selecting the same desktop mode must not grant files.',
+      );
+      final direct = _switch('密码验证后直接传文件');
+      expect(tester.widget<NdSwitch>(direct).value, isFalse);
+      await _tap(tester, direct);
+      expect(changes.single.toJson(), {
+        ...legacy.toJson(),
+        'approval_policy': 'password_access',
+      });
+      expect(tester.widget<NdSwitch>(direct).value, isTrue);
+      expect(find.textContaining('下载文件'), findsWidgets);
+      expect(host.settings.accessNotice, isNot(contains('上传文件')));
+      await _tap(tester, direct);
+      expect(changes.last.toJson(), legacy.toJson());
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('direct transfers respect explicit folder confirmation', (
+    tester,
+  ) async {
+    final host = HostController(MenuDesktopFixture(), defaultDirectory: '')
+      ..settings = const DesktopSettings(
+        fileAccessScope: FileAccessScope.askEachTime,
+      )
+      ..loading = false;
+    addTearDown(host.dispose);
+    await tester.pumpWidget(_settings(host));
+    await _tap(
+      tester,
+      find.byKey(const ValueKey('settings-category-security')),
+    );
+    expect(tester.widget<NdSwitch>(_switch('密码验证后直接传文件')).value, isTrue);
+    expect(find.textContaining('双栏仍需确认'), findsOneWidget);
+    await _tap(tester, _switch('允许文件传输'));
+    expect(_switch('密码验证后直接传文件'), findsNothing);
+    expect(host.settings.fileAccessScope, FileAccessScope.askEachTime);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('network cards apply switches and keep port edits separate', (
