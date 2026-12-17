@@ -281,8 +281,6 @@ class _AssistPageState extends State<AssistPage> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               spacing: gap,
               children: [
-                if (widget.host case final host? when host.needsPermissionSetup)
-                  MacPermissionPanel(host: host),
                 if (sideBySide)
                   IntrinsicHeight(
                     child: Row(
@@ -457,28 +455,36 @@ class _AssistPageState extends State<AssistPage> {
         endpoint != null &&
         issue == null &&
         (_lan || host?.directoryStatus == 'online');
-    final checkPermissions = ready && host?.needsPermissionSetup == true;
     return _LocalCard(
       lan: _lan,
       sideBySide: sideBySide,
       inlineCredentials: width >= 568,
-      status: NdBadge(
-        confirming
-            ? '确认中'
-            : checkPermissions
-            ? '待授权'
-            : ready
-            ? '可连接'
-            : host != null && !enabled
-            ? '已关闭'
-            : '未就绪',
-        tone: checkPermissions
-            ? NdBadgeTone.amber
-            : ready
-            ? NdBadgeTone.green
-            : NdBadgeTone.neutral,
-        dot: true,
-      ),
+      status: ready && host != null && host.needsPermissionSetup
+          ? Tooltip(
+              message: host.settings.permissions.incoming.control
+                  ? '点击开启 Mac 屏幕录制与辅助功能权限'
+                  : '点击开启 Mac 屏幕录制权限',
+              child: NdButton(
+                key: const ValueKey('assist-mac-permissions'),
+                variant: NdButtonVariant.ghost,
+                size: NdButtonSize.sm,
+                height: 22,
+                padding: EdgeInsets.zero,
+                onPressed: () => showMacPermissionGuide(context, host),
+                child: const NdBadge('待授权', tone: NdBadgeTone.amber, dot: true),
+              ),
+            )
+          : NdBadge(
+              confirming
+                  ? '确认中'
+                  : ready
+                  ? '可连接'
+                  : host != null && !enabled
+                  ? '已关闭'
+                  : '未就绪',
+              tone: ready ? NdBadgeTone.green : NdBadgeTone.neutral,
+              dot: true,
+            ),
       copy: NdButton(
         key: const ValueKey('assist-copy'),
         size: NdButtonSize.sm,

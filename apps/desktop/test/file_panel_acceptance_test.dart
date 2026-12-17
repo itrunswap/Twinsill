@@ -285,6 +285,10 @@ void main() {
             desktopViewer = null;
           }
         });
+        // The request only carries read/write bits. The live file session also
+        // reports the authenticated permission to modify existing files.
+        final grant = collaboration.toolbarState(viewer!).grant!;
+        expect(canChangeFiles(grant), isTrue);
         await tester.binding.setSurfaceSize(const Size(1120, 800));
         await tester.pumpWidget(
           MaterialApp(
@@ -292,7 +296,7 @@ void main() {
               body: FilePanel(
                 native: collaboration,
                 viewer: viewer!,
-                capabilities: capabilities,
+                capabilities: grant,
                 initialDirectory: local.path,
               ),
             ),

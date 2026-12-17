@@ -2152,15 +2152,15 @@ mod tests {
         let manager = || incoming(false, file_access::manager_bits());
         let (first_id, first) = host.authorize(manager(), None).await?;
         assert!(!first.allow_file_changes);
-        host.configure_permissions(nexdesk_store::DesktopPermissions {
-            allow_file_changes: true,
-            ..Default::default()
-        });
+        host.configure_permissions(Default::default());
         assert!(host.begin(first_id, ip, first, 0).is_err());
         let (new_id, grant) = host.authorize(manager(), None).await?;
         assert!(grant.allow_file_changes);
         host.begin(new_id, ip, grant, 0)?;
-        host.configure_permissions(Default::default());
+        host.configure_permissions(nexdesk_store::DesktopPermissions {
+            allow_file_changes: false,
+            ..Default::default()
+        });
         assert!(!host.control_ready(new_id, true));
         assert!(host.control_ready(next, true));
         Ok(())

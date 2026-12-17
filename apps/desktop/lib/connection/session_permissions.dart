@@ -58,8 +58,8 @@ final class DesktopPermissions {
   const DesktopPermissions({
     this.outgoing = SessionPermissions.defaultRequest,
     this.incoming = SessionPermissions.incomingDefault,
-    this.deviceAuthorization = false,
-    this.allowFileChanges = false,
+    this.deviceAuthorization = true,
+    this._allowFileChanges = true,
   });
 
   factory DesktopPermissions.fromJson(Object? value) {
@@ -77,22 +77,23 @@ final class DesktopPermissions {
             value['allowed_capabilities'] as int? ??
             SessionPermissions.incomingDefault.capabilities,
       ),
-      deviceAuthorization: value['device_authorization'] == true,
-      allowFileChanges: value['allow_file_changes'] == true,
+      deviceAuthorization: value['device_authorization'] as bool? ?? true,
+      allowFileChanges: value['allow_file_changes'] as bool? ?? true,
     );
   }
 
   final SessionPermissions outgoing, incoming;
-  final bool deviceAuthorization, allowFileChanges;
+  final bool deviceAuthorization, _allowFileChanges;
+  bool get allowFileChanges =>
+      _allowFileChanges &&
+      incoming.capabilities & CollaborationCapability.fileWrite.bit != 0;
 
   DesktopPermissions withIncoming(SessionPermissions value, {bool? changes}) =>
       DesktopPermissions(
         outgoing: outgoing,
         incoming: value,
         deviceAuthorization: deviceAuthorization,
-        allowFileChanges:
-            (changes ?? allowFileChanges) &&
-            value.capabilities & CollaborationCapability.fileWrite.bit != 0,
+        allowFileChanges: changes ?? allowFileChanges,
       );
 
   Map<String, Object?> toJson() => {

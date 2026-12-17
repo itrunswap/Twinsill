@@ -14,7 +14,7 @@ import '../test_support/session_menu_fixture.dart';
 const _path = r'E:\desk';
 const _channel = MethodChannel('dev.nexdesk/host_notice_window');
 const _progress = ValueKey('host-file-progress');
-const _noticeSetting = '文件传入/传出时显示桌面提示';
+const _noticeSetting = '传输文件时显示桌面通知';
 
 HostTransferActivity _event(
   String phase, {
@@ -354,6 +354,10 @@ void main() {
     final toggle = find.byWidgetPredicate(
       (widget) => widget is NdSwitch && widget.label == _noticeSetting,
     );
+    final privacy = find.byWidgetPredicate(
+      (widget) => widget is NdSectionCard && widget.title == '隐私与防护',
+    );
+    expect(find.descendant(of: privacy, matching: toggle), findsOneWidget);
     await tester.ensureVisible(toggle);
     await tester.pumpAndSettle();
     expect(tester.widget<NdSwitch>(toggle).value, isTrue);

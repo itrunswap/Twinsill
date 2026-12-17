@@ -60,7 +60,7 @@ void main() {
     );
     await tester.tap(find.byKey(const ValueKey('settings-category-security')));
     await tester.pumpAndSettle();
-    const label = '远控结束后自动锁定被控屏幕';
+    const label = '远控结束后自动锁定屏幕';
     expect(find.text(label), findsOneWidget);
     final toggle = find.byWidgetPredicate(
       (w) => w is NdSwitch && w.label == label,

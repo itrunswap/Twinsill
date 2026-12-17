@@ -117,7 +117,7 @@ void main() {
         sessionFailure(53, byId: true)?.action,
         FailureAction.requestAgain,
       );
-      expect(sessionFailure(44, byId: true)?.steps, contains('重新打开'));
+      expect(sessionFailure(44, byId: true)?.steps, contains('自动生效'));
       expect(
         sessionError(23, byId: true, supportsAuto: false),
         isNot(contains('自动')),

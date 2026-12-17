@@ -146,8 +146,14 @@ SessionFailure? sessionFailure(
     35 => const SessionFailure('暂时无法打开画面', '请确认对方仍在共享屏幕，并检查两边网络。', retry),
     36 => const SessionFailure('连接中断，暂时无法恢复', '请检查两边网络，再重新连接。', retry),
     37 => const SessionFailure('无法读取本机的连接设置', '请打开「设置 → 网络与代理」检查保存状态。'),
-    38 => const SessionFailure('对方暂时没有可共享的显示器', '请对方在「设置 → 安全与授权」刷新并选择显示器。'),
-    39 => const SessionFailure('对方正在使用系统选屏窗口', '请对方在「设置 → 安全与授权」选择具体显示器。'),
+    38 => const SessionFailure(
+      '对方暂时没有可共享的显示器',
+      '请对方在「设置 → 连接设置 → 高级设置」刷新并选择显示器。',
+    ),
+    39 => const SessionFailure(
+      '对方正在使用系统选屏窗口',
+      '请对方在「设置 → 连接设置 → 高级设置」选择具体显示器。',
+    ),
     40 => const SessionFailure('对方 Mac 的系统版本较低', '请升级至 macOS 12.3 或更高版本。'),
     41 => const SessionFailure('对方的画面设置与当前连接方式不兼容', '请对方在「设置 → 连接设置」打开「硬编优先」。'),
     42 => const SessionFailure(
@@ -158,11 +164,11 @@ SessionFailure? sessionFailure(
     44 => const SessionFailure.guide(
       '对方的 Mac 尚未允许共享屏幕',
       '请对方在 Mac 的「隐私与安全性 → 录屏与系统录音」中允许邻窗。',
-      '1. 请对方在 Mac 的系统设置中打开邻窗的录屏权限。\n2. 如果系统要求重启邻窗，请先结束正在进行的任务，再完全退出并重新打开。\n3. 在邻窗「设置 → 安全与授权」刷新显示器后重试。',
+      '1. 请对方点击邻窗首页的「待授权」，开启屏幕录制。\n2. 授权后会自动生效。如有正在进行的会话，请等会话结束后重试。',
     ),
     45 => const SessionFailure(
       '对方的共享目录不可用',
-      '请对方在「设置 → 安全与授权 → 远程文件管理 → 高级设置」检查指定文件夹。',
+      '请对方在「设置 → 安全与授权 → 来访权限 → 文件访问范围」检查指定文件夹。',
     ),
     46 => const SessionFailure(
       '文件没能保存',
@@ -170,11 +176,11 @@ SessionFailure? sessionFailure(
     ),
     47 => const SessionFailure(
       '对方已禁用这项文件操作',
-      '请对方在「设置 → 安全与授权」检查「允许接收文件」或「远程文件管理」。',
+      '请对方在「设置 → 安全与授权 → 来访权限」检查「允许文件传输」和文件访问范围。',
     ),
     48 => const SessionFailure(
       '对方仅允许已授权的可信设备访问',
-      '请对方检查「安全与授权」中的接入审批策略和可信设备权限。',
+      '请对方检查「安全与授权」中的连接确认方式和可信设备权限。',
     ),
     49 => const SessionFailure('对方拒绝了本次文件请求', '可以先联系对方，确认方便后再发送。'),
     50 => const SessionFailure(

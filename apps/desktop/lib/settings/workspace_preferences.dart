@@ -239,7 +239,8 @@ final class WorkspacePreferences {
           if (!input._partial || input._values.containsKey(entry.key))
             entry.key: entry.value,
       });
-  bool get keepScreenAwakeWhenControlled => enabled(keepScreenAwakeKey);
+  bool get keepScreenAwakeWhenControlled =>
+      enabled(keepScreenAwakeKey, defaultValue: true);
   MacModifierKey _macKey(String key, MacModifierKey fallback) =>
       MacModifierKey.values
           .where((item) => item.name == get<String>(key))

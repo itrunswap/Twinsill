@@ -272,8 +272,8 @@ class _SelfHostedSettingsState extends State<_SelfHostedSettings> {
   }
 }
 
-class _AdvancedFileManagement extends StatefulWidget {
-  const _AdvancedFileManagement({
+class _FileAccessSetting extends StatefulWidget {
+  const _FileAccessSetting({
     required this.host,
     required this.config,
     required this.enabled,
@@ -286,253 +286,130 @@ class _AdvancedFileManagement extends StatefulWidget {
   final Future<void> Function(DesktopSettings) onChanged;
 
   @override
-  State<_AdvancedFileManagement> createState() =>
-      _AdvancedFileManagementState();
+  State<_FileAccessSetting> createState() => _FileAccessSettingState();
 }
 
-class _AdvancedFileManagementState extends State<_AdvancedFileManagement> {
-  static final _read = CollaborationCapability.fileRead.bit;
-  static final _write = CollaborationCapability.fileWrite.bit;
-  static final _manage = HostRequest.fileMask;
-  bool _expanded = false;
+class _FileAccessSettingState extends State<_FileAccessSetting> {
+  bool _choosingFolder = false;
 
-  int _access(DesktopSettings config) =>
-      config.permissions.incoming.capabilities & _manage;
-
-  String _rights(int access) {
-    if (access == _read) return '仅可浏览和下载文件';
-    if (!widget.config.permissions.allowFileChanges) {
-      return access == _write ? '可浏览和新建文件' : '可浏览、下载、上传新文件和新建文件夹';
+  @override
+  void didUpdateWidget(_FileAccessSetting oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.config.fileAccessScope != oldWidget.config.fileAccessScope ||
+        widget.config.shareRoot != oldWidget.config.shareRoot) {
+      _choosingFolder = false;
     }
-    if (access == _write) return '可浏览、上传、修改和删除文件，不能下载';
-    return '可浏览、下载、上传、修改和删除文件';
   }
 
-  String _summary(DesktopSettings config, int access) {
-    if (access == 0) return '已关闭。保留原有共享设置，不影响单独接收文件。';
-    final trustedOnly = config.approvalPolicy == ApprovalPolicy.trustedOnly;
-    if (config.fileAccessScope == FileAccessScope.askEachTime) {
-      return trustedOnly
-          ? '每次询问需要本机确认。「仅可信设备」模式不接受新申请。'
-          : '每次询问 · 可申请访问本机可用目录。批准后仅本次有效。'
-                '${access == _manage ? '' : '获准的设备${_rights(access)}。'}';
-    }
-    if (config.fileAccessScope == FileAccessScope.fullSystem) {
-      return '可访问本机账号可用的目录。获准的设备${_rights(access)}。';
-    }
-    if (config.shareRoot.trim().isEmpty) {
-      return trustedOnly
-          ? '尚未设置共享目录。「仅可信设备」模式不接受新申请。'
-          : '尚未设置共享目录。收到申请时，可单独批准本次访问本机可用目录。';
-    }
-    return '共享目录为「${config.shareRoot}」。获准的设备${_rights(access)}。';
-  }
-
-  Future<void> _change({
-    int? access,
-    FileAccessScope? scope,
-    String? path,
-    bool retry = false,
-  }) async {
+  Future<void> _select(FileAccessScope scope) async {
     final previous = widget.config;
-    final oldAccess = _access(previous);
-    final target = scope ?? previous.fileAccessScope;
-    if (scope != null && scope == previous.fileAccessScope) return;
-    final root = path ?? previous.shareRoot;
-    final folder = target == FileAccessScope.shareRoot;
-    // Clearing the folder must never turn a restriction into an invitation
-    // to request all directories. Keep untouched legacy settings intact.
-    final emptyFolder = folder && root.trim().isEmpty;
-    final level = emptyFolder ? 0 : access ?? oldAccess;
-    if (!retry &&
-        level == oldAccess &&
-        target == previous.fileAccessScope &&
-        root == previous.shareRoot) {
+    if (scope == FileAccessScope.shareRoot) {
+      // Keep the current scope in effect until a non-empty path is saved.
+      setState(() => _choosingFolder = true);
       return;
     }
-
-    final ask = target == FileAccessScope.askEachTime;
-    final expandsScope = previous.fileAccessScope != target && level != 0;
-    final exposesFolder = path != null && path.isNotEmpty && level != 0;
-    final addsRights = level & ~oldAccess != 0;
-    if (retry || expandsScope || exposesFolder || addsRights) {
-      final (title, action, detail) = switch (target) {
-        FileAccessScope.askEachTime => (
-          '启用每次询问？',
-          '启用询问',
-          '来访者可申请访问本机账号和邻窗可访问的目录。每次文件会话都需单独确认。',
-        ),
-        FileAccessScope.fullSystem => (
-          '允许浏览本机全部目录？',
-          '开启全盘访问',
-          '范围包括本机账号和邻窗可访问的所有磁盘和目录。匹配的文件授权可按审批策略免确认。',
-        ),
-        FileAccessScope.shareRoot => (
-          '确认开放文件访问？',
-          '确认开放',
-          '范围为「$root」及其全部子目录。',
-        ),
-      };
-      final confirmed = await NdModal.show<bool>(
-        context,
-        builder: (context) => NdModal(
-          title: title,
-          actions: [
-            NdButton(
-              variant: NdButtonVariant.ghost,
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('取消'),
-            ),
-            NdButton(
-              variant: ask ? NdButtonVariant.accent : NdButtonVariant.danger,
-              onPressed: () => Navigator.pop(context, true),
-              child: Text(action),
-            ),
-          ],
-          child: Text('$detail获准的设备${_rights(level)}。更改范围会结束已有文件会话。'),
-        ),
-      );
-      if (!mounted || confirmed != true || !widget.enabled) return;
-    }
-
-    // Keep unrelated edits made during confirmation. A different effective
-    // scope or permission level needs a new confirmation.
-    final latest = widget.host?.settingsDraft ?? widget.config;
-    if (_access(latest) != oldAccess ||
-        latest.fileAccessScope != previous.fileAccessScope ||
-        (folder && latest.shareRoot != previous.shareRoot)) {
-      NdToastOverlay.show(context, '文件访问设置已变化，请重新确认。');
+    if (previous.fileAccessScope == scope) {
+      setState(() => _choosingFolder = false);
       return;
     }
-    final permissions = latest.permissions;
-    final incoming = permissions.incoming;
-    await widget.onChanged(
-      latest.withLanListener(
-        fileAccessScope: scope,
-        shareRoot: path,
-        permissions: DesktopPermissions(
-          allowFileChanges: permissions.allowFileChanges && level & _write != 0,
-          outgoing: permissions.outgoing,
-          deviceAuthorization: permissions.deviceAuthorization,
-          incoming: SessionPermissions(
-            control: incoming.control,
-            capabilities: (incoming.capabilities & ~_manage) | level,
+    final confirmed = await NdModal.show<bool>(
+      context,
+      builder: (context) => NdModal(
+        title: '允许浏览本机全部目录？',
+        actions: [
+          NdButton(
+            variant: NdButtonVariant.ghost,
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
           ),
+          NdButton(
+            variant: NdButtonVariant.danger,
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('开启全盘访问'),
+          ),
+        ],
+        child: Text(
+          previous.permissions.allowFileChanges
+              ? '获准的设备可访问本机账号可用的所有目录，也可覆盖、改名和删除文件。'
+              : '获准的设备可访问本机账号可用的所有目录。保留原有读写限制。',
         ),
       ),
     );
+    if (!mounted || confirmed != true || !widget.enabled) return;
+    // Merge unrelated changes made while the modal was open, but never
+    // approve a different set of file rights with an outdated confirmation.
+    final latest = widget.host?.settingsDraft ?? widget.config;
+    if (latest.fileAccessScope != previous.fileAccessScope ||
+        latest.approvalPolicy != previous.approvalPolicy ||
+        latest.permissions.allowFileChanges !=
+            previous.permissions.allowFileChanges ||
+        (latest.permissions.incoming.capabilities ^
+                    previous.permissions.incoming.capabilities) &
+                HostRequest.transferMask !=
+            0) {
+      NdToastOverlay.show(context, '文件访问设置已变化，请重新确认。');
+      return;
+    }
+    await widget.onChanged(latest.withLanListener(fileAccessScope: scope));
   }
 
   @override
   Widget build(BuildContext context) {
     final config = widget.config;
-    final access = _access(config);
     final folder = config.fileAccessScope == FileAccessScope.shareRoot;
-    final needsFolder = folder && config.shareRoot.trim().isEmpty;
     final host = widget.host;
-    final issue =
-        access != 0 &&
-            folder &&
-            !needsFolder &&
-            host != null &&
-            !host.hasDeferredSettings
+    final issue = folder && host != null && !host.hasDeferredSettings
         ? host.shareIssue
         : null;
-    void setLevel(int level) {
-      if (needsFolder && level != 0) {
-        setState(() => _expanded = true);
-        NdToastOverlay.show(context, '请先保存指定文件夹，或选择「每次询问」。');
-        return;
-      }
-      _change(access: level);
-    }
-
+    final pending = _choosingFolder && !folder;
+    final description = switch (config.fileAccessScope) {
+      FileAccessScope.askEachTime => '沿用旧设置，每次访问仍需本机同意。选择范围后生效。',
+      FileAccessScope.shareRoot when config.shareRoot.trim().isEmpty =>
+        '尚未设置共享目录，仍需逐次确认。',
+      FileAccessScope.shareRoot => '仅共享所选文件夹及其子目录。',
+      FileAccessScope.fullSystem => '可访问本机账号可用的目录。',
+    };
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _SettingRow(
-          title: '远程文件管理',
-          description: issue ?? _summary(config, access),
-          control: Wrap(
-            spacing: NdSpace.sm,
-            runSpacing: NdSpace.sm,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              if (issue != null)
-                NdButton(
-                  onPressed: widget.enabled ? () => _change(retry: true) : null,
-                  child: const Text('重试共享'),
-                ),
-              NdButton(
-                key: const ValueKey('receiver-file-management'),
-                onPressed: () => setState(() => _expanded = !_expanded),
-                child: Text(_expanded ? '收起' : '高级设置'),
-              ),
-              NdSwitch(
-                key: const ValueKey('receiver-file-management-switch'),
-                label: '远程文件管理',
-                value: access != 0,
-                onChanged: widget.enabled
-                    ? (on) => setLevel(on ? _read : 0)
-                    : null,
-              ),
-            ],
+          title: '文件访问范围',
+          description: issue ?? description,
+          control: NdSegmented<FileAccessScope>(
+            key: const ValueKey('receiver-file-access-scope'),
+            value: pending ? FileAccessScope.shareRoot : config.fileAccessScope,
+            options: const {
+              FileAccessScope.fullSystem: '全部目录',
+              FileAccessScope.shareRoot: '指定文件夹',
+            },
+            onChanged: widget.enabled ? _select : null,
           ),
         ),
-        if (_expanded) ...[
-          Divider(height: 1, color: context.nd.border),
-          _SettingRow(
-            title: '文件管理权限上限',
-            description: '只读允许浏览和下载。读写可上传新文件和创建文件夹，修改已有文件由独立开关控制。',
-            control: NdSegmented<int>(
-              key: const ValueKey('receiver-file-management-level'),
-              value: access,
-              options: {
-                0: '关闭',
-                _read: '只读',
-                if (access == _write) _write: '仅写入',
-                _manage: '读写',
-              },
-              onChanged: widget.enabled ? setLevel : null,
+        if (issue != null)
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: NdButton(
+              onPressed: widget.enabled ? () => widget.onChanged(config) : null,
+              child: const Text('重试共享'),
             ),
           ),
-          _SettingRow(
-            title: '文件访问范围',
-            description: access == 0
-                ? '远程文件管理已关闭，保存范围不会开放访问。'
-                : switch (config.fileAccessScope) {
-                    FileAccessScope.askEachTime =>
-                      '每次文件会话都要确认。已有密码或键鼠授权也需单独申请。',
-                    FileAccessScope.shareRoot =>
-                      needsFolder
-                          ? '尚无共享文件夹。保存路径后，访问范围仅限该文件夹及其子目录。'
-                          : '只开放指定文件夹及其子目录。更改范围会结束已有文件会话。',
-                    FileAccessScope.fullSystem =>
-                      '允许访问当前账号和邻窗可访问的目录。已授信的文件访问可按审批策略免确认。',
-                  },
-            control: NdSegmented<FileAccessScope>(
-              key: const ValueKey('receiver-file-access-scope'),
-              value: config.fileAccessScope,
-              options: {
-                for (final scope in FileAccessScope.values) scope: scope.label,
-              },
-              onChanged: widget.enabled
-                  ? (value) => _change(scope: value)
-                  : null,
+        if (folder || pending)
+          _FolderSetting(
+            key: ValueKey(config.shareRoot),
+            initial: config.shareRoot,
+            label: '被控端文件共享目录',
+            description: pending
+                ? '保存目录后才会限制访问范围，保存前仍使用原设置。'
+                : '仅限制文件传输，不限制对方通过远程键鼠操作本机。',
+            enabled: widget.enabled,
+            pending: pending,
+            onSave: (path) => widget.onChanged(
+              config.withLanListener(
+                fileAccessScope: FileAccessScope.shareRoot,
+                shareRoot: path,
+              ),
             ),
           ),
-          if (folder)
-            _FolderSetting(
-              key: ValueKey(('share', config.shareRoot)),
-              initial: config.shareRoot,
-              label: '被控端文件共享目录',
-              description: access == 0
-                  ? '请先保存目录，再开启远程文件管理。单独接收文件仍使用「基本设置」中的接收位置。'
-                  : '清空并保存会关闭远程文件管理。单独接收文件仍使用「基本设置」中的接收位置。',
-              enabled: widget.enabled,
-              onSave: (path) => _change(path: path),
-            ),
-        ],
       ],
     );
   }
@@ -545,11 +422,12 @@ class _FolderSetting extends StatefulWidget {
     required this.label,
     required this.description,
     required this.enabled,
+    required this.pending,
     required this.onSave,
   });
 
   final String initial, label, description;
-  final bool enabled;
+  final bool enabled, pending;
   final Future<void> Function(String) onSave;
 
   @override
@@ -614,7 +492,10 @@ class _FolderSettingState extends State<_FolderSetting> {
               valueListenable: _path,
               builder: (_, value, _) => NdButton(
                 variant: NdButtonVariant.accent,
-                onPressed: widget.enabled && value.text.trim() != widget.initial
+                onPressed:
+                    widget.enabled &&
+                        value.text.trim().isNotEmpty &&
+                        (widget.pending || value.text.trim() != widget.initial)
                     ? () => widget.onSave(value.text.trim())
                     : null,
                 child: const Text('保存目录'),

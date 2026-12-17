@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:twinsill_desktop/assist/assist_page.dart';
 import 'package:twinsill_desktop/assist/mac_permission_panel.dart';
@@ -18,7 +19,6 @@ import 'package:twinsill_desktop/ui/theme/nd_theme.dart';
 
 class _Desktop extends Fake implements NativeDesktop {
   Map<String, Object?> settings = const DesktopSettings().toJson();
-  bool firstRun = false;
   final trusted = <Map<String, Object?>>[];
 
   @override
@@ -26,11 +26,6 @@ class _Desktop extends Fake implements NativeDesktop {
 
   @override
   Future<Object?> local(Map<String, Object?> request) async {
-    if (request['operation'] == 'claim_mac_permission_setup') {
-      final claimed = firstRun;
-      firstRun = false;
-      return claimed;
-    }
     if (request['operation'] == 'trusted_devices') return trusted;
     if (request['operation'] == 'revoke_trusted_device') {
       trusted.removeWhere(
@@ -174,56 +169,40 @@ void main() {
   const screenOnly = (recording: true, accessibility: false);
   const both = (recording: true, accessibility: true);
 
-  Widget permissionPanel(HostController host, {bool settings = false}) =>
-      MaterialApp(
-        theme: buildNexDeskTheme(Brightness.light),
-        home: Scaffold(
-          body: SizedBox(
-            width: 305,
-            child: MacPermissionPanel(host: host, settings: settings),
-          ),
-        ),
-      );
-
   testWidgets(
-    'fresh Mac requests only missing permissions once, even on resume',
+    'Mac requests only the first missing grant once per app session',
     (tester) async {
-      final native = _Desktop()..firstRun = true;
-      final requested = <MacPermission?>[];
+      final native = _Desktop();
+      final requested = <MacPermission>[];
       for (final initial in [neither, neither, screenOnly, both]) {
         final receiver = _Receiver(permissions: initial);
-        if (initial.recording) native.firstRun = true;
-        late final HostController host;
-        host = HostController.withReceiver(
+        final host = HostController.withReceiver(
           native,
           platform: 'macos',
           startReceiver: () async => receiver,
-          listSources: () async => (
-            sources: const [HostSource('screen:7', 'Main')],
-            recordingDenied: false,
-          ),
           permissions: (permission) async {
-            requested.add(permission);
-            await host.checkSystemPermissions();
-            if (permission == MacPermission.recording) {
-              receiver.permissions = screenOnly;
-            }
-            return receiver.permissions!;
+            if (permission != null) requested.add(permission);
+            return initial;
           },
-          openPrivacy: (permission) async =>
-              throw StateError('unexpected settings redirect'),
+          openPrivacy: (_) async => throw StateError('unexpected redirect'),
         );
         await host.initialize();
         await tester.pump();
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.inactive,
+        );
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
         await tester.pump();
-        expect(native.firstRun, isFalse);
-        expect(host.permissionStatus, receiver.permissions);
+        expect(host.permissionStatus, initial);
+        expect(host.shouldShowPermissionGuide, initial != both);
         host.dispose();
         await tester.pump();
       }
       expect(requested, [
         MacPermission.recording,
-        MacPermission.accessibility,
+        MacPermission.recording,
         MacPermission.accessibility,
       ]);
     },
@@ -293,6 +272,7 @@ void main() {
     final opened = <MacPermission>[];
     final host = HostController.withReceiver(
       _Desktop(),
+      defaultDirectory: 'https://example.com',
       platform: 'macos',
       startReceiver: () async => receiver,
       listSources: () async => receiver.permissions!.recording
@@ -302,8 +282,8 @@ void main() {
             )
           : (sources: const <HostSource>[], recordingDenied: true),
       permissions: (permission) async {
-        requests.add(permission);
-        if (permission == MacPermission.recording) {
+        if (permission != null) requests.add(permission);
+        if (permission == MacPermission.recording && requests.length == 2) {
           receiver.permissions = screenOnly;
         }
         return receiver.permissions!;
@@ -314,28 +294,58 @@ void main() {
       },
     );
     await host.initialize();
-    await tester.pumpWidget(permissionPanel(host));
     await tester.pump();
-    expect(receiver.checks, 1);
-    expect(requests, isEmpty);
-    expect(opened, isEmpty);
-    expect(find.text('设置录屏'), findsOneWidget);
-    expect(find.text('设置辅助功能'), findsOneWidget);
-    await tester.tap(find.text('稍后设置'));
-    await tester.pump();
-    expect(find.text('设置录屏'), findsNothing);
-    await tester.tap(find.text('继续设置'));
-    await tester.pump();
-    await tester.tap(find.text('设置录屏'));
-    await tester.pumpAndSettle();
+    host.directoryDevice = '123456789';
+    host.directoryStatus = 'online';
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildNexDeskTheme(Brightness.light),
+        home: Scaffold(
+          body: ListenableBuilder(
+            listenable: host,
+            builder: (_, _) => AssistPage(
+              host: host,
+              validator: null,
+              connecting: false,
+              active: true,
+              onConnect: (_, _) async {},
+              onReceiverChanged: (_) async {},
+              onSettings: () {},
+            ),
+          ),
+        ),
+      ),
+    );
     expect(requests, [MacPermission.recording]);
     expect(opened, isEmpty);
-    expect(find.text('设置录屏'), findsNothing);
-    expect(find.text('设置辅助功能'), findsOneWidget);
-    expect(receiver.refreshed, ['screen:7']);
-    await tester.tap(find.text('设置辅助功能'));
+    expect(find.text('待授权'), findsOneWidget);
+    final context = tester.element(find.byType(AssistPage));
+    unawaited(showMacPermissionGuide(context, host));
+    unawaited(showMacPermissionGuide(context, host));
     await tester.pumpAndSettle();
-    expect(requests, [MacPermission.recording, MacPermission.accessibility]);
+    expect(find.text('去开启'), findsNWidgets(2));
+    expect(find.text('检查系统权限'), findsNothing);
+    await tester.tap(find.text('稍后设置'));
+    await tester.pumpAndSettle();
+    expect(host.shouldShowPermissionGuide, isFalse);
+    expect(find.byType(MacPermissionGuideDialog), findsNothing);
+    final dismissedChecks = receiver.checks;
+    await tester.pump(const Duration(seconds: 4));
+    expect(receiver.checks, dismissedChecks);
+    await tester.tap(find.text('待授权'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('mac-permission-recording')));
+    await tester.pumpAndSettle();
+    expect(opened, isEmpty);
+    expect(find.text('去开启'), findsOneWidget);
+    expect(receiver.refreshed, ['screen:7']);
+    await tester.tap(find.text('去开启'));
+    await tester.pumpAndSettle();
+    expect(requests, [
+      MacPermission.recording,
+      MacPermission.recording,
+      MacPermission.accessibility,
+    ]);
     expect(opened, [MacPermission.accessibility]);
     expect(host.issue, isNull);
     receiver.permissions = both;
@@ -346,47 +356,232 @@ void main() {
     expect(host.needsPermissionSetup, isFalse);
     await host.checkSystemPermissions(request: MacPermission.recording);
     await host.checkSystemPermissions(request: MacPermission.accessibility);
-    expect(requests, hasLength(2));
-    expect(find.text('设置辅助功能'), findsNothing);
-    await tester.pumpWidget(permissionPanel(host, settings: true));
-    expect(find.text('录屏与辅助功能均已授权。'), findsOneWidget);
+    expect(requests, hasLength(3));
+    expect(find.byType(MacPermissionGuideDialog), findsNothing);
+    expect(find.text('可连接'), findsOneWidget);
+    final checks = receiver.checks;
+    await tester.pump(const Duration(seconds: 4));
+    expect(receiver.checks, checks);
     receiver.permissions = neither;
-    await tester.tap(find.text('检查系统权限'));
-    await tester.pumpAndSettle();
-    expect(find.text('设置录屏'), findsOneWidget);
+    await host.checkSystemPermissions();
+    expect(host.shouldShowPermissionGuide, isFalse);
     expect(receiver.refreshed.last, '');
-    expect(requests, hasLength(2));
+    await tester.pumpWidget(const SizedBox.shrink());
     host.dispose();
     await tester.pump();
   });
 
-  testWidgets('Mac uses the live receiver even after helper grants', (
+  testWidgets('Mac polls while visible and for 90s after opening Settings', (
     tester,
   ) async {
     final receiver = _Receiver(permissions: screenOnly);
+    const channel = MethodChannel('dev.nexdesk/mac_permissions');
+    final calls = <MethodCall>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return {'recording': true, 'accessibility': false};
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
     final host = HostController.withReceiver(
       _Desktop(),
       platform: 'macos',
       startReceiver: () async => receiver,
-      permissions: (permission) async => both,
+      permissionChannel: channel,
     );
     await host.initialize();
     await tester.pump();
+    expect(calls.single.arguments, {
+      'permission': 'accessibility',
+      'openSettings': false,
+    });
+    final checks = receiver.checks;
+    await tester.pump(const Duration(milliseconds: 1200));
+    expect(receiver.checks, checks);
+    host.setPermissionGuideVisible(true);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pump(const Duration(milliseconds: 1200));
+    expect(receiver.checks, checks + 1);
+    host.setPermissionGuideVisible(false);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(receiver.checks, checks + 2);
+    await tester.pump(const Duration(seconds: 3));
+    expect(receiver.checks, checks + 2);
     await host.checkSystemPermissions(request: MacPermission.accessibility);
-    expect(host.permissionStatus, screenOnly);
-    expect(host.permissionIssue, contains('重新打开'));
-    receiver.permissions = null;
-    await host.checkSystemPermissions();
-    expect(host.permissionStatus, isNull);
-    expect(host.permissionIssue, contains('无法确认'));
-    expect(host.issue, isNull);
+    expect(calls.last.arguments, {
+      'permission': 'accessibility',
+      'openSettings': true,
+    });
+    await tester.pump(const Duration(milliseconds: 1200));
+    expect(receiver.checks, checks + 4);
+    await tester.pump(const Duration(seconds: 91));
+    final stopped = receiver.checks;
+    await tester.pump(const Duration(seconds: 3));
+    expect(receiver.checks, stopped);
     receiver.permissions = both;
-    await host.checkSystemPermissions();
-    expect(host.permissionIssue, isNull);
+    await messenger.handlePlatformMessage(
+      channel.name,
+      channel.codec.encodeMethodCall(const MethodCall('becameActive')),
+      (_) {},
+    );
+    await tester.pump();
     expect(host.needsPermissionSetup, isFalse);
     host.dispose();
     await tester.pump();
   });
+
+  testWidgets(
+    'a directory event during a fresh probe cannot suppress the first prompt',
+    (tester) async {
+      final receiver = _Receiver(permissions: neither);
+      final delayed = Completer<MacPermissionStatus>();
+      final prompts = <MacPermission>[];
+      final host = HostController.withReceiver(
+        _Desktop(),
+        platform: 'macos',
+        startReceiver: () async => receiver,
+        permissions: (permission) async {
+          if (permission != null) prompts.add(permission);
+          return neither;
+        },
+        freshPermissions: () => delayed.future,
+      );
+      await host.initialize();
+      await tester.pump();
+      receiver.emit({'event': 'directory', 'status': 'online'});
+      await tester.pump();
+      expect(host.shouldShowPermissionGuide, isFalse);
+      delayed.completeError(StateError('helper unavailable'));
+      await tester.pump();
+      expect(prompts, [MacPermission.recording]);
+      expect(host.shouldShowPermissionGuide, isTrue);
+      host.dispose();
+      await tester.pump();
+    },
+  );
+
+  testWidgets(
+    'a timed-out probe after a restart recovers without a persistent host error',
+    (tester) async {
+      final old = _Receiver(permissions: neither);
+      final delayed = Completer<MacPermissionStatus>();
+      final replacement = _Receiver(permissions: both)
+        ..nextPermissionCheck = delayed;
+      final host = HostController.withReceiver(
+        _Desktop(),
+        platform: 'macos',
+        startReceiver: () async => old.stopped ? replacement : old,
+        permissions: (_) async => both,
+      );
+      await host.initialize();
+      await tester.pump();
+      expect(old.stopped, isTrue);
+      await tester.pump(const Duration(seconds: 12));
+      expect(host.issue, isNull);
+      expect(host.permissionIssue, contains('正在自动重试'));
+      host.setPermissionGuideVisible(true);
+      delayed.complete(neither);
+      await tester.pump(const Duration(milliseconds: 1200));
+      expect(host.permissionStatus, both);
+      expect(host.permissionIssue, isNull);
+      expect(host.issue, isNull);
+      expect(replacement.stopped, isFalse);
+      host.dispose();
+      await tester.pump();
+    },
+  );
+
+  for (final stuck in [false, true]) {
+    testWidgets('Mac fresh grant restarts once, stale replacement: $stuck', (
+      tester,
+    ) async {
+      final first = _Receiver(permissions: neither);
+      final replacement = _Receiver(permissions: stuck ? neither : both);
+      var launched = 0;
+      var fresh = neither;
+      final host = HostController.withReceiver(
+        _Desktop(),
+        platform: 'macos',
+        startReceiver: () async => ++launched == 1 ? first : replacement,
+        permissions: (_) async => neither,
+        freshPermissions: () async => fresh,
+        listSources: () async => (
+          sources: const [HostSource('screen:7', 'Main')],
+          recordingDenied: !fresh.recording,
+        ),
+      );
+      await host.initialize();
+      await tester.pump();
+      host.setPermissionGuideVisible(true);
+      fresh = both;
+      await tester.pump(const Duration(milliseconds: 1200));
+      expect(first.stopped, isTrue);
+      expect(replacement.applied.single['save'], isFalse);
+      expect(host.issue, isNull);
+      expect(host.needsPermissionSetup, stuck);
+      if (stuck) {
+        expect(host.permissionIssue, contains('重新打开'));
+      } else {
+        expect(replacement.refreshed, ['screen:7']);
+        expect(host.sourceIssue, isNull);
+      }
+      await tester.pump(const Duration(seconds: 6));
+      expect(launched, 2);
+      expect(replacement.stopped, isFalse);
+      host.dispose();
+      await tester.pump();
+    });
+  }
+
+  testWidgets(
+    'Mac waits for pending approval and all file and desktop sessions',
+    (tester) async {
+      final first = _Receiver(permissions: neither);
+      final second = _Receiver(permissions: both);
+      var system = neither;
+      final host = HostController.withReceiver(
+        _Desktop(),
+        platform: 'macos',
+        startReceiver: () async => first.stopped ? second : first,
+        permissions: (_) async => system,
+      );
+      await host.initialize();
+      await tester.pump();
+      first.emit({'event': 'request', 'request': 1, 'peer': 'peer'});
+      await tester.pump();
+      system = both;
+      await host.checkSystemPermissions();
+      expect(host.permissionIssue, contains('会话结束后自动生效'));
+      expect(host.recordingGranted, isTrue);
+      expect(first.stopped, isFalse);
+      host.decide(host.request!, 'view');
+      first.emit({'event': 'request_closed', 'request': 1});
+      await tester.pump();
+      expect(first.stopped, isFalse);
+      for (final id in [1, 2]) {
+        first.emit({
+          'event': 'active',
+          'request': id,
+          'peer': 'peer',
+          'grant': 'view',
+          'video_enabled': id == 1,
+          'capabilities': HostRequest.fileMask,
+        });
+      }
+      first.emit({'event': 'ended', 'request': 1});
+      await tester.pump();
+      expect(first.stopped, isFalse);
+      expect(host.fileSessions, hasLength(1));
+      first.emit({'event': 'ended', 'request': 2});
+      await tester.pump();
+      expect(first.stopped, isTrue);
+      expect(second.applied, hasLength(1));
+      expect(host.needsPermissionSetup, isFalse);
+      host.dispose();
+      await tester.pump();
+    },
+  );
 
   testWidgets('Mac outgoing only stays passive until receiving is enabled', (
     tester,
@@ -429,7 +624,7 @@ void main() {
     );
     await tester.pump();
     expect(host.needsPermissionSetup, isTrue);
-    expect(requests, isEmpty);
+    expect(requests, [MacPermission.accessibility]);
     host.dispose();
     await tester.pump();
   });
@@ -448,11 +643,10 @@ void main() {
       },
     );
     await host.initialize();
-    await tester.pumpWidget(permissionPanel(host));
     await tester.pump();
     expect(calls, isEmpty);
     expect(host.permissionStatus, isNull);
-    expect(host.permissionIssue, contains('更新后请完全退出'));
+    expect(host.permissionIssue, contains('请更新邻窗'));
     expect(find.text('设置录屏'), findsNothing);
     expect(find.text('设置辅助功能'), findsNothing);
     expect(host.issue, isNull);
@@ -478,13 +672,10 @@ void main() {
         },
       );
       await host.initialize();
-      await host.checkSystemPermissions();
+      final pending = host.checkSystemPermissions();
       first.complete(both);
       await tester.pump();
       expect(host.permissionStatus, screenOnly);
-      final pending = host.checkSystemPermissions(
-        request: MacPermission.accessibility,
-      );
       await host.checkSystemPermissions(request: MacPermission.accessibility);
       expect(receiver.checks, 2);
       expect(calls, [MacPermission.accessibility]);

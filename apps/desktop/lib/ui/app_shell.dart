@@ -13,6 +13,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../assist/assist_page.dart';
+import '../assist/mac_permission_panel.dart';
 import '../assist/temporary_password_dialog.dart';
 import '../connection/add_device_dialogs.dart';
 import '../connection/desktop_settings.dart';
@@ -395,6 +396,14 @@ class _AppShellState extends State<AppShell> {
       _consentDialog = null;
       _consentRequest = null;
       if (current.isActive) navigator.removeRoute(current);
+    }
+    if (host != null && request == null && host.shouldShowPermissionGuide) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && host.request == null && host.shouldShowPermissionGuide) {
+          unawaited(showMacPermissionGuide(context, host));
+        }
+      });
+      WidgetsBinding.instance.ensureVisualUpdate();
     }
     if (request == null || host == null || _consentDialog != null) return;
     var decided = false;

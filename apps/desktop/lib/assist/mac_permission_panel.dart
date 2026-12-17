@@ -4,127 +4,135 @@ import '../lan/host_controller.dart';
 import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
 
-/// Passive by default. Only a click on a specific permission can request it.
-class MacPermissionPanel extends StatelessWidget {
-  const MacPermissionPanel({
-    super.key,
-    required this.host,
-    this.settings = false,
-  });
+Future<void> showMacPermissionGuide(
+  BuildContext context,
+  HostController host,
+) async {
+  if (!host.needsPermissionSetup || host.permissionGuideVisible) return;
+  final navigator = Navigator.of(context, rootNavigator: true);
+  final guide = NdModal.route<void>(
+    context,
+    builder: (_) => MacPermissionGuideDialog(host: host),
+  );
+  void dismissWhenReady() {
+    // A connection approval may have opened above the guide.
+    if (!host.needsPermissionSetup && guide.isActive) {
+      navigator.removeRoute(guide);
+    }
+  }
+
+  host.setPermissionGuideVisible(true);
+  host.addListener(dismissWhenReady);
+  try {
+    await navigator.push(guide);
+  } finally {
+    host.removeListener(dismissWhenReady);
+    host.setPermissionGuideVisible(false);
+  }
+}
+
+class MacPermissionGuideDialog extends StatelessWidget {
+  const MacPermissionGuideDialog({super.key, required this.host});
 
   final HostController host;
-  final bool settings;
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: host,
     builder: (context, _) {
-      if (!host.supportsMacPermissions ||
-          !settings && !host.needsPermissionSetup) {
-        return const SizedBox.shrink();
-      }
       final status = host.permissionStatus;
-      final busy = host.checkingPermissions;
-      final allowInput = host.settings.permissions.incoming.control;
       final issue = host.permissionIssue;
-      final collapsed = !settings && host.permissionsDeferred;
-      final showRecording = status?.recording == false;
-      final showInput = allowInput && status?.accessibility == false;
       final palette = context.nd;
-      final summary = switch (status) {
-        null => busy ? '正在检查系统权限…' : '检查录屏和辅助功能是否已授权。',
-        (recording: false, accessibility: _) =>
-          '允许录屏后，对方才能看到本机画面。仅发送文件或控制其他电脑可跳过。',
-        _ when showInput => '已允许录屏。开启辅助功能后，对方才能操作本机键鼠。',
-        _ when !allowInput => '已允许录屏。本机已关闭远程键鼠控制。',
-        _ => '录屏与辅助功能均已授权。',
-      };
-      final body = Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        mainAxisSize: MainAxisSize.min,
-        spacing: NdSpace.sm,
-        children: [
+      return NdModal(
+        title: '设置这台 Mac 的远程控制权限',
+        width: NdModal.sm,
+        closable: false,
+        actions: [
           Row(
             spacing: NdSpace.sm,
             children: [
-              NdIcon(NdGlyph.shield, size: 17, color: palette.accentText),
               Expanded(
                 child: Text(
-                  settings ? 'Mac 系统权限' : '设置这台 Mac 的远程控制权限',
-                  style: NdTextStyle.heading,
+                  issue ?? '授权后自动生效，无需重启',
+                  style: NdTextStyle.caption.copyWith(
+                    color: issue == null
+                        ? palette.textSecondary
+                        : palette.amberText,
+                  ),
                 ),
               ),
-              if (!settings)
-                NdButton(
-                  variant: NdButtonVariant.ghost,
-                  size: NdButtonSize.sm,
-                  onPressed: busy
-                      ? null
-                      : () => host.deferPermissionSetup(!collapsed),
-                  child: Text(collapsed ? '继续设置' : '稍后设置'),
-                ),
+              NdButton(
+                onPressed: () => Navigator.of(context).pop(),
+                child: const Text('稍后设置'),
+              ),
             ],
           ),
-          if (!collapsed) ...[
-            Text(
-              summary,
-              style: NdTextStyle.body.copyWith(color: palette.textSecondary),
-            ),
-            if (issue != null)
-              Text(
-                issue,
-                style: NdTextStyle.caption.copyWith(color: palette.amberText),
-              ),
-            if (showRecording || showInput)
-              Text(
-                '在「隐私与安全性」中为 Twinsill 开启对应权限，返回后会自动检查。若已开启仍无效，请退出并重新打开邻窗。',
-                style: NdTextStyle.caption.copyWith(
-                  color: palette.textSecondary,
-                ),
-              ),
-            Wrap(
-              spacing: NdSpace.sm,
-              runSpacing: NdSpace.sm,
-              children: [
-                if (showRecording)
-                  _request(MacPermission.recording, primary: true),
-                if (showInput)
-                  _request(
-                    MacPermission.accessibility,
-                    primary: !showRecording,
-                  ),
-                NdButton(
-                  key: const ValueKey('mac-permission-refresh'),
-                  glyph: NdGlyph.refresh,
-                  size: NdButtonSize.sm,
-                  variant: showRecording || showInput
-                      ? NdButtonVariant.ghost
-                      : NdButtonVariant.secondary,
-                  onPressed: busy || host.loading
-                      ? null
-                      : () => host.checkSystemPermissions(),
-                  loading: busy,
-                  child: const Text('检查系统权限'),
-                ),
-              ],
-            ),
-          ],
         ],
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          spacing: NdSpace.md,
+          children: [
+            _permissionRow(
+              context,
+              MacPermission.recording,
+              host.recordingGranted ? true : status?.recording,
+            ),
+            if (host.settings.permissions.incoming.control) ...[
+              Divider(height: 1, color: palette.border),
+              _permissionRow(
+                context,
+                MacPermission.accessibility,
+                status?.accessibility,
+              ),
+            ],
+          ],
+        ),
       );
-      return settings
-          ? body
-          : NdCard(padding: const EdgeInsets.all(NdSpace.md), child: body);
     },
   );
 
-  Widget _request(MacPermission permission, {required bool primary}) =>
-      NdButton(
-        key: ValueKey('mac-permission-${permission.name}'),
-        size: NdButtonSize.sm,
-        variant: primary ? NdButtonVariant.accent : NdButtonVariant.secondary,
-        onPressed: host.checkingPermissions || host.loading
-            ? null
-            : () => host.checkSystemPermissions(request: permission),
-        child: Text(permission == MacPermission.recording ? '设置录屏' : '设置辅助功能'),
-      );
+  Widget _permissionRow(
+    BuildContext context,
+    MacPermission permission,
+    bool? granted,
+  ) {
+    final (icon, title, description) = switch (permission) {
+      MacPermission.recording => (NdGlyph.desktop, '屏幕录制', '让对方查看本机画面'),
+      MacPermission.accessibility => (NdGlyph.mouse, '辅助功能', '让对方远程操作键盘和鼠标'),
+    };
+    return Row(
+      spacing: NdSpace.md,
+      children: [
+        NdIcon(icon, size: 20, color: context.nd.accentText),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: NdSpace.xs,
+            children: [
+              Text(title, style: NdTextStyle.heading),
+              Text(
+                description,
+                style: NdTextStyle.caption.copyWith(
+                  color: context.nd.textSecondary,
+                ),
+              ),
+            ],
+          ),
+        ),
+        switch (granted) {
+          true => const NdBadge('已开启', tone: NdBadgeTone.green, dot: true),
+          null => const NdBadge('待确认'),
+          false => NdButton(
+            key: ValueKey('mac-permission-${permission.name}'),
+            size: NdButtonSize.sm,
+            variant: NdButtonVariant.accent,
+            onPressed: host.checkingPermissions || host.loading
+                ? null
+                : () => host.checkSystemPermissions(request: permission),
+            child: const Text('去开启'),
+          ),
+        },
+      ],
+    );
+  }
 }

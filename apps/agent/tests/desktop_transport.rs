@@ -399,6 +399,15 @@ async fn offline_inbox_does_not_block_disabling_the_manager() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn password_file_session_without_a_display_creates_but_cannot_mutate() {
+    password_file_session(json!({"allow_file_changes": false}), false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn password_file_session_allows_renaming_by_default() {
+    password_file_session(json!({}), true).await;
+}
+
+async fn password_file_session(permissions: serde_json::Value, changes: bool) {
     let share = tempfile::tempdir().unwrap();
     std::fs::write(share.path().join("kept.txt"), b"keep").unwrap();
     let engine = TransportPreference::NativeUdp;
@@ -416,7 +425,8 @@ async fn password_file_session_without_a_display_creates_but_cannot_mutate() {
             "settings": {
                 "port": address.port(), "transport_engine": engine,
                 "lan_discovery_disabled": true, "id_receive_disabled": true,
-                "approval_policy":"password_access", "file_access_scope":"share_root", "share_root":share.path()
+                "approval_policy":"password_access", "file_access_scope":"share_root", "share_root":share.path(),
+                "permissions": permissions
             }
         }
     }));
@@ -456,7 +466,8 @@ async fn password_file_session_without_a_display_creates_but_cannot_mutate() {
         .await
         .unwrap()
         .unwrap();
-    assert!(!session.connection.video_enabled && !session.file_changes);
+    assert!(!session.connection.video_enabled);
+    assert_eq!(session.file_changes, changes);
     assert_eq!(session.capabilities, Some(files));
     let mut pipes = session.connection.view.take_pipes().unwrap();
     let pipe = pipes.files.as_mut().unwrap();
@@ -470,6 +481,20 @@ async fn password_file_session_without_a_display_creates_but_cannot_mutate() {
             .send(&ControlMessage::Action(Action::heartbeat(false)).pack())
     );
     let path = RelativePath(vec!["kept.txt".into()]);
+    if changes {
+        let rename = FileRequest::Rename {
+            from: path,
+            to: RelativePath(vec!["moved.txt".into()]),
+        };
+        let (reply, _) = exchange_file(pipe, 1, rename, vec![]).await;
+        assert!(reply.is_ok(), "{reply:?}");
+        assert_eq!(
+            std::fs::read(share.path().join("moved.txt")).unwrap(),
+            b"keep"
+        );
+        session.connection.view.close_native().await;
+        return;
+    }
     for (i, operation) in [
         FileRequest::Rename {
             from: path.clone(),

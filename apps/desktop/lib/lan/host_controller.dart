@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleListener;
 
 import '../connection/desktop_settings.dart';
@@ -168,8 +169,10 @@ final class HostController extends ChangeNotifier {
     this.onFileTransfer,
     this.onFileSessionEnded,
   }) : _platform = Platform.operatingSystem,
-       _permissions = Platform.isMacOS ? _permissionCommand : null,
-       _openPrivacy = _openPrivacySettings,
+       _permissionChannel = Platform.isMacOS ? _macPermissions : null,
+       _permissions = null,
+       _openPrivacy = null,
+       _freshPermissions = _probeFreshPermissions,
        _startReceiver = _startManaged,
        _interfaces = _listInterfaces,
        _sources = _listSources;
@@ -183,11 +186,12 @@ final class HostController extends ChangeNotifier {
     required this._platform,
     required this._startReceiver,
     this._permissions,
-    Future<bool> Function(MacPermission)? openPrivacy,
+    this._permissionChannel,
+    this._freshPermissions,
+    this._openPrivacy,
     Future<List<String>> Function()? interfaces,
     Future<HostSourceProbe?> Function()? listSources,
-  }) : _openPrivacy = openPrivacy ?? ((_) async => false),
-       _interfaces = interfaces ?? (() async => const ['127.0.0.1']),
+  }) : _interfaces = interfaces ?? (() async => const ['127.0.0.1']),
        _sources =
            listSources ??
            (() async => (
@@ -204,7 +208,9 @@ final class HostController extends ChangeNotifier {
   final Future<List<String>> Function() _interfaces;
   final Future<HostSourceProbe?> Function() _sources;
   final Future<MacPermissionStatus> Function(MacPermission?)? _permissions;
-  final Future<bool> Function(MacPermission) _openPrivacy;
+  final MethodChannel? _permissionChannel;
+  final Future<MacPermissionStatus> Function()? _freshPermissions;
+  final Future<bool> Function(MacPermission)? _openPrivacy;
 
   final NativeDesktop native;
   final String defaultDirectory;
@@ -290,11 +296,15 @@ final class HostController extends ChangeNotifier {
   AppLifecycleListener? _lifecycle;
   MacPermissionStatus? _permissionStatus;
   String? _permissionIssue;
-  MacPermission? _requestingPermission;
+  bool _requestingPermission = false;
   bool _checkingPermissions = false;
-  bool _permissionsDeferred = false;
-  bool _initialPermissionCheck = false;
-  bool _recheckAfterPermissionRequest = false;
+  bool _permissionGuideVisible = false;
+  bool _permissionGuideShown = false;
+  bool _permissionPrompted = false;
+  bool _restartReceiverForPermissions = false;
+  bool _permissionRestartAttempted = false;
+  bool _restartingForPermissions = false;
+  Timer? _permissionPoll, _permissionGrace;
   int _permissionRevision = 0;
   bool get _recordingUnavailable =>
       _recordingDenied || _permissionStatus?.recording == false;
@@ -419,16 +429,7 @@ final class HostController extends ChangeNotifier {
       loading = false;
       _notify();
       if (!_disposed) {
-        if (_platform == 'macos' && _permissions != null) {
-          _lifecycle = AppLifecycleListener(
-            onResume: () {
-              if (_settingsLoaded &&
-                  (_receiving(settings) || _permissionStatus != null)) {
-                unawaited(checkSystemPermissions());
-              }
-            },
-          );
-        }
+        if (supportsMacPermissions) _observeMacPermissions();
         unawaited(_syncSource());
         _networkTimer = Timer.periodic(
           const Duration(seconds: 15),
@@ -504,7 +505,9 @@ final class HostController extends ChangeNotifier {
       if (_sourcePending && _sourceFor(settings) != source) {
         unawaited(_syncSource());
       }
-      if (_deferred != null) _applyDeferredWhenIdle();
+      if (_deferred != null || _restartReceiverForPermissions) {
+        _applyDeferredWhenIdle();
+      }
     }
   }
 
@@ -767,6 +770,7 @@ final class HostController extends ChangeNotifier {
       _saving = false;
       _notify();
       unawaited(_syncSource());
+      _resumePermissionRestart();
     }
   }
 
@@ -900,20 +904,14 @@ final class HostController extends ChangeNotifier {
     lanIssue = _receiverIssue(response['lan_issue']);
     shareIssue = _receiverIssue(response['share_issue']);
     issue = null;
-    if (_permissions != null && _platform == 'macos') {
+    if (supportsMacPermissions) {
       if (!_receiving(settings)) {
         _resetPermissionCheck();
       } else if (!wasReceiving ||
           inputEnabled != settings.permissions.incoming.control ||
           !receiver.checkedPermissions) {
-        if (!receiver.checkedPermissions && !_initialPermissionCheck) {
-          _initialPermissionCheck = true;
-          unawaited(_setupMacPermissions());
-        } else {
-          unawaited(checkSystemPermissions());
-        }
         receiver.checkedPermissions = true;
-        _permissionsDeferred = false;
+        if (!_restartingForPermissions) unawaited(checkSystemPermissions());
       }
     }
   }
@@ -1181,6 +1179,7 @@ final class HostController extends ChangeNotifier {
     if (_syncingSource) return;
     final deferred = _deferred;
     if (deferred == null) {
+      _resumePermissionRestart();
       unawaited(_syncSource());
       return;
     }
@@ -1217,7 +1216,7 @@ final class HostController extends ChangeNotifier {
     }
     // Older receivers report only the shared source and can_input.
     if (reason == 'input_requires_screen' || (reason == null && !displays)) {
-      return '当前共享来源仅支持观看。可在「设置 → 安全与授权」选择具体显示器后重新连接。';
+      return '当前共享来源仅支持观看。可在「设置 → 连接设置 → 高级设置」选择具体显示器后重新连接。';
     }
     return _platform == 'macos'
         ? '键鼠输入暂不可用。请在 macOS「隐私与安全性 → 辅助功能」中检查 邻窗 Twinsill 的权限。'
@@ -1476,7 +1475,7 @@ final class HostController extends ChangeNotifier {
     'address' || 'listen' => '无法监听所选地址，请检查网卡和端口。',
     'source' => '无法使用所选显示器，请刷新并选择可共享的来源。',
     'discovery' => '无法获取显示器列表，请稍后刷新。',
-    'recording_denied' => '系统未授权屏幕录制，请在“隐私与安全性”中允许录屏后刷新显示器列表。',
+    'recording_denied' => '系统未授权屏幕录制。请在「隐私与安全性」中开启，显示器列表将自动更新。',
     'share_root' => '无法打开被控端共享目录，请检查路径和权限。',
     'file_access_scope' => '无法打开本机磁盘，请检查系统文件访问权限。',
     'download_root' => '无法打开本机接收文件的目录。',
@@ -1492,6 +1491,8 @@ final class HostController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _diagnostics.dispose();
+    _resetPermissionCheck();
+    _permissionChannel?.setMethodCallHandler(null);
     _lifecycle?.dispose();
     _networkTimer?.cancel();
     _retryTimer?.cancel();

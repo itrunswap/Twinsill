@@ -176,7 +176,7 @@ impl Default for WorkspacePreferences {
             swap_buttons: false,
             save_passwords: true,
             lock_remote_on_disconnect: false,
-            keep_screen_awake_when_controlled: false,
+            keep_screen_awake_when_controlled: true,
             shortcuts: [None; 5],
             proxy: WorkspaceProxy::default(),
         }
@@ -1054,7 +1054,7 @@ mod tests {
         assert_eq!(legacy.mac_ctrl_key, "command");
         assert_eq!(legacy.mac_meta_key, "control");
         assert_eq!(legacy.mac_alt_key, "option");
-        assert!(!legacy.keep_screen_awake_when_controlled);
+        assert!(legacy.keep_screen_awake_when_controlled);
         let old_theme: WorkspacePreferences =
             serde_json::from_str(r#"{"theme_preset":"warm_paper","theme_mode":"dark"}"#)?;
         assert_eq!(old_theme.theme_mode, WorkspaceThemeMode::Dark);
@@ -1072,7 +1072,7 @@ mod tests {
             mac_ctrl_key: "option".into(),
             mac_meta_key: "command".into(),
             mac_alt_key: "control".into(),
-            keep_screen_awake_when_controlled: true,
+            keep_screen_awake_when_controlled: false,
             vsync: true,
             hardware_decode: false,
             scale_cursor: false,
@@ -1106,7 +1106,7 @@ mod tests {
         assert_eq!(settings.mac_ctrl_key, "option");
         assert_eq!(settings.mac_meta_key, "command");
         assert_eq!(settings.mac_alt_key, "control");
-        assert!(settings.keep_screen_awake_when_controlled);
+        assert!(!settings.keep_screen_awake_when_controlled);
         assert_eq!(settings.fps, Some(240));
         assert_eq!(settings.wheel_speed, 140);
         assert!(!settings.save_passwords);

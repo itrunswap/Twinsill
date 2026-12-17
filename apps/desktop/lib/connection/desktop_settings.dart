@@ -1,36 +1,24 @@
-import '../lan/native_collaboration.dart'
-    show CollaborationCapability, canReadFiles, canWriteFiles;
 import 'directory_origin.dart';
 import 'session_permissions.dart';
 import 'transport_engine.dart';
 import 'video_quality.dart';
 
 enum ApprovalPolicy {
-  passwordAccess(
-    'password_access',
-    '验证密码后直接连接',
-    '密码正确时按本机权限直接连接和传文件。设为「每次询问」的文件管理和远程终端仍需确认。',
-  ),
+  passwordAccess('password_access', '输入密码直接连接', '密码正确即可按下方权限远控和传文件。'),
   manual('manual', '手动同意', '每次连接由本机批准。'),
-  trustedDevices(
-    'trusted_devices',
-    '已信任设备免确认',
-    '可信设备可在 30 天内按已批准的权限接入，其他设备仍可申请批准。',
-  ),
-  password(
-    'password',
-    '密码直连，仅限桌面',
-    '密码验证后可直接远控。收件、拖放和双栏仍需确认，可在下方「文件传输」开启「密码验证后直接传文件」。',
-  ),
-  trustedOnly('trusted_only', '仅可信设备', '只接受密码和设备身份均通过验证的可信设备，连接权限限于此前批准的范围。');
+  trustedDevices('trusted_devices', '每次连接需本机同意', '同意时可记住设备，30 天内已授权的操作免确认。'),
+  password('password', '密码直连，仅限桌面', '旧设置下仅远控免确认。保存来访设置后，密码验证也适用于文件传输。'),
+  trustedOnly('trusted_only', '仅允许可信设备连接', '仅已信任的设备可凭密码连接，权限限于此前批准的范围。');
 
   const ApprovalPolicy(this.value, this.label, this.description);
   final String value, label, description;
 
-  // The two wire values share desktop admission. Only their file consent
-  // differs. Preserve the saved value until the owner changes that choice.
-  ApprovalPolicy get desktopAdmission =>
-      this == password ? passwordAccess : this;
+  // Keep all five protocol values. Only project legacy modes for the settings UI.
+  ApprovalPolicy get desktopAdmission => switch (this) {
+    password => passwordAccess,
+    manual => trustedDevices,
+    _ => this,
+  };
 
   static ApprovalPolicy fromValue(Object? value) => values.firstWhere(
     (policy) => policy.value == value,
@@ -172,54 +160,10 @@ final class DesktopSettings {
   String? activeDirectory(String defaultDirectory) =>
       normalizeDirectoryOrigin(useSelfHosted ? directory : defaultDirectory);
 
-  /// Only applied on explicit local opt-in. Keep address, receiver switches,
-  /// storage paths, outgoing preferences and network configuration intact.
-  DesktopSettings recommendedAccess() => withLanListener(
-    approvalPolicy: ApprovalPolicy.passwordAccess,
-    fileAccessScope: FileAccessScope.fullSystem,
-    allowShell: false,
-    permissions: DesktopPermissions(
-      outgoing: permissions.outgoing,
-      deviceAuthorization: permissions.deviceAuthorization,
-    ),
-  );
-
-  bool get fileManagerRequiresApproval =>
-      fileAccessScope == FileAccessScope.askEachTime ||
-      fileAccessScope == FileAccessScope.shareRoot && shareRoot.trim().isEmpty;
-
-  String get accessNotice {
-    final incoming = permissions.incoming;
-    final caps = incoming.capabilities;
-    final hasFiles =
-        caps & CollaborationCapability.fileDrop.bit != 0 ||
-        canReadFiles(caps) ||
-        canWriteFiles(caps);
-    if (approvalPolicy != ApprovalPolicy.passwordAccess) {
-      if (approvalPolicy == ApprovalPolicy.password && !hasFiles) {
-        return '密码验证后可直接连接桌面。文件传输已关闭。';
-      }
-      return approvalPolicy.description;
-    }
-    final scope = fileAccessScope == FileAccessScope.fullSystem
-        ? '可用目录'
-        : '共享目录';
-    final actions = [
-      incoming.control ? '控制本机' : '观看屏幕',
-      if (caps & CollaborationCapability.clipboard.bit != 0) '同步剪贴板',
-      if (caps & CollaborationCapability.fileDrop.bit != 0) '发送文件',
-      if (canReadFiles(caps) || canWriteFiles(caps))
-        if (fileManagerRequiresApproval)
-          '申请浏览文件'
-        else ...[
-          '浏览$scope',
-          if (canReadFiles(caps)) '下载文件',
-          if (canWriteFiles(caps)) '上传文件',
-          if (canWriteFiles(caps) && permissions.allowFileChanges) '覆盖、改名和删除文件',
-        ],
-    ];
-    return '持有连接密码的人可以${actions.join('、')}。';
-  }
+  String get accessNotice => switch (approvalPolicy) {
+    ApprovalPolicy.manual => '旧设置仍逐次确认。保存来访设置后，已信任的设备可免确认。',
+    _ => approvalPolicy.description,
+  };
 
   DesktopSettings withLanListener({
     bool? useSelfHosted,
