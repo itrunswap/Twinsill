@@ -21,7 +21,6 @@ import '../preview/native_preview.dart';
 import '../transfer/local_directories.dart';
 import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
-import 'planned_features.dart';
 import 'workspace_preferences.dart';
 
 part 'settings_controls.dart';
@@ -375,7 +374,25 @@ class SettingsPage extends StatelessWidget {
             'chroma_444',
             fallback: preferences.get<int>('quality') != 1,
           ),
-          _upcoming(PlannedFeature.virtualDisplay),
+          _toggle(
+            '连接时自动创建虚拟屏幕',
+            '获得控制权后，按本机窗口大小请求一块临时屏幕。需要被控端支持并允许。',
+            WorkspacePreferences.autoVirtualDisplayKey,
+          ),
+          _receiverToggle(
+            '允许远控端创建虚拟屏幕',
+            Platform.isLinux
+                ? 'Linux 暂不支持创建虚拟屏幕。'
+                : Platform.isWindows
+                ? '需要已签名的虚拟显示驱动和空闲输出。断开会话后自动移除。'
+                : '需要 macOS 14 或更高版本。断开会话后自动移除。',
+            value: !Platform.isLinux && (config?.allowVirtualDisplay ?? true),
+            onChanged: canApply && !Platform.isLinux
+                ? (value) => onReceiverChanged(
+                    config.withLanListener(allowVirtualDisplay: value),
+                  )
+                : null,
+          ),
         ]),
         _group('安全与交互', '远控期间的本地操作偏好', [
           privacy(
@@ -1281,13 +1298,6 @@ class SettingsPage extends StatelessWidget {
 
   void _set(String field, Object value) =>
       onSave(preferences.withValue(field, value));
-
-  Widget _upcoming(PlannedFeature feature) => _row(
-    feature.label,
-    feature.description,
-    PlannedFeatureInfo(feature),
-    tag: feature.status,
-  );
 
   Widget _toggle(
     String title,

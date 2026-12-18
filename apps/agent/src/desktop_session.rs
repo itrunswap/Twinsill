@@ -1052,6 +1052,9 @@ async fn run(session: DesktopSession) {
     let clipboard = capabilities.includes(Capabilities::CLIPBOARD);
     let security = collaboration.is_some().then_some(SessionSecurity {
         lock_on_disconnect: inherited_lock,
+        virtual_display_supported: Some(false),
+        virtual_display_active: None,
+        virtual_display_status: None,
         privacy_capabilities: Some(0),
         privacy_active: Some(0),
         power_actions: video_enabled.then_some(true),
@@ -1075,7 +1078,16 @@ async fn run(session: DesktopSession) {
         desktop.state.notice = notice.into();
     }
     desktop.state.security = security;
-    if security.is_some() && video_enabled {
+    if desktop.state.security.is_some() && video_enabled {
+        if grant == Grant::Control
+            && can_switch_displays
+            && is_screen(target)
+            && capabilities.includes(Capabilities::DISPLAY)
+        {
+            desktop
+                .virtual_screen
+                .configure(owner.virtual_display.subscribe());
+        }
         desktop.privacy.configure(grant, owner.privacy.subscribe());
     }
     desktop.state.cursor_kind = cursor
@@ -1259,6 +1271,7 @@ async fn run(session: DesktopSession) {
     }
     desktop.release();
     collaboration.cancel();
+    collaboration.restore().await;
     let _ = files_stop.send(true);
     if let Some(mut file_task) = file_task {
         // Let FileService retire visible transfers before the session ends.
@@ -1278,7 +1291,6 @@ async fn run(session: DesktopSession) {
     if let Some(shell_task) = shell_task {
         let _ = tokio::time::timeout(Duration::from_secs(2), shell_task).await;
     }
-    collaboration.restore().await;
     peer.stop_capture();
     // Reconnecting sessions can acquire the display while this release is queued.
     drop(display_awake);
@@ -1335,6 +1347,8 @@ async fn receiver_closed(closed: &mut Option<watch::Receiver<bool>>) {
     }
 }
 
+pub(crate) mod virtual_display;
+
 #[derive(Clone, PartialEq)]
 pub(crate) struct Choice {
     display: Display,
@@ -1352,6 +1366,7 @@ impl Choice {
 }
 
 pub(crate) struct RemoteDesktop {
+    virtual_screen: virtual_display::Session,
     pub(crate) privacy: crate::privacy::PrivacySession,
     privacy_backend: Option<&'static str>,
     target: CaptureTarget,
@@ -1382,6 +1397,7 @@ impl RemoteDesktop {
             dimension_limit,
             choices: Vec::new(),
             enumeration: tokio::task::JoinSet::new(),
+            virtual_screen: Default::default(),
             privacy: Default::default(),
             privacy_backend: None,
             selected_since: now,

@@ -330,6 +330,94 @@ void main() {
   }
 
   testWidgets(
+    'virtual display follows remote state and requires control and a driver',
+    (tester) async {
+      DesktopInfo snapshot({
+        bool control = true,
+        bool missing = false,
+        String? active,
+      }) => DesktopInfo.fromJson({
+        'desktop': {
+          'generation': 1,
+          'can_input': control,
+          'security': {
+            'virtual_display_supported': !missing,
+            'virtual_display_status': missing ? 'missing_driver' : 'VDD',
+            'virtual_display_active': ?active,
+          },
+        },
+      });
+      final native = MenuDesktopFixture()..info = snapshot(missing: true);
+      await _open(tester, native);
+      await _tap(tester, _ball);
+      await _tap(tester, _branch('安全'));
+      await _tap(tester, find.text('隐私与安全详情'));
+      final toggle = find.byKey(const ValueKey('session-virtual-display'));
+      NdSwitch state() => tester.widget<NdSwitch>(toggle);
+      expect(state().onChanged, isNull);
+      expect(find.text('未检测到虚拟显示驱动'), findsOneWidget);
+      expect(find.text('安装指南'), findsOneWidget);
+      native.info = snapshot(control: false);
+      await tester.pump(const Duration(milliseconds: 160));
+      expect(state().onChanged, isNull);
+      native.info = snapshot();
+      await tester.pump(const Duration(milliseconds: 160));
+      await _tap(tester, toggle);
+      final request = native.collaboration.virtualRequests.single;
+      expect(request.$1, 'create_virtual_display');
+      expect(
+        request.$2.keys,
+        unorderedEquals(['width', 'height', 'fps', 'scale_percent']),
+      );
+      for (final key in ['width', 'height']) {
+        final dimension = request.$2[key] as int;
+        expect(dimension, inInclusiveRange(640, 8192));
+        expect(dimension.isEven, isTrue);
+      }
+      expect(state().value, isFalse);
+      native.info = snapshot(active: 'display-2');
+      await tester.pump(const Duration(milliseconds: 160));
+      expect(state().value, isTrue);
+      await _tap(tester, toggle);
+      expect(
+        native.collaboration.virtualRequests.last.$1,
+        'remove_virtual_display',
+      );
+      native.info = snapshot();
+      await tester.pump(const Duration(milliseconds: 160));
+      expect(state().value, isFalse);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets('automatic display requests wait for support and run once', (
+    tester,
+  ) async {
+    final native = MenuDesktopFixture(control: true);
+    await _open(
+      tester,
+      native,
+      preferences: const WorkspacePreferences().withValue(
+        WorkspacePreferences.autoVirtualDisplayKey,
+        true,
+      ),
+    );
+    expect(native.collaboration.virtualRequests, isEmpty);
+    native.info = const DesktopInfo(
+      canInput: true,
+      virtualDisplaySupported: true,
+    );
+    for (var i = 0; i < 3; i++) {
+      await tester.pump(const Duration(milliseconds: 160));
+    }
+    expect(
+      native.collaboration.virtualRequests.single.$1,
+      'create_virtual_display',
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
     'privacy switches require both host capabilities and control, and follow host state',
     (tester) async {
       DesktopInfo snapshot(int bits, int active, {bool control = true}) =>
@@ -433,7 +521,7 @@ void main() {
     await _tap(tester, find.text('隐私与安全详情'));
     await tester.sendKeyEvent(LogicalKeyboardKey.keyB);
     expect(find.text('隐私与安全'), findsOneWidget);
-    expect(find.text('计划支持'), findsNWidgets(2));
+    expect(find.text('计划支持'), findsOneWidget);
     for (final feature in PrivacyFeature.values) {
       final toggle = tester.widget<NdSwitch>(
         find.byWidgetPredicate(
@@ -444,7 +532,15 @@ void main() {
       expect(toggle.value, isFalse);
     }
     expect(native.collaboration.privacyRequests, isEmpty);
-    for (final label in ['关闭被控显示器', '虚拟屏幕']) {
+    expect(
+      tester
+          .widget<NdSwitch>(
+            find.byKey(const ValueKey('session-virtual-display')),
+          )
+          .onChanged,
+      isNull,
+    );
+    for (final label in ['关闭被控显示器']) {
       expect(find.text(label), findsOneWidget);
       expect(
         find.byWidgetPredicate((w) => w is NdSwitch && w.label == label),

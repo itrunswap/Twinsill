@@ -88,6 +88,7 @@ pub struct DesktopPreferences {
     pub allow_shell: bool,
     /// Local opt-in only. Active controls never survive a session.
     pub privacy_allowed: u32,
+    pub allow_virtual_display: bool,
     #[serde(
         default,
         alias = "unattended",
@@ -126,6 +127,7 @@ impl Default for DesktopPreferences {
             file_access_scope: FileAccessScope::FullSystem,
             allow_shell: false,
             privacy_allowed: 0,
+            allow_virtual_display: true,
             approval_policy: ApprovalPolicy::PasswordAccess,
             download_root: String::new(),
             quality: "auto".into(),
@@ -315,6 +317,7 @@ impl Store {
                         file_access_scope: FileAccessScope::ShareRoot,
                         allow_shell: row.get(7)?,
                         privacy_allowed: 0,
+                        allow_virtual_display: true,
                         download_root: row.get(8)?,
                         quality: row.get(9)?,
                         fps: row.get(10)?,
@@ -334,6 +337,15 @@ impl Store {
                 (0, 1) if settings.share_root.is_empty() => FileAccessScope::AskEachTime,
                 _ => FileAccessScope::ShareRoot,
             };
+            settings.allow_virtual_display = self
+                .db
+                .query_row(
+                    "SELECT allowed FROM desktop_virtual_display WHERE id=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(true);
             settings.privacy_allowed = self
                 .db
                 .query_row(
@@ -500,6 +512,10 @@ impl Store {
         transaction.execute(
             "INSERT INTO desktop_privacy VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET allowed=excluded.allowed",
             [settings.privacy_allowed],
+        )?;
+        transaction.execute(
+            "INSERT INTO desktop_virtual_display VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET allowed=excluded.allowed",
+            [settings.allow_virtual_display],
         )?;
         let changes = settings.permissions.allow_file_changes;
         // A trust record created for new uploads cannot silently turn into
@@ -1211,6 +1227,27 @@ mod tests {
             .db
             .execute("UPDATE desktop_preferences SET allow_shell=1", [])?;
         assert!(!store.desktop_preferences()?.allow_shell);
+        Ok(())
+    }
+
+    #[test]
+    fn virtual_display_upgrade_defaults_on_but_remembers_refusal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        Store::open_in(dir.path())?
+            .db
+            .execute_batch("DROP TABLE desktop_virtual_display; PRAGMA user_version=2;")?;
+        let store = Store::open_in(dir.path())?;
+        let mut settings = store.desktop_preferences()?;
+        assert!(settings.allow_virtual_display);
+        settings.allow_virtual_display = false;
+        store.save_desktop_preferences(settings)?;
+        drop(store);
+        assert!(
+            !Store::open_in(dir.path())?
+                .desktop_preferences()?
+                .allow_virtual_display
+        );
         Ok(())
     }
 

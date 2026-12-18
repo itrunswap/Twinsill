@@ -282,6 +282,16 @@ enum PrivacyFeature {
 }
 
 extension SessionSecurityRequests on NativeCollaboration {
+  Future<void> setVirtualDisplay(int viewer, Map<String, Object?>? spec) async {
+    final result = await remote(
+      viewer,
+      spec == null ? 'remove_virtual_display' : 'create_virtual_display',
+      fields: spec ?? const {},
+    );
+    if (result case {'ok': {'kind': 'ok'}}) return;
+    throw const CollaborationIssue('virtual_display_unavailable');
+  }
+
   Future<void> setPrivacyControl(
     int viewer,
     PrivacyFeature feature,
@@ -340,6 +350,7 @@ class CollaborationIssue implements Exception {
 
   String get message => switch (code) {
     'denied' => '本次会话没有授予该权限。',
+    'virtual_display_unavailable' => '被控端无法切换虚拟屏幕，请检查驱动和空闲显示输出。',
     'privacy_unavailable' => '被控端无法验证遮罩、退出热键或音频设备状态，操作未生效。',
     'unsupported' => '被控端版本不支持此操作。',
     'unavailable' => '系统暂时无法完成此操作。',

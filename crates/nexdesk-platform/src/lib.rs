@@ -18,6 +18,11 @@ mod clipboard;
 #[allow(unsafe_code)]
 mod cursor;
 mod display;
+#[allow(unsafe_code)]
+mod virtual_display;
+pub use virtual_display::{
+    VirtualDisplayHandle, VirtualDisplaySpec, VirtualDisplayStatus, probe_virtual_display,
+};
 #[cfg(any(target_os = "macos", test))]
 mod macos_keyboard;
 mod remote_devices;

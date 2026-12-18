@@ -722,6 +722,9 @@ final class DesktopInfo {
     this.canRequestControl,
     this.sessionSecuritySupported = false,
     this.lockOnDisconnect,
+    this.virtualDisplaySupported,
+    this.virtualDisplayActive,
+    this.virtualDisplayStatus,
     this.privacyCapabilities,
     this.privacyActive = 0,
     this.powerActionsSupported = false,
@@ -781,6 +784,20 @@ final class DesktopInfo {
       lockOnDisconnect:
           security is Map && security['lock_on_disconnect'] is bool
           ? security['lock_on_disconnect'] as bool
+          : null,
+      virtualDisplaySupported:
+          security is Map && security['virtual_display_supported'] is bool
+          ? security['virtual_display_supported'] as bool
+          : null,
+      virtualDisplayStatus:
+          security is Map && security['virtual_display_status'] is String
+          ? security['virtual_display_status'] as String
+          : null,
+      virtualDisplayActive:
+          security is Map &&
+              security['virtual_display_active'] is String &&
+              security['virtual_display_active'] != ''
+          ? security['virtual_display_active'] as String
           : null,
       privacyCapabilities: privacyMask('privacy_capabilities'),
       privacyActive: privacyMask('privacy_active') ?? 0,
@@ -896,6 +913,8 @@ final class DesktopInfo {
   };
   final bool sessionSecuritySupported;
   final bool? lockOnDisconnect;
+  final bool? virtualDisplaySupported;
+  final String? virtualDisplayActive, virtualDisplayStatus;
   final int? privacyCapabilities;
   final int privacyActive;
   final bool powerActionsSupported;
@@ -915,6 +934,9 @@ final class DesktopInfo {
       canRequestControl == other.canRequestControl &&
       sessionSecuritySupported == other.sessionSecuritySupported &&
       lockOnDisconnect == other.lockOnDisconnect &&
+      virtualDisplaySupported == other.virtualDisplaySupported &&
+      virtualDisplayActive == other.virtualDisplayActive &&
+      virtualDisplayStatus == other.virtualDisplayStatus &&
       privacyCapabilities == other.privacyCapabilities &&
       privacyActive == other.privacyActive &&
       powerActionsSupported == other.powerActionsSupported &&

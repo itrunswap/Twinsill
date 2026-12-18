@@ -45,6 +45,7 @@
 | 指南 | 内容 |
 | --- | --- |
 | [各端运行与打包](docs/build.md) | Windows、macOS、Linux、Android、iOS、Web、CLI 和 Pi 的工具链与命令 |
+| [虚拟屏幕](docs/virtual-display.md) | macOS 14+ 原生虚拟显示器、Windows 已签名驱动安装与会话回切 |
 | [登录后接收与服务诊断](docs/unattended-service.md) | Windows 安装范围、系统服务状态、远程终端限制及各平台的登录要求 |
 | [自托管部署](docs/deployment.md) | 本机运行、Linux Docker Compose、Nginx 与 systemd、HTTPS、TURN、备份 |
 | [技术架构](docs/architecture.md) | Rust 核心、Flutter 和 WebRTC、连接协议、权限及存储 |

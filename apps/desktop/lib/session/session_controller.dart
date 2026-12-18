@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:ui' show PlatformDispatcher;
 
 import '../lan/native_collaboration.dart';
 import '../lan/native_desktop.dart';
 import '../lan/session_status.dart';
 import '../preview/native_preview.dart';
+import 'virtual_display.dart';
 
 typedef SessionUpdate = ({
   bool changed,
@@ -34,6 +36,7 @@ final class SessionController {
   bool _lockDefaultPending = false, _lockDefaultSet = false;
   DateTime? _lockRetryAfter;
   bool? _acknowledgedLock;
+  bool _virtualRequested = false;
   bool _settingLock = false;
 
   bool get ready => frames.status == 2;
@@ -52,6 +55,8 @@ final class SessionController {
     clear();
     _viewer = viewer;
     _connectedAt = connectedAt;
+    // Attaching a second view to an existing connection is not a new login.
+    _virtualRequested = connectedAt != null;
     frames = const PreviewState(status: 1);
   }
 
@@ -68,7 +73,11 @@ final class SessionController {
     _resetLockDefault();
   }
 
-  SessionUpdate refresh({bool details = true, bool enableDefaultLock = false}) {
+  SessionUpdate refresh({
+    bool details = true,
+    bool enableDefaultLock = false,
+    bool autoVirtualDisplay = false,
+  }) {
     final viewer = _viewer!;
     final previousFrame = frames;
     final previousInfo = info;
@@ -96,6 +105,28 @@ final class SessionController {
     final lostReady = previousFrame.status == 2 && !ready;
     if (lostReady) _resetLockDefault();
     if (enableDefaultLock) _applyLockDefault(viewer);
+    if (reconnecting) _virtualRequested = false;
+    if (autoVirtualDisplay &&
+        !_virtualRequested &&
+        ready &&
+        info.canInput &&
+        !info.mediaInterrupted &&
+        info.virtualDisplaySupported == true &&
+        native.collaboration != null) {
+      final view = PlatformDispatcher.instance.views.firstOrNull;
+      if (view != null) {
+        _virtualRequested = true;
+        if (info.virtualDisplayActive == null) {
+          unawaited(
+            _requestVirtual(
+              native.collaboration!,
+              viewer,
+              virtualDisplaySpec(view),
+            ),
+          );
+        }
+      }
+    }
     final endedSelection = (displayChanged || !ready) && switchingDisplay;
     if (endedSelection) _clearSelection();
     return (
@@ -122,6 +153,19 @@ final class SessionController {
               previousInfo.sourceHeight != info.sourceHeight),
       gainedGrant: previousToolbar.grant == null && toolbar.grant != null,
     );
+  }
+
+  Future<void> _requestVirtual(
+    NativeCollaboration backend,
+    int viewer,
+    Map<String, Object?> spec,
+  ) async {
+    try {
+      await backend.setVirtualDisplay(viewer, spec);
+    } on CollaborationIssue {
+      // An optional automatic request must not interrupt the physical session.
+      // A manual retry remains available in the security menu.
+    }
   }
 
   void _resetLockDefault() {

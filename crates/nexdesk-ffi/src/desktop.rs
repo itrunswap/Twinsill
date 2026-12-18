@@ -1781,7 +1781,7 @@ async fn drive(
                                 && can_request_control(video_enabled, session.grant, &next));
                         }
                         if let Some(feature) = feature {
-                            feature.note_session_security(next.security);
+                            feature.note_session_security(next.security.clone());
                         }
                         commands.metadata.send_if_modified(|metadata| metadata.observe(&next));
                         if let Ok(mut info) = context.info.lock() && info.desktop != next { info.desktop = next.clone(); info.revision.changed(); }

@@ -141,7 +141,7 @@ pub struct DesktopState {
     pub host_name: Option<String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Message, Serialize)]
+#[derive(Clone, PartialEq, Message, Serialize)]
 pub struct SessionSecurity {
     /// None is an unset policy. Some(false) preserves an explicit opt-out
     /// across presentation changes in the same authenticated session.
@@ -178,6 +178,44 @@ pub struct SessionSecurity {
     #[prost(uint32, optional, tag = "8")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub privacy_active: Option<u32>,
+    #[prost(bool, optional, tag = "9")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub virtual_display_supported: Option<bool>,
+    #[prost(string, optional, tag = "10")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub virtual_display_active: Option<String>,
+    /// A stable driver label or failure reason, independent of the capability bit.
+    #[prost(enumeration = "VirtualDisplayState", optional, tag = "11")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_display_state"
+    )]
+    pub virtual_display_status: Option<i32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Enumeration, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(i32)]
+pub enum VirtualDisplayState {
+    Unsupported = 0,
+    Checking = 1,
+    Denied = 2,
+    MissingDriver = 3,
+    #[serde(rename = "CGVirtualDisplay")]
+    MacOs = 4,
+    #[serde(rename = "VDD")]
+    Vdd = 5,
+    #[serde(rename = "Parsec VDD")]
+    Parsec = 6,
+}
+
+fn serialize_display_state<S: serde::Serializer>(
+    value: &Option<i32>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    value
+        .and_then(|v| VirtualDisplayState::try_from(v).ok())
+        .serialize(serializer)
 }
 
 #[derive(Clone, PartialEq, Message, Serialize)]
@@ -261,6 +299,11 @@ impl Action {
 impl DesktopState {
     fn valid(&self) -> bool {
         self.selected.len() <= 64
+            && self
+                .security
+                .as_ref()
+                .and_then(|s| s.virtual_display_active.as_ref())
+                .is_none_or(|id| !id.is_empty() && id.len() <= 64)
             && self.notice.len() <= 96
             && self.os.len() <= 24
             && self.host_os.as_ref().is_none_or(|os| os.len() <= 24)
@@ -340,6 +383,29 @@ mod tests {
     }
 
     #[test]
+    fn virtual_display_tags_round_trip_and_default_to_unavailable() {
+        let old = SessionSecurity::decode(&[0x40, 0x01][..]).unwrap();
+        assert_eq!(old.virtual_display_supported, None);
+        assert_eq!(old.virtual_display_active, None);
+        let state = SessionSecurity {
+            virtual_display_supported: Some(true),
+            virtual_display_active: Some("A".into()),
+            ..Default::default()
+        };
+        let bytes = state.encode_to_vec();
+        assert_eq!(bytes, [0x48, 1, 0x52, 1, b'A']);
+        let missing = SessionSecurity {
+            virtual_display_status: Some(VirtualDisplayState::MissingDriver as i32),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(missing).unwrap()["virtual_display_status"],
+            "missing_driver"
+        );
+        assert_eq!(SessionSecurity::decode(bytes.as_slice()).unwrap(), state);
+    }
+
+    #[test]
     fn privacy_masks_are_optional_and_use_independent_wire_tags() {
         // A tag 6-only payload is a valid pre-privacy SessionSecurity.
         let legacy = SessionSecurity::decode(&[0x30, 0x03][..]).unwrap();
@@ -351,7 +417,7 @@ mod tests {
         let current = SessionSecurity {
             privacy_capabilities: Some(5),
             privacy_active: Some(0),
-            ..legacy
+            ..legacy.clone()
         };
         // An explicit zero means inactive. Absence means unknown.
         assert_eq!(current.encode_to_vec(), [0x30, 3, 0x38, 5, 0x40, 0]);
@@ -387,14 +453,14 @@ mod tests {
         security.power_actions = Some(true);
         security.clipboard_sync = Some(true);
         assert!(
-            serde_json::to_value(security)
+            serde_json::to_value(&security)
                 .unwrap()
                 .get("clipboard_media")
                 .is_none()
         );
         security.clipboard_media = Some(true);
         assert_eq!(
-            serde_json::to_value(security).unwrap()["clipboard_media"],
+            serde_json::to_value(&security).unwrap()["clipboard_media"],
             true
         );
         assert_eq!(

@@ -58,6 +58,7 @@ final class DesktopSettings {
     String shareRoot = '',
     FileAccessScope? fileAccessScope,
     bool allowShell = false,
+    this.allowVirtualDisplay = true,
     this.privacyAllowed = 0,
     this.approvalPolicy = ApprovalPolicy.passwordAccess,
     this.downloadRoot = '',
@@ -103,6 +104,7 @@ final class DesktopSettings {
       shareRoot: json['share_root'] as String,
       fileAccessScope: FileAccessScope.fromValue(json['file_access_scope']),
       allowShell: json['allow_shell'] == true,
+      allowVirtualDisplay: json['allow_virtual_display'] != false,
       privacyAllowed: switch (json['privacy_allowed']) {
         final int bits when bits >= 0 => bits & 7,
         _ => 0,
@@ -134,6 +136,7 @@ final class DesktopSettings {
   final ApprovalPolicy approvalPolicy;
   final FileAccessScope fileAccessScope;
   final String directory, address, source, shareRoot, downloadRoot, quality;
+  final bool allowVirtualDisplay;
   final int port, fps, privacyAllowed;
   final StreamResolution streamResolution;
   final DesktopVideoCodec videoCodec;
@@ -200,6 +203,7 @@ final class DesktopSettings {
     bool? lanDiscoveryDisabled,
     bool? idReceiveDisabled,
     bool? allowShell,
+    bool? allowVirtualDisplay,
     int? privacyAllowed,
     ApprovalPolicy? approvalPolicy,
     DesktopPermissions? permissions,
@@ -223,6 +227,7 @@ final class DesktopSettings {
     shareRoot: shareRoot ?? this.shareRoot,
     fileAccessScope: fileAccessScope ?? this.fileAccessScope,
     allowShell: allowShell ?? this.allowShell,
+    allowVirtualDisplay: allowVirtualDisplay ?? this.allowVirtualDisplay,
     privacyAllowed: privacyAllowed ?? this.privacyAllowed,
     approvalPolicy: approvalPolicy ?? this.approvalPolicy,
     downloadRoot: downloadRoot ?? this.downloadRoot,
@@ -250,6 +255,7 @@ final class DesktopSettings {
     if (fileAccessScope != FileAccessScope.shareRoot)
       'file_access_scope': fileAccessScope.value,
     'allow_shell': allowShell,
+    'allow_virtual_display': allowVirtualDisplay,
     'privacy_allowed': privacyAllowed,
     'approval_policy': approvalPolicy.value,
     'download_root': downloadRoot,

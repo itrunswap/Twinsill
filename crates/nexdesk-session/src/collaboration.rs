@@ -104,6 +104,13 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         include_devices: bool,
     },
+    CreateVirtualDisplay {
+        width: u32,
+        height: u32,
+        fps: u32,
+        scale_percent: u32,
+    },
+    RemoveVirtualDisplay,
     SetPrivacyControl {
         feature: PrivacyFeature,
         enabled: bool,

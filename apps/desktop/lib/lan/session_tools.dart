@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import '../session/cascading_menu.dart';
 import '../session/session_display_controller.dart';
 import '../session/session_file_overlay.dart';
+import '../session/virtual_display.dart';
 import '../settings/workspace_preferences.dart';
 import '../ui/components/nd_components.dart';
 import 'clipboard_transfer.dart';
@@ -423,6 +424,33 @@ class SessionToolActions {
       await backend.request(viewer, {'operation': 'request_control'});
     } finally {
       _controlRequests.remove(key);
+    }
+  });
+
+  bool get canSetVirtualDisplay =>
+      session.displayAvailable &&
+      session.collaboration != null &&
+      session.canControl &&
+      session.info.canInput &&
+      !session.switchingDisplay &&
+      !session.info.mediaInterrupted &&
+      session.info.virtualDisplaySupported == true;
+
+  Future<void> setVirtualDisplay(bool enabled) => _run((backend, viewer) async {
+    if (!canSetVirtualDisplay ||
+        enabled == (session.info.virtualDisplayActive != null)) {
+      return;
+    }
+    try {
+      await backend.setVirtualDisplay(
+        viewer,
+        enabled ? virtualDisplaySpec(View.of(context)) : null,
+      );
+    } on CollaborationIssue catch (error) {
+      if (error.code == 'unavailable') {
+        throw const CollaborationIssue('virtual_display_unavailable');
+      }
+      rethrow;
     }
   });
 

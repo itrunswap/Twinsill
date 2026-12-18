@@ -73,6 +73,7 @@ pub(crate) struct Link {
     identity: HostIdentity,
     session_security: Arc<AtomicBool>,
     power_actions: Arc<AtomicBool>,
+    virtual_display: Arc<AtomicBool>,
     privacy: Arc<AtomicU32>,
     clipboard_sync: Arc<AtomicBool>,
     clipboard_media: Arc<AtomicBool>,
@@ -371,6 +372,7 @@ impl Context {
                 .expect("valid test host identity"),
             session_security: Arc::new(AtomicBool::new(false)),
             power_actions: Arc::new(AtomicBool::new(false)),
+            virtual_display: Arc::default(),
             privacy: Arc::default(),
             clipboard_sync: Arc::new(AtomicBool::new(false)),
             quick_files: Arc::default(),
@@ -383,6 +385,11 @@ impl Context {
 
     pub fn note_session_security(&self, security: Option<SessionSecurity>) {
         if let Some(link) = self.link() {
+            let security = security.as_ref();
+            link.virtual_display.store(
+                security.and_then(|s| s.virtual_display_supported) == Some(true),
+                Relaxed,
+            );
             let quick = match security.and_then(|s| s.quick_files) {
                 Some(1) if !link.capabilities.any_files() && link.files.is_some() => 1,
                 Some(3)
@@ -604,6 +611,7 @@ impl Context {
                         identity,
                         session_security: Arc::new(AtomicBool::new(false)),
                         power_actions: Arc::new(AtomicBool::new(false)),
+                        virtual_display: Arc::default(),
                         privacy: Arc::default(),
                         clipboard_sync: Arc::new(AtomicBool::new(false)),
                         quick_files: Arc::default(),
@@ -760,6 +768,13 @@ impl Context {
         }
         if matches!(request, Request::AskQuickFiles) && !link.quick_requestable.load(Relaxed) {
             return json!({"error":Problem::Unsupported});
+        }
+        if matches!(
+            request,
+            Request::CreateVirtualDisplay { .. } | Request::RemoveVirtualDisplay
+        ) && !link.virtual_display.load(Relaxed)
+        {
+            return json!({"error": Problem::Unsupported});
         }
         if let Request::SetPrivacyControl { feature, .. } = request
             && link.privacy.load(Relaxed) & feature as u32 == 0
@@ -1391,6 +1406,51 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn virtual_display_requires_an_explicit_capability_and_roundtrips() {
+        let (context, _commands) = Context::new(None);
+        let (rpc, mut peer) = crate::rpc::test_pipe::pair(1);
+        context.set_test_files(rpc, Capabilities::DISPLAY);
+        for request in [
+            Request::CreateVirtualDisplay {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                scale_percent: 100,
+            },
+            Request::RemoveVirtualDisplay,
+        ] {
+            let call = || {
+                context.remote(
+                    context.next(),
+                    context.link().unwrap(),
+                    request.clone(),
+                    false,
+                    0,
+                )
+            };
+            for bit in [None, Some(false)] {
+                context.note_session_security(Some(SessionSecurity {
+                    virtual_display_supported: bit,
+                    ..Default::default()
+                }));
+                assert_eq!(call().await, json!({"error":"unsupported"}));
+                assert!(peer.requests.try_recv().is_err());
+            }
+            context.note_session_security(Some(SessionSecurity {
+                virtual_display_supported: Some(true),
+                ..Default::default()
+            }));
+            let (reply, ()) = tokio::join!(call(), async {
+                let (id, req, _) = peer.request::<Request>().await;
+                assert_eq!(json!(req), json!(request));
+                peer.respond(id, &Ok::<_, Problem>(Reply::Ok), Vec::new())
+                    .await;
+            });
+            assert_eq!(reply["ok"]["kind"], "ok");
+        }
     }
 
     #[tokio::test]

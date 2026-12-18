@@ -17,7 +17,7 @@ use nexdesk_session::collaboration::{
 use tokio::sync::watch;
 
 use crate::{
-    desktop_session::{Choice, MonitorLookup, RemoteDesktop},
+    desktop_session::{Choice, MonitorLookup, RemoteDesktop, virtual_display},
     resolution::{Resolution, ResolutionWorker},
 };
 
@@ -99,6 +99,7 @@ enum Update {
     None,
     Quality,
     Clipboard,
+    Virtual(Option<virtual_display::Change>),
     Display(Option<(Choice, &'static str)>),
     Text(Option<InputLease<NativeInput>>),
 }
@@ -158,6 +159,12 @@ impl Collaboration {
         {
             clipboard.expire();
         }
+        if desktop.refresh_virtual(self.pipe.is_some())
+            && !self.display_busy
+            && self.alive.check().is_ok()
+        {
+            self.virtual_display(None, virtual_display::Work::Remove, peer, desktop);
+        }
         if !self.display_busy && self.resolution.expired() && self.alive.check().is_ok() {
             self.display(
                 None,
@@ -210,6 +217,10 @@ impl Collaboration {
                         if let Some((id, request, deadline)) = self.clipboard_queue.pop_front() {
                             self.start_clipboard(id, request, Arc::downgrade(peer), deadline);
                         }
+                    }
+                    Update::Virtual(change) => {
+                        self.display_busy = false;
+                        desktop.finish_virtual(change);
                     }
                     Update::Display(selected) => {
                         self.display_busy = false;
@@ -401,6 +412,26 @@ impl Collaboration {
                     .boxed(),
                 );
             }
+            Request::CreateVirtualDisplay {
+                width,
+                height,
+                fps,
+                scale_percent,
+            } => {
+                self.require_display()?;
+                let work = desktop.virtual_work(Some(nexdesk_platform::VirtualDisplaySpec {
+                    width,
+                    height,
+                    fps,
+                    scale_percent,
+                }))?;
+                self.virtual_display(Some(id), work, peer, desktop);
+            }
+            Request::RemoveVirtualDisplay => {
+                self.require_display()?;
+                let work = desktop.virtual_work(None)?;
+                self.virtual_display(Some(id), work, peer, desktop);
+            }
             Request::Modes { display } => {
                 self.require(Capabilities::DISPLAY)?;
                 if self.display_busy {
@@ -466,6 +497,39 @@ impl Collaboration {
                     id: Some(id),
                     reply: task.await,
                     update,
+                }
+            }
+            .boxed(),
+        );
+    }
+
+    fn virtual_display(
+        &mut self,
+        id: Option<u64>,
+        work: virtual_display::Work,
+        peer: &Arc<HostPeer>,
+        desktop: &mut RemoteDesktop,
+    ) {
+        self.display_busy = true;
+        desktop.begin_mode_change();
+        let peer = peer.clone();
+        let worker = self.resolution.clone();
+        let alive = self.alive.clone();
+        self.jobs.push(
+            async move {
+                let result = worker
+                    .run(move |resolution| work.run(resolution, &peer, || alive.check()))
+                    .await
+                    .and_then(|result| result);
+                let (reply, change) = match result {
+                    Ok(change) if change.failed => (Err(Problem::Unavailable), Some(change)),
+                    Ok(change) => (Ok(Reply::Ok), Some(change)),
+                    Err(error) => (Err(error), None),
+                };
+                Completed {
+                    id,
+                    reply,
+                    update: Update::Virtual(change),
                 }
             }
             .boxed(),

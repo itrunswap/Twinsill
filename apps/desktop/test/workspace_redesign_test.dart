@@ -1230,7 +1230,7 @@ void main() {
   });
 
   testWidgets(
-    'persists display preferences and only previews upcoming controls',
+    'persists display preferences including automatic virtual displays',
     (tester) async {
       await tester.binding.setSurfaceSize(const Size(960, 620));
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -1283,20 +1283,20 @@ void main() {
       await tester.pumpAndSettle();
       expect(prefs.get<bool>('chroma_444'), isFalse);
       expect(find.text('阶段 2'), findsNothing);
-      expect(find.text('计划支持'), findsOneWidget);
+      expect(find.text('计划支持'), findsNothing);
       for (final title in ['允许远控端开启隐私屏', '允许远控端静音本机扬声器', '允许远控端禁用本地键鼠']) {
         final control = tester.widget<NdSwitch>(setting(title));
         expect(control.value, isFalse);
         expect(control.onChanged, isNull);
       }
-      expect(find.text('虚拟屏幕'), findsOneWidget);
-      expect(setting('虚拟屏幕'), findsNothing);
-      expect(
-        find.byWidgetPredicate(
-          (w) => w is Tooltip && w.message?.startsWith('虚拟屏幕 · 计划支持') == true,
-        ),
-        findsOneWidget,
-      );
+      final autoDisplay = setting('连接时自动创建虚拟屏幕');
+      expect(tester.widget<NdSwitch>(autoDisplay).value, isFalse);
+      await tester.ensureVisible(autoDisplay);
+      await tester.tap(autoDisplay);
+      await tester.pumpAndSettle();
+      expect(prefs.autoVirtualDisplay, isTrue);
+      expect(prefs.forSession()['auto_virtual_display'], isTrue);
+      expect(setting('允许远控端创建虚拟屏幕'), findsOneWidget);
       expect(prefs.scaleCursor && prefs.hardwareDecode, isTrue);
       for (final label in ['缩放鼠标', '硬解优先']) {
         final control = setting(label);
