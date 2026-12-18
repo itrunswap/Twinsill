@@ -300,7 +300,7 @@ final class HostController extends ChangeNotifier {
   bool _checkingPermissions = false;
   bool _permissionGuideVisible = false;
   bool _permissionGuideShown = false;
-  bool _permissionPrompted = false;
+  final _requestedMacPermissions = <MacPermission>{};
   bool _restartReceiverForPermissions = false;
   bool _permissionRestartAttempted = false;
   bool _restartingForPermissions = false;

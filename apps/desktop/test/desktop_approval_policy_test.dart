@@ -132,6 +132,7 @@ void main() {
         );
       }
       expect(find.byType(NdSwitch), findsNWidgets(8));
+      expect(find.text('应用新策略'), findsNothing);
       expect(tester.widget<NdSwitch>(_switch('允许文件传输')).value, isTrue);
       expect(tester.widget<NdSwitch>(_switch('允许远程终端（PTY）')).value, isFalse);
       expect(find.text('文件访问范围'), findsOneWidget);
@@ -201,6 +202,54 @@ void main() {
 
   for (final old in [ApprovalPolicy.manual, ApprovalPolicy.password]) {
     testWidgets(
+      'applying the projected ${old.name} policy upgrades a writable profile once',
+      (tester) async {
+        final legacy = DesktopSettings(
+          approvalPolicy: old,
+          shareRoot: '/Users/shared',
+          permissions: const DesktopPermissions(
+            deviceAuthorization: false,
+            allowFileChanges: false,
+          ),
+        );
+        final host = HostController(MenuDesktopFixture(), defaultDirectory: '')
+          ..settings = legacy
+          ..loading = false;
+        addTearDown(host.dispose);
+        final changes = <DesktopSettings>[];
+        await tester.pumpWidget(_settings(host, changes: changes));
+        await _tap(
+          tester,
+          find.byKey(const ValueKey('settings-category-security')),
+        );
+        expect(changes, isEmpty);
+        expect(
+          find.textContaining(
+            old == ApprovalPolicy.password ? '仅远控免确认，传文件仍需本机同意' : '每次连接都需本机同意',
+          ),
+          findsOneWidget,
+        );
+        expect(find.textContaining('允许覆盖、改名和删除文件'), findsOneWidget);
+        await _tap(tester, find.text('应用新策略'));
+        expect(changes.single.toJson(), {
+          ...legacy.toJson(),
+          'approval_policy': old.desktopAdmission.value,
+          'permissions': {
+            ...legacy.permissions.toJson(),
+            'device_authorization': true,
+            'allow_file_changes': true,
+          },
+        });
+        expect(find.text('应用新策略'), findsNothing);
+        expect(find.textContaining('当前沿用旧版设置'), findsNothing);
+        await _tap(tester, find.byType(NdSelect<ApprovalPolicy>));
+        await _tap(tester, find.text(old.desktopAdmission.label).last);
+        expect(changes, hasLength(1));
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
       'legacy ${old.name} is projected until an explicit security save',
       (tester) async {
         final legacy = DesktopSettings(
@@ -209,6 +258,7 @@ void main() {
           shareRoot: '/Users/shared',
           downloadRoot: '/Users/inbox',
           permissions: const DesktopPermissions(
+            deviceAuthorization: false,
             outgoing: SessionPermissions.viewing,
             incoming: SessionPermissions(control: true, capabilities: 4 | 128),
           ),
@@ -239,8 +289,13 @@ void main() {
         expect(changes.single.toJson(), {
           ...legacy.toJson(),
           'approval_policy': old.desktopAdmission.value,
+          'permissions': {
+            ...legacy.permissions.toJson(),
+            'device_authorization': true,
+          },
         });
         expect(changes.single.permissions.allowFileChanges, isFalse);
+        expect(find.text('应用新策略'), findsNothing);
         expect(tester.takeException(), isNull);
       },
     );

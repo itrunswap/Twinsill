@@ -16,7 +16,9 @@ class HostFileAccessBar extends StatelessWidget {
     listenable: host,
     builder: (context, _) {
       final sessions = host.fileSessions.toList();
-      final quick = host.quickSessions.toList();
+      final quick = host.quickSessions
+          .where((item) => item.mode == QuickFiles.off)
+          .toList();
       if (sessions.isEmpty && quick.isEmpty) return const SizedBox.shrink();
       return Semantics(
         liveRegion: true,
@@ -41,47 +43,25 @@ class HostFileAccessBar extends StatelessWidget {
                       spacing: NdSpace.sm,
                       children: [
                         Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                item.mode == QuickFiles.off
-                                    ? '${item.peer} 申请本次传文件'
-                                    : '${item.peer} · ${item.mode.label}',
-                                style: NdTextStyle.label,
-                              ),
-                              Text(
-                                item.limit == QuickFiles.both
-                                    ? '双向允许对方取回本次连接中复制的文件。不会开放目录浏览。'
-                                    : '对方只能发送到本机收件目录，同名保留两份。',
-                                style: NdTextStyle.caption,
-                              ),
-                            ],
+                          child: Text(
+                            '${item.peer} 申请本次传文件',
+                            style: NdTextStyle.label,
                           ),
                         ),
-                        if (item.mode == QuickFiles.off &&
-                            item.limit == QuickFiles.both)
-                          NdButton(
-                            size: NdButtonSize.sm,
-                            onPressed: () =>
-                                host.setQuickFiles(item.id, QuickFiles.both),
-                            child: const Text('允许双向'),
+                        NdButton(
+                          size: NdButtonSize.sm,
+                          onPressed: () =>
+                              host.setQuickFiles(item.id, item.limit),
+                          child: Text(
+                            item.limit == QuickFiles.both ? '允许双向' : '允许接收',
                           ),
-                        if (item.mode != QuickFiles.receive)
-                          NdButton(
-                            size: NdButtonSize.sm,
-                            onPressed: () =>
-                                host.setQuickFiles(item.id, QuickFiles.receive),
-                            child: const Text('仅接收'),
-                          ),
+                        ),
                         NdButton(
                           size: NdButtonSize.sm,
                           variant: NdButtonVariant.danger,
                           onPressed: () =>
                               host.setQuickFiles(item.id, QuickFiles.off),
-                          child: Text(
-                            item.mode == QuickFiles.off ? '拒绝' : '停止传文件',
-                          ),
+                          child: const Text('拒绝'),
                         ),
                       ],
                     ),
@@ -98,23 +78,18 @@ class HostFileAccessBar extends StatelessWidget {
   Widget _row(BuildContext context, HostFileAccess session) {
     final scope = switch (session.share) {
       null => '范围未知',
-      '' => '本机全部可用目录',
+      '' => '全部目录',
       final path => path,
     };
     final status = session.starting ? '正在连接文件管理' : '正在访问本机文件';
-    final label = '${session.peer} · $status';
-    final detail = [
-      fileAccessLabel(session.capabilities, changes: session.changes),
-      if (session.unattended) '免确认',
-      scope,
-    ].join(' · ');
+    final label = '${session.peer} $status';
     return Row(
       key: ValueKey(session.id),
       spacing: NdSpace.sm,
       children: [
         Expanded(
           child: Tooltip(
-            message: '$label\n$detail',
+            message: '$label\n$scope',
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -125,7 +100,7 @@ class HostFileAccessBar extends StatelessWidget {
                   style: NdTextStyle.label,
                 ),
                 Text(
-                  detail,
+                  scope,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: NdTextStyle.caption,
@@ -138,7 +113,7 @@ class HostFileAccessBar extends StatelessWidget {
           size: NdButtonSize.sm,
           variant: NdButtonVariant.danger,
           onPressed: () => host.stopFileAccess(session.id),
-          child: const Text('停止文件访问'),
+          child: const Text('停止访问'),
         ),
       ],
     );

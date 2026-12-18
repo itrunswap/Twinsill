@@ -1,3 +1,4 @@
+import '../lan/native_collaboration.dart' show canWriteFiles;
 import 'directory_origin.dart';
 import 'session_permissions.dart';
 import 'transport_engine.dart';
@@ -7,7 +8,7 @@ enum ApprovalPolicy {
   passwordAccess('password_access', '输入密码直接连接', '密码正确即可按下方权限远控和传文件。'),
   manual('manual', '手动同意', '每次连接由本机批准。'),
   trustedDevices('trusted_devices', '每次连接需本机同意', '同意时可记住设备，30 天内已授权的操作免确认。'),
-  password('password', '密码直连，仅限桌面', '旧设置下仅远控免确认。保存来访设置后，密码验证也适用于文件传输。'),
+  password('password', '密码直连，仅限桌面', '当前沿用旧版设置，仅远控免确认，传文件仍需本机同意。'),
   trustedOnly('trusted_only', '仅允许可信设备连接', '仅已信任的设备可凭密码连接，权限限于此前批准的范围。');
 
   const ApprovalPolicy(this.value, this.label, this.description);
@@ -160,10 +161,28 @@ final class DesktopSettings {
   String? activeDirectory(String defaultDirectory) =>
       normalizeDirectoryOrigin(useSelfHosted ? directory : defaultDirectory);
 
-  String get accessNotice => switch (approvalPolicy) {
-    ApprovalPolicy.manual => '旧设置仍逐次确认。保存来访设置后，已信任的设备可免确认。',
-    _ => approvalPolicy.description,
-  };
+  String get accessNotice {
+    final notice = switch (approvalPolicy) {
+      ApprovalPolicy.password =>
+        '${approvalPolicy.description}点击「应用新策略」或修改来访权限后，传文件也可凭密码直连。',
+      ApprovalPolicy.manual =>
+        '当前沿用旧版设置，每次连接都需本机同意。点击「应用新策略」或修改来访权限后，可信设备在已授权范围内免确认。',
+      _ => null,
+    };
+    if (notice == null) return approvalPolicy.description;
+    final ask =
+        fileAccessScope == FileAccessScope.askEachTime ||
+        fileAccessScope == FileAccessScope.shareRoot &&
+            shareRoot.trim().isEmpty;
+    final enableChanges =
+        canWriteFiles(permissions.incoming.capabilities) &&
+        !permissions.allowFileChanges;
+    return [
+      notice,
+      if (ask) '文件管理仍需逐次确认。',
+      if (enableChanges) '应用或重选当前策略还将允许覆盖、改名和删除文件。',
+    ].join();
+  }
 
   DesktopSettings withLanListener({
     bool? useSelfHosted,

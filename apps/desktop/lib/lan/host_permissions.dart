@@ -133,7 +133,7 @@ extension MacHostPermissions on HostController {
 
   Future<MacPermissionStatus> _systemPermissions(
     MacPermission? request, {
-    bool initial = false,
+    bool openSettings = false,
   }) async {
     if (_permissions case final callback?) return callback(request);
     final result = await _permissionChannel!
@@ -141,7 +141,7 @@ extension MacHostPermissions on HostController {
           request == null ? 'status' : 'request',
           request == null
               ? null
-              : {'permission': request.name, 'openSettings': !initial},
+              : {'permission': request.name, 'openSettings': openSettings},
         )
         .timeout(Duration(seconds: request == null ? 6 : 60));
     return _parsePermissions(result);
@@ -158,8 +158,7 @@ extension MacHostPermissions on HostController {
     try {
       return (await _freshPermissions()).recording;
     } on Object catch (error) {
-      // An optional helper failure must not prevent a native request when
-      // both the application and the live receiver report a denial.
+      // Keep the guide available if both live probes report a denial.
       if (result == null || error is! Exception && error is! StateError) {
         rethrow;
       }
@@ -254,10 +253,7 @@ extension MacHostPermissions on HostController {
 
   // The live receiver is authoritative. A system grant may justify restarting
   // it, but never implies the running receiver can already capture the screen.
-  Future<void> checkSystemPermissions({
-    MacPermission? request,
-    bool initial = false,
-  }) async {
+  Future<void> checkSystemPermissions({MacPermission? request}) async {
     if (_disposed ||
         !supportsMacPermissions ||
         _current == null ||
@@ -278,22 +274,20 @@ extension MacHostPermissions on HostController {
     final before = (_permissionStatus, _permissionIssue, recordingGranted);
     _checkingPermissions = true;
     _requestingPermission = request != null;
+    final openSettings =
+        request != null && !_requestedMacPermissions.add(request);
     if (request != null) {
-      _permissionPrompted = true;
-      if (!initial) {
-        _permissionGrace?.cancel();
-        _permissionGrace = Timer(const Duration(seconds: 90), () {
-          _permissionGrace = null;
-          _updatePermissionPolling();
-        });
-      }
+      _permissionGrace?.cancel();
+      _permissionGrace = Timer(const Duration(seconds: 90), () {
+        _permissionGrace = null;
+        _updatePermissionPolling();
+      });
       _notify();
     }
-    MacPermission? prompt;
     try {
       final system = request == null
           ? null
-          : await _systemPermissions(request, initial: initial);
+          : await _systemPermissions(request, openSettings: openSettings);
       if (!current()) return;
       final status = await _probeMacPermissions();
       if (!current()) return;
@@ -312,7 +306,7 @@ extension MacHostPermissions on HostController {
       if (!status.recording) _permissionRestartAttempted = false;
       _restartReceiverForPermissions = false;
       if (request != null &&
-          !initial &&
+          openSettings &&
           !status.granted(request) &&
           !system!.granted(request) &&
           _openPrivacy != null &&
@@ -321,14 +315,6 @@ extension MacHostPermissions on HostController {
         _permissionIssue = '请打开「系统设置 → 隐私与安全性 → ${request.label}」，允许邻窗访问。';
       }
       if (!current()) return;
-      if (!_permissionPrompted && !_permissionGuideShown) {
-        if (!status.recording) {
-          prompt = MacPermission.recording;
-        } else if (settings.permissions.incoming.control &&
-            !status.accessibility) {
-          prompt = MacPermission.accessibility;
-        }
-      }
       if (previous != null && previous.recording != status.recording ||
           status.recording &&
               (_recordingDenied ||
@@ -362,9 +348,6 @@ extension MacHostPermissions on HostController {
           _notify();
         }
       }
-    }
-    if (current() && prompt != null) {
-      await checkSystemPermissions(request: prompt, initial: true);
     }
   }
 }

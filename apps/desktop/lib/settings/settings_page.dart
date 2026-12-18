@@ -574,6 +574,7 @@ class SettingsPage extends StatelessWidget {
     final incoming = permissions.incoming;
     final caps = incoming.capabilities;
     final admission = config.approvalPolicy.desktopAdmission;
+    final legacy = config.approvalPolicy != admission;
     final trustedOnly = admission == ApprovalPolicy.trustedOnly;
     final files = caps & HostRequest.transferMask;
     final restrictedFolder =
@@ -591,6 +592,15 @@ class SettingsPage extends StatelessWidget {
           deviceAuthorization: true,
           allowFileChanges: next.permissions.allowFileChanges,
         ),
+      ),
+    );
+
+    Future<void> applyAdmission(ApprovalPolicy value) => save(
+      config.withLanListener(
+        approvalPolicy: value,
+        permissions: legacy && value == admission
+            ? permissions.withIncoming(incoming, changes: true)
+            : permissions,
       ),
     );
 
@@ -640,20 +650,34 @@ class SettingsPage extends StatelessWidget {
         _row(
           '连接确认方式',
           config.accessNotice,
-          NdSelect<ApprovalPolicy>(
-            width: 216,
-            value: admission,
-            options: {
-              for (final item in ApprovalPolicy.values)
-                if (item == item.desktopAdmission) item: item.label,
-            },
-            onChanged: enabled
-                ? (value) {
-                    if (value != null && value != config.approvalPolicy) {
-                      save(config.withLanListener(approvalPolicy: value));
-                    }
-                  }
-                : null,
+          Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.end,
+            spacing: NdSpace.xs,
+            children: [
+              NdSelect<ApprovalPolicy>(
+                width: 216,
+                value: admission,
+                options: {
+                  for (final item in ApprovalPolicy.values)
+                    if (item == item.desktopAdmission) item: item.label,
+                },
+                onChanged: enabled
+                    ? (value) {
+                        if (value != null && value != config.approvalPolicy) {
+                          applyAdmission(value);
+                        }
+                      }
+                    : null,
+              ),
+              if (legacy)
+                NdButton(
+                  variant: NdButtonVariant.ghost,
+                  size: NdButtonSize.sm,
+                  onPressed: enabled ? () => applyAdmission(admission) : null,
+                  child: const Text('应用新策略'),
+                ),
+            ],
           ),
         ),
         _row(

@@ -53,7 +53,7 @@ class MacPermissionGuideDialog extends StatelessWidget {
             children: [
               Expanded(
                 child: Text(
-                  issue ?? '授权后自动生效，无需重启',
+                  issue ?? '授权后自动检测。开启屏幕录制时，若系统提示请点击“退出并重新打开”。',
                   style: NdTextStyle.caption.copyWith(
                     color: issue == null
                         ? palette.textSecondary
@@ -72,19 +72,19 @@ class MacPermissionGuideDialog extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           spacing: NdSpace.md,
           children: [
-            _permissionRow(
-              context,
-              MacPermission.recording,
-              host.recordingGranted ? true : status?.recording,
-            ),
             if (host.settings.permissions.incoming.control) ...[
-              Divider(height: 1, color: palette.border),
               _permissionRow(
                 context,
                 MacPermission.accessibility,
                 status?.accessibility,
               ),
+              Divider(height: 1, color: palette.border),
             ],
+            _permissionRow(
+              context,
+              MacPermission.recording,
+              host.recordingGranted ? true : status?.recording,
+            ),
           ],
         ),
       );
