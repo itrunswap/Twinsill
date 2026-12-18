@@ -34,6 +34,38 @@ use windows_sys::Win32::{
 
 use crate::{Injector, Input, InputError, Region};
 
+/// Match the desktop runner even when Downloads points to an offline drive.
+/// The caller checks the chosen path separately, without falling back to a
+/// different location when the shell or drive is unavailable.
+pub fn downloads_directory() -> Option<std::path::PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf, ptr::null_mut};
+    use windows_sys::Win32::{
+        Globalization::lstrlenW,
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_Downloads, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath},
+    };
+
+    let mut raw = null_mut();
+    // SAFETY: The GUID and out pointer are valid for the call. The null
+    // token selects the current user. On success the shell returns an allocated
+    // NUL-terminated UTF-16 buffer which we copy before releasing it.
+    unsafe {
+        let status = SHGetKnownFolderPath(
+            &FOLDERID_Downloads,
+            KF_FLAG_DONT_VERIFY as u32,
+            null_mut(),
+            &mut raw,
+        );
+        let path = (status >= 0 && !raw.is_null()).then(|| {
+            let units = std::slice::from_raw_parts(raw, lstrlenW(raw) as usize);
+            PathBuf::from(OsString::from_wide(units))
+        });
+        // SHGetKnownFolderPath requires this even on failure, and null is safe.
+        CoTaskMemFree(raw.cast());
+        path.filter(|path| path.is_absolute())
+    }
+}
+
 pub fn file_volumes() -> Vec<std::path::PathBuf> {
     use windows_sys::Win32::{
         Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives},

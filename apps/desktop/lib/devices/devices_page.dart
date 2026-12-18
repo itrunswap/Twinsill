@@ -9,6 +9,7 @@ import '../connection/password_policy.dart';
 import '../lan/host_controller.dart';
 import '../lan/native_desktop.dart';
 import '../lan/session_tools.dart';
+import '../session/cascading_menu.dart';
 import '../settings/workspace_preferences.dart';
 import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
@@ -160,7 +161,7 @@ class _DevicesPageState extends State<DevicesPage> {
 
   NdBadge? _sessionBadge(_DeviceEntry entry, WallSession? session) =>
       switch (session?.inWindow) {
-        true => const NdBadge('远控中', tone: NdBadgeTone.green),
+        true => const NdBadge('会话中', tone: NdBadgeTone.green),
         false => const NdBadge('屏幕墙', tone: NdBadgeTone.blue),
         null when _external(entry) => const NdBadge(
           '屏幕墙',
@@ -482,6 +483,7 @@ class _DevicesPageState extends State<DevicesPage> {
     final status = _status(entry, session);
     final sessionBadge = _sessionBadge(entry, session);
     final device = entry.device;
+    final idle = !widget.connecting && session?.handoff != true;
     return _WorkbenchDevice(
       key: ValueKey(('devices-item', entry.target)),
       entry: entry,
@@ -491,9 +493,12 @@ class _DevicesPageState extends State<DevicesPage> {
       sessionBadge: sessionBadge,
       fileConnected: _fileConnected(entry),
       open: open,
-      control: widget.connecting || session?.handoff == true
-          ? null
-          : () => widget.onConnect(device, DeviceConnectionMode.control),
+      control: idle
+          ? () => widget.onConnect(device, DeviceConnectionMode.control)
+          : null,
+      view: idle && session?.inWindow != true
+          ? () => widget.onConnect(device, DeviceConnectionMode.view)
+          : null,
       files: widget.connecting || !widget.canRequestFiles
           ? null
           : () => widget.onConnect(device, DeviceConnectionMode.files),

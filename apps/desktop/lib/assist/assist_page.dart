@@ -8,9 +8,9 @@ import '../connection/desktop_settings.dart';
 import '../connection/device_id.dart';
 import '../connection/password_policy.dart';
 import '../connection/target_validator.dart';
+import '../devices/device_history.dart' show recentTarget;
 import '../devices/device_identity.dart';
 import '../devices/devices_page.dart' show DeviceConnectionMode;
-import '../lan/connection_password.dart';
 import '../lan/host_controller.dart';
 import '../lan/native_desktop.dart' show RecentDevice;
 import '../settings/workspace_preferences.dart';
@@ -18,6 +18,7 @@ import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
 import '../ui/workspace_widgets.dart';
 import 'connection_mode_menu.dart';
+import 'mac_permission_panel.dart';
 
 part 'assist_components.dart';
 
@@ -31,7 +32,6 @@ typedef AssistTarget = ({
   String address,
   String port,
   String code,
-  bool security,
   bool? remember,
 });
 
@@ -49,6 +49,7 @@ class AssistPage extends StatefulWidget {
     this.layout = AssistLayout.stacked,
     this.recentDevices = const [],
     this.recentOnline,
+    this.recentConnected,
     this.onConnectRecent,
     this.onViewAllDevices,
     this.canRequestFiles = false,
@@ -64,6 +65,7 @@ class AssistPage extends StatefulWidget {
   final Future<void> Function(AssistTarget, DeviceConnectionMode) onConnect;
   final List<RecentDevice> recentDevices;
   final bool? Function(RecentDevice)? recentOnline;
+  final bool Function(RecentDevice)? recentConnected;
   final void Function(RecentDevice, DeviceConnectionMode)? onConnectRecent;
   final VoidCallback? onViewAllDevices;
   final bool canRequestFiles;
@@ -87,7 +89,6 @@ class _AssistPageState extends State<AssistPage> {
   bool _localAddressVisible = false;
   bool _localPasswordVisible = false;
   bool _remotePasswordVisible = false;
-  bool _remoteSecurity = false;
   bool _rotating = false;
   bool _rememberPassword = true;
 
@@ -109,7 +110,6 @@ class _AssistPageState extends State<AssistPage> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.active && !widget.active) {
       _password.clear();
-      _remoteSecurity = false;
       _localAddressVisible = _localPasswordVisible = _remotePasswordVisible =
           false;
     }
@@ -134,7 +134,6 @@ class _AssistPageState extends State<AssistPage> {
       address: _lan ? lan.address : _id.text.replaceAll(RegExp(r'\s'), ''),
       port: _lan ? lan.port : '',
       code: _password.text,
-      security: _remoteSecurity,
       remember: widget.rememberPasswords && _rememberPassword,
     );
   }
@@ -143,7 +142,7 @@ class _AssistPageState extends State<AssistPage> {
     final validator = widget.validator;
     if (validator == null ||
         widget.connecting ||
-        !isSecurityPassword(_password.text)) {
+        !isConnectionPassword(_password.text)) {
       return false;
     }
     final target = _target;
@@ -160,7 +159,6 @@ class _AssistPageState extends State<AssistPage> {
     setState(() {
       _mode = mode;
       _password.clear();
-      _remoteSecurity = false;
       _localAddressVisible = _localPasswordVisible = _remotePasswordVisible =
           false;
     });
@@ -193,7 +191,6 @@ class _AssistPageState extends State<AssistPage> {
     final target = _target;
     setState(() {
       _password.clear();
-      _remoteSecurity = false;
       _remotePasswordVisible = false;
     });
     await widget.onConnect(target, mode);
@@ -284,6 +281,8 @@ class _AssistPageState extends State<AssistPage> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               spacing: gap,
               children: [
+                if (widget.host case final host? when host.needsPermissionSetup)
+                  MacPermissionPanel(host: host),
                 if (sideBySide)
                   IntrinsicHeight(
                     child: Row(
@@ -319,8 +318,10 @@ class _AssistPageState extends State<AssistPage> {
         .take(AssistPage.recentLimitFor(widget.layout))
         .toList(growable: false);
     Widget card(RecentDevice device) => _RecentDeviceCard(
+      key: ValueKey(recentTarget(device)),
       device: device,
       online: widget.recentOnline?.call(device),
+      connected: widget.recentConnected?.call(device) == true,
       canRequestFiles: widget.canRequestFiles,
       connect: widget.connecting ? null : widget.onConnectRecent,
     );
@@ -457,6 +458,7 @@ class _AssistPageState extends State<AssistPage> {
         endpoint != null &&
         issue == null &&
         (_lan || host?.directoryStatus == 'online');
+    final checkPermissions = ready && host?.needsPermissionSetup == true;
     return _LocalCard(
       lan: _lan,
       sideBySide: sideBySide,
@@ -464,12 +466,18 @@ class _AssistPageState extends State<AssistPage> {
       status: NdBadge(
         confirming
             ? '确认中'
+            : checkPermissions
+            ? '待授权'
             : ready
             ? '可连接'
             : host != null && !enabled
             ? '已关闭'
             : '未就绪',
-        tone: ready ? NdBadgeTone.green : NdBadgeTone.neutral,
+        tone: checkPermissions
+            ? NdBadgeTone.amber
+            : ready
+            ? NdBadgeTone.green
+            : NdBadgeTone.neutral,
         dot: true,
       ),
       copy: NdButton(
@@ -541,7 +549,7 @@ class _AssistPageState extends State<AssistPage> {
       fieldKey: const ValueKey('assist-password'),
       label: '连接密码',
       height: buttonHeight,
-      hint: '输入临时密码或安全密码',
+      hint: '请输入连接密码',
       controller: _password,
       focusNode: _passwordFocus,
       enabled: !widget.connecting,
@@ -573,15 +581,6 @@ class _AssistPageState extends State<AssistPage> {
     final fontSize = NdTextStyle.button.fontSize!;
     final scale = MediaQuery.textScalerOf(context).scale(fontSize) / fontSize;
     final actionWidth = width / math.max(1.0, scale);
-    final inlineChoice = !sideBySide && actionWidth >= 568;
-    final securityChoice = isTemporaryPassword(_password.text)
-        ? SecurityPasswordChoice(
-            value: _remoteSecurity,
-            onChanged: widget.connecting
-                ? null
-                : (value) => setState(() => _remoteSecurity = value),
-          )
-        : null;
     return _RemoteCard(
       sideBySide: sideBySide,
       children: [
@@ -598,17 +597,10 @@ class _AssistPageState extends State<AssistPage> {
           target,
           password,
         ],
-        if (!inlineChoice && securityChoice != null) securityChoice,
         if (!sideBySide && actionWidth >= 440)
           Row(
             spacing: NdSpace.sm,
-            children: [
-              remember,
-              if (inlineChoice && securityChoice != null) securityChoice,
-              const Spacer(),
-              files,
-              connect,
-            ],
+            children: [remember, const Spacer(), files, connect],
           )
         else
           Wrap(

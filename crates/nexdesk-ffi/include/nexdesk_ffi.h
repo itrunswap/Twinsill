@@ -148,9 +148,11 @@ bool nexdesk_m1_copy_bgra(uint64_t id, uint32_t width, uint32_t height,
  * Status 20 means the local device authorization key could not be loaded or created.
  * Status 21 means the OS password store is unavailable. Status 22 requires a protocol upgrade.
  * Statuses 23 and 24 mean engine mismatch and WebRTC unavailable respectively.
+ * Statuses 52 and 53 identify explicit desktop denial and approval timeout.
+ * Status 10 remains an ambiguous refusal when the peer provides no reason.
  * Statuses 25–36 identify Native UDP failures. Status 37 means engine settings are unavailable.
  * flags: 1 requests control, 2 remembers the credential, 4 uses a stored credential.
- * 32 selects the security credential when sending a manually entered password.
+ * Passwords are matched automatically. Bit 32 is a compatibility hint for old hosts only.
  * 64 advertises local cursor rendering. Use only if nexdesk_m2_cursor_port is present.
  * 16 accepts a password-authenticated host on first use when identity storage is available.
  * An existing host identity is always verified. Flag 8 uses device authorization with M3/M4.
@@ -218,6 +220,10 @@ uint64_t nexdesk_m4_connect(const uint8_t *request, size_t length);
 /* Opens a file-only sibling of an authenticated desktop viewer. Returns 0
  * when the source is unavailable or has no file permissions. */
 uint64_t nexdesk_m4_connect_files(uint64_t source);
+/* Explicit file-manager action only. If the desktop has no file grant,
+ * request one on a separate connection subject to the host's approval policy.
+ * A partial grant remains partial. Does not modify the desktop grant. */
+uint64_t nexdesk_m4_request_files(uint64_t source);
 
 #ifdef __cplusplus
 }

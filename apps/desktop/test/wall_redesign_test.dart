@@ -167,7 +167,7 @@ void main() {
         await tester.pump();
         await tester.tap(find.byKey(const ValueKey('assist-connect')));
         await tester.pump();
-        expect(find.text('正在打开远控窗口…'), findsOneWidget);
+        expect(find.text('正在寻找设备…'), findsOneWidget);
         await tester.pumpAndSettle();
 
         expect(native.attempts, [('192.168.1.7', true)]);
@@ -214,7 +214,8 @@ void main() {
   testWidgets(
     'device viewing opens read-only and reuses the window until docked',
     (tester) async {
-      final native = _ConnectionDesktop(saved: [_savedDevice(7, '观察工作站')]);
+      final native = _ConnectionDesktop(saved: [_savedDevice(7, '观察工作站')])
+        ..info = const DesktopInfo(canInput: false);
       final calls = _recordWindowCalls(tester);
       await _mountShell(
         tester,
@@ -226,7 +227,10 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(NdTappable, '观察工作站'));
       await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(NdButton, '仅观看'));
+      expect(find.text('仅观看'), findsNothing);
+      await tester.tap(find.widgetWithText(NdButton, '更多'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('仅观看'));
       await tester.pumpAndSettle();
 
       expect(native.attempts, [('192.168.1.7', false)]);
@@ -234,40 +238,40 @@ void main() {
       final launch = SessionWindowLaunch.decode(
         opened.arguments['launch'] as String,
       );
-      expect(launch.controlPaused, isTrue);
+      // A view-only grant has no input permission to pause locally.
+      expect(launch.controlPaused, isFalse);
       expect(launch.fromWall, isTrue);
-      expect(find.text('远控中'), findsNWidgets(2));
-      expect(find.widgetWithText(NdButton, '仅观看'), findsNothing);
-
-      for (final action in ['聚焦远控', '加入屏幕墙']) {
-        await tester.tap(find.widgetWithText(NdButton, action));
-        await tester.pumpAndSettle();
-        expect(
-          tester
-              .widget<WorkspaceSidebar>(find.byType(WorkspaceSidebar))
-              .destination,
-          WorkspaceDestination.devices,
-        );
-      }
+      expect(find.text('会话中'), findsNWidgets(2));
+      expect(find.text('仅观看'), findsNothing);
+      expect(find.widgetWithText(NdButton, '加入屏幕墙'), findsNothing);
+      await tester.tap(find.widgetWithText(NdButton, '返回会话'));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<WorkspaceSidebar>(find.byType(WorkspaceSidebar))
+            .destination,
+        WorkspaceDestination.devices,
+      );
       expect(native.attempts, hasLength(1));
       expect(
         calls
             .where((call) => call.method == 'focus')
             .map((call) => call.arguments),
-        [launch.viewer, launch.viewer],
+        [launch.viewer],
       );
 
       await _notifyWindow(tester, 'acceptDock', [
         launch.viewer,
         launch.viewer,
-        true,
+        false,
         false,
         'remote',
       ]);
       await tester.pumpAndSettle();
       final wall = tester.widget<WallPage>(find.byType(WallPage)).wall;
       expect(wall.wallCount, 1);
-      expect(wall.tiles.single.controlPaused, isTrue);
+      expect(wall.tiles.single.controlPaused, isFalse);
+      expect(wall.tiles.single.canControl, isFalse);
       expect(wall.tiles.single.imeModeOverride, RemoteImeMode.remote);
       expect(wall.tiles.single.clipboard.enabled, isFalse);
       expect(
@@ -301,7 +305,7 @@ void main() {
     await tester.tap(find.widgetWithText(NdButton, '文件传输'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 250));
-    expect(find.text('正在建立文件连接…'), findsOneWidget);
+    expect(find.text('正在寻找设备…'), findsOneWidget);
     await tester.tap(find.widgetWithText(NdButton, '取消'));
     await tester.pumpAndSettle();
     await tester.pumpWidget(const SizedBox.shrink());
@@ -799,12 +803,10 @@ void main() {
       expect(SessionQualityPreset.of(automatic), p);
       final limited = preferences.withValue('bandwidth', 5).videoQuality();
       expect(limited.maxMbps, 5);
-      expect(SessionQualityPreset.of(limited), isNull);
+      expect(SessionQualityPreset.of(limited), p);
+      expect(limited.manualBandwidth, isTrue);
       for (final cap in [1, 5, 80, p.mbps]) {
-        expect(
-          SessionQualityPreset.of(quality.withMaxMbps(cap)),
-          cap == null || cap == p.mbps ? p : null,
-        );
+        expect(SessionQualityPreset.of(quality.withMaxMbps(cap)), p);
       }
       expect(
         SessionQualityPreset.of(
@@ -820,6 +822,73 @@ void main() {
       isNull,
     );
   });
+
+  test('video presets are local, survive overrides and handle old settings', () {
+    final prefs = const WorkspacePreferences({
+      'quality': 2,
+      'bandwidth': 20,
+      'fps': 160,
+      'fixed_fps': true,
+      'chroma_444': false,
+      'low_latency': true,
+    });
+    final changed = prefs.videoQuality();
+    expect(changed.presetLabel, '高清');
+    expect(changed.maxMbps, 20);
+    expect(changed.toJson(), isNot(contains('selected_preset')));
+    final stored = SavedSessionPreset(quality: changed).toJson();
+    expect(stored['quality'], containsPair('selected_preset', 'high'));
+    final restored = SavedSessionPreset.fromJson(stored).quality!;
+    expect(restored.presetLabel, '高清');
+    expect(restored.matches(changed), isTrue);
+    final reset = restored.selectPreset(SessionQualityPreset.high);
+    expect(reset.maxMbps, 12);
+    expect(reset.fps, 160);
+    expect(reset.fixedFps && reset.lowLatency, isTrue);
+    expect(reset.chroma444, isFalse);
+    expect(reset.manualBandwidth, isFalse);
+    // Older clients saved only effective parameters. Preserve unusual values
+    // until the user chooses a preset. Don't guess the source of a 20 Mbps cap.
+    final legacy = VideoQuality.fromPreference(changed.toJson());
+    expect(legacy.presetLabel, '已手动调整');
+    expect(legacy.maxMbps, 20);
+    expect(legacy.withCaps(fps: 60).presetLabel, '已手动调整');
+    expect(VideoQuality.fromPreference(reset.toJson()).presetLabel, '高清');
+    expect(prefs.withValue('quality', 3).videoQuality().maxMbps, 24);
+    expect(prefs.videoQuality().maxMbps, 20);
+  });
+
+  test(
+    'auto FPS excludes fixed mode and uses the negotiated frame ceiling',
+    () {
+      final prefs = const WorkspacePreferences({'fps': 160, 'fixed_fps': true})
+          .withValue('fps', 0);
+      expect(prefs.toJson()['fixed_fps'], false);
+      expect(prefs.withValue('fixed_fps', true).enabled('fixed_fps'), false);
+      final automatic = prefs.videoQuality();
+      expect(automatic.fps, 0);
+      expect(automatic.withCaps(fixedFps: true).fixedFps, false);
+      final ack = automatic.withCaps(fps: 60);
+      expect(automatic.accepts(ack), isTrue);
+      expect(automatic.confirmedLimit(ack), 60);
+      expect(VideoQuality.frameRateOptions(0, limit: 60).keys, [0, 30, 60]);
+      final requested = automatic.withCaps(fps: 160);
+      expect(requested.accepts(ack), isFalse);
+      expect(requested.confirmedLimit(ack), 60);
+      expect(requested.confirmedLimit(null), isNull);
+      expect(ack.confirmedLimit(ack), isNull);
+      expect(ack.withCaps(fixedFps: true).withCaps(fps: 0).fixedFps, false);
+      expect(VideoQuality.frameRateOptions(24).keys, [
+        0,
+        24,
+        30,
+        60,
+        144,
+        160,
+        240,
+      ]);
+    },
+  );
 
   test(
     'video quality only writes enabled flags and reads previous presets',
@@ -984,6 +1053,67 @@ void main() {
   );
 
   testWidgets(
+    'focused quality menu retains HD, resets only its cap and preserves auto FPS',
+    (tester) async {
+      final native = MenuDesktopFixture();
+      final wall = WallController(native, onEnded: (_) {});
+      try {
+        final session = await _focusWall(tester, wall);
+        await _tap(tester, '显示');
+        await _tap(tester, '画质调整');
+        await _tap(tester, '高清', option: true);
+        await _tap(tester, '显示');
+        await _tap(tester, '高级设置');
+        await _tap(tester, '带宽限制');
+        await _tap(tester, '20 Mbps');
+        expect(session.preferredQuality.maxMbps, 20);
+        expect(session.preferredQuality.presetLabel, '高清');
+        await _tap(tester, '显示');
+        await _tap(tester, '画面帧率');
+        final pending = native.collaboration.pendingQuality = Completer();
+        await _tap(tester, '自动', option: true);
+        final requested = native.collaboration.qualities.last;
+        expect(requested.fps, 0);
+        pending.complete(requested.withCaps(fps: 60));
+        await tester.pumpAndSettle();
+        await _tap(tester, '显示');
+        await _tap(tester, '画面帧率');
+        expect(find.text('被控端当前上限 60 FPS'), findsOneWidget);
+        expect(find.text('160 FPS'), findsNothing);
+        expect(
+          tester
+              .widget<NdMenuItem>(find.widgetWithText(NdMenuItem, '自动'))
+              .selected,
+          isTrue,
+        );
+        await _tap(tester, '高级设置');
+        expect(
+          tester
+              .widget<NdMenuItem>(find.widgetWithText(NdMenuItem, '固定帧率'))
+              .onPressed,
+          isNull,
+        );
+        expect(find.text('20 Mbps（手动）'), findsOneWidget);
+        await _tap(tester, '画质调整');
+        expect(find.text('自定义'), findsNothing);
+        expect(
+          tester
+              .widget<NdMenuItem>(find.widgetWithText(NdMenuItem, '高清'))
+              .selected,
+          isTrue,
+        );
+        await _tap(tester, '恢复高清默认值');
+        expect(session.preferredQuality.maxMbps, 12);
+        expect(session.preferredQuality.fps, 0);
+        expect(session.preferences.videoQuality().fps, 30);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        wall.dispose();
+      }
+    },
+  );
+
+  testWidgets(
     'focus cascade applies fps and bandwidth and rolls back a physical trial on leaving',
     (tester) async {
       final native = MenuDesktopFixture();
@@ -991,12 +1121,10 @@ void main() {
       try {
         final session = await _focusWall(tester, wall);
         await _tap(tester, '显示');
-        await _tap(tester, '画面刷新率');
-        expect(
-          find.widgetWithText(NdMenuInfo, '360Hz · 上限 240Hz'),
-          findsOneWidget,
-        );
-        await _tap(tester, '144Hz');
+        await _tap(tester, '画面帧率');
+        expect(find.textContaining('360Hz'), findsNothing);
+        expect(find.text('160 FPS'), findsOneWidget);
+        await _tap(tester, '144 FPS');
         expect(session.appliedQuality?.fps, 144);
         await _tap(tester, '显示');
         await _tap(tester, '高级设置');
@@ -1009,22 +1137,18 @@ void main() {
             of: find.byWidgetPredicate(
               (w) => w is NdSubmenu && w.label == '画质调整',
             ),
-            matching: find.text('自定义'),
+            matching: find.text('自动'),
           ),
           findsOneWidget,
         );
         await _tap(tester, '画质调整');
-        expect(
-          tester
-              .widget<NdMenuItem>(find.widgetWithText(NdMenuItem, '自定义'))
-              .selected,
-          isTrue,
-        );
+        expect(find.text('自定义'), findsNothing);
+        expect(find.text('恢复自动'), findsOneWidget);
         expect(
           tester
               .widget<NdMenuItem>(find.widgetWithText(NdMenuItem, '自动'))
               .selected,
-          isFalse,
+          isTrue,
         );
         await _tap(tester, '高级设置');
         await _tap(tester, '带宽限制');
@@ -1346,6 +1470,65 @@ void main() {
     },
   );
 
+  testWidgets(
+    'wall sends physical Caps to one Mac or each synchronized target',
+    (tester) async {
+      final native = MenuDesktopFixture(control: true);
+      native.info = DesktopInfo(
+        canInput: true,
+        selected: 'first',
+        generation: 1,
+        displays: native.info.displays,
+        sourceWidth: 1920,
+        sourceHeight: 1080,
+        remoteOs: 'macOS',
+      );
+      final wall = WallController(native, onEnded: (_) {});
+      try {
+        final first = await _focusWall(tester, wall);
+        native.actions.clear();
+        await tester.sendKeyEvent(LogicalKeyboardKey.capsLock);
+        expect(
+          native.actions
+              .where((e) => e.action == DesktopAction.key)
+              .map((e) => (e.viewer, e.code, e.down)),
+          [(1, 0x70039, true), (1, 0x70039, false)],
+        );
+        wall.add(_launch(2));
+        final second = wall.sessions.last;
+        wall.tileVisibility(second, Object(), true);
+        wall.setSyncTarget(second, true);
+        wall.setSyncEnabled(true);
+        wall.focus(first);
+        await tester.pump();
+        second.info = const DesktopInfo(
+          generation: 1,
+          canInput: true,
+          remoteOs: 'Windows',
+        );
+        native.actions.clear();
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.capsLock);
+        await tester.sendKeyRepeatEvent(LogicalKeyboardKey.capsLock);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.capsLock);
+        expect(
+          native.actions
+              .where((e) => e.action == DesktopAction.key)
+              .map((e) => (e.viewer, e.code, e.down)),
+          [
+            (1, 0x70039, true),
+            (2, 0x70039, true),
+            (1, 0x70039, false),
+            (2, 0x70039, false),
+          ],
+        );
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        wall.dispose();
+      }
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.windows}),
+  );
+
   testWidgets('synchronized keyboard mapping follows each target OS', (
     tester,
   ) async {
@@ -1617,7 +1800,7 @@ void main() {
               .selected,
           true,
         );
-        await _tap(tester, '1:1 原始像素');
+        await _tap(tester, '原始比例 (1:1)');
         expect(
           tester.widget<RemoteSurface>(find.byType(RemoteSurface)).scale,
           SurfaceScale.original,
@@ -1625,7 +1808,7 @@ void main() {
         await session.changeQuality(session.preferredQuality.withCaps(fps: 0));
         await tester.pump();
         await _tap(tester, '显示');
-        await _tap(tester, '画面刷新率');
+        await _tap(tester, '画面帧率');
         expect(
           tester
               .widget<NdMenuItem>(
@@ -1823,7 +2006,7 @@ void main() {
           '返回',
           '弹出独立窗口',
           '断开连接',
-          '画质与刷新率',
+          '画质与帧率',
           '更多工具',
           '群控同步',
         ]) {
@@ -1945,7 +2128,7 @@ void main() {
           await tester.pumpAndSettle();
         }
         await _tap(tester, '画面窗口适配');
-        await _tap(tester, '1:1 原始像素');
+        await _tap(tester, '原始比例 (1:1)');
         expect(session.scale, SurfaceScale.original);
         expect(tester.takeException(), isNull);
       } finally {
@@ -2122,7 +2305,7 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pumpAndSettle();
     await _tap(tester, '画面窗口适配');
-    await _tap(tester, '1:1 原始像素');
+    await _tap(tester, '原始比例 (1:1)');
     expect(
       tester.widget<RemoteSurface>(find.byType(RemoteSurface)).scale,
       SurfaceScale.original,
@@ -2243,6 +2426,7 @@ class _ConnectionDesktop extends _WallShellDesktop {
     bool forceRelay = false,
     TransportEnginePreference? transportEngine,
     bool videoEnabled = true,
+    List<(String, int?)> delivery = const [],
   }) {
     attempts.add((address, password.control));
     if (fail.contains(address)) return 0;

@@ -13,6 +13,9 @@
   window.showDirectoryPicker = async () => ({
     name: "empty",
     async *values() {},
+    async getFileHandle() {
+      throw new DOMException("not found", "NotFoundError");
+    },
     async getDirectoryHandle() {
       return {};
     },
@@ -170,11 +173,21 @@
     for (const [scenario, expected] of [
       ["close", "文件已保存，SHA-256 已校验。"],
       ["blob", "文件已校验，可点击保存。"],
+      [
+        "oversize",
+        "当前下载方式限 64 MiB。支持保存位置选择的浏览器可流式下载大文件。",
+      ],
       ["empty", "目录已创建。"],
       ["enumerate", "已取消。"],
       ["partial", "已保存 1 个文件，其余已取消。"],
       ["bad-hash", "文件校验失败。"],
       ["open-failed", "远端项目已移动或删除。"],
+      [
+        "local-conflict",
+        "保存位置已出现同名项目，已停止下载，请重新选择目录。",
+      ],
+      ["concurrent-write", "同名文件已有内容，已停止下载。"],
+      ["normalized", "已保存 2 个文件，SHA-256 已校验。"],
       [
         "opening-local",
         "已保存 0 个文件。已取消。 请检查“a”，可能留下空文件。",
@@ -182,13 +195,17 @@
       ["omitted", "已保存 0 个文件，遗漏 1 项。"],
     ]) {
       let resume, second;
-      let closed = 0;
+      let closed = 0,
+        canceledReaders = 0;
       const created = [];
       const pause = () =>
         new Promise((resolve) => {
           resume = resolve;
         });
       const handle = {
+        async getFile() {
+          return { size: scenario === "concurrent-write" ? 5 : 0 };
+        },
         async createWritable() {
           return {
             async close() {
@@ -207,7 +224,11 @@
           created.push(name);
           return folder;
         },
-        async getFileHandle(name) {
+        async getFileHandle(name, options) {
+          if (!options.create) {
+            if (name === "a" && scenario === "local-conflict") return handle;
+            throw new DOMException("not found", "NotFoundError");
+          }
           created.push(name);
           if (scenario === "opening-local") await pause();
           return handle;
@@ -216,10 +237,11 @@
           throw Error("must never delete an unowned path");
         },
       };
-      window.showSaveFilePicker =
-        scenario === "blob" ? undefined : async () => handle;
+      window.showSaveFilePicker = ["blob", "oversize"].includes(scenario)
+        ? undefined
+        : async () => handle;
       window.showDirectoryPicker = async () => folder;
-      const single = scenario === "close" || scenario === "blob";
+      const single = ["close", "blob", "oversize"].includes(scenario);
       const files = {
         async request(message, _, signal) {
           if (message.kind === "list") {
@@ -234,11 +256,21 @@
                   ]
                 : scenario === "partial"
                   ? ["a", "b"].map((name) => ({ name, kind: "file", size: 0 }))
-                  : ["open-failed", "bad-hash", "opening-local"].includes(
-                        scenario,
-                      )
-                    ? [{ name: "a", kind: "file", size: 0 }]
-                    : [];
+                  : scenario === "normalized"
+                    ? ["café.txt", "cafe\u0301.txt"].map((name) => ({
+                        name,
+                        kind: "file",
+                        size: 0,
+                      }))
+                    : [
+                          "open-failed",
+                          "bad-hash",
+                          "opening-local",
+                          "local-conflict",
+                          "concurrent-write",
+                        ].includes(scenario)
+                      ? [{ name: "a", kind: "file", size: 0 }]
+                      : [];
             return {
               value: {
                 page: {
@@ -250,6 +282,12 @@
             };
           }
           if (message.kind === "read_open") {
+            if (scenario === "oversize")
+              return {
+                value: {
+                  stamp: { size: 64 * 1024 * 1024 + 1, sha256: digest },
+                },
+              };
             if (scenario === "open-failed") throw Error("missing");
             if (scenario === "bad-hash")
               return {
@@ -261,7 +299,10 @@
             }
             return { value: { stamp: { size: 0, sha256: digest } } };
           }
-          if (message.kind === "cancel") return { value: { kind: "canceled" } };
+          if (message.kind === "cancel") {
+            if (message.id === 0) canceledReaders++;
+            return { value: { kind: "canceled" } };
+          }
           throw Error(message.kind);
         },
       };
@@ -283,10 +324,22 @@
       }
       if (status() !== expected) throw Error(scenario + " " + status());
       if (scenario === "close" && closed !== 1) throw Error("saved file lost");
+      if (
+        ["oversize", "partial", "opening-local"].includes(scenario) &&
+        canceledReaders !== 1
+      )
+        throw Error("reader cleanup " + scenario + " " + canceledReaders);
       if (scenario === "blob" && !document.querySelector('a[download="save"]'))
         throw Error("missing blob");
       if (scenario === "enumerate" && created.length)
         throw Error("created a canceled directory");
+      if (["local-conflict", "concurrent-write"].includes(scenario) && closed)
+        throw Error("wrote to an existing file");
+      if (
+        scenario === "normalized" &&
+        created.join(",").normalize("NFC") !== "save,café.txt,café (2).txt"
+      )
+        throw Error("same-name Unicode aliases were not kept separately");
       if (scenario === "partial" && (!second?.aborted || closed !== 1))
         throw Error("incorrect saved count");
       if (scenario === "partial" && created.join(",") !== "save,a")

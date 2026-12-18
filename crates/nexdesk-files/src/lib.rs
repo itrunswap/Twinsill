@@ -18,9 +18,13 @@ pub const MAX_FILE_SIZE: u64 = 512 * 1024 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileAccessScope {
+    /// Legacy or omitted settings never imply access to the whole machine.
     #[default]
     ShareRoot,
     FullSystem,
+    /// Host preference only. A successful one-session approval may create a
+    /// FullSystem root, but the preference itself is never an access grant.
+    AskEachTime,
 }
 
 impl FileAccessScope {

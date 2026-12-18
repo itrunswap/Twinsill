@@ -12,6 +12,10 @@ import '../lan/native_collaboration.dart';
 import '../lan/native_desktop.dart';
 
 typedef TransferTarget = ({int viewer, String label});
+
+/// A verified host key and the authority that authenticated it. A device
+/// number, label or LAN address by itself may be reassigned.
+typedef RemoteFilePeer = ({String identity, String? origin});
 typedef TransferRequest = Future<Map<String, Object?>> Function(
   int viewer,
   Map<String, Object?> request,
@@ -22,6 +26,15 @@ String fileName(String path) =>
     path.split(RegExp(r'[/\\]')).where((part) => part.isNotEmpty).lastOrNull ??
     path;
 
+/// A single drop or paste can create multiple native tasks. Keep its identity
+/// local to the viewer, never infer membership from neighboring task IDs.
+final class QuickTransferBatch {
+  QuickTransferBatch._(this.authorized, {this.temporary = false});
+  final bool Function() authorized;
+  final bool temporary;
+  bool dismissed = false;
+}
+
 final class TransferTask {
   TransferTask._(
     this.target,
@@ -30,6 +43,7 @@ final class TransferTask {
     this.uploadPath,
     this.destination = const [],
     this.conflict = 'keep_both',
+    this.quickBatch,
   });
 
   final TransferTarget target;
@@ -39,6 +53,8 @@ final class TransferTask {
   final String? uploadPath;
   final List<String> destination;
   final String conflict;
+  QuickTransferBatch? quickBatch;
+  int itemCount = 1;
   String phase = 'queued';
   String? error;
   String? localDirectory;
@@ -165,6 +181,10 @@ final class TransferCenter extends ChangeNotifier {
   final _sessions = <int, TransferTarget>{};
   final _sessionEpoch = <int, int>{};
   final _localRoots = <int, String>{};
+  // The workspace outlives individual file windows. Keep navigation hints
+  // here only, never file listings, approvals or persisted device metadata.
+  final _recentDirectories =
+      <RemoteFilePeer, ({Duration time, List<String> path})>{};
   final _tasks = <TransferTask>[];
   final _hidden = <(int, int)>{};
   ReceivePort? _windowPort;
@@ -237,8 +257,85 @@ final class TransferCenter extends ChangeNotifier {
             if (viewer case [final int id, final String label])
               (viewer: id, label: label),
         ]);
+      } else if (message
+          case [
+            final SendPort sender,
+            final int viewer,
+            final String identity,
+            final String? origin,
+            final value,
+          ]
+          when _owners[sender]?.containsKey(viewer) == true) {
+        final peer = (identity: identity, origin: origin);
+        if (value is SendPort) {
+          value.send(_recentDirectory(peer));
+        } else if (value is List && value.every((part) => part is String)) {
+          rememberRemoteDirectory(viewer, peer, value.cast<String>());
+        }
       }
     });
+  }
+
+  List<String>? _recentDirectory(RemoteFilePeer peer) {
+    final now = _clock();
+    _recentDirectories.removeWhere(
+      (_, item) => now - item.time >= const Duration(minutes: 30),
+    );
+    return _recentDirectories[peer]?.path;
+  }
+
+  /// Only called after the peer returned an authorized system mount list.
+  /// The browser must list the remembered directory again before using it.
+  Future<List<String>?> lastRemoteDirectory(
+    int viewer,
+    RemoteFilePeer peer,
+  ) async {
+    if (_disposed || !tracks(viewer) || peer.identity.isEmpty) return null;
+    final workspace = _workspace;
+    if (workspace == null) return _recentDirectory(peer);
+    final epoch = _epoch(viewer);
+    final reply = ReceivePort();
+    try {
+      workspace.send([
+        _windowPort!.sendPort,
+        viewer,
+        peer.identity,
+        peer.origin,
+        reply.sendPort,
+      ]);
+      final value = await reply.first.timeout(
+        const Duration(milliseconds: 250),
+        onTimeout: () => null,
+      );
+      if (!_current(viewer, epoch) || value is! List) return null;
+      return List<String>.unmodifiable(value);
+    } finally {
+      reply.close();
+    }
+  }
+
+  void rememberRemoteDirectory(
+    int viewer,
+    RemoteFilePeer peer,
+    List<String> path,
+  ) {
+    if (_disposed || !tracks(viewer) || peer.identity.isEmpty) return;
+    if (_workspace case final workspace?) {
+      workspace.send([
+        _windowPort!.sendPort,
+        viewer,
+        peer.identity,
+        peer.origin,
+        path,
+      ]);
+      return;
+    }
+    _recentDirectories.remove(peer);
+    if (path.isEmpty) return;
+    if (_recentDirectories.length >= 32) {
+      _recentDirectories.remove(_recentDirectories.keys.first);
+    }
+    _recentDirectories[peer] = (time: _clock(), path: List.unmodifiable(path));
   }
 
   void setSessions(Object owner, Iterable<TransferTarget> targets) {
@@ -387,6 +484,7 @@ final class TransferCenter extends ChangeNotifier {
     // The file center explicitly chooses one policy for the entire batch.
     // A pane confirmation instead supplies the exact destinations shown.
     Set<String>? replaceNames,
+    bool Function()? authorized,
   }) {
     final files = paths.toSet();
     final folder = List<String>.unmodifiable(destination);
@@ -396,6 +494,10 @@ final class TransferCenter extends ChangeNotifier {
     if (!peers.keys.every(tracks)) {
       throw const CollaborationIssue('disconnected');
     }
+    if (authorized != null && !authorized()) {
+      throw const CollaborationIssue('denied');
+    }
+    final batch = authorized == null ? null : QuickTransferBatch._(authorized);
     final added = [
       for (final target in peers.values)
         for (final file in files)
@@ -403,6 +505,7 @@ final class TransferCenter extends ChangeNotifier {
             (task) =>
                 !task.terminal &&
                 task.uploadPath == file &&
+                task.quickBatch?.authorized() != false &&
                 listEquals(task.destination, folder),
           ))
             TransferTask._(
@@ -410,6 +513,7 @@ final class TransferCenter extends ChangeNotifier {
               _epoch(target.viewer),
               fileName(file),
               uploadPath: file,
+              quickBatch: batch,
               destination: folder,
               conflict:
                   conflict == 'replace' &&
@@ -453,6 +557,7 @@ final class TransferCenter extends ChangeNotifier {
     required List<String> items,
     required String conflict,
     Set<String> replaceNames = const {},
+    bool Function()? authorized,
   }) => _selection(
     target,
     'download',
@@ -461,6 +566,7 @@ final class TransferCenter extends ChangeNotifier {
     items,
     conflict,
     replaceNames,
+    authorized: authorized,
   );
 
   static void _checkSize(Map<String, Object?> command) {
@@ -476,20 +582,46 @@ final class TransferCenter extends ChangeNotifier {
     if (task.conflict != 'keep_both') 'conflict': task.conflict,
   };
 
-  Future<void> _selection(
+  /// A native paste needs the exact submitted job, including when polling
+  /// has already observed it while the submit future was pending.
+  Future<TransferTask?> stageSelection(
+    TransferTarget target, {
+    required List<String> source,
+    required List<String> items,
+    required String stage,
+    required bool Function() authorized,
+    bool temporary = false,
+  }) => _selection(
+    target,
+    'download',
+    source,
+    const [],
+    items,
+    'keep_both',
+    const {},
+    stage: stage,
+    authorized: authorized,
+    temporary: temporary,
+  );
+
+  Future<TransferTask?> _selection(
     TransferTarget target,
     String direction,
     List<String> source,
     List<String> destination,
     List<String> items,
     String conflict,
-    Set<String> replaceNames,
-  ) async {
+    Set<String> replaceNames, {
+    String? stage,
+    bool Function()? authorized,
+    bool temporary = false,
+  }) async {
     if (items.length > maxSelection) throw const CollaborationIssue('limit');
     if (items.isEmpty) throw const CollaborationIssue('invalid');
     final epoch = _epoch(target.viewer);
     final command = {
       'operation': 'transfer',
+      'stage': ?stage,
       'transfer': {
         'direction': direction,
         'source': source,
@@ -504,14 +636,23 @@ final class TransferCenter extends ChangeNotifier {
       },
     };
     _checkSize(command);
+    if (authorized != null && !authorized()) {
+      throw const CollaborationIssue('denied');
+    }
     final id = await _submit(target.viewer, command);
     if (!_current(target.viewer, epoch) ||
-        _hidden.contains((target.viewer, id)) ||
-        _find(target.viewer, id) != null) {
-      return;
+        _hidden.contains((target.viewer, id))) {
+      return null;
     }
-    _insert(target, id, items.first).direction = direction;
+    final task = _find(target.viewer, id) ?? _insert(target, id, items.first);
+    task
+      ..direction = direction
+      ..itemCount = items.length;
+    if (authorized != null) {
+      task.quickBatch = QuickTransferBatch._(authorized, temporary: temporary);
+    }
     _advance();
+    return task;
   }
 
   Future<String?> createRemoteDirectory(
@@ -590,7 +731,16 @@ final class TransferCenter extends ChangeNotifier {
       if (task.phase != 'paused' && task.uploadPath != null) busy.add(viewer);
     }
     for (final task in _tasks) {
-      if (busy.length >= parallelSends) break;
+      // Validate at dispatch, not just at drop time. A viewer can reconnect
+      // while earlier files are transferring. Never submit queued paths to
+      // its replacement, even if the replacement has also granted access.
+      if (task.phase == 'queued' &&
+          task._nativeId == null &&
+          task.quickBatch?.authorized() == false) {
+        _fail(task, 'denied');
+        continue;
+      }
+      if (busy.length >= parallelSends) continue;
       if (task.uploadPath != null &&
           task.phase == 'queued' &&
           task._nativeId == null &&
@@ -621,6 +771,7 @@ final class TransferCenter extends ChangeNotifier {
       if (_find(viewer, id) case final other?) {
         if (other.terminal) {
           // The native snapshot finished before the submission reply arrived.
+          other.quickBatch = task.quickBatch;
           _tasks.remove(task);
           _advance();
           return;
@@ -659,6 +810,10 @@ final class TransferCenter extends ChangeNotifier {
   }
 
   Future<void> _control(TransferTask task, String action) async {
+    if (!_current(task.target.viewer, task._epoch) ||
+        task.quickBatch?.authorized() == false) {
+      throw const CollaborationIssue('changed');
+    }
     await _send(task.target.viewer, {
       'operation': 'task',
       'task': task._nativeId,
@@ -708,8 +863,28 @@ final class TransferCenter extends ChangeNotifier {
     }
   }
 
+  Future<void> cancelQuickBatch(int viewer, QuickTransferBatch batch) async {
+    final tasks = tasksFor(viewer)
+        .where((task) => identical(task.quickBatch, batch) && !task.terminal)
+        .toList();
+    // Retire every queued path before any cancel acknowledgment can advance
+    // the queue. Already committed files are never touched.
+    for (final task in tasks) {
+      if (task._nativeId == null && task.phase != 'starting') {
+        task.phase = task.commitUnconfirmed ? 'failed' : 'canceled';
+      }
+    }
+    _advance();
+    await Future.wait(tasks.map(cancelTask));
+  }
+
   Future<void> retryTask(TransferTask task) async {
     if (!task.retryable || !_tasks.contains(task)) return;
+    final batch = task.quickBatch;
+    if (batch != null && (batch.temporary || !batch.authorized())) {
+      throw const CollaborationIssue('denied');
+    }
+    if (batch != null) batch.dismissed = false;
     final viewer = task.target.viewer;
     if (!_current(viewer, task._epoch)) {
       throw const CollaborationIssue('disconnected');
@@ -748,11 +923,13 @@ final class TransferCenter extends ChangeNotifier {
         _hidden.add((viewer, id));
         _tasks.remove(task);
       }
-      if (_find(viewer, retry) == null) {
-        _insert(task.target, retry, task.name)
-          ..direction = task.direction
-          ..commitUnconfirmed = task.needsReview;
-      }
+      final next =
+          _find(viewer, retry) ?? _insert(task.target, retry, task.name);
+      next
+        ..direction = task.direction
+        ..quickBatch = task.quickBatch
+        ..itemCount = task.itemCount;
+      if (!next.terminal) next.commitUnconfirmed = task.needsReview;
       _advance();
     }
   }
@@ -804,6 +981,7 @@ final class TransferCenter extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _recentDirectories.clear();
     _timer?.cancel();
     if (_windowPort case final port?) {
       if (_workspace case final workspace?) {

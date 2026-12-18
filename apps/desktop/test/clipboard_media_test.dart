@@ -221,6 +221,7 @@ class _Session extends Fake implements SessionDisplayController {
     displayName: '演示电脑',
   );
   bool media = true, granted = true, files = false;
+  int quick = 0;
   bool textVariant = true;
   int released = 0;
   @override
@@ -228,6 +229,7 @@ class _Session extends Fake implements SessionDisplayController {
   @override
   DesktopInfo get info => DesktopInfo(
     generation: 10,
+    quickFiles: quick,
     clipboardSyncSupported: true,
     clipboardMediaSupported: media,
     clipboardTextVariantSupported: media && textVariant,
@@ -473,6 +475,99 @@ void main() {
     expect(peer.commits, 1);
   });
 
+  for (final replaced in [false, true]) {
+    testWidgets(
+      'quick file copy immediately followed by focus loss, local replacement = $replaced',
+      (tester) async {
+        final h = _Harness();
+        h.session.quick = 3;
+        await h.mount(tester);
+        await tester.pump(_tick);
+        const paste = MethodChannel('dev.nexdesk/paste');
+        final messenger = tester.binding.defaultBinaryMessenger;
+        var offers = 0;
+        messenger.setMockMethodCallHandler(paste, (call) async {
+          if (call.method == 'installFileOffer') {
+            expectSync((call.arguments as Map)['explicitCopy'], true);
+            offers++;
+            return ++h.board.stamp;
+          }
+          return true;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(paste, null));
+        h.clipboard.afterCopy();
+        h.focus.unfocus();
+        await tester.pump();
+        if (replaced) h.board.stamp++;
+        h.peer.copy(ClipboardFormat.files);
+        h.peer.replacement = {
+          'kind': 'clipboard_files',
+          'version': h.peer.version,
+          'source': ['copy-${h.peer.version}'],
+          'items': ['test.txt'],
+        };
+        await tester.pump(const Duration(milliseconds: 100));
+        await tester.pump(_tick);
+        expect(offers, replaced ? 0 : 1);
+        expect(h.peer.operations, isEmpty);
+        expect(h.peer.commits, 0);
+        expect(h.board.reads, 0);
+        await tester.pumpWidget(const SizedBox());
+      },
+      variant: desktops,
+    );
+  }
+
+  testWidgets(
+    'second remote copy replaces the previous OLE offer without a clipboard clear',
+    (tester) async {
+      final h = _Harness();
+      h.session.quick = 3;
+      await h.mount(tester);
+      await tester.pump(_tick);
+      const paste = MethodChannel('dev.nexdesk/paste');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final names = <String>[];
+      String? owner;
+      int clears = 0;
+      messenger.setMockMethodCallHandler(paste, (call) async {
+        if (call.method == 'installFileOffer') {
+          final args = call.arguments as Map;
+          expectSync(args['stamp'], h.board.stamp);
+          names.add((args['items'] as List).single as String);
+          owner = args['id'] as String;
+          return ++h.board.stamp;
+        }
+        if (call.method == 'revokeFileOffer' && call.arguments == owner) {
+          owner = null;
+          clears++;
+          h.board.stamp++;
+        }
+        return true;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(paste, null));
+      for (final name in ['first.txt', 'second.txt']) {
+        h.clipboard.afterCopy();
+        h.peer.copy(ClipboardFormat.files);
+        h.peer.replacement = {
+          'kind': 'clipboard_files',
+          'version': h.peer.version,
+          'source': ['copy-${h.peer.version}'],
+          'items': [name],
+        };
+        await tester.pump(_tick);
+      }
+      expect(names, ['first.txt', 'second.txt']);
+      expect(clears, 0);
+      expect(h.peer.operations, isEmpty);
+      h.clipboard.setEnabled(false);
+      await tester.pump();
+      expect(clears, 1);
+      expect(owner, isNull);
+    },
+    variant: TargetPlatformVariant({TargetPlatform.windows}),
+  );
+
   testWidgets(
     'no media on baseline or poll, paste sends one image and remote copy pulls on demand without echo',
     (tester) async {
@@ -665,7 +760,8 @@ void main() {
             h.session.granted = false;
           case 'cancel':
             await tester.pump();
-            await tester.tap(find.textContaining('正在发送图片'));
+            expect(find.textContaining('正在发送图片'), findsNothing);
+            h.clipboard.setEnabled(false);
         }
         await tester.pump();
         if (reason == 'focus' || reason == 'cancel') {
@@ -725,7 +821,7 @@ void main() {
         final paste = h.clipboard.beforePaste();
         await tester.pump();
         await tester.pump();
-        expect(find.text('正在提交图片'), findsOneWidget);
+        expect(find.text('正在提交图片'), findsNothing);
         expect(find.textContaining('取消'), findsNothing);
         expect(h.peer.commits, 0);
         if (scenario == 'blur') {

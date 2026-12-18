@@ -147,6 +147,7 @@ struct Upload {
 }
 
 pub(super) struct ClipboardSession<C = Clipboard> {
+    pub(super) quick: Option<Arc<crate::quick_files::QuickSession>>,
     board: C,
     file_root: Option<Arc<Root>>,
     snapshot: Snapshot,
@@ -174,6 +175,7 @@ impl<C: Pasteboard> ClipboardSession<C> {
     fn new(board: C, file_root: Option<Arc<Root>>) -> Self {
         Self {
             board,
+            quick: None,
             file_root,
             snapshot: Snapshot {
                 native: None,
@@ -341,7 +343,9 @@ impl<C: Pasteboard> ClipboardSession<C> {
         active: impl Fn() -> Result<(), Problem>,
     ) -> Result<Reply, Problem> {
         self.check_version(version)?;
-        let root = self.file_root.as_ref().ok_or(Problem::Denied)?;
+        if self.quick.is_none() && self.file_root.is_none() {
+            return Err(Problem::Denied);
+        }
         if self.snapshot.format != ClipboardFormat::Files || self.snapshot.native.is_none() {
             return Err(Problem::Unavailable);
         }
@@ -349,6 +353,22 @@ impl<C: Pasteboard> ClipboardSession<C> {
         if paths.len() > RelativePath::MAX_CLIPBOARD_ITEMS {
             return Err(Problem::ClipboardLimit);
         }
+        if let Some(q) = &self.quick {
+            active()?;
+            let (source, items) = q.offer(
+                version,
+                self.snapshot.native.ok_or(Problem::Changed)?,
+                &paths,
+            )?;
+            self.check_version(version)?;
+            active()?;
+            return Ok(Reply::ClipboardFiles {
+                version,
+                source,
+                items,
+            });
+        }
+        let root = self.file_root.as_ref().ok_or(Problem::Denied)?;
         let mut source = None;
         let mut items = Vec::with_capacity(paths.len());
         for path in paths {

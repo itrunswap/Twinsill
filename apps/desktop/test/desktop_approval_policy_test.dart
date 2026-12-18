@@ -11,6 +11,33 @@ import 'package:twinsill_desktop/ui/components/nd_components.dart';
 import '../test_support/session_menu_fixture.dart';
 
 void main() {
+  test('only a fresh profile defaults to ask-each-time file access', () {
+    final fresh = const DesktopSettings().toJson();
+    expect(fresh['file_access_scope'], 'ask_each_time');
+    expect(
+      DesktopSettings.fromJson(fresh).fileAccessScope,
+      FileAccessScope.askEachTime,
+    );
+    for (final root in ['', '/Users/shared']) {
+      final old = Map<String, Object?>.from(fresh)
+        ..remove('file_access_scope')
+        ..['share_root'] = root;
+      final restored = DesktopSettings.fromJson(old);
+      expect(restored.fileAccessScope, FileAccessScope.shareRoot);
+      expect(restored.shareRoot, root);
+      expect(
+        restored.withLanListener(port: 54001).toJson()['file_access_scope'],
+        isNull,
+      );
+      final explicit = restored.withLanListener(
+        fileAccessScope: FileAccessScope.askEachTime,
+      );
+      expect(explicit.shareRoot, isEmpty);
+      expect(explicit.toJson()['file_access_scope'], 'ask_each_time');
+    }
+    expect(FileAccessScope.fromValue('future-mode'), FileAccessScope.shareRoot);
+  });
+
   test(
     'restores previous approval choices and preserves password approval',
     () {
@@ -59,7 +86,7 @@ void main() {
       tester
           .widgetList<NdSectionCard>(find.byType(NdSectionCard))
           .map((card) => card.title),
-      ['验证与接入审批', '本机被控权限', '隐私与锁屏', '被控共享范围'],
+      ['验证与接入审批', '本机被控权限', '隐私与锁屏', '屏幕共享', '文件传输'],
     );
     final approval = _card('验证与接入审批');
     expect(
@@ -70,7 +97,13 @@ void main() {
       find.descendant(of: approval, matching: find.text('设置临时密码')),
       findsOneWidget,
     );
-    expect(_switch('允许远程文件传输'), findsOneWidget);
+    expect(_switch('允许接收文件'), findsOneWidget);
+    expect(find.text('远程文件管理'), findsOneWidget);
+    expect(find.textContaining('每次询问 · 可申请访问本机可用目录'), findsOneWidget);
+    expect(tester.widget<NdSwitch>(_switch('远程文件管理')).value, isTrue);
+    expect(find.text('被控端文件共享目录'), findsNothing);
+    expect(find.text('文件访问范围'), findsNothing);
+    expect(find.text('申请系统录屏与辅助功能权限'), findsNothing);
     for (final removed in [
       '主控与被控权限',
       '使用本机设备授权',
@@ -137,7 +170,7 @@ void main() {
     expect(changes, isEmpty);
 
     await tester.enterText(port, '54001');
-    await _tap(tester, _switch('仅通过 TURN 中继'));
+    await _tap(tester, _switch('仅通过中继服务连接'));
     expect(changes, hasLength(1));
     expect(changes.last.forceRelay, isTrue);
     expect(changes.last.port, 53980);

@@ -16,6 +16,7 @@
 
 #include "flutter/generated_plugin_registrant.h"
 #include "resource.h"
+#include "windows_file_offer.h"
 
 // The preview build invokes MSVC directly, without the CMake link list.
 #pragma comment(lib, "imm32.lib")
@@ -151,29 +152,6 @@ std::wstring SessionTitle(const std::string& text) {
   MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), length,
                       output.data(), count);
   return output;
-}
-
-bool FitSessionFrame(HWND window, const flutter::EncodableValue* arguments) {
-  const auto* dims = arguments ? std::get_if<flutter::EncodableList>(arguments) : nullptr;
-  if (!dims || dims->size() != 2) return false;
-  const auto w = SessionId(&(*dims)[0]), h = SessionId(&(*dims)[1]);
-  if (w < 1 || w > 8192 || h < 1 || h > 8192) return false;
-  MONITORINFO monitor = {sizeof(MONITORINFO)};
-  if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
-  if (IsZoomed(window)) ShowWindow(window, SW_RESTORE);
-  RECT outer{}, client{};
-  if (!GetWindowRect(window, &outer) || !GetClientRect(window, &client)) return false;
-  const auto& work = monitor.rcWork;
-  const LONG border_x = outer.right - outer.left - client.right;
-  const LONG border_y = outer.bottom - outer.top - client.bottom;
-  const double scale = (std::min)({1.0, (work.right-work.left-border_x) / static_cast<double>(w),
-                                   (work.bottom-work.top-border_y) / static_cast<double>(h)});
-  if (scale <= 0) return false;
-  const LONG width = border_x + static_cast<LONG>(w * scale);
-  const LONG height = border_y + static_cast<LONG>(h * scale);
-  const LONG x = std::clamp(outer.left, work.left, work.right-width);
-  const LONG y = std::clamp(outer.top, work.top, work.bottom-height);
-  return SetWindowPos(window, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE) != 0;
 }
 }  // namespace
 
@@ -394,6 +372,7 @@ bool FlutterWindow::OnCreate() {
 
 void FlutterWindow::OnDestroy() {
   engine_lifetime_.reset();
+  file_offer_.reset();
   remote_ime_requested_ = false;
   SetRemoteImeSuppressed(false);
   if (!home_) ConfigureTray(false);
@@ -475,6 +454,8 @@ void FlutterWindow::SetRemoteImeSuppressed(bool suppressed) {
 }
 
 void FlutterWindow::RegisterWindowChannel() {
+  file_offer_ = std::make_unique<WindowsFileOffer>(
+      GetHandle(), flutter_controller_->engine()->messenger());
   maximized_ = IsZoomed(GetHandle()) != 0;
   window_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
       flutter_controller_->engine()->messenger(), "dev.nexdesk/window",
@@ -607,10 +588,10 @@ void FlutterWindow::RegisterWallChannel() {
       closing_wall_ = success;
     } else if (method == "wallCountChanged" || method == "requestConnect" ||
                method == "connectTargets" ||
-               method == "popOutSession" || method == "requestFiles" ||
+               method == "popOutSession" || method == "requestFiles" || method == "openSender" ||
                method == "sessionEnded") {
       if (home_->wall_channel_ && home_->GetHandle()) {
-        if (method == "requestConnect") ActivateWindow(home_->GetHandle());
+        if (method == "requestConnect" || method == "openSender") ActivateWindow(home_->GetHandle());
         home_->wall_channel_->InvokeMethod(method, copy(), std::move(result));
         return;
       }
@@ -687,8 +668,6 @@ void FlutterWindow::RegisterSessionChannel() {
         BroadcastSessionSetting(method, flutter::EncodableValue(theme_mode_));
         success = true;
       }
-    } else if (home_ && method == "fitFrame") {
-      success = FitSessionFrame(GetHandle(), call.arguments());
     } else if (home_ && method == "minimize") {
       ShowWindow(GetHandle(), SW_MINIMIZE);
       success = true;
@@ -700,6 +679,10 @@ void FlutterWindow::RegisterSessionChannel() {
           !home_->file_channel_) {
         result->Success();
         return;
+      }
+      if (const auto* action = std::get_if<std::string>(&args->back());
+          action && *action == "send" && home_->GetHandle()) {
+        ActivateWindow(home_->GetHandle());
       }
       std::shared_ptr<flutter::MethodResult<Value>> reply(std::move(result));
       home_->file_channel_->InvokeMethod("fromRemote", std::make_unique<Value>(*call.arguments()),
@@ -1060,8 +1043,13 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (message == remote_paste::kOfferEvent) {
+    if (file_offer_) file_offer_->HandleEvent();
+    return 0;
+  }
   if (message == WM_ACTIVATE) {
     // Window activation can precede Dart's lifecycle notification.
+    if (file_offer_) file_offer_->ActivationChanged(LOWORD(wparam) != WA_INACTIVE);
     SetRemoteImeSuppressed(remote_ime_requested_ && LOWORD(wparam) != WA_INACTIVE &&
                            !HIWORD(wparam));
   } else if (message == WM_DESTROY) {

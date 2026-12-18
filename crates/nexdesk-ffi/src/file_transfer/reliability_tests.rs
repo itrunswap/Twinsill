@@ -68,6 +68,35 @@ impl Fixture {
         })
     }
 
+    async fn delivery(entries: &[(String, Option<u64>)]) -> Result<Self, FileError> {
+        let mut f = Self::new(true).await?;
+        let (pipe, peer) = pair(PIPELINE_DEPTH);
+        f.peer = peer;
+        f.context.set_test_files(pipe, Capabilities::FILE_DROP);
+        f.root = Root::open_inbox(f.remote.path().to_str().ok_or(FileError::Invalid)?)?;
+        f.store.bind_delivery(entries)?;
+        Ok(f)
+    }
+
+    async fn send_path(&self, name: &str) -> Result<u64, FileError> {
+        self.context
+            .files
+            .upload_path(
+                self.context.clone(),
+                self.local.path().join(name).to_string_lossy().into_owned(),
+                RelativePath::default(),
+                Conflict::KeepBoth,
+            )
+            .await
+    }
+
+    async fn reconnect(&mut self, job: u64, grant: Capabilities) {
+        let (pipe, peer) = pair(PIPELINE_DEPTH);
+        self.peer = peer;
+        wait_phase(&self.context, job, Phase::Reconnecting).await;
+        self.context.set_test_files(pipe, grant);
+    }
+
     fn start(&self, direction: Direction, names: &[&str]) -> Result<u64, FileError> {
         self.start_with(direction, names, Conflict::Skip)
     }
@@ -93,6 +122,28 @@ impl Fixture {
 
     async fn respond(&mut self, packet: (u64, FileRequest, Vec<u8>)) -> Result<(), FileError> {
         let (id, request, bytes) = packet;
+        if self
+            .context
+            .link()
+            .is_some_and(|link| link.capabilities == Capabilities::FILE_DROP)
+        {
+            assert!(
+                matches!(
+                    request,
+                    FileRequest::Directory {
+                        conflict: Conflict::KeepBoth | Conflict::Skip,
+                        ..
+                    } | FileRequest::WriteOpen {
+                        conflict: Conflict::KeepBoth | Conflict::Skip,
+                        ..
+                    } | FileRequest::WriteBlock { .. }
+                        | FileRequest::Commit { .. }
+                        | FileRequest::Cancel { id: 1.. }
+                        | FileRequest::Suspend { id: 1.. }
+                ),
+                "unexpected delivery request: {request:?}"
+            );
+        }
         if !self.v2 {
             assert!(!matches!(
                 request,
@@ -137,6 +188,213 @@ impl Fixture {
             self.respond(packet).await?;
         }
     }
+}
+
+#[tokio::test]
+async fn file_drop_upload_path_delivers_without_browsing_or_overwriting() -> TestResult {
+    let mut f = Fixture::delivery(&[
+        ("reports".into(), None),
+        ("one.txt".into(), Some(3)),
+        ("new.txt".into(), Some(4)),
+    ])
+    .await?;
+    let local = f.local.path();
+    let remote = f.remote.path().to_owned();
+    fs::create_dir_all(local.join("reports").join("nested"))?;
+    fs::write(local.join("reports").join("nested").join("data"), b"inside")?;
+    fs::write(local.join("one.txt"), b"new")?;
+    fs::write(local.join("new.txt"), b"more")?;
+    fs::create_dir(remote.join("reports"))?;
+    fs::write(remote.join("reports").join("keep"), b"untouched")?;
+    fs::write(remote.join("one.txt"), b"old")?;
+    let files = &f.context.files;
+    let path = RelativePath(vec!["one.txt".into()]);
+    let other = RelativePath(vec!["other".into()]);
+    assert!(matches!(
+        files
+            .list(&f.context, true, RelativePath::default(), None)
+            .await,
+        Err(FileError::Denied)
+    ));
+    assert_eq!(
+        files
+            .target_conflicts(&f.context, true, RelativePath::default(), path.0.clone())
+            .await,
+        Err(FileError::Denied)
+    );
+    assert_eq!(
+        files
+            .create_directory(&f.context, true, other.clone(), Conflict::KeepBoth)
+            .await,
+        Err(FileError::Denied)
+    );
+    assert_eq!(
+        files
+            .rename_remote(&f.context, path.clone(), other.clone())
+            .await,
+        Err(FileError::Denied)
+    );
+    assert_eq!(
+        files.delete_remote(&f.context, path).await,
+        Err(FileError::Denied)
+    );
+    assert_eq!(
+        f.start(Direction::Download, &["one.txt"]),
+        Err(FileError::Denied)
+    );
+    assert_eq!(
+        f.start(Direction::Upload, &["one.txt"]),
+        Err(FileError::Denied)
+    );
+    for (destination, conflict) in [
+        (other, Conflict::KeepBoth),
+        (RelativePath::default(), Conflict::Replace),
+    ] {
+        assert_eq!(
+            files
+                .upload_path(
+                    f.context.clone(),
+                    local.join("one.txt").to_string_lossy().into_owned(),
+                    destination,
+                    conflict
+                )
+                .await,
+            Err(FileError::Denied)
+        );
+    }
+    assert!(f.peer.requests.try_recv().is_err());
+
+    for name in ["reports", "one.txt", "new.txt"] {
+        let job = f.send_path(name).await?;
+        let status = f.drive(job, Phase::Complete).await?;
+        assert_eq!(status.verified_files, 1);
+        if name == "one.txt" {
+            assert_eq!(status.label, "one (2).txt");
+        }
+    }
+    assert_eq!(fs::read(remote.join("reports").join("keep"))?, b"untouched");
+    assert_eq!(
+        fs::read(remote.join("reports (2)").join("nested").join("data"))?,
+        b"inside"
+    );
+    assert_eq!(fs::read(remote.join("one.txt"))?, b"old");
+    assert_eq!(fs::read(remote.join("one (2).txt"))?, b"new");
+    assert_eq!(fs::read(remote.join("new.txt"))?, b"more");
+    assert_eq!(fs::read_dir(remote)?.count(), 5);
+    Ok(())
+}
+
+#[tokio::test]
+async fn file_drop_resumes_at_verified_offset_and_recovers_a_lost_publish_ack() -> TestResult {
+    let data = vec![35; BLOCK + 17];
+    let manifest = [("one".into(), Some(data.len() as u64))];
+    let mut f = Fixture::delivery(&manifest).await?;
+    fs::write(f.local.path().join("one"), &data)?;
+    let job = f.send_path("one").await?;
+    let open = f.peer.request::<FileRequest>().await;
+    let FileRequest::WriteOpen { id, .. } = open.1 else {
+        panic!("expected write open")
+    };
+    f.respond(open).await?;
+    let (_, block, bytes) = f.peer.request::<FileRequest>().await;
+    assert!(matches!(block, FileRequest::WriteBlock { offset: 0, .. }));
+    f.store.execute(&f.root, block, &bytes, || false)?;
+    f.reconnect(job, Capabilities::FILE_DROP).await;
+    f.store.bind_delivery(&manifest)?;
+    let open = f.peer.request::<FileRequest>().await;
+    assert!(matches!(open.1, FileRequest::WriteOpen {id: same, ..} if same == id));
+    f.respond(open).await?;
+    let block = f.peer.request::<FileRequest>().await;
+    assert!(matches!(block.1, FileRequest::WriteBlock {offset, ..} if offset == BLOCK as u64));
+    f.respond(block).await?;
+    let (_, commit, bytes) = f.next_commit().await?;
+    f.store.execute(&f.root, commit, &bytes, || false)?;
+    f.reconnect(job, Capabilities::FILE_DROP).await;
+    f.store.bind_delivery(&manifest)?;
+    let done = f.drive(job, Phase::Complete).await?;
+    assert_eq!((done.verified_files, done.bytes), (1, data.len() as u64));
+    assert_eq!(fs::read_dir(f.remote.path())?.count(), 1);
+    assert_eq!(fs::read(f.remote.path().join("one"))?, data);
+    Ok(())
+}
+
+#[tokio::test]
+async fn file_drop_retry_reopens_the_same_claim_after_cancel() -> TestResult {
+    let mut f = Fixture::delivery(&[("one".into(), Some(3))]).await?;
+    fs::write(f.local.path().join("one"), b"new")?;
+    let job = f.send_path("one").await?;
+    let open = f.peer.request::<FileRequest>().await;
+    let FileRequest::WriteOpen { id, .. } = open.1 else {
+        panic!("expected write open")
+    };
+    f.respond(open).await?;
+    let (_, block, _) = f.peer.request::<FileRequest>().await;
+    assert!(matches!(block, FileRequest::WriteBlock { .. }));
+    f.context.files.control(job, Control::Cancel)?;
+    let cancel = f.peer.request::<FileRequest>().await;
+    assert!(matches!(cancel.1, FileRequest::Cancel { id: same } if same == id));
+    f.respond(cancel).await?;
+    wait_phase(&f.context, job, Phase::Canceled).await;
+    assert_eq!(fs::read_dir(f.remote.path())?.count(), 0);
+    let retry = f.context.files.retry(f.context.clone(), job)?;
+    let open = f.peer.request::<FileRequest>().await;
+    assert!(matches!(open.1, FileRequest::WriteOpen { id: same, .. } if same == id));
+    f.respond(open).await?;
+    let done = f.drive(retry, Phase::Complete).await?;
+    assert_eq!((done.verified_files, done.bytes), (1, 3));
+    assert_eq!(fs::read(f.remote.path().join("one"))?, b"new");
+    Ok(())
+}
+
+#[tokio::test]
+async fn file_drop_never_reopens_or_cancels_a_writer_on_the_manager_link() -> TestResult {
+    let mut f = Fixture::delivery(&[("one".into(), Some(3))]).await?;
+    fs::write(f.local.path().join("one"), b"new")?;
+    let job = f.send_path("one").await?;
+    let (_, open, _) = f.peer.request::<FileRequest>().await;
+    assert!(matches!(open, FileRequest::WriteOpen { .. }));
+    f.reconnect(job, Capabilities::FILE_WRITE).await;
+    assert_eq!(
+        wait_phase(&f.context, job, Phase::Failed).await.error,
+        Some(FileError::Denied)
+    );
+    assert!(f.peer.requests.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn file_drop_retries_only_under_the_original_grant_and_delivery_claim() -> TestResult {
+    let mut f = Fixture::delivery(&[("folder".into(), None)]).await?;
+    fs::create_dir(f.local.path().join("folder"))?;
+    let job = f.send_path("folder").await?;
+    let (_, request, bytes) = f.peer.request::<FileRequest>().await;
+    let FileRequest::Directory { id, .. } = request else {
+        panic!("expected directory")
+    };
+    f.store.execute(&f.root, request, &bytes, || false)?;
+    // A desktop file manager grants write access, but targets another root.
+    f.reconnect(job, Capabilities::FILE_WRITE).await;
+    assert_eq!(
+        wait_phase(&f.context, job, Phase::Failed).await.error,
+        Some(FileError::Denied)
+    );
+    assert_eq!(
+        f.context.files.retry(f.context.clone(), job),
+        Err(FileError::Denied)
+    );
+    assert!(f.peer.requests.try_recv().is_err());
+
+    let (pipe, peer) = pair(PIPELINE_DEPTH);
+    f.peer = peer;
+    f.context.set_test_files(pipe, Capabilities::FILE_DROP);
+    let retry = f.context.files.retry(f.context.clone(), job)?;
+    let packet = f.peer.request::<FileRequest>().await;
+    assert!(matches!(packet.1, FileRequest::Directory {id: same, ..} if same == id));
+    f.respond(packet).await?;
+    wait_phase(&f.context, retry, Phase::Complete).await;
+    assert!(f.remote.path().join("folder").is_dir());
+    assert_eq!(fs::read_dir(f.remote.path())?.count(), 1);
+    Ok(())
 }
 
 #[tokio::test]

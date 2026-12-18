@@ -119,13 +119,13 @@ void main() {
         expect(session, isNotNull);
         for (final input in inputs) {
           expect(
-            await page.connectAddress(input),
+            await page.connectAddress(input, null),
             same(session),
             reason: input,
           );
         }
       }
-      expect(await page.connectAddress('shared'), isNull);
+      expect(await page.connectAddress('shared', null), isNull);
       await tester.pumpAndSettle();
       expect(find.textContaining('有多台设备使用这个名称'), findsOneWidget);
       await tester.pumpWidget(const SizedBox.shrink());
@@ -166,6 +166,44 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('正在访问本机'), findsOneWidget);
   });
+
+  testWidgets(
+    'recent connections support mouse double-click, excluding disabled file shortcuts',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1000, 650);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      final device = RecentDevice.fromDirectory({
+        'device': '123456789',
+        'label': '工作站',
+        'host_name': '工作站',
+        'origin': 'https://example.org',
+      });
+      final requests = <(RecentDevice, DeviceConnectionMode)>[];
+      await tester.pumpWidget(
+        _assistSurface(
+          devices: [device],
+          canRequestFiles: false,
+          recentConnected: (entry) => entry == device,
+          onConnectRecent: (entry, mode) => requests.add((entry, mode)),
+        ),
+      );
+      expect(find.byTooltip('返回会话'), findsOneWidget);
+      expect(find.byTooltip('远程控制'), findsNothing);
+      Future<void> doubleClick(Finder target) async {
+        await tester.tap(target, kind: PointerDeviceKind.mouse);
+        await tester.pump(const Duration(milliseconds: 90));
+        await tester.tap(target, kind: PointerDeviceKind.mouse);
+        await tester.pumpAndSettle();
+      }
+
+      await doubleClick(find.byTooltip('文件传输'));
+      expect(requests, isEmpty);
+      await doubleClick(find.byType(NdDeviceCover));
+      expect(requests, [(device, DeviceConnectionMode.control)]);
+    },
+  );
 
   for (final count in [1, 2, 3]) {
     testWidgets('recent cards keep their column width (device count $count)', (
@@ -382,7 +420,7 @@ void main() {
         'Ab12Cd',
       );
       await tester.pumpAndSettle();
-      expect(find.byType(SecurityPasswordChoice), findsOneWidget);
+      expect(find.text('用安全密码验证'), findsNothing);
       expect(tester.getSize(local).height, tester.getSize(remote).height);
       for (final key in ['assist-connect-files', 'assist-connect']) {
         final button = find.byKey(ValueKey(key));
@@ -435,7 +473,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('显示对方密码'));
     await tester.pumpAndSettle();
-    expect(find.byType(SecurityPasswordChoice), findsOneWidget);
+    expect(find.text('用安全密码验证'), findsNothing);
     expect(tester.getRect(connect), before);
     expect(tester.getRect(recent).bottom, lessThanOrEqualTo(580));
     expect(tester.widget<TextField>(password).obscureText, isFalse);
@@ -444,7 +482,6 @@ void main() {
     await tester.pumpWidget(surface(false));
     expect(tester.widget<TextField>(password).controller!.text, isEmpty);
     expect(tester.widget<TextField>(password).obscureText, isTrue);
-    expect(find.byType(SecurityPasswordChoice), findsNothing);
     expect(find.text('482 *** 357'), findsOneWidget);
     expect(find.text('Ko9dQ7'), findsNothing);
     expect(tester.takeException(), isNull);
@@ -901,7 +938,20 @@ void main() {
     await tester.pumpAndSettle();
     final field = find.byKey(const ValueKey('connection-password'));
     expect(tester.widget<TextField>(field).obscureText, isTrue);
-    await tester.enterText(field, 'Ab12Cd');
+    final confirm = find.widgetWithText(NdButton, '确认连接');
+    for (final entry in {
+      '12345': false,
+      'ab 123': false,
+      '123456': true,
+      'Ab#123': true,
+      'Abc1234': true,
+      'Ab12Cd': true,
+    }.entries) {
+      await tester.enterText(field, entry.key);
+      await tester.pumpAndSettle();
+      expect(find.text('用安全密码验证'), findsNothing);
+      expect(tester.widget<NdButton>(confirm).onPressed != null, entry.value);
+    }
     await tester.tap(find.byTooltip('显示输入的密码'));
     await tester.pumpAndSettle();
     expect(tester.widget<TextField>(field).obscureText, isFalse);
@@ -922,6 +972,7 @@ Widget _assistSurface({
   bool canRequestFiles = true,
   Brightness brightness = Brightness.light,
   bool? Function(RecentDevice)? recentOnline,
+  bool Function(RecentDevice)? recentConnected,
   void Function(RecentDevice, DeviceConnectionMode)? onConnectRecent,
 }) => MaterialApp(
   theme: buildNexDeskTheme(brightness, platform: TargetPlatform.windows),
@@ -940,6 +991,7 @@ Widget _assistSurface({
         onSettings: () {},
         recentDevices: devices,
         recentOnline: recentOnline,
+        recentConnected: recentConnected,
         onConnectRecent: onConnectRecent,
       ),
     ),
@@ -1026,6 +1078,9 @@ Future<void> _showDevices(
 
 class _NamedDevicesDesktop extends _RecentDesktop {
   @override
+  DesktopInfo inspect(int viewer) => DesktopInfo(identity: 'fixture-$viewer');
+
+  @override
   Future<Object?> local(Map<String, Object?> request) async {
     switch (request['operation']) {
       case 'discover_lan':
@@ -1054,6 +1109,8 @@ class _NamedDevicesDesktop extends _RecentDesktop {
               'endpoint': '$address:53980',
               'address': address,
               'port': 53980,
+              if (address == '192.0.2.11') 'identity': 'fixture-2',
+              if (address == '192.0.2.12') 'identity': 'fixture-3',
               'label': alias ?? '$address:53980',
               'host_name': hostName,
             },

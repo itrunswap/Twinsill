@@ -1,5 +1,10 @@
 import 'package:flutter/foundation.dart';
 
+/// On failure the caller must release the destination's partial chord.
+bool sendRemoteChord(List<int> keys, bool Function(int, bool) send) =>
+    keys.every((key) => send(key, true)) &&
+    keys.reversed.every((key) => send(key, false));
+
 enum MacModifierKey {
   command('Command (⌘)', 0x000700e3),
   control('Control (⌃)', 0x000700e0),

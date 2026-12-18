@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../assist/connection_mode_menu.dart';
+import '../assist/mac_permission_panel.dart';
 import '../connection/desktop_maintenance.dart' show TrustedDevicesDialog;
 import '../connection/desktop_settings.dart';
 import '../connection/directory_origin.dart';
@@ -16,10 +17,12 @@ import '../lan/host_controller.dart';
 import '../lan/native_collaboration.dart';
 import '../lan/native_desktop.dart';
 import '../lan/remote_modifiers.dart';
+import '../lan/remote_surface.dart' show SurfaceScale;
 import '../preview/native_preview.dart';
 import '../transfer/local_directories.dart';
 import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
+import 'planned_features.dart';
 import 'workspace_preferences.dart';
 
 part 'settings_controls.dart';
@@ -219,6 +222,7 @@ class SettingsPage extends StatelessWidget {
 
   List<Widget> _groups(BuildContext context, SettingsCategory section) {
     final host = this.host;
+    final video = preferences.videoQuality();
     final config = host?.settingsDraft;
     final canApply =
         !saving &&
@@ -300,26 +304,25 @@ class SettingsPage extends StatelessWidget {
             '平衡画质与流畅度，更高画质会占用更多带宽。',
             'quality',
             preferences.get<int>('quality') ?? 0,
-            const {0: '自动（推荐）', 1: '流畅', 2: '高清', 3: '超清', 4: '原画'},
+            {
+              for (final preset in SessionQualityPreset.values)
+                preset.index: preset == SessionQualityPreset.automatic
+                    ? '自动（推荐）'
+                    : preset.label,
+            },
           ),
           _toggle(
             '画面窗口适配',
-            '自动缩放会适应窗口，原始比例按本机物理像素 1:1 显示。',
+            '自动适应窗口会等比缩放完整画面，原始比例按本机物理像素 1:1 显示。',
             'actual_pixels',
-            selector: const ['自动缩放', '原始比例'],
+            selector: [SurfaceScale.fit.label, SurfaceScale.original.label],
           ),
           _select<int>(
-            '画面刷新率',
-            '更高的刷新率会使画面更流畅，但会增加性能开销。',
+            '画面帧率',
+            '自动时由被控端确定上限。实际帧率还取决于网络和设备性能。',
             'fps',
-            preferences.get<int>('fps') ?? 30,
-            const {
-              30: '30Hz',
-              60: '60Hz',
-              144: '144Hz',
-              160: '160Hz',
-              240: '240Hz',
-            },
+            video.fps,
+            VideoQuality.frameRateOptions(video.fps),
           ),
           _toggle(
             '屏幕分辨率',
@@ -328,7 +331,7 @@ class SettingsPage extends StatelessWidget {
             selector: const ['跟随被控', '自适应本机'],
           ),
           _toggle('极速刷新模式', '优先传输实时画面以降低延迟，开启后暂停静帧无损。', 'low_latency'),
-          _upcoming('被控静音运行', '被控端保持静音，控制端仍可播放被控声音。需要虚拟音频驱动。'),
+          _upcoming(PlannedFeature.localMute),
           _toggle(
             '本机播放被控声音',
             '获得音频授权后，被控端的声音将传输至本机播放。',
@@ -341,10 +344,10 @@ class SettingsPage extends StatelessWidget {
             'chroma_444',
             fallback: preferences.get<int>('quality') != 1,
           ),
-          _upcoming('虚拟屏幕', '为被控端创建虚拟显示器，无需物理屏幕即可实现多屏操作。'),
+          _upcoming(PlannedFeature.virtualDisplay),
         ]),
         _group('安全与交互', '远控期间的本地操作偏好', [
-          _upcoming('隐私屏', '连接时保护您的隐私，防止被控端本地窥屏。'),
+          _upcoming(PlannedFeature.privacyScreen),
           _toggle(
             '同步剪贴板',
             '聚焦时自动同步新文本（最多 1 MiB）。在 Windows 和 macOS 间可按需复制粘贴图片（最多 8 MiB）。',
@@ -362,7 +365,17 @@ class SettingsPage extends StatelessWidget {
           ),
         ]),
         _group('高级设置', '编码、解码、渲染与带宽', [
-          _toggle('固定帧率', '开启后静止画面也按所选帧率发送，关闭后自动调整。', 'fixed_fps'),
+          _row(
+            '固定帧率',
+            video.fps == 0 ? '画面帧率为自动。选择具体帧率后可开启。' : '开启后静止画面也按所选帧率发送，关闭后自动调整。',
+            NdSwitch(
+              value: video.fixedFps,
+              label: '固定帧率',
+              onChanged: saving || video.fps == 0
+                  ? null
+                  : (value) => _set('fixed_fps', value),
+            ),
+          ),
           if (Platform.isWindows || Platform.isMacOS)
             _toggle(
               '渲染加速',
@@ -419,19 +432,15 @@ class SettingsPage extends StatelessWidget {
           ),
           _select<int>(
             '带宽限制',
-            '限制单路远控的最大视频带宽，适用于网络不稳定时。',
+            video.manualBandwidth
+                ? '已手动限制带宽。选择「按画质自动」可恢复${video.presetLabel}默认值。'
+                : '限制单路远控的最大视频带宽，切换画质时恢复该档默认值。',
             'bandwidth',
             preferences.get<int>('bandwidth') ?? 0,
-            const {
+            {
               0: '按画质自动',
-              1: '1 Mbps',
-              3: '3 Mbps',
-              5: '5 Mbps',
-              10: '10 Mbps',
-              20: '20 Mbps',
-              30: '30 Mbps',
-              40: '40 Mbps',
-              50: '50 Mbps',
+              for (final limit in VideoQuality.bandwidthLimits)
+                limit: '$limit Mbps',
             },
           ),
           _row(
@@ -531,9 +540,7 @@ class SettingsPage extends StatelessWidget {
     final permissions = config.permissions;
     final incoming = permissions.incoming;
     final clipboard = CollaborationCapability.clipboard.bit;
-    final files =
-        CollaborationCapability.fileRead.bit |
-        CollaborationCapability.fileWrite.bit;
+    final receive = CollaborationCapability.fileDrop.bit;
     final trustedOnly = config.approvalPolicy == ApprovalPolicy.trustedOnly;
 
     Future<void> setIncoming(bool control, int capabilities) =>
@@ -588,7 +595,7 @@ class SettingsPage extends StatelessWidget {
         ),
         _row(
           '可信设备',
-          '查看与撤销已有的设备授权。',
+          '可查看和撤销远控、文件管理授权。文件管理设为「每次询问」时无法免确认。',
           NdButton(
             onPressed: enabled && host != null
                 ? () => NdModal.show<void>(
@@ -598,6 +605,22 @@ class SettingsPage extends StatelessWidget {
                 : null,
             child: const Text('管理可信设备'),
           ),
+        ),
+        _receiverToggle(
+          '连接时提供本机设备身份',
+          '本机作为主控时，向对方提供可识别本机的设备公钥，便于对方单独记住远控或文件权限。下次连接生效。',
+          value: permissions.deviceAuthorization,
+          onChanged: enabled
+              ? (value) => onReceiverChanged(
+                  config.withLanListener(
+                    permissions: DesktopPermissions(
+                      deviceAuthorization: value,
+                      incoming: incoming,
+                      outgoing: permissions.outgoing,
+                    ),
+                  ),
+                )
+              : null,
         ),
         _toggle(
           '保存历史连接密码',
@@ -623,17 +646,21 @@ class SettingsPage extends StatelessWidget {
         ),
         _receiverToggle(
           '允许同步剪贴板',
-          '允许获授权的会话双向同步文本、按需传输图片。文件读写需另行授权。',
+          '同步文字和图片。文件粘贴还需要远控传文件授权，关闭同步后仍能拖入文件。',
           value: incoming.capabilities & clipboard != 0,
           onChanged: enabled
               ? (allow) => setCapability(clipboard, allow)
               : null,
         ),
         _receiverToggle(
-          '允许远程文件传输',
-          '允许来访者在下方指定的共享目录范围内浏览、上传和下载文件。',
-          value: incoming.capabilities & files != 0,
-          onChanged: enabled ? (allow) => setCapability(files, allow) : null,
+          '允许接收文件',
+          trustedOnly
+              ? '仅可信设备模式下暂停独立收件。已信任设备的远控传文件权限可在「可信设备」中撤销。'
+              : '远控中可按次授权传文件，获准后直接保存到「基本设置」的接收位置，不开放目录浏览或删除。文件中心单独发送仍逐批确认。',
+          value: !trustedOnly && incoming.capabilities & receive != 0,
+          onChanged: enabled && !trustedOnly
+              ? (allow) => setCapability(receive, allow)
+              : null,
         ),
         _receiverToggle(
           '允许远程终端（PTY）',
@@ -658,7 +685,14 @@ class SettingsPage extends StatelessWidget {
             WorkspacePreferences.keepScreenAwakeKey,
           ),
       ]),
-      _group('被控共享范围', '选择来访会话可以访问的显示器与文件。', [
+      if (host != null &&
+          defaultTargetPlatform == TargetPlatform.macOS &&
+          host.supportsMacPermissions)
+        Padding(
+          padding: const EdgeInsets.only(bottom: NdSpace.lg),
+          child: NdCard(child: MacPermissionPanel(host: host, settings: true)),
+        ),
+      _group('屏幕共享', '选择被控时共享的画面。', [
         _row(
           '初始共享显示器',
           host?.sourceIssue ?? '新来访会话首先看到的画面。',
@@ -684,86 +718,22 @@ class SettingsPage extends StatelessWidget {
             onRefresh: enabled ? host?.refreshDevices : null,
           ),
         ),
-        _row(
-          '文件访问范围',
-          '更改范围后，现有来访会话会断开，需要重新连接。',
-          NdSegmented<FileAccessScope>(
-            key: const ValueKey('receiver-file-access-scope'),
-            value: config.fileAccessScope,
-            options: {
-              for (final scope in FileAccessScope.values) scope: scope.label,
-            },
-            onChanged: enabled
-                ? (scope) => _setFileAccessScope(context, host, config, scope)
-                : null,
-          ),
-        ),
-        if (config.fileAccessScope == FileAccessScope.fullSystem)
-          const Text('全盘访问已开启。获准写入的设备可修改或删除本机账号能够访问的文件。')
-        else
-          _FolderSetting(
-            key: ValueKey(('share', config.shareRoot)),
-            initial: config.shareRoot,
-            label: '被控端文件共享目录',
-            description: '限制来访者浏览与传输本机文件的根目录，与「基本设置」中的本机下载保存路径相互独立。',
-            enabled: enabled,
-            onSave: (path) => onReceiverChanged(
-              (host?.settingsDraft ?? config).withLanListener(shareRoot: path),
-            ),
-          ),
+      ]),
+      _group('文件传输', '仅接收文件无需共享目录。远程文件管理需要单独授权。', [
         _toggle(
           '文件传入/传出时显示桌面提示',
           '本机接收或被下载文件时在右下角显示进度与完成通知，支持一键中止。',
           WorkspacePreferences.hostFileTransferNoticeKey,
           fallback: true,
         ),
-        if (defaultTargetPlatform == TargetPlatform.macOS)
-          Align(
-            alignment: Alignment.centerLeft,
-            child: NdButton(
-              glyph: NdGlyph.shield,
-              onPressed: enabled ? host?.requestSystemPermissions : null,
-              child: const Text('申请系统录屏与辅助功能权限'),
-            ),
-          ),
+        _AdvancedFileManagement(
+          host: host,
+          config: config,
+          enabled: enabled,
+          onChanged: onReceiverChanged,
+        ),
       ]),
     ];
-  }
-
-  Future<void> _setFileAccessScope(
-    BuildContext context,
-    HostController? host,
-    DesktopSettings config,
-    FileAccessScope scope,
-  ) async {
-    if (config.fileAccessScope == scope) return;
-    if (scope == FileAccessScope.fullSystem) {
-      final confirmed = await NdModal.show<bool>(
-        context,
-        builder: (context) => NdModal(
-          title: '允许浏览本机全部目录？',
-          actions: [
-            NdButton(
-              variant: NdButtonVariant.ghost,
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('取消'),
-            ),
-            NdButton(
-              variant: NdButtonVariant.danger,
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('开启全盘访问'),
-            ),
-          ],
-          child: const Text(
-            '获准传输文件的设备将能访问本机账号可访问的磁盘和目录。拥有写入权限时，也可上传、重命名和删除文件。现有来访会话会断开。',
-          ),
-        ),
-      );
-      if (!context.mounted || confirmed != true) return;
-    }
-    await onReceiverChanged(
-      (host?.settingsDraft ?? config).withLanListener(fileAccessScope: scope),
-    );
   }
 
   List<Widget> _networkGroups(
@@ -779,32 +749,39 @@ class SettingsPage extends StatelessWidget {
     return [
       _group('传输协议与路由', '为新会话选择传输方式。', [
         _row(
-          '传输引擎',
-          '${TransportEnginePreference.supportsNative ? '默认使用自研 Native UDP · FEC。' : '当前平台使用 WebRTC。'}'
-              '启用一项后另一项将完全停用，连接失败时不会自动切换。'
-              '仅启用 Native UDP 时，浏览器与移动端网页无法连接本机。',
+          '连接方式',
+          preferences.supportsAutomatic
+              ? '自动模式优先使用桌面连接，也允许网页连接本机。选择单一方式后不会自动切换。'
+              : !preferences.supportsWebRtc
+              ? '此版本仅支持桌面连接，不接受网页连接。'
+              : !TransportEnginePreference.supportsNative
+              ? '当前平台仅支持一种连接方式。'
+              : '当前组件不支持自动选择。仅使用桌面连接时，网页无法连接本机。',
           NdSegmented<TransportEnginePreference>(
             key: const ValueKey('settings-transport-engine'),
-            value: preferences.transportEngine,
-            options: const {
-              TransportEnginePreference.nativeUdp: 'Native UDP · FEC',
-              TransportEnginePreference.webRtc: 'WebRTC',
-            },
-            disabledOptions: {
-              if (!TransportEnginePreference.supportsNative)
-                TransportEnginePreference.nativeUdp,
+            value: preferences.transportPolicy,
+            options: {
+              if (preferences.supportsAutomatic)
+                TransportEnginePreference.automatic:
+                    TransportEnginePreference.automatic.label,
+              if (TransportEnginePreference.supportsNative)
+                TransportEnginePreference.nativeUdp:
+                    TransportEnginePreference.nativeUdp.label,
+              if (preferences.supportsWebRtc)
+                TransportEnginePreference.webRtc:
+                    TransportEnginePreference.webRtc.label,
             },
             onChanged: saving
                 ? null
                 : (engine) async {
-                    if (engine != preferences.transportEngine) {
+                    if (engine != preferences.transportPolicy) {
                       await onSave(preferences.withTransportEngine(engine));
                     }
                   },
           ),
         ),
         _receiverToggle(
-          '仅通过 TURN 中继',
+          '仅通过中继服务连接',
           '强制所有新发起的设备 ID 会话经由中继服务器转发。',
           value: config?.forceRelay == true,
           onChanged: canApply
@@ -1234,11 +1211,11 @@ class SettingsPage extends StatelessWidget {
   void _set(String field, Object value) =>
       onSave(preferences.withValue(field, value));
 
-  Widget _upcoming(String title, String description) => _row(
-    title,
-    description,
-    NdSwitch(value: false, label: title, onChanged: null),
-    tag: '即将支持',
+  Widget _upcoming(PlannedFeature feature) => _row(
+    feature.label,
+    feature.description,
+    PlannedFeatureInfo(feature),
+    tag: feature.status,
   );
 
   Widget _toggle(

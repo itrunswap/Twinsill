@@ -11,10 +11,7 @@ enum ConnectionPasswordMode {
       values.where((mode) => mode.key == key).firstOrNull ?? temporary;
 }
 
-bool isTemporaryPassword(String value) =>
-    value.length == 6 && RegExp(r'^[A-Za-z0-9]{6}$').hasMatch(value);
-
-bool isSecurityPassword(String value) =>
+bool isConnectionPassword(String value) =>
     value.length >= 6 &&
     value.length <= 24 &&
     value.codeUnits.every((unit) => unit >= 0x21 && unit <= 0x7e);

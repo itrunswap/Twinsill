@@ -455,21 +455,27 @@ impl Host {
         let pairing = pairing
             .lock()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        if !pairing.authentication.mode.allows(request.credential) {
-            return Err(StatusCode::UNAUTHORIZED);
+        let mode = pairing.authentication.mode;
+        let allow_temporary = mode.allows(CredentialKind::Temporary);
+        let security = pairing
+            .authentication
+            .security
+            .as_ref()
+            .filter(|_| scoped && mode.allows(CredentialKind::Security));
+        let (login, reply) = if request.automatic() {
+            pairing
+                .temporary
+                .start_automatic(request, scope, allow_temporary, security)
+        } else {
+            // Old controllers request a specific record. Apply the same host policy.
+            let credential = match request.credential {
+                CredentialKind::Temporary if allow_temporary => pairing.temporary.as_ref(),
+                CredentialKind::Security => security.ok_or(StatusCode::UNAUTHORIZED)?,
+                _ => return Err(StatusCode::UNAUTHORIZED),
+            };
+            credential.start_in(request, scope)
         }
-        let credential = match request.credential {
-            CredentialKind::Temporary => pairing.temporary.as_ref(),
-            CredentialKind::Security if scoped => pairing
-                .authentication
-                .security
-                .as_ref()
-                .ok_or(StatusCode::UNAUTHORIZED)?,
-            CredentialKind::Security => return Err(StatusCode::UNAUTHORIZED),
-        };
-        let (login, reply) = credential
-            .start_in(request, scope)
-            .map_err(|_| StatusCode::UNAUTHORIZED)?;
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
         admission.pending.insert(
             reply.id.clone(),
             Challenge {
@@ -505,11 +511,16 @@ async fn login_finish(
 }
 
 impl Host {
-    pub(crate) async fn transport_engine(&self) -> Result<TransportPreference, StatusCode> {
-        tokio::task::spawn_blocking(|| nexdesk_store::Store::open()?.transport_engine())
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    pub(crate) async fn forced_transport(&self) -> Result<Option<TransportPreference>, StatusCode> {
+        tokio::task::spawn_blocking(|| {
+            let prefs = nexdesk_store::Store::open()?.workspace_preferences()?;
+            Ok::<_, nexdesk_store::StoreError>(
+                (!prefs.transport_auto).then_some(prefs.transport_engine),
+            )
+        })
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
     }
 
     pub(crate) fn pending(
@@ -713,7 +724,9 @@ async fn browser_offer(
         return Err(StatusCode::FORBIDDEN);
     }
     grant.accept(&headers)?;
-    if host.desktop.is_some() && host.transport_engine().await? != TransportPreference::WebRtc {
+    if host.desktop.is_some()
+        && host.forced_transport().await? == Some(TransportPreference::NativeUdp)
+    {
         return Err(StatusCode::NOT_ACCEPTABLE);
     }
     let (peer, sdp, slot) = create_peer(&host, &request.sdp).await?;
@@ -837,14 +850,8 @@ mod tests {
     use nexdesk_session::pairing::ClientPairing;
     use std::{net::Ipv4Addr, sync::mpsc, thread};
 
-    #[test]
-    fn preparing_credentials_keeps_login_available_until_commit()
-    -> Result<(), Box<dyn std::error::Error>> {
-        const OLD_CODE: &[u8] = b"Z5Ta9p";
-        const NEW_CODE: &[u8] = b"B9c2sA";
-        let temporary = Arc::new(HostPairing::enroll(&AccessCode::parse(OLD_CODE)?)?);
-        let identity = temporary.identity();
-        let host = Host {
+    fn pairing_host(temporary: Arc<HostPairing>) -> Result<Host, Box<dyn std::error::Error>> {
+        Ok(Host {
             fixed_display: false,
             media: HostMedia::new(MediaConfig {
                 capture: CaptureTarget::Pattern,
@@ -871,7 +878,91 @@ mod tests {
             advertisement: None,
             browser: None,
             desktop: None,
-        };
+        })
+    }
+
+    #[test]
+    fn auto_login_respects_host_policy_per_origin_and_charges_one_start()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use nexdesk_store::PasswordMode::{SecurityOnly, TempAndSecurity, TempOnly};
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let temporary = Arc::new(HostPairing::enroll(&AccessCode::parse(b"Z5Ta9p")?)?);
+        let identity = temporary.identity();
+        let mut host = pairing_host(temporary.clone())?;
+        let security = ConnectionSecret::parse(b"B9c2sA", CredentialKind::Security)?;
+        host.pairing.get_mut().unwrap().authentication.security =
+            Some(temporary.enroll_security(&security)?);
+        for (mode, password, expected) in [
+            (TempOnly, b"Z5Ta9p", Some(CredentialKind::Temporary)),
+            (TempOnly, b"B9c2sA", None),
+            (SecurityOnly, b"Z5Ta9p", None),
+            (SecurityOnly, b"B9c2sA", Some(CredentialKind::Security)),
+            (TempAndSecurity, b"B9c2sA", Some(CredentialKind::Security)),
+            (TempAndSecurity, b"Z5Ta9p", Some(CredentialKind::Temporary)),
+            (TempAndSecurity, b"BAD001", None),
+        ] {
+            host.pairing.get_mut().unwrap().authentication.mode = mode;
+            // Isolate the accounting assertion from time spent in debug-mode PAKEs.
+            host.admission.get_mut().unwrap().starts.clear();
+            let code = ConnectionSecret::entered(password)?;
+            let (client, request) =
+                ClientPairing::start_automatic(code.clone(), PairingScope::Collaboration)?;
+            let challenge = host
+                .start_challenge(ip, LoginRoute::Collaboration, request, true)
+                .unwrap();
+            let admission = host.admission.get_mut().unwrap();
+            assert_eq!(admission.starts.len(), 1);
+            assert_eq!(admission.pending.len(), 1);
+            let id = challenge.id.clone();
+            let pending = host
+                .take_challenge(ip, &LoginRoute::Collaboration, &id)
+                .unwrap();
+            assert!(
+                host.take_challenge(ip, &LoginRoute::Collaboration, &id)
+                    .is_err()
+            );
+            let result = client.authenticate(challenge, Some(identity));
+            if let Some(kind) = expected {
+                let confirmed = result?;
+                assert_eq!(confirmed.credential, kind);
+                let saved = code.matched(kind)?.keyring_bytes();
+                assert_eq!(saved.first() == Some(&0), kind == CredentialKind::Security);
+                let (proof, _) = confirmed.seal("offer")?;
+                assert_eq!(pending.accept(proof)?.0, "offer");
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(nexdesk_session::pairing::PairingError::Rejected)
+                ));
+            }
+        }
+        // The directory has its own policy. A valid LAN security password must fail.
+        let (client, request) = ClientPairing::start_automatic(security, PairingScope::Directory)?;
+        let reply = host
+            .start_challenge(ip, LoginRoute::Directory("flow".into()), request, true)
+            .unwrap();
+        assert!(client.authenticate(reply, Some(identity)).is_err());
+        let (_, request) = ClientPairing::start_automatic(
+            ConnectionSecret::entered(b"Z5Ta9p")?,
+            PairingScope::Desktop,
+        )?;
+        host.admission.get_mut().unwrap().starts =
+            std::iter::repeat_n((ip, Instant::now()), MAX_STARTS).collect();
+        assert!(matches!(
+            host.start_challenge(ip, LoginRoute::Desktop, request, true),
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn preparing_credentials_keeps_login_available_until_commit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const OLD_CODE: &[u8] = b"Z5Ta9p";
+        const NEW_CODE: &[u8] = b"B9c2sA";
+        let temporary = Arc::new(HostPairing::enroll(&AccessCode::parse(OLD_CODE)?)?);
+        let identity = temporary.identity();
+        let host = pairing_host(temporary)?;
         let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let timeout = Duration::from_secs(10);
         thread::scope(|scope| {

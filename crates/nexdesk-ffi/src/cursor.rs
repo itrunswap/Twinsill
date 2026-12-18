@@ -123,6 +123,20 @@ mod tests {
     }
 
     #[test]
+    fn temporary_and_embedded_cursor_states_reach_dart_separately() {
+        let mut cursor = CursorPorts::default();
+        EVENTS.with_borrow_mut(Vec::clear);
+        cursor.update(Some(12));
+        assert!(cursor.subscribe(7, Some(record)));
+        for kind in [12, 1, 12, 11, u32::MAX] {
+            cursor.update(Some(kind));
+        }
+        EVENTS.with_borrow(|events| {
+            assert_eq!(events, &[(7, 12), (7, 1), (7, 12), (7, 11), (7, 0)]);
+        });
+    }
+
+    #[test]
     fn download_directory_events_keep_utf8_paths() {
         extern "C" fn record_path(port: i64, raw: *mut c_void) -> bool {
             // SAFETY: post_string supplies a live Dart object and C string.

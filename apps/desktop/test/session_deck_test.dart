@@ -661,7 +661,7 @@ void main() {
   );
 
   testWidgets(
-    'gaining control resumes input and applies the default lock once',
+    'gaining control preserves an explicit pause and applies the default lock once',
     (tester) async {
       final native = _DeckDesktop()..canInput = false;
       await _open(
@@ -681,9 +681,11 @@ void main() {
       expect(native.collaboration.lockRequests, isEmpty);
       native.canInput = true;
       await _poll(tester);
+      expect(tester.widget<RemoteSurface>(surface).canInput, isFalse);
+      await _tap(tester, find.byTooltip('隐私与安全'));
+      await _tap(tester, find.text('恢复操作'));
       expect(tester.widget<RemoteSurface>(surface).canInput, isTrue);
       expect(native.collaboration.lockRequests, [(7, true, true)]);
-      await _tap(tester, find.byTooltip('隐私与安全'));
       await _tap(
         tester,
         find.byKey(const ValueKey('session-lock-on-disconnect')),
@@ -1384,6 +1386,7 @@ class _LivePrefsDeck extends _DeckDesktop {
     bool forceRelay = false,
     TransportEnginePreference? transportEngine,
     bool videoEnabled = true,
+    List<(String, int?)> delivery = const [],
   }) {
     requested.add(password);
     return 0;

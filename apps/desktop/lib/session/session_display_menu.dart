@@ -26,13 +26,9 @@ class SessionDisplayMenu extends StatefulWidget {
     required this.modes,
     required this.onOpenChanged,
     required this.layout,
-    this.independentWindow = false,
-    this.windowChromeHeight = 0,
   });
   final SessionDisplayController session;
   final SessionDisplayModes modes;
-  final bool independentWindow;
-  final double windowChromeHeight;
 
   final ValueChanged<bool> onOpenChanged;
   final SessionDisplayLayout layout;
@@ -125,11 +121,12 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
     final notice = NdToastOverlay.notifier(context);
     try {
       final applied = await session.changeQuality(change);
-      final expected = change.fps == 0
-          ? change.withCaps(fps: applied.fps)
-          : change;
-      if (!applied.matches(expected)) {
-        notice('被控端仅支持部分设置，菜单显示实际确认值。');
+      if (!change.accepts(applied)) {
+        notice(
+          change.fps > applied.fps && applied.fps > 0
+              ? '被控端本次最多支持 ${applied.fps} FPS，已保留目标帧率。'
+              : '被控端仅支持部分设置，请查看会话详情。',
+        );
       }
     } on CollaborationIssue catch (error) {
       notice('被控端未确认画质。${error.message}');
@@ -169,8 +166,9 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
     String label,
     bool confirmed,
     String hint,
-    VideoQuality change,
-  ) => AbsorbPointer(
+    VideoQuality change, {
+    bool enabled = true,
+  }) => AbsorbPointer(
     // Keep keyboard focus while awaiting the ACK. _quality gates repeated
     // activation from the keyboard as well.
     absorbing: session.changingQuality,
@@ -178,7 +176,8 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
       label,
       hint: hint,
       toggle: confirmed,
-      onPressed: session.displayAvailable && session.collaboration != null
+      onPressed:
+          enabled && session.displayAvailable && session.collaboration != null
           ? () => _quality(change)
           : null,
     ),
@@ -240,7 +239,9 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
         session.displayAvailable &&
         !session.changingQuality &&
         session.collaboration != null;
-    final resolvedPreset = SessionQualityPreset.of(quality);
+    // Keep edits on the requested profile. A temporarily capped ACK from
+    // this display must not overwrite a device's saved profile or auto FPS.
+    final resolvedPreset = SessionQualityPreset.of(preferred);
     final hasMonitors = session.info.displays.length > 1;
     final available = session.displayAvailable;
     final monitor = View.of(context).display.size;
@@ -262,60 +263,64 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
         : quality.profile == VideoProfile.smooth || (bandwidth ?? 4) < 4
         ? '当前画质已关闭'
         : '自动';
-    final fps = quality.fps;
+    final fps = preferred.fps;
+    final cap = preferred.confirmedLimit(confirmed);
+    final rates = VideoQuality.frameRateOptions(fps, limit: cap);
+    final decoded = session.ready ? session.info.decodeFps : null;
+    final manual = preferred.manualBandwidth;
+    final selectedBandwidth = preferred.maxMbps;
+    final bandwidthLabel = selectedBandwidth == null
+        ? '按画质自动'
+        : '$selectedBandwidth Mbps${manual ? '（手动）' : ''}';
+    final reset = resolvedPreset ?? SessionQualityPreset.automatic;
     final qualityItems = <Widget>[
       NdSubmenu(
         '画质调整',
         [
-          for (final p in const [
-            SessionQualityPreset.smooth,
-            SessionQualityPreset.high,
-            SessionQualityPreset.ultra,
-            SessionQualityPreset.original,
-            SessionQualityPreset.automatic,
-          ])
+          for (final p in SessionQualityPreset.values)
             NdMenuItem(
               p.label,
               selected: resolvedPreset == p,
               onPressed: canSend
-                  ? () => _quality(
-                      p.at(
-                        preferred.fps,
-                        fixedFps: quality.fixedFps,
-                        lowLatency: quality.lowLatency,
-                        chroma444: quality.chroma444,
-                      ),
-                    )
+                  ? () => _quality(preferred.selectPreset(p))
                   : null,
             ),
-          if (resolvedPreset == null) const NdMenuItem('自定义', selected: true),
+          if (resolvedPreset == null ||
+              manual ||
+              preferred.resolution != reset.resolution) ...[
+            menuDivider,
+            NdMenuInfo('${preferred.resolution.label} · $bandwidthLabel'),
+            NdMenuItem(
+              reset == SessionQualityPreset.automatic
+                  ? '恢复自动'
+                  : '恢复${reset.label}默认值',
+              onPressed: canSend
+                  ? () => _quality(preferred.selectPreset(reset))
+                  : null,
+            ),
+          ],
         ],
         glyph: NdGlyph.adjustments,
-        value: resolvedPreset?.label ?? '自定义',
+        value: preferred.presetLabel,
         width: 168,
       ),
       NdSubmenu(
-        '画面刷新率',
+        '画面帧率',
         [
-          for (final n in <int>{
-            0,
-            30,
-            60,
-            144,
-            240,
-            if (fps > 0) fps,
-          }.toList()..sort())
+          for (final item in rates.entries)
             NdMenuItem(
-              n == 0 ? '自动' : '${n}Hz',
-              selected: fps == n,
-              onPressed: canSend
-                  ? () => _quality(quality.withCaps(fps: n))
+              item.value,
+              selected: fps == item.key,
+              onPressed: canSend && (cap == null || item.key <= cap)
+                  ? () => _quality(preferred.withCaps(fps: item.key))
                   : null,
             ),
-          const NdMenuInfo('360Hz · 上限 240Hz'),
+          if (cap != null) NdMenuInfo('被控端当前上限 $cap FPS'),
+          if (decoded != null && decoded.isFinite && decoded >= 0)
+            NdMenuInfo('当前解码约 ${decoded.round()} FPS'),
         ],
         glyph: NdGlyph.refresh,
-        value: fps == 0 ? '自动' : '${fps}Hz',
+        value: VideoQuality.frameRateLabel(fps),
         width: 168,
       ),
     ];
@@ -336,30 +341,9 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
               selected: session.scale == mode && session.zoomPercent == null,
               onPressed: available ? () => session.setScale(mode) : null,
             ),
-          if (widget.independentWindow)
-            NdMenuItem(
-              '窗口匹配画面尺寸',
-              hint: '按原始像素调整本机窗口，超出工作区时等比缩小',
-              onPressed: available && session.frames.width > 0
-                  ? () async {
-                      final notice = NdToastOverlay.notifier(context);
-                      final resize = SessionWindow.fitFrame(
-                        session.frames.width,
-                        session.frames.height +
-                            (widget.windowChromeHeight *
-                                    MediaQuery.devicePixelRatioOf(context))
-                                .round(),
-                      );
-                      session.setScale(SurfaceScale.fit);
-                      if (!await resize) {
-                        notice('当前窗口无法调整大小。');
-                      }
-                    }
-                  : null,
-            ),
         ],
         glyph: NdGlyph.fitScreen,
-        width: 232,
+        width: 192,
         value: session.zoomPercent != null
             ? '${session.zoomPercent}%'
             : session.scale.label,
@@ -372,10 +356,7 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
           '真彩 4:4:4',
           quality.wantsChroma444,
           session.info.chroma444 ? 'HEVC 4:4:4 · BT.709 全色域' : '当前画面使用 4:2:0',
-          quality.withCaps(
-            fps: preferred.fps,
-            chroma444: !quality.wantsChroma444,
-          ),
+          preferred.withCaps(chroma444: !quality.wantsChroma444),
         )
       else
         const NdMenuInfo('真彩 4:4:4 · 当前连接使用兼容色度'),
@@ -383,7 +364,7 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
         '极速刷新模式',
         lowLatency,
         '暂停静止画面的无损补传，优先传送实时视频',
-        quality.withCaps(fps: preferred.fps, lowLatency: !lowLatency),
+        preferred.withCaps(lowLatency: !lowLatency),
       ),
       if (hasMonitors)
         NdMenuItem(
@@ -416,8 +397,9 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
           _qualitySwitch(
             '固定帧率',
             fixedFps,
-            '远端画面静止时也按目标帧率提交',
-            quality.withCaps(fps: preferred.fps, fixedFps: !fixedFps),
+            fps == 0 ? '选择具体帧率后可开启' : '远端画面静止时也按目标帧率提交',
+            preferred.withCaps(fixedFps: !fixedFps),
+            enabled: fps != 0,
           ),
           if ((defaultTargetPlatform == TargetPlatform.windows ||
                   defaultTargetPlatform == TargetPlatform.macOS) &&
@@ -445,30 +427,28 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
           NdSubmenu(
             '带宽限制',
             [
-              for (final b in <int?>{
-                null,
-                1,
-                3,
-                5,
-                10,
-                20,
-                30,
-                40,
-                50,
-                bandwidth,
-              })
+              NdMenuItem(
+                '按画质自动',
+                selected: !manual,
+                hint: '清除手动上限，恢复画质默认带宽',
+                onPressed: canSend
+                    ? () =>
+                          _quality(preferred.withMaxMbps(resolvedPreset?.mbps))
+                    : null,
+              ),
+              for (final b in <int>{
+                ...VideoQuality.bandwidthLimits,
+                if (manual && selectedBandwidth != null) selectedBandwidth,
+              }.toList()..sort())
                 NdMenuItem(
-                  b == null ? '按画质自动' : '$b Mbps',
-                  selected: bandwidth == b,
-                  hint: b == null ? '清除手动上限，由画质和网络决定码率' : null,
+                  '$b Mbps',
+                  selected: manual && selectedBandwidth == b,
                   onPressed: canSend
-                      ? () => _quality(
-                          quality.withMaxMbps(b).withCaps(fps: preferred.fps),
-                        )
+                      ? () => _quality(preferred.withMaxMbps(b))
                       : null,
                 ),
             ],
-            value: bandwidth == null ? '按画质自动' : '$bandwidth Mbps',
+            value: bandwidthLabel,
             width: 168,
           ),
           if (defaultTargetPlatform == TargetPlatform.macOS)
@@ -509,7 +489,7 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
           items: items,
           onOpenChanged: visibility,
           anchor: (menu) => Tooltip(
-            message: '画质与刷新率',
+            message: '画质与帧率',
             child: SizedBox(
               key: const ValueKey('session-display-trigger'),
               width: 92,

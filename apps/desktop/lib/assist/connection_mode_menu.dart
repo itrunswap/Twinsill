@@ -63,7 +63,7 @@ class _SecurityPasswordDialogState extends State<SecurityPasswordDialog> {
   bool get _valid =>
       widget.onSave != null &&
       !_saving &&
-      isSecurityPassword(_password.text) &&
+      isConnectionPassword(_password.text) &&
       _password.text == _confirmation.text;
 
   Future<void> _save() async {

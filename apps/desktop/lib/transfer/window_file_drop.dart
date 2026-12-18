@@ -15,6 +15,9 @@ class WindowFileDrop extends StatefulWidget {
     required this.builder,
     this.enabled = true,
     this.priority = 0,
+    this.identity,
+    this.requireHover = false,
+    this.onRejectedDrop,
     this.acceptLegacyDrop = true,
     this.exclusive = false,
   });
@@ -23,6 +26,11 @@ class WindowFileDrop extends StatefulWidget {
   final Widget Function(BuildContext context, bool hovering) builder;
   final bool enabled, acceptLegacyDrop, exclusive;
   final int priority;
+  final Object? identity;
+  // Sending directly requires the hover that identified the intended peer.
+  // Legacy, unpositioned events may still populate a staging area.
+  final bool requireHover;
+  final VoidCallback? onRejectedDrop;
 
   @override
   State<WindowFileDrop> createState() => _WindowFileDropState();
@@ -31,6 +39,7 @@ class WindowFileDrop extends StatefulWidget {
 class _WindowFileDropState extends State<WindowFileDrop> {
   static final _regions = <_WindowFileDropState>{};
   static _WindowFileDropState? _hovered;
+  static Object? _dragIdentity;
   static bool _watching = false;
   static bool _syncPending = false;
   bool _highlighted = false;
@@ -45,7 +54,8 @@ class _WindowFileDropState extends State<WindowFileDrop> {
   @override
   void didUpdateWidget(WindowFileDrop oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!widget.enabled && _hovered == this) {
+    if ((!widget.enabled || widget.identity != oldWidget.identity) &&
+        _hovered == this) {
       _hovered = null;
       _highlighted = false;
     }
@@ -115,16 +125,34 @@ class _WindowFileDropState extends State<WindowFileDrop> {
   static void _drag(Offset? position) {
     final previous = _hovered;
     final next = position == null ? null : _target(position);
-    if (previous == next) return;
-    _hovered = next;
+    if (position == null) {
+      _dragIdentity = null;
+    } else {
+      _dragIdentity ??= next?.widget.identity;
+    }
+    final eligible =
+        _dragIdentity == null || next?.widget.identity == _dragIdentity
+        ? next
+        : null;
+    if (previous == eligible) return;
+    _hovered = eligible;
     previous?._highlight(false);
-    next?._highlight(true);
+    eligible?._highlight(true);
   }
 
   static void _drop(List<String> paths, Offset? position) {
     final target = _target(position);
+    final sameRecipient =
+        target != null &&
+        (!target.widget.requireHover || identical(target, _hovered)) &&
+        (_dragIdentity == null || _dragIdentity == target.widget.identity);
     _drag(null);
-    if (paths.isNotEmpty) target?.widget.onDrop(paths);
+    if (paths.isEmpty || target == null) return;
+    if (sameRecipient) {
+      target.widget.onDrop(paths);
+    } else {
+      target.widget.onRejectedDrop?.call();
+    }
   }
 
   void _highlight(bool value) {

@@ -8,7 +8,6 @@ import '../connection/target_validator.dart';
 import '../connection/window_connection.dart';
 import '../devices/device_history.dart';
 import '../lan/native_desktop.dart';
-import '../lan/session_tools.dart';
 import '../lan/session_window.dart';
 import '../session/session_file_overlay.dart';
 import '../settings/workspace_preferences.dart';
@@ -196,11 +195,8 @@ class _WallWindowScreenState extends State<WallWindowScreen> {
       _wall.select(session);
       return true;
     }
-    session.setControlPaused(viewOnly);
-    if (!viewOnly && !session.info.canInput) {
-      await SessionToolActions(context, session).requestControl();
-      if (!mounted || _closing || _confirming) return false;
-    }
+    session.poll(inspectHidden: true);
+    if (viewOnly && session.info.canInput) session.setControlPaused(true);
     if (await _wall.popOut(session)) return true;
     if (!mounted || _closing || _confirming || _session(viewer) != session) {
       return false;
@@ -285,6 +281,7 @@ class _WallWindowScreenState extends State<WallWindowScreen> {
   Widget build(BuildContext context) => TransferScope(
     center: _transfers,
     child: RemoteFileTransferScope(
+      openSender: WallWindow.openSender,
       request: (viewer, paths) =>
           WallWindow.requestFiles(viewer, viewer, paths),
       child: Scaffold(

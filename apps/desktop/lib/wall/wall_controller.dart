@@ -196,8 +196,7 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
       remapKeys: false,
     );
     // dispatch releases the entire active set on any failed edge.
-    return keys.every((key) => send(key, true)) &&
-        keys.reversed.every((key) => send(key, false));
+    return sendRemoteChord(keys, send);
   }
 
   bool sendInput(

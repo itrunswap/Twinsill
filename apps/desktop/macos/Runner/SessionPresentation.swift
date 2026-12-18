@@ -71,6 +71,169 @@ func configureWindowContent(_ window: NSWindow, controller: NSViewController,
   window.setFrame(frame, display: false)
 }
 
+/// Finder's ordinary pasteboard does not tell a lazy data provider whether a
+/// read comes from a paste or a preview. Keep the remote offer out of the
+/// general pasteboard. A local user explicitly chooses a destination instead.
+struct RemoteFileSelection {
+  let id: String
+  let stamp: Int
+  let count: Int
+  private let explicitCopy: Bool
+
+  init?(_ arguments: Any?, clipboardStamp: Int) {
+    guard let data = arguments as? [String: Any],
+          let token = data["id"] as? String, !token.isEmpty, token.utf8.count <= 256,
+          !token.contains("\0"),
+          let version = data["stamp"] as? Int, version >= 0, version == clipboardStamp,
+          let names = data["items"] as? [String], (1...32).contains(names.count),
+          Set(names).count == names.count else { return nil }
+    let forbidden = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "/\\:"))
+    for name in names {
+      guard !name.isEmpty, name.utf8.count <= 255, name != ".", name != "..",
+            name.rangeOfCharacter(from: forbidden) == nil else { return nil }
+    }
+    id = token
+    stamp = version
+    count = names.count
+    explicitCopy = data["explicitCopy"] as? Bool == true
+  }
+
+  // An explicit copy may complete after switching to Finder. Show just the
+  // passive banner in its own visible window. Never activate the app, claim
+  // the pasteboard or show a picker in response to a background update.
+  func canPresent(key: Bool, active: Bool, visible: Bool) -> Bool {
+    visible && (active ? key : explicitCopy)
+  }
+}
+
+final class SessionFileOfferBanner: NSObject {
+  typealias Save = (_ id: String, _ directory: String, _ accepted: @escaping (Bool) -> Void) -> Void
+
+  private weak var window: NSWindow?
+  private let save: Save
+  private var selection: RemoteFileSelection?
+  private var panel: NSOpenPanel?
+  private var content: NSView?
+  private var expiry: DispatchWorkItem?
+  private let label = NSTextField(labelWithString: "")
+  private lazy var action = NSButton(title: "存到本机…", target: self, action: #selector(chooseFolder))
+
+  init(window: NSWindow, save: @escaping Save) {
+    self.window = window
+    self.save = save
+    super.init()
+  }
+
+  func show(_ offer: RemoteFileSelection) -> Bool {
+    guard let root = window?.contentView else { return false }
+    dismiss()
+    selection = offer
+    label.stringValue = "远端已复制 \(offer.count) 项"
+    label.lineBreakMode = .byTruncatingTail
+    label.toolTip = "请点击「存到本机」选择保存位置。访达不支持直接粘贴本次选择。"
+    action.isEnabled = true
+    action.isHidden = false
+    action.refusesFirstResponder = true
+    let close = NSButton(title: "×", target: self, action: #selector(dismiss))
+    close.toolTip = "关闭"
+    close.setAccessibilityLabel("关闭")
+    close.font = .systemFont(ofSize: 18)
+    close.isBordered = false
+    close.refusesFirstResponder = true
+    let row = NSStackView(views: [label, action, close])
+    row.orientation = .horizontal
+    row.alignment = .centerY
+    row.spacing = 10
+    row.translatesAutoresizingMaskIntoConstraints = false
+    let bar = NSVisualEffectView()
+    bar.material = .popover
+    bar.blendingMode = .withinWindow
+    bar.state = .active
+    bar.wantsLayer = true
+    bar.layer?.cornerRadius = 12
+    bar.layer?.masksToBounds = true
+    bar.layer?.borderWidth = 1
+    bar.layer?.borderColor = NSColor.separatorColor.cgColor
+    bar.translatesAutoresizingMaskIntoConstraints = false
+    root.addSubview(bar, positioned: .above, relativeTo: nil)
+    bar.addSubview(row)
+    // Keep the lower edge available for session progress and cancel actions.
+    NSLayoutConstraint.activate([
+      bar.centerXAnchor.constraint(equalTo: root.centerXAnchor),
+      bar.topAnchor.constraint(equalTo: root.topAnchor, constant: 68),
+      bar.widthAnchor.constraint(lessThanOrEqualTo: root.widthAnchor, constant: -16),
+      row.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 14),
+      row.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -10),
+      row.topAnchor.constraint(equalTo: bar.topAnchor, constant: 8),
+      row.bottomAnchor.constraint(equalTo: bar.bottomAnchor, constant: -8),
+      close.widthAnchor.constraint(equalToConstant: 24)
+    ])
+    content = bar
+    expire(after: 20)
+    return true
+  }
+
+  func revoke(_ id: String) -> Bool {
+    guard selection?.id == id else { return false }
+    dismiss()
+    return true
+  }
+
+  @objc func dismiss() {
+    selection = nil
+    expiry?.cancel()
+    expiry = nil
+    panel?.cancel(nil)
+    panel = nil
+    content?.removeFromSuperview()
+    content = nil
+  }
+
+  private func expire(after seconds: Int) {
+    expiry?.cancel()
+    let task = DispatchWorkItem { [weak self] in self?.dismiss() }
+    expiry = task
+    DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(seconds), execute: task)
+  }
+
+  private func failed() {
+    label.stringValue = "未能保存，请重新复制或使用双栏传输"
+    label.toolTip = nil
+    action.isHidden = true
+    expire(after: 5)
+  }
+
+  @objc private func chooseFolder() {
+    guard let window, window.isKeyWindow, NSApp.isActive, window.attachedSheet == nil,
+          let offer = selection, panel == nil, action.isEnabled else { return }
+    guard NSPasteboard.general.changeCount == offer.stamp else { failed(); return }
+    expiry?.cancel()
+    action.isEnabled = false
+    let picker = NSOpenPanel()
+    panel = picker
+    picker.prompt = "存到这里"
+    picker.message = "将远端复制的 \(offer.count) 项保存在此文件夹。同名项目会保留两份。"
+    picker.canChooseFiles = false
+    picker.canChooseDirectories = true
+    picker.canCreateDirectories = true
+    picker.allowsMultipleSelection = false
+    picker.beginSheetModal(for: window) { [weak self] response in
+      guard let self, self.selection?.id == offer.id, self.panel === picker else { return }
+      self.panel = nil
+      guard response == .OK, let directory = picker.url, directory.isFileURL else {
+        self.action.isEnabled = true
+        self.expire(after: 20)
+        return
+      }
+      guard NSPasteboard.general.changeCount == offer.stamp else { self.failed(); return }
+      self.save(offer.id, directory.path) { [weak self] accepted in
+        guard let self, self.selection?.id == offer.id else { return }
+        if accepted { self.dismiss() } else { self.failed() }
+      }
+    }
+  }
+}
+
 /// Widths and heights here are backing pixels, independent of AppKit points.
 struct VideoPresentation: Equatable {
   let sourceWidth, sourceHeight, targetWidth, targetHeight: Int

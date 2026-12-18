@@ -136,15 +136,18 @@ class _DownloadFolderSettingsState extends State<_DownloadFolderSettings> {
 
   @override
   Widget build(BuildContext context) => SettingsSection(
-    title: '文件默认存储路径',
+    title: '文件接收位置',
     children: [
       FutureBuilder<String?>(
         future: widget.directory.isEmpty ? _defaultFolder : null,
         builder: (_, snapshot) => _SettingRow(
-          title: '本机文件接收目录',
+          title: widget.directory.isEmpty ? '默认接收文件夹' : '自定义接收文件夹',
           description: widget.directory.isNotEmpty
               ? widget.directory
-              : snapshot.data ?? '系统默认下载目录',
+              : snapshot.data ??
+                    (snapshot.connectionState == ConnectionState.done
+                        ? '无法定位系统下载目录，请选择接收文件夹。'
+                        : '系统下载目录下的 Twinsill 文件夹'),
           control: Wrap(
             spacing: NdSpace.sm,
             runSpacing: NdSpace.sm,
@@ -154,6 +157,15 @@ class _DownloadFolderSettingsState extends State<_DownloadFolderSettings> {
                     ? null
                     : _change,
                 child: const Text('更改目录'),
+              ),
+              NdButton(
+                onPressed:
+                    _picking ||
+                        widget.directory.isEmpty ||
+                        widget.onChangeDirectory == null
+                    ? null
+                    : () => widget.onChangeDirectory!(''),
+                child: const Text('恢复默认'),
               ),
               NdButton(
                 glyph: NdGlyph.folder,
@@ -168,6 +180,11 @@ class _DownloadFolderSettingsState extends State<_DownloadFolderSettings> {
           ),
         ),
       ),
+      Text(
+        '接收和下载的文件默认保存在这里。更改位置不会移动已有文件，也不会更改远程文件管理的共享目录。',
+        style: NdTextStyle.caption.copyWith(color: context.nd.textSecondary),
+      ),
+      const SizedBox(height: NdSpace.md),
       Divider(height: 1, color: context.nd.border),
       NdCheckbox(
         key: const ValueKey('settings-auto-open-download-dir'),

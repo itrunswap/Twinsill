@@ -172,7 +172,9 @@ void main() {
       expect(find.text('修改分组'), findsNothing);
       expect(find.text('忘记密码'), findsNothing);
       expect(find.text('移除记录'), findsNothing);
-      await tester.tap(find.widgetWithText(NdButton, '仅观看'));
+      await tester.tap(find.widgetWithText(NdButton, '更多'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('仅观看'));
       expect(selected?.address, second.address);
       expect(selected?.port, second.port);
       expect(selected?.remembered, isFalse);

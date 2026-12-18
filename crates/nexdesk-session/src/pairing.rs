@@ -36,6 +36,15 @@ pub enum PairingScope {
 }
 
 impl PairingScope {
+    fn supports_automatic(self) -> bool {
+        matches!(self, Self::Desktop | Self::Collaboration | Self::Directory)
+    }
+
+    // Bind each OPAQUE exchange to its route, protocol, challenge and slot.
+    fn auto_context(self, id: &[u8; CHALLENGE_LEN], kind: CredentialKind) -> Vec<u8> {
+        [self.context(), b"/auto/v1/", id, kind.identifier()].concat()
+    }
+
     fn context(self) -> &'static [u8] {
         match self {
             Self::Legacy => CONTEXT,
@@ -119,6 +128,21 @@ pub enum ConnectionSecret {
 }
 
 impl ConnectionSecret {
+    /// Validate one desktop password. The variant is only a compatibility
+    /// hint for peers that reject the new request format before pairing.
+    pub fn entered(bytes: &[u8]) -> Result<Self, PairingError> {
+        match AccessCode::parse(bytes) {
+            Ok(code) => Ok(Self::Temporary(code)),
+            Err(_) => Self::parse(bytes, CredentialKind::Security),
+        }
+    }
+
+    /// Preserve the actual match in the existing keyring format, including
+    /// six-character security passwords and credentials saved by older builds.
+    pub fn matched(&self, kind: CredentialKind) -> Result<Self, PairingError> {
+        Self::parse(self.as_bytes(), kind)
+    }
+
     pub fn parse(bytes: &[u8], kind: CredentialKind) -> Result<Self, PairingError> {
         match kind {
             CredentialKind::Temporary => AccessCode::parse(bytes).map(Self::Temporary),
@@ -225,6 +249,16 @@ pub struct LoginRequest {
     pub message: String,
     #[serde(default, skip_serializing_if = "CredentialKind::is_temporary")]
     pub credential: CredentialKind,
+    // A second, independent KE1 for the same input. Never reuse client state
+    // across credential records. Old typed requests omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_v1: Option<String>,
+}
+
+impl LoginRequest {
+    pub fn automatic(&self) -> bool {
+        self.auto_v1.is_some()
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -232,6 +266,8 @@ pub struct LoginRequest {
 pub struct LoginChallenge {
     pub id: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_v1: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof_version: Option<u8>,
 }
@@ -286,10 +322,16 @@ pub struct HostPairing {
 }
 
 pub struct PendingLogin {
-    login: ServerLogin<Suite>,
+    login: ServerAttempt,
+    alternate: Option<Box<ServerAttempt>>,
     id: [u8; CHALLENGE_LEN],
     scope: PairingScope,
     identity: HostIdentity,
+}
+
+struct ServerAttempt {
+    state: ServerLogin<Suite>,
+    enabled: bool,
 }
 
 pub struct AuthenticatedLogin {
@@ -481,37 +523,110 @@ impl HostPairing {
         request: LoginRequest,
         scope: PairingScope,
     ) -> Result<(PendingLogin, LoginChallenge), PairingError> {
-        if request.credential != self.kind {
+        if request.automatic() || request.credential != self.kind {
             return Err(PairingError::Rejected);
         }
-        let request =
-            CredentialRequest::deserialize(&decode(&request.message, OPAQUE_MESSAGE_LIMIT)?)
-                .map_err(|_| PairingError::Rejected)?;
-        let mut id = [0; CHALLENGE_LEN];
-        ring::rand::SystemRandom::new()
-            .fill(&mut id)
-            .map_err(|_| PairingError::Randomness)?;
-        let result = ServerLogin::start(
-            &mut OsRng,
-            &self.setup,
-            Some(self.credential.clone()),
-            request,
-            self.kind.identifier(),
-            server_parameters(scope),
-        )
-        .map_err(|_| PairingError::Rejected)?;
+        let id = challenge_id()?;
+        let (login, message) = self.begin(
+            &request.message,
+            self.kind,
+            Some(&self.credential),
+            scope.context(),
+        )?;
         Ok((
             PendingLogin {
-                login: result.state,
+                login,
+                alternate: None,
                 id,
                 scope,
                 identity: self.identity,
             },
             LoginChallenge {
                 id: BASE64.encode(id),
-                message: BASE64.encode(result.message.serialize()),
+                message,
+                auto_v1: None,
                 proof_version: (scope != PairingScope::Legacy).then_some(SCOPED_PAIRING_VERSION),
             },
+        ))
+    }
+
+    /// One scoped challenge, one admission slot and one final proof. Both
+    /// positions are always present. opaque-ke supplies a dummy registration
+    /// for a missing/disabled record, and we never accept its result.
+    pub fn start_automatic(
+        &self,
+        request: LoginRequest,
+        scope: PairingScope,
+        allow_temporary: bool,
+        security: Option<&Self>,
+    ) -> Result<(PendingLogin, LoginChallenge), PairingError> {
+        let other = request.auto_v1.as_deref().ok_or(PairingError::Rejected)?;
+        if !scope.supports_automatic()
+            || request.credential != CredentialKind::Temporary
+            || self.kind != CredentialKind::Temporary
+            || other == request.message
+            || (!allow_temporary && security.is_none())
+            || security.is_some_and(|host| {
+                host.kind != CredentialKind::Security || host.identity != self.identity
+            })
+        {
+            return Err(PairingError::Rejected);
+        }
+        let id = challenge_id()?;
+        let (login, message) = self.begin(
+            &request.message,
+            CredentialKind::Temporary,
+            allow_temporary.then_some(&self.credential),
+            &scope.auto_context(&id, CredentialKind::Temporary),
+        )?;
+        // Security enrollment shares the host identity but has its own OPRF seed.
+        let (alternate, second) = security.unwrap_or(self).begin(
+            other,
+            CredentialKind::Security,
+            security.map(|host| &host.credential),
+            &scope.auto_context(&id, CredentialKind::Security),
+        )?;
+        Ok((
+            PendingLogin {
+                login,
+                alternate: Some(Box::new(alternate)),
+                id,
+                scope,
+                identity: self.identity,
+            },
+            LoginChallenge {
+                id: BASE64.encode(id),
+                message,
+                auto_v1: Some(second),
+                proof_version: Some(SCOPED_PAIRING_VERSION),
+            },
+        ))
+    }
+
+    fn begin(
+        &self,
+        message: &str,
+        kind: CredentialKind,
+        record: Option<&ServerRegistration<Suite>>,
+        context: &[u8],
+    ) -> Result<(ServerAttempt, String), PairingError> {
+        let request = CredentialRequest::deserialize(&decode(message, OPAQUE_MESSAGE_LIMIT)?)
+            .map_err(|_| PairingError::Rejected)?;
+        let result = ServerLogin::start(
+            &mut OsRng,
+            &self.setup,
+            record.cloned(),
+            request,
+            kind.identifier(),
+            server_parameters(context),
+        )
+        .map_err(|_| PairingError::Rejected)?;
+        Ok((
+            ServerAttempt {
+                state: result.state,
+                enabled: record.is_some(),
+            },
+            BASE64.encode(result.message.serialize()),
         ))
     }
 }
@@ -527,14 +642,31 @@ impl PendingLogin {
         if request.id != BASE64.encode(self.id) {
             return Err(PairingError::Rejected);
         }
-        let message =
-            CredentialFinalization::deserialize(&decode(&request.message, OPAQUE_MESSAGE_LIMIT)?)
-                .map_err(|_| PairingError::Rejected)?;
-        let result = self
-            .login
-            .finish(message, server_parameters(self.scope))
-            .map_err(|_| PairingError::Rejected)?;
-        let session_key = Zeroizing::new(result.session_key);
+        let bytes = decode(&request.message, OPAQUE_MESSAGE_LIMIT)?;
+        let finish = |attempt: ServerAttempt, context: &[u8]| {
+            let message = CredentialFinalization::deserialize(&bytes).ok()?;
+            let result = attempt
+                .state
+                .finish(message, server_parameters(context))
+                .ok()?;
+            let key = Zeroizing::new(result.session_key);
+            attempt.enabled.then_some(key)
+        };
+        let session_key = if let Some(other) = self.alternate {
+            // Consume both states even on success. Only one proof leaves the client.
+            let temporary = finish(
+                self.login,
+                &self.scope.auto_context(&self.id, CredentialKind::Temporary),
+            );
+            let security = finish(
+                *other,
+                &self.scope.auto_context(&self.id, CredentialKind::Security),
+            );
+            security.or(temporary)
+        } else {
+            finish(self.login, self.scope.context())
+        }
+        .ok_or(PairingError::Rejected)?;
         Ok(AuthenticatedLogin {
             id: request.id,
             keys: PairingKeys::new(&session_key[..], &self.id, self.scope, self.identity)?,
@@ -577,6 +709,7 @@ impl AuthenticatedLogin {
 
 pub struct ClientPairing {
     login: ClientLogin<Suite>,
+    alternate: Option<Box<ClientLogin<Suite>>>,
     code: ConnectionSecret,
     scope: PairingScope,
 }
@@ -585,6 +718,7 @@ pub struct ClientConfirmation {
     proof: LoginProof,
     keys: PairingKeys,
     pub identity: HostIdentity,
+    pub credential: CredentialKind,
 }
 
 impl ClientConfirmation {
@@ -630,14 +764,33 @@ impl ClientPairing {
         Ok((
             Self {
                 login: result.state,
+                alternate: None,
                 code,
                 scope,
             },
             LoginRequest {
                 message: BASE64.encode(result.message.serialize()),
                 credential,
+                auto_v1: None,
             },
         ))
+    }
+
+    pub fn start_automatic(
+        code: ConnectionSecret,
+        scope: PairingScope,
+    ) -> Result<(Self, LoginRequest), PairingError> {
+        if !scope.supports_automatic() {
+            return Err(PairingError::Rejected);
+        }
+        let (mut client, mut request) = Self::start_in(code, scope)?;
+        let second = ClientLogin::<Suite>::start(&mut OsRng, client.code.as_bytes())
+            .map_err(|_| PairingError::Rejected)?;
+        client.alternate = Some(Box::new(second.state));
+        // No type hint on the wire. The first position is always temporary.
+        request.credential = CredentialKind::Temporary;
+        request.auto_v1 = Some(BASE64.encode(second.message.serialize()));
+        Ok((client, request))
     }
 
     pub fn confirm(
@@ -665,30 +818,66 @@ impl ClientPairing {
         let id: [u8; CHALLENGE_LEN] = decode(&challenge.id, CHALLENGE_LEN)?
             .try_into()
             .map_err(|_| PairingError::Rejected)?;
-        let response =
-            CredentialResponse::deserialize(&decode(&challenge.message, OPAQUE_MESSAGE_LIMIT)?)
-                .map_err(|_| PairingError::Rejected)?;
-        let result = self
-            .login
-            .finish(
-                &mut OsRng,
-                self.code.as_bytes(),
-                response,
-                ClientLoginFinishParameters::new(Some(scope.context()), Default::default(), None),
-            )
-            .map_err(|_| PairingError::Rejected)?;
-        let identity = HostIdentity::of(&result.server_s_pk.serialize());
+        let parse = |message: &str| {
+            CredentialResponse::<Suite>::deserialize(&decode(message, OPAQUE_MESSAGE_LIMIT)?)
+                .map_err(|_| PairingError::Rejected)
+        };
+        let finish = |login: ClientLogin<Suite>, response, context: &[u8]| {
+            login
+                .finish(
+                    &mut OsRng,
+                    self.code.as_bytes(),
+                    response,
+                    ClientLoginFinishParameters::new(Some(context), Default::default(), None),
+                )
+                .map(|result| {
+                    (
+                        Zeroizing::new(result.session_key),
+                        HostIdentity::of(&result.server_s_pk.serialize()),
+                        BASE64.encode(result.message.serialize()),
+                    )
+                })
+                .map_err(|_| PairingError::Rejected)
+        };
+        let response = parse(&challenge.message)?;
+        let ((session_key, identity, message), credential) =
+            match (self.alternate, challenge.auto_v1) {
+                (None, None) => (
+                    finish(self.login, response, scope.context())?,
+                    self.code.kind(),
+                ),
+                (Some(other), Some(second)) if scope.supports_automatic() => {
+                    // Do both locally, never send a second login or retry a rejected proof.
+                    let second = parse(&second)?;
+                    let temp = finish(
+                        self.login,
+                        response,
+                        &scope.auto_context(&id, CredentialKind::Temporary),
+                    );
+                    let security = finish(
+                        *other,
+                        second,
+                        &scope.auto_context(&id, CredentialKind::Security),
+                    );
+                    match (temp, security) {
+                        (_, Ok(result)) => (result, CredentialKind::Security),
+                        (Ok(result), _) => (result, CredentialKind::Temporary),
+                        _ => return Err(PairingError::Rejected),
+                    }
+                }
+                _ => return Err(PairingError::Rejected),
+            };
         if trusted_host.is_some_and(|expected| expected != identity) {
             return Err(PairingError::IdentityChanged);
         }
-        let session_key = Zeroizing::new(result.session_key);
         Ok(ClientConfirmation {
             proof: LoginProof {
                 id: challenge.id,
-                message: BASE64.encode(result.message.serialize()),
+                message,
             },
             keys: PairingKeys::new(&session_key[..], &id, scope, identity)?,
             identity,
+            credential,
         })
     }
 }
@@ -774,9 +963,17 @@ fn decode(input: &str, max_bytes: usize) -> Result<Vec<u8>, PairingError> {
     Ok(decoded)
 }
 
-fn server_parameters(scope: PairingScope) -> ServerLoginParameters<'static, 'static> {
+fn challenge_id() -> Result<[u8; CHALLENGE_LEN], PairingError> {
+    let mut id = [0; CHALLENGE_LEN];
+    ring::rand::SystemRandom::new()
+        .fill(&mut id)
+        .map_err(|_| PairingError::Randomness)?;
+    Ok(id)
+}
+
+fn server_parameters(context: &[u8]) -> ServerLoginParameters<'_, '_> {
     ServerLoginParameters {
-        context: Some(scope.context()),
+        context: Some(context),
         ..Default::default()
     }
 }
@@ -786,6 +983,103 @@ mod tests {
     use super::*;
 
     const CODE: &[u8] = b"a0Z9b2";
+
+    #[test]
+    fn automatic_directory_pairing_preserves_keyring_and_scoped_keys()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = HostPairing::enroll(&AccessCode::parse(CODE)?)?;
+        for raw in [b"123456".as_slice(), b"ab#123", b"long-security!42", CODE] {
+            let secret = ConnectionSecret::parse(raw, CredentialKind::Security)?;
+            let record = temporary.enroll_security(&secret)?.export_security()?;
+            let security = temporary.restore_security(&record)?;
+            let scope = PairingScope::Directory;
+            let saved = ConnectionSecret::from_keyring(&secret.keyring_bytes())?;
+            let (client, request) = ClientPairing::start_automatic(saved, scope)?;
+            let wire = serde_json::to_value(request)?;
+            assert!(wire.get("credential").is_none());
+            assert_ne!(wire["message"], wire["auto_v1"]);
+            let (pending, challenge) = temporary.start_automatic(
+                serde_json::from_value(wire)?,
+                scope,
+                true,
+                Some(&security),
+            )?;
+            let response = serde_json::to_value(challenge)?;
+            let confirmed = client.authenticate(
+                serde_json::from_value(response)?,
+                Some(temporary.identity()),
+            )?;
+            // When both match, keep the long-lived record across a temporary rotation.
+            assert_eq!(confirmed.credential, CredentialKind::Security);
+            let (confirmation, answer) = confirmed.seal("file offer")?;
+            let (proof, offer) = confirmation.split();
+            let login = pending.authenticate(proof)?;
+            assert!(login.scoped());
+            let (opened, key) = login.open(offer)?;
+            assert_eq!(opened, "file offer");
+            assert_eq!(answer.open(&key.seal("accepted")?)?, "accepted");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_login_rejects_wrong_identity_route_and_incomplete_challenges()
+    -> Result<(), PairingError> {
+        let host = HostPairing::enroll(&AccessCode::parse(CODE)?)?;
+        let scope = PairingScope::Desktop;
+        let begin = || ClientPairing::start_automatic(ConnectionSecret::entered(CODE)?, scope);
+        let (client, request) = begin()?;
+        let (_, challenge) = host.start_automatic(request, scope, true, None)?;
+        assert!(matches!(
+            client.authenticate(challenge, Some(HostIdentity([0; 32]))),
+            Err(PairingError::IdentityChanged)
+        ));
+        let (client, request) = begin()?;
+        let (_, challenge) = host.start_automatic(request, PairingScope::Directory, true, None)?;
+        assert!(client.authenticate(challenge, None).is_err());
+        for mutation in 0..4 {
+            let (client, request) = begin()?;
+            let (_, mut challenge) = host.start_automatic(request, scope, true, None)?;
+            match mutation {
+                0 => challenge.proof_version = None,
+                1 => challenge.auto_v1 = None,
+                2 => challenge.auto_v1 = Some("x".repeat(4096)),
+                _ => challenge.id = BASE64.encode([0; CHALLENGE_LEN]),
+            }
+            assert!(client.authenticate(challenge, None).is_err());
+        }
+        let (_, request) = begin()?;
+        assert!(host.start_in(request, scope).is_err());
+        let (_, mut request) = begin()?;
+        request.credential = CredentialKind::Security;
+        assert!(host.start_automatic(request, scope, true, None).is_err());
+        let (_, request) = begin()?;
+        assert!(
+            host.start_automatic(request, PairingScope::Legacy, true, None)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unified_input_has_one_length_and_character_policy() {
+        for invalid in [
+            b"abc12".as_slice(),
+            b"abc 12",
+            b"abc\x0012",
+            b"1234567890123456789012345",
+        ] {
+            assert!(ConnectionSecret::entered(invalid).is_err());
+        }
+        for valid in [
+            b"123456".as_slice(),
+            b"Ab12Cd",
+            b"Ab#123",
+            b"123456789012345678901234",
+        ] {
+            assert!(ConnectionSecret::entered(valid).is_ok());
+        }
+    }
 
     #[test]
     fn security_registration_preserves_identity_and_is_separate_from_temporary()

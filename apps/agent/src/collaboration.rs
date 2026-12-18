@@ -67,6 +67,7 @@ impl SessionAlive {
 }
 
 pub(crate) struct Collaboration {
+    pub quick: Option<Arc<crate::quick_files::QuickSession>>,
     pipe: Option<ControlPipe>,
     pending: VecDeque<(Vec<u8>, Instant)>,
     capabilities: Capabilities,
@@ -123,6 +124,7 @@ impl Collaboration {
             pending: VecDeque::new(),
             capabilities,
             clipboard_media,
+            quick: None,
             file_root,
             resolution: Arc::default(),
             clipboard: Arc::new(Mutex::new(None)),
@@ -254,6 +256,10 @@ impl Collaboration {
             return Err(Problem::Busy);
         }
         match request {
+            Request::AskQuickFiles => {
+                self.quick.as_ref().ok_or(Problem::Denied)?.ask()?;
+                self.reply(id, Ok(Reply::Ok));
+            }
             Request::Quality { quality } => {
                 if !quality.valid() {
                     return Err(Problem::Invalid);
@@ -546,7 +552,9 @@ impl Collaboration {
         if request.clipboard_media() && !self.clipboard_media {
             return Err(Problem::Denied);
         }
-        if matches!(request, Request::ClipboardFiles { .. }) {
+        if matches!(request, Request::ClipboardFiles { .. })
+            && !self.quick.as_ref().is_some_and(|q| q.can_export())
+        {
             self.require(Capabilities::FILE_READ)?;
             if self.file_root.is_none() {
                 return Err(Problem::Denied);
@@ -579,6 +587,7 @@ impl Collaboration {
         self.clipboard_busy = true;
         let session = self.clipboard.clone();
         let file_root = self.file_root.clone();
+        let quick = self.quick.clone();
         let alive = self.alive.clone();
         self.job(
             id,
@@ -592,7 +601,9 @@ impl Collaboration {
                         // No revision was ever issued on this attachment.
                         return Err(Problem::Changed);
                     }
-                    *active = Some(clipboard::ClipboardSession::open(file_root)?);
+                    let mut session = clipboard::ClipboardSession::open(file_root)?;
+                    session.quick = quick;
+                    *active = Some(session);
                 }
                 let clipboard = active.as_mut().ok_or(Problem::Unavailable)?;
                 clipboard.execute(request, || {

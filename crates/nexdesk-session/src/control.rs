@@ -112,7 +112,7 @@ pub struct DesktopState {
     #[prost(string, tag = "9")]
     pub app_version: String,
     /// Cursor overlay for opted-in controllers. Hidden suppresses a duplicate
-    /// pointer when macOS falls back to embedding the cursor in video.
+    /// pointer in embedded video. TemporarilyHidden permits a local pointer on motion.
     #[prost(uint32, optional, tag = "10")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor_kind: Option<u32>,
@@ -166,6 +166,11 @@ pub struct SessionSecurity {
     #[prost(bool, optional, tag = "5")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clipboard_text_variant: Option<bool>,
+    /// V1, separate from directory management. 0 = available but not
+    /// granted, 1 = inbox only, 3 = inbox and this session's copied items.
+    #[prost(uint32, optional, tag = "6")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quick_files: Option<u32>,
 }
 
 #[derive(Clone, PartialEq, Message, Serialize)]
@@ -310,7 +315,9 @@ mod tests {
                 old
             );
         }
-        for value in 0..12 {
+        assert_eq!(CursorKind::from_wire(11), CursorKind::Hidden);
+        assert_eq!(CursorKind::from_wire(12), CursorKind::TemporarilyHidden);
+        for value in 0..=12 {
             state.cursor_kind = Some(value);
             assert_eq!(CursorKind::from_wire(value) as u32, value);
             assert_eq!(

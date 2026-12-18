@@ -50,7 +50,6 @@ pub(crate) struct Context {
     pub files: Files,
     pub volume: Arc<AtomicU8>,
     pub ended: AtomicBool,
-    pub upgrade: AtomicBool,
 }
 
 #[derive(Clone, Copy)]
@@ -62,6 +61,8 @@ pub(crate) struct FileFeatures {
 #[derive(Clone)]
 pub(crate) struct Link {
     pub capabilities: Capabilities,
+    pub quick_files: Arc<AtomicU8>,
+    quick_requestable: Arc<AtomicBool>,
     pub files: Option<Rpc>,
     pub file_features: FileFeatures,
     pub remote_upload: Arc<Mutex<Option<RelativePath>>>,
@@ -99,9 +100,24 @@ impl Link {
     }
 }
 
+// A request belongs to a particular viewing connection. Never let a queued
+// command from a former connection close its replacement.
+#[derive(Default)]
+enum ControlUpgrade {
+    #[default]
+    Disabled,
+    Available {
+        first_id: u64,
+    },
+    Pending,
+    Reconnecting,
+}
+
 #[derive(Default, Serialize)]
 struct Info {
     recovery: VecDeque<RecoveryEvent>,
+    #[serde(skip)]
+    control_upgrade: ControlUpgrade,
     #[serde(skip)]
     restore_quality: Option<Quality>,
     capabilities: Option<Capabilities>,
@@ -136,6 +152,7 @@ struct RecoveryEvent {
 
 #[derive(Default, Serialize)]
 pub(crate) struct DesktopMetrics {
+    can_request_control: bool,
     route: Option<&'static str>,
     rtt_ms: Option<f64>,
     decode_fps: Option<f64>,
@@ -157,6 +174,8 @@ pub(crate) enum Operation {
     },
     LocalRoot {
         path: String,
+        #[serde(default)]
+        default_inbox: bool,
     },
     List {
         remote: bool,
@@ -188,6 +207,7 @@ pub(crate) enum Operation {
         path: RelativePath,
     },
     Transfer {
+        stage: Option<String>,
         transfer: TransferSpec,
     },
     UploadPath {
@@ -239,6 +259,7 @@ impl Context {
         };
         let ice = info.media.as_ref().and_then(|media| media.ice.as_ref());
         DesktopMetrics {
+            can_request_control: matches!(info.control_upgrade, ControlUpgrade::Available { .. }),
             route: ice.map(|path| if path.relayed { "relay" } else { "direct" }),
             rtt_ms: ice
                 .map(|path| path.rtt_ms)
@@ -281,7 +302,6 @@ impl Context {
                 files: Files::new(target),
                 volume: Arc::new(AtomicU8::new(0)),
                 ended: AtomicBool::new(false),
-                upgrade: AtomicBool::new(false),
             }),
             commands,
         )
@@ -299,8 +319,15 @@ impl Context {
         self.transport.subscribe()
     }
 
+    fn replace_link(&self, next: Option<Link>) {
+        if let Some(previous) = self.transport.send_replace(next) {
+            previous.quick_files.store(0, Relaxed);
+            self.files.retire_revoked_quick(&previous);
+        }
+    }
+
     fn install_link(self: &Arc<Self>, link: Link) {
-        self.transport.send_replace(Some(link));
+        self.replace_link(Some(link));
         self.files.schedule_pending_cancel_flush(self);
     }
 
@@ -331,6 +358,8 @@ impl Context {
             session_security: Arc::new(AtomicBool::new(false)),
             power_actions: Arc::new(AtomicBool::new(false)),
             clipboard_sync: Arc::new(AtomicBool::new(false)),
+            quick_files: Arc::default(),
+            quick_requestable: Arc::default(),
             clipboard_media: Arc::default(),
             clipboard_text_variant: Arc::default(),
             clipboard_png: Arc::default(),
@@ -338,7 +367,33 @@ impl Context {
     }
 
     pub fn note_session_security(&self, security: Option<SessionSecurity>) {
-        if let Some(link) = self.transport.borrow().as_ref() {
+        if let Some(link) = self.link() {
+            let quick = match security.and_then(|s| s.quick_files) {
+                Some(1) if !link.capabilities.any_files() && link.files.is_some() => 1,
+                Some(3)
+                    if !link.capabilities.any_files()
+                        && link.files.is_some()
+                        && link.capabilities.includes(Capabilities::CLIPBOARD)
+                        && security.is_some_and(|s| {
+                            s.clipboard_sync == Some(true) && s.clipboard_media == Some(true)
+                        }) =>
+                {
+                    3
+                }
+                _ => 0,
+            };
+            // Absence on a legacy peer or a terminated grant must not
+            // be interpreted as an invitation to request file access.
+            link.quick_requestable.store(
+                security.and_then(|s| s.quick_files) == Some(0)
+                    && !link.capabilities.any_files()
+                    && link.files.is_some(),
+                Relaxed,
+            );
+            let previous = link.quick_files.swap(quick, Relaxed);
+            if previous & !quick != 0 {
+                self.files.retire_revoked_quick(&link);
+            }
             link.session_security.store(security.is_some(), Relaxed);
             link.power_actions.store(
                 security.and_then(|value| value.power_actions) == Some(true),
@@ -356,6 +411,29 @@ impl Context {
                 security.and_then(|value| value.clipboard_text_variant) == Some(true),
                 Relaxed,
             );
+        }
+    }
+
+    fn request_control(&self, id: u64, deadline: tokio::time::Instant) -> Value {
+        if tokio::time::Instant::now() >= deadline {
+            return json!({"error":"timeout"});
+        }
+        if self.link().is_none() {
+            return json!({"error":"disconnected"});
+        }
+        if self.files.busy() {
+            return json!({"error":"busy"});
+        }
+        let Ok(mut info) = self.info.lock() else {
+            return json!({"error":"unavailable"});
+        };
+        match info.control_upgrade {
+            ControlUpgrade::Available { first_id } if id >= first_id => {
+                info.control_upgrade = ControlUpgrade::Pending;
+                json!({"ok":null})
+            }
+            ControlUpgrade::Pending | ControlUpgrade::Reconnecting => json!({"error":"busy"}),
+            _ => json!({"error":"denied"}),
         }
     }
 
@@ -410,8 +488,10 @@ impl Context {
                                     context.complete(id, notify, reply);
                                 });
                             }
-                            Operation::Volume { .. } | Operation::Task { .. } | Operation::ClearFinished { .. }
-                                | Operation::RequestControl => {
+                            Operation::RequestControl => {
+                                context.complete(id, notify, context.request_control(id, deadline));
+                            }
+                            Operation::Volume { .. } | Operation::Task { .. } | Operation::ClearFinished { .. } => {
                                 context.complete(id, notify, context.operation(operation).await);
                             }
                             _ => {
@@ -498,6 +578,8 @@ impl Context {
                         session_security: Arc::new(AtomicBool::new(false)),
                         power_actions: Arc::new(AtomicBool::new(false)),
                         clipboard_sync: Arc::new(AtomicBool::new(false)),
+                        quick_files: Arc::default(),
+                        quick_requestable: Arc::default(),
                         clipboard_media: Arc::default(),
                         clipboard_text_variant: Arc::default(),
                         clipboard_png: Arc::default(),
@@ -516,13 +598,23 @@ impl Context {
 
     async fn operation(self: &Arc<Self>, operation: Operation) -> Value {
         let reply = match operation {
-            Operation::Remote { .. } => return json!({"error":"invalid"}),
+            Operation::Remote { .. } | Operation::RequestControl => {
+                return json!({"error":"invalid"});
+            }
             Operation::Volume { level } if level <= 100 => {
                 self.volume.store(level, Relaxed);
                 Ok(Value::Null)
             }
             Operation::Volume { .. } => Err(FileError::Invalid),
-            Operation::LocalRoot { path } => self.files.set_root(path).await.map(|_| Value::Null),
+            Operation::LocalRoot {
+                path,
+                default_inbox,
+            } => if default_inbox {
+                self.files.set_inbox_root(path).await
+            } else {
+                self.files.set_root(path).await
+            }
+            .map(|_| Value::Null),
             Operation::List {
                 remote,
                 path,
@@ -573,7 +665,18 @@ impl Context {
                 .modify_local(self.clone(), nexdesk_files::FileRequest::Delete { path })
                 .await
                 .map(|()| Value::Null),
-            Operation::Transfer { transfer } => self
+            Operation::Transfer {
+                transfer,
+                stage: Some(path),
+            } => self
+                .files
+                .stage_download(self.clone(), transfer, path)
+                .await
+                .map(|task| json!({"task":task})),
+            Operation::Transfer {
+                transfer,
+                stage: None,
+            } => self
                 .files
                 .start(self.clone(), transfer)
                 .map(|task| json!({"task":task})),
@@ -602,13 +705,6 @@ impl Context {
                 .files
                 .clear_finished(complete_only)
                 .map(|_| Value::Null),
-            Operation::RequestControl => {
-                if self.link().is_none() || self.files.busy() {
-                    return json!({"error":"busy"});
-                }
-                self.upgrade.store(true, Relaxed);
-                Ok(Value::Null)
-            }
         };
         match reply {
             Ok(value) => json!({"ok":value}),
@@ -627,6 +723,9 @@ impl Context {
         if let Request::Quality { quality } = request {
             return self.send_quality(&link.remote, id, epoch, quality).await;
         }
+        if matches!(request, Request::AskQuickFiles) && !link.quick_requestable.load(Relaxed) {
+            return json!({"error":Problem::Unsupported});
+        }
         if matches!(request, Request::PowerAction { .. }) && !link.power_actions.load(Relaxed) {
             return json!({"error":Problem::Unsupported});
         }
@@ -635,7 +734,9 @@ impl Context {
                 return json!({"error":Problem::Denied});
             }
             if matches!(request, Request::ClipboardFiles { .. })
-                && (!link.capabilities.includes(Capabilities::FILE_READ) || link.files.is_none())
+                && ((!link.capabilities.includes(Capabilities::FILE_READ)
+                    && link.quick_files.load(Relaxed) != 3)
+                    || link.files.is_none())
             {
                 return json!({"error":Problem::Denied});
             }
@@ -814,6 +915,28 @@ pub(crate) struct Attachment {
 }
 
 impl Attachment {
+    pub fn allow_control_request(&self, allowed: bool) {
+        if let Ok(mut info) = self.context.info.lock() {
+            if !allowed {
+                info.control_upgrade = ControlUpgrade::Disabled;
+            } else if matches!(info.control_upgrade, ControlUpgrade::Disabled) {
+                info.control_upgrade = ControlUpgrade::Available {
+                    first_id: self.context.ids.load(Relaxed),
+                };
+            }
+        }
+    }
+
+    pub fn take_control_request(&self) -> bool {
+        if let Ok(mut info) = self.context.info.lock()
+            && matches!(info.control_upgrade, ControlUpgrade::Pending)
+        {
+            info.control_upgrade = ControlUpgrade::Reconnecting;
+            return true;
+        }
+        false
+    }
+
     pub fn reset_rates(&mut self) {
         self.previous = None;
         if let Ok(mut info) = self.context.info.lock() {
@@ -842,7 +965,7 @@ impl Attachment {
 
 impl Drop for Attachment {
     fn drop(&mut self) {
-        self.context.transport.send_replace(None);
+        self.context.replace_link(None);
         self.context.quality_epoch.fetch_add(1, Relaxed);
         for task in &self.tasks {
             task.abort();
@@ -1051,6 +1174,84 @@ pub extern "C" fn nexdesk_m3_toolbar_state(id: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn control_requests_belong_to_the_current_view_and_are_consumed_once() {
+        let (context, _commands) = Context::new(None);
+        let request =
+            |id| context.request_control(id, tokio::time::Instant::now() + METADATA_REQUEST);
+        let attach = || {
+            let (rpc, _peer) = crate::rpc::test_pipe::pair(1);
+            context.set_test_files(rpc, Capabilities::FILE_READ);
+            Attachment {
+                context: context.clone(),
+                tasks: Vec::new(),
+                previous: None,
+            }
+        };
+        assert_eq!(request(context.next())["error"], "disconnected");
+        let first = attach();
+        assert!(!context.desktop_metrics().can_request_control);
+        assert_eq!(request(context.next())["error"], "denied");
+
+        first.allow_control_request(true);
+        assert!(context.desktop_metrics().can_request_control);
+        assert_eq!(
+            context.request_control(context.next(), tokio::time::Instant::now())["error"],
+            "timeout"
+        );
+        assert_eq!(request(context.next()), json!({"ok":null}));
+        assert!(!context.desktop_metrics().can_request_control);
+        assert_eq!(request(context.next())["error"], "busy");
+        first.allow_control_request(false);
+        assert!(!first.take_control_request());
+
+        first.allow_control_request(true);
+        assert_eq!(request(context.next()), json!({"ok":null}));
+        let delayed = context.next();
+        drop(first);
+        assert!(!context.desktop_metrics().can_request_control);
+        let second = attach();
+        second.allow_control_request(true);
+        assert!(!second.take_control_request());
+        assert_eq!(request(delayed)["error"], "denied");
+        assert_eq!(request(context.next()), json!({"ok":null}));
+        second.allow_control_request(true);
+        assert!(second.take_control_request());
+        assert!(!second.take_control_request());
+        assert_eq!(request(context.next())["error"], "busy");
+    }
+
+    #[tokio::test]
+    async fn quick_requests_require_an_explicit_invitation_on_the_current_video_link() {
+        let (context, _commands) = Context::new(None);
+        for caps in [
+            Capabilities::CLIPBOARD,
+            Capabilities::FILE_READ,
+            Capabilities::FILE_DROP,
+        ] {
+            let (rpc, mut peer) = crate::rpc::test_pipe::pair(1);
+            context.set_test_files(rpc, caps);
+            for quick_files in [None, Some(0), Some(1), Some(3), Some(9), None] {
+                context.note_session_security(Some(SessionSecurity {
+                    quick_files,
+                    ..Default::default()
+                }));
+                let link = context.link().unwrap();
+                if quick_files == Some(0) && !caps.any_files() {
+                    assert!(link.quick_requestable.load(Relaxed));
+                    continue;
+                }
+                assert_eq!(
+                    context
+                        .remote(context.next(), link, Request::AskQuickFiles, false, 0)
+                        .await,
+                    json!({"error":"unsupported"})
+                );
+                assert!(peer.requests.try_recv().is_err());
+            }
+        }
+    }
 
     #[tokio::test]
     async fn clipboard_files_require_both_grants_and_validate_returned_relative_names() {

@@ -77,6 +77,8 @@ pub enum DirectoryError {
     Declined,
     #[error("the remote device rejected the pairing credentials")]
     Rejected,
+    #[error("the directory or device rejected the request format")]
+    BadRequest,
     #[error("the controller and host must support authenticated TURN")]
     UpgradeRequired,
     #[error("the directory or device is busy")]
@@ -414,6 +416,7 @@ async fn read_json<R: DeserializeOwned>(
 ) -> Result<R, DirectoryError> {
     match response.status().as_u16() {
         200 => {}
+        400 => return Err(DirectoryError::BadRequest),
         401 => return Err(DirectoryError::Rejected),
         403 => return Err(DirectoryError::Declined),
         404 => return Err(DirectoryError::Offline),

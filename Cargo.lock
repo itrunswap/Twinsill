@@ -2096,6 +2096,7 @@ dependencies = [
  "cap-fs-ext",
  "cap-std",
  "directories",
+ "nexdesk-platform",
  "ring",
  "serde",
  "serde_json",

@@ -1,8 +1,9 @@
 import 'package:flutter/foundation.dart';
 
 enum TransportEnginePreference {
-  nativeUdp('native_udp', 'Native UDP'),
-  webRtc('webrtc', 'WebRTC');
+  automatic('auto', '自动（推荐）'),
+  nativeUdp('native_udp', '仅 Native UDP'),
+  webRtc('webrtc', '仅 WebRTC');
 
   const TransportEnginePreference(this.value, this.label);
 
@@ -15,6 +16,11 @@ enum TransportEnginePreference {
 
   static TransportEnginePreference get platformDefault =>
       supportsNative ? nativeUdp : webRtc;
+
+  // Automatic is a UI policy. Desktop settings and launched sessions have
+  // always carried a concrete engine and remain readable by older clients.
+  TransportEnginePreference get concrete =>
+      this == automatic ? platformDefault : this;
 
   static TransportEnginePreference? tryParse(Object? value) =>
       values.where((engine) => engine.value == value).firstOrNull;

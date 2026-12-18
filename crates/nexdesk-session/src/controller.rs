@@ -135,6 +135,7 @@ mod tests {
     fn proof_is_bound_to_the_challenge_and_requested_access() -> Result<(), ControllerError> {
         let key = ControllerKey::from_pkcs8(&ControllerKey::generate()?)?;
         let mut offer = DesktopOffer {
+            delivery: Vec::new(),
             sdp: "fixture".into(),
             request_input: true,
             resume: None,

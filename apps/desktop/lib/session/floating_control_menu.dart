@@ -81,6 +81,7 @@ class _FloatingControlMenuState extends State<FloatingControlMenu> {
 
   List<Widget> _items() {
     final tools = SessionToolActions(context, session);
+    final control = tools.controlButton(widget.paused, widget.onToggleControl);
     final displays = session.info.displays;
     final index = displays.indexWhere((d) => d.id == session.info.selected);
     final canSwitch =
@@ -163,21 +164,11 @@ class _FloatingControlMenuState extends State<FloatingControlMenu> {
       NdSubmenu(
         '控制',
         [
-          if (session.info.canInput)
-            NdMenuItem(
-              widget.paused ? '恢复控制' : '切换为只读',
-              onPressed: session.displayAvailable
-                  ? widget.onToggleControl
-                  : null,
-            )
-          else
-            NdMenuItem(
-              '申请控制',
-              onPressed:
-                  session.displayAvailable && session.collaboration != null
-                  ? tools.requestControl
-                  : null,
-            ),
+          NdMenuItem(
+            control.action.label,
+            hint: control.hint,
+            onPressed: control.onPressed,
+          ),
           for (final (label, keys, hint) in sessionKeyCombinations)
             NdMenuItem(
               label,
@@ -197,11 +188,7 @@ class _FloatingControlMenuState extends State<FloatingControlMenu> {
         width: 232,
       ),
       widget.displayBranch,
-      NdMenuItem(
-        '文件传输',
-        glyph: NdGlyph.folder,
-        onPressed: tools.hasFiles ? tools.files : null,
-      ),
+      NdSubmenu('文件传输', tools.fileItems(), glyph: NdGlyph.folder),
       NdMenuItem(
         '远程终端',
         glyph: NdGlyph.terminal,

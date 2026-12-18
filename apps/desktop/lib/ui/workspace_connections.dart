@@ -78,10 +78,9 @@ extension _WorkspaceConnections on _AppShellState {
         port > 65535 ||
         origin is! String? ||
         request['remember'] is! bool? ||
-        request['security'] is! bool? ||
         request['recent'] is! bool? ||
         code is! String ||
-        code.isNotEmpty && !isSecurityPassword(code) ||
+        code.isNotEmpty && !isConnectionPassword(code) ||
         group is! String? ||
         group != null &&
             (group.runes.length > 40 ||
@@ -121,7 +120,6 @@ extension _WorkspaceConnections on _AppShellState {
         address: address,
         port: port.toString(),
         code: code,
-        security: request['security'] == true,
         remember: request['remember'] as bool?,
       ),
       mode,

@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>邻窗 Twinsill · 功能核对表</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f8fc;color:#192c45;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif}main{max-width:1490px;margin:auto;padding:36px 4vw 56px}a{color:#1352bc;text-underline-offset:3px}header{border-top:4px solid #265dca;padding-top:20px}nav,.bar,.filters,.states{display:flex;gap:12px;align-items:center;flex-wrap:wrap}nav,.bar{justify-content:space-between}nav{color:#41556f;font-size:14px}nav b{color:#1949a3;letter-spacing:.04em}h1{font-size:clamp(25px,3vw,38px);margin:15px 0 6px;letter-spacing:-.03em}p{margin:6px 0 18px;color:#405571}section{background:white;border:1px solid #dbe3f0;border-radius:14px;overflow:hidden;box-shadow:0 5px 20px #153b6a06}.controls{padding:18px 20px}.filters{flex:1}select,input,button{font:inherit;border:1px solid #c8d4e5;background:#fff;color:#203d60;padding:8px 12px;border-radius:8px}input{width:min(360px,100%)}button{cursor:pointer}button:hover{background:#eef4ff}button[aria-pressed=true]{color:white;background:#174bb8;border-color:#174bb8}button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #5287f5;outline-offset:2px}.states{margin-top:15px;gap:8px}.states button{font-size:14px;padding:6px 12px;border-radius:20px}.states b{font-variant-numeric:tabular-nums}output{font-size:16px;font-weight:700;color:#1241a3}.hint,.foot{color:#506582;font-size:13px;margin:12px 0 0}.sheet{max-height:67vh;overflow:auto;border-top:1px solid #dbe3f0}table{width:100%;text-align:left;border-collapse:separate;border-spacing:0;font-size:14px;table-layout:fixed}thead th{background:#edf2fa;color:#375171;position:sticky;top:0;z-index:1;font-size:13px;vertical-align:middle}td,th{padding:13px 14px;vertical-align:top;border-bottom:1px solid #e6ebf3;overflow-wrap:anywhere}tbody tr:hover{background:#f5f9ff}tbody th{font-size:15px}small{display:block;font-weight:500;color:#516680;font-size:12px;margin-bottom:4px}.tag,.prio{display:inline-block;font-size:12px;font-weight:600}.tag{padding:2px 8px;border-radius:5px}.prio{color:#506582;margin:2px 0 0 3px}.s0{background:#ffe9e7;color:#932428}.s1{background:#fff1cf;color:#804707}.s2{background:#edf2fb;color:#39527d}.s3{background:#daf7ec;color:#066248}.s4{background:#f1eaff;color:#623ca1}td a{display:block;font-size:12px;padding:1px 0}#empty{text-align:center;padding:24px}.foot{line-height:1.9} [hidden]{display:none!important}
+@media(max-width:1000px){main{padding:20px 14px 40px}.controls{padding:14px}input{width:100%}.sheet{max-height:none}table,tbody,td,th,tr{display:block}thead,colgroup{display:none}tr{padding:12px 16px;border-bottom:1px solid #dbe3f0}th,td{padding:4px 0;border:0}td a{display:inline-block;margin-right:10px}td:nth-child(4)::before{content:"建议　";color:#174bb8;font-weight:bold}}
+@media print{main{padding:0}.sheet{overflow:visible;max-height:none}.controls,nav a{display:none}tr{break-inside:avoid}table{font-size:11px}thead th{position:static}}
+</style></head>
+<body><main>
+<header><nav><b>邻窗 Twinsill　/　产品评估</b><span>2026.12.16　·　main @ 3a842b0 + 本地变更</span><span><a href="twinsill-product-review-2026-12-16.md">调研报告</a>　<a href="features.md">原始需求</a></span></nav>
+<h1>功能核对表</h1><p>54 项仓库需求，加上 6 处入口对应的 4 项预告。选「存在断点」查看跨端不一致，选「仅预告」查看尚不可用的功能。</p></header>
+<section aria-label="可筛选的功能清单">
+<div class="controls"><div class="bar"><div class="filters">
+<input type="search" id="q" placeholder="搜索功能、编号或代码文件" aria-label="搜索">
+<select id="group" aria-label="模块"><option value="">全部模块</option><option value="CON">连接与设备</option><option value="SEC">授权与安全</option><option value="AV">画面与音频</option><option value="IO">输入与剪贴板</option><option value="FS">文件传输</option><option value="WEB">浏览器</option><option value="OPS">部署与运维</option><option value="CLI">终端与扩展</option><option value="MOB">手机和平板</option><option value="PRE">界面预告</option></select>
+<select id="priority" aria-label="建议优先级"><option value="">全部优先级</option><option>P0</option><option>P1</option><option>P2</option><option>维护</option></select>
+<button id="clear" type="button">重置</button></div><output id="count" aria-live="polite">58 / 58 项</output></div>
+<div class="states" role="group" aria-label="核对结果"><button data-state="" type="button" aria-pressed="true">全部　<b>58</b></button><button data-state="存在断点" type="button" aria-pressed="false">存在断点　<b>4</b></button><button data-state="受限" type="button" aria-pressed="false">受限　<b>16</b></button><button data-state="待实测" type="button" aria-pressed="false">待实测　<b>12</b></button><button data-state="有实现" type="button" aria-pressed="false">有实现　<b>22</b></button><button data-state="仅预告" type="button" aria-pressed="false">仅预告　<b>4</b></button></div>
+<p class="hint">每行按主要发现归类。断点指不同环节的实现不一致，受限指有平台、模式或范围限制，待实测指需要真实环境验证。有实现仅表示找到代码路径。预告未承诺日期。</p>
+<noscript>启用 JavaScript 可筛选。当前为完整清单。</noscript></div>
+<div class="sheet" tabindex="0" aria-label="功能表格"><table><colgroup><col style="width:18%"><col style="width:12%"><col style="width:25%"><col style="width:27%"><col style="width:18%"></colgroup>
+<thead><tr><th scope="col">需求 / 功能</th><th scope="col">状态 / 优先级</th><th scope="col">当前表现与边界</th><th scope="col">下一步与验收建议</th><th scope="col">仓库依据 · 行号</th></tr></thead>
+<tbody>
+<tr data-group="CON" data-status="受限" data-priority="P1">
+<th scope="row"><small>CON-01　连接与设备</small>桌面互控</th>
+<td><span class="tag s1">受限</span> <span class="prio">P1</span></td>
+<td>Win、Mac 可互为主被控。Linux 的 X11 和 Wayland 不能合并承诺。</td><td>按系统和会话类型发布主控与被控矩阵，另列 Wayland。</td>
+<td><a href="../crates/nexdesk-platform/src/linux.rs#L60" title="crates/nexdesk-platform/src/linux.rs:60">linux.rs · 60</a> <a href="../apps/desktop/lib/lan/host_controller.dart" title="apps/desktop/lib/lan/host_controller.dart">host_controller.dart</a></td></tr>
+<tr data-group="CON" data-status="有实现" data-priority="维护">
+<th scope="row"><small>CON-02　连接与设备</small>双模式首页</th>
+<td><span class="tag s3">有实现</span> <span class="prio">维护</span></td>
+<td>设备 ID 与 IP 直连共用首页，切换清空手填密码。</td><td>检查地址草稿与不同目录互不串用。</td>
+<td><a href="../apps/desktop/lib/assist/assist_page.dart#L151" title="apps/desktop/lib/assist/assist_page.dart:151">assist_page.dart · 151</a> <a href="../apps/desktop/test/compact_connection_home_test.dart" title="apps/desktop/test/compact_connection_home_test.dart">compact_connection_home_test.dart</a></td></tr>
+<tr data-group="CON" data-status="有实现" data-priority="维护">
+<th scope="row"><small>CON-03　连接与设备</small>局域网直连</th>
+<td><span class="tag s3">有实现</span> <span class="prio">维护</span></td>
+<td>局域网独立寻址，支持字面 IP、端口与带括号 IPv6。</td><td>断开公网并关闭目录，测登录、输入和文件。</td>
+<td><a href="../crates/nexdesk-core/src/target.rs#L30" title="crates/nexdesk-core/src/target.rs:30">target.rs · 30</a> <a href="../crates/nexdesk-session/src/lan.rs#L515" title="crates/nexdesk-session/src/lan.rs:515">lan.rs · 515</a></td></tr>
+<tr data-group="CON" data-status="待实测" data-priority="P1">
+<th scope="row"><small>CON-04　连接与设备</small>本机监听设置</th>
+<td><span class="tag s2">待实测</span> <span class="prio">P1</span></td>
+<td>接收端可配置监听，存在端口冲突和网络变化等分支。</td><td>测试切网、端口占用、迟到回执和停用后的实际状态。</td>
+<td><a href="../apps/agent/src/receivers.rs" title="apps/agent/src/receivers.rs">receivers.rs</a> <a href="../apps/desktop/lib/lan/host_controller.dart" title="apps/desktop/lib/lan/host_controller.dart">host_controller.dart</a></td></tr>
+<tr data-group="CON" data-status="存在断点" data-priority="P0">
+<th scope="row"><small>CON-05　连接与设备</small>六位连接密码</th>
+<td><span class="tag s0">存在断点</span> <span class="prio">P0</span></td>
+<td>需求原名沿用旧文档。桌面新协议支持统一密码，Web、CLI、Pi 的输入仍限六位。</td><td>改写需求，明确临时码与手输密码的边界，补跨端矩阵。</td>
+<td><a href="../crates/nexdesk-session/src/pairing.rs#L779" title="crates/nexdesk-session/src/pairing.rs:779">pairing.rs · 779</a> <a href="../apps/web/src/main.tsx#L371" title="apps/web/src/main.tsx:371">main.tsx · 371</a> <a href="../apps/cli/src/main.rs#L175" title="apps/cli/src/main.rs:175">main.rs · 175</a></td></tr>
+<tr data-group="CON" data-status="有实现" data-priority="维护">
+<th scope="row"><small>CON-06　连接与设备</small>设备 ID 连接</th>
+<td><span class="tag s3">有实现</span> <span class="prio">维护</span></td>
+<td>九位 ID、目录服务和在线查询已有实现。在线只代表目录可达性的一部分。</td><td>在线、可接收、可控和可收件分开展示。</td>
+<td><a href="../apps/signaling/src/main.rs#L303" title="apps/signaling/src/main.rs:303">main.rs · 303</a> <a href="../apps/desktop/lib/devices/device_history.dart" title="apps/desktop/lib/devices/device_history.dart">device_history.dart</a></td></tr>
+<tr data-group="CON" data-status="受限" data-priority="P0">
+<th scope="row"><small>CON-07　连接与设备</small>自动选择网络路径</th>
+<td><span class="tag s1">受限</span> <span class="prio">P0</span></td>
+<td>ICE 可选直连或中继。两种引擎仍需对齐，默认 Native 主机和 Web 有互通限制。</td><td>先区分引擎不匹配与打洞失败，再引入双方同意的兼容协商。</td>
+<td><a href="../crates/nexdesk-core/src/lib.rs#L33" title="crates/nexdesk-core/src/lib.rs:33">lib.rs · 33</a> <a href="../apps/desktop/lib/settings/settings_page.dart#L746" title="apps/desktop/lib/settings/settings_page.dart:746">settings_page.dart · 746</a> <a href="../apps/agent/src/desktop_session.rs#L256" title="apps/agent/src/desktop_session.rs:256">desktop_session.rs · 256</a></td></tr>
+<tr data-group="CON" data-status="有实现" data-priority="维护">
+<th scope="row"><small>CON-08　连接与设备</small>记住密码与可信设备</th>
+<td><span class="tag s3">有实现</span> <span class="prio">维护</span></td>
+<td>密码保存、可信主控授权与文件范围授权已有独立实现。</td><td>验证撤销、目录切换、换机和旧记录迁移。</td>
+<td><a href="../crates/nexdesk-store/src/trusted.rs#L158" title="crates/nexdesk-store/src/trusted.rs:158">trusted.rs · 158</a> <a href="../crates/nexdesk-store/src/vault.rs" title="crates/nexdesk-store/src/vault.rs">vault.rs</a></td></tr>
+<tr data-group="CON" data-status="有实现" data-priority="P1">
+<th scope="row"><small>CON-09　连接与设备</small>按模式显示近期连接</th>
+<td><span class="tag s3">有实现</span> <span class="prio">P1</span></td>
+<td>有本地近期记录、设备分组和局域网发现。未见跨端共享通讯录服务。</td><td>先补去重、标签、收藏和可选的无凭据导出。</td>
+<td><a href="../apps/desktop/lib/devices/device_history.dart" title="apps/desktop/lib/devices/device_history.dart">device_history.dart</a> <a href="../apps/desktop/lib/devices/lan_discovery.dart" title="apps/desktop/lib/devices/lan_discovery.dart">lan_discovery.dart</a></td></tr>
+<tr data-group="CON" data-status="待实测" data-priority="P0">
+<th scope="row"><small>CON-10　连接与设备</small>连接事务与恢复</th>
+<td><span class="tag s2">待实测</span> <span class="prio">P0</span></td>
+<td>有连接状态、首帧细分错误和有限恢复。真实弱网与休眠长尾需复测。</td><td>分别测短断、长断、换网、撤权，验证无重复窗口和重复询问。</td>
+<td><a href="../apps/desktop/lib/lan/session_status.dart#L8" title="apps/desktop/lib/lan/session_status.dart:8">session_status.dart · 8</a> <a href="../crates/nexdesk-ffi/src/desktop.rs" title="crates/nexdesk-ffi/src/desktop.rs">desktop.rs</a> <a href="../apps/desktop/lib/lan/connect_dialog.dart#L264" title="apps/desktop/lib/lan/connect_dialog.dart:264">connect_dialog.dart · 264</a></td></tr>
+<tr data-group="CON" data-status="有实现" data-priority="维护">
+<th scope="row"><small>CON-11　连接与设备</small>会话入口和断开</th>
+<td><span class="tag s3">有实现</span> <span class="prio">维护</span></td>
+<td>独立会话、标签和回到屏幕墙有实现。不同系统的窗口承载有差异。</td><td>测失焦、关闭最后标签、移出和接管失败后状态。</td>
+<td><a href="../apps/desktop/lib/lan/session_deck_screen.dart" title="apps/desktop/lib/lan/session_deck_screen.dart">session_deck_screen.dart</a> <a href="../apps/desktop/lib/wall/wall_window_screen.dart" title="apps/desktop/lib/wall/wall_window_screen.dart">wall_window_screen.dart</a> <a href="../docs/build.md#L73" title="docs/build.md:73">build.md · 73</a></td></tr>
+<tr data-group="SEC" data-status="有实现" data-priority="维护">
+<th scope="row"><small>SEC-01　授权与安全</small>首次连接确认</th>
+<td><span class="tag s3">有实现</span> <span class="prio">维护</span></td>
+<td>来访确认、拒绝、按策略审批及显式信任可用。</td><td>测试无本地确认人时的过期提示，文件和终端分别审批。</td>
+<td><a href="../apps/desktop/lib/lan/connection_approval_dialog.dart" title="apps/desktop/lib/lan/connection_approval_dialog.dart">connection_approval_dialog.dart</a> <a href="../apps/agent/src/desktop_host.rs#L604" title="apps/agent/src/desktop_host.rs:604">desktop_host.rs · 604</a></td></tr>
+<tr data-group="SEC" data-status="受限" data-priority="P0">
+<th scope="row"><small>SEC-02　授权与安全</small>细粒度会话能力</th>
+<td><span class="tag s1">受限</span> <span class="prio">P0</span></td>
+<td>支持细分能力、独立收件和文件管理。Web 仍展示旧授权组合。</td><td>统一能力说明，前端只展示当前确实能申请的动作。</td>
+<td><a href="../crates/nexdesk-session/src/collaboration.rs#L37" title="crates/nexdesk-session/src/collaboration.rs:37">collaboration.rs · 37</a> <a href="../apps/web/src/connection-permissions.tsx#L19" title="apps/web/src/connection-permissions.tsx:19">connection-permissions.tsx · 19</a></td></tr>
+<tr data-group="SEC" data-status="待实测" data-priority="P0">
+<th scope="row"><small>SEC-03　授权与安全</small>设备身份与端到端绑定</th>
+<td><span class="tag s2">待实测</span> <span class="prio">P0</span></td>
+<td>有 OPAQUE、设备身份固定与上下文绑定。自动匹配协议是新扩展。</td><td>混合版本、新旧记录、错误身份、限流、撤销都需验收，发布前独立审查扩展。</td>
+<td><a href="../crates/nexdesk-session/src/pairing.rs#L556" title="crates/nexdesk-session/src/pairing.rs:556">pairing.rs · 556</a> <a href="../apps/agent/tests/desktop_password.rs#L47" title="apps/agent/tests/desktop_password.rs:47">desktop_password.rs · 47</a></td></tr>
+<tr data-group="SEC" data-status="有实现" data-priority="维护">
+<th scope="row"><small>SEC-04　授权与安全</small>可见的被控状态</th>
+<td><span class="tag s3">有实现</span> <span class="prio">维护</span></td>
+<td>桌面有来访管理、托盘与停止入口，Linux 依赖桌面环境。</td><td>窗口关闭、托盘不可用及同时有多类来访时，验证本机仍能停止。</td>
+<td><a href="../apps/desktop/lib/settings/settings_general.dart" title="apps/desktop/lib/settings/settings_general.dart">settings_general.dart</a> <a href="../apps/desktop/lib/lan/host_controller.dart" title="apps/desktop/lib/lan/host_controller.dart">host_controller.dart</a> <a href="../docs/m6-m7.md#L14" title="docs/m6-m7.md:14">m6-m7.md · 14</a></td></tr>
+<tr data-group="SEC" data-status="受限" data-priority="P2">
+<th scope="row"><small>SEC-05　授权与安全</small>后台接收与无人值守</th>
+<td><span class="tag s1">受限</span> <span class="prio">P2</span></td>
+<td>登录后自启动与可信接入已有实现。未见跨登录界面的系统级托管完整路径。</td><td>区分便携和安装版，先实现重启后等待用户登录再申请连接。</td>
+<td><a href="../apps/desktop/windows/runner/flutter_window.cpp#L26" title="apps/desktop/windows/runner/flutter_window.cpp:26">flutter_window.cpp · 26</a> <a href="../apps/desktop/macos/Runner/MainFlutterWindow.swift#L887" title="apps/desktop/macos/Runner/MainFlutterWindow.swift:887">MainFlutterWindow.swift · 887</a></td></tr>
+<tr data-group="SEC" data-status="受限" data-priority="P1">
+<th scope="row"><small>SEC-06　授权与安全</small>会话记录与凭据管理</th>
+<td><span class="tag s1">受限</span> <span class="prio">P1</span></td>
+<td>本地诊断、传输历史、授权撤销已有入口，未见统一的团队审计后台。</td><td>先补可清理的本机时间线，事件脱敏，与用户同意的录制分开。</td>
+<td><a href="../apps/desktop/lib/settings/feedback_page.dart#L206" title="apps/desktop/lib/settings/feedback_page.dart:206">feedback_page.dart · 206</a> <a href="../crates/nexdesk-store/src/transfer_history.rs" title="crates/nexdesk-store/src/transfer_history.rs">transfer_history.rs</a> <a href="../crates/nexdesk-store/src/trusted.rs#L349" title="crates/nexdesk-store/src/trusted.rs:349">trusted.rs · 349</a></td></tr>
+<tr data-group="AV" data-status="待实测" data-priority="P1">
+<th scope="row"><small>AV-01　画面与音频</small>硬件编码</th>
+<td><span class="tag s2">待实测</span> <span class="prio">P1</span></td>
+<td>有 Windows、Mac 编码路径和协商代码，硬件能力随设备而变。</td><td>测无硬编、会话中失效和恢复，显示实际路径。</td>
+<td><a href="../crates/nexdesk-media/src/windows_h264.rs" title="crates/nexdesk-media/src/windows_h264.rs">windows_h264.rs</a> <a href="../crates/nexdesk-media/src/macos_encode.rs" title="crates/nexdesk-media/src/macos_encode.rs">macos_encode.rs</a></td></tr>
+<tr data-group="AV" data-status="待实测" data-priority="P1">
+<th scope="row"><small>AV-02　画面与音频</small>硬件解码与软件回退</th>
+<td><span class="tag s2">待实测</span> <span class="prio">P1</span></td>
+<td>有原生解码、纹理与失败诊断。跨 GPU、驱动和引擎需对照。</td><td>测首帧、解码掉帧和后台恢复，明确回退或失败。</td>
+<td><a href="../crates/nexdesk-media/src/native_receive.rs" title="crates/nexdesk-media/src/native_receive.rs">native_receive.rs</a> <a href="../crates/nexdesk-media/src/macos_decode.rs" title="crates/nexdesk-media/src/macos_decode.rs">macos_decode.rs</a> <a href="../crates/nexdesk-media/src/windows_decode.rs" title="crates/nexdesk-media/src/windows_decode.rs">windows_decode.rs</a></td></tr>
+<tr data-group="AV" data-status="有实现" data-priority="维护">
+<th scope="row"><small>AV-03　画面与音频</small>清晰低延迟画面</th>
+<td><span class="tag s3">有实现</span> <span class="prio">维护</span></td>
+<td>自动画质、窗口适配、原始像素、锐化与静帧补偿都有入口。</td><td>保留简洁窗口布局，补代码、表格与快速滚动的对照样本。</td>
+<td><a href="../apps/desktop/lib/session/session_display_menu.dart#L327" title="apps/desktop/lib/session/session_display_menu.dart:327">session_display_menu.dart · 327</a> <a href="../crates/nexdesk-media/src/still.rs" title="crates/nexdesk-media/src/still.rs">still.rs</a></td></tr>
+<tr data-group="AV" data-status="受限" data-priority="P1">
+<th scope="row"><small>AV-04　画面与音频</small>会话质量与帧率设置</th>
+<td><span class="tag s1">受限</span> <span class="prio">P1</span></td>
+<td>设置有 160 Hz，会话默认列表含自动但未固定列出 160。360 Hz 仅作说明。</td><td>让设置和会话共用能力列表，区分目标上限与实际帧率。</td>
+<td><a href="../apps/desktop/lib/settings/settings_page.dart#L315" title="apps/desktop/lib/settings/settings_page.dart:315">settings_page.dart · 315</a> <a href="../apps/desktop/lib/session/session_display_menu.dart#L295" title="apps/desktop/lib/session/session_display_menu.dart:295">session_display_menu.dart · 295</a></td></tr>
+<tr data-group="AV" data-status="受限" data-priority="P1">
+<th scope="row"><small>AV-05　画面与音频</small>多显示器</th>
+<td><span class="tag s1">受限</span> <span class="prio">P1</span></td>
+<td>已有枚举与选屏，快捷菜单中的多屏主要是切换。未见单主机多屏并发铺满多窗。</td><td>先做同机双屏概览和点击放大，再评估双路高帧率与坐标映射。</td>
+<td><a href="../apps/desktop/lib/session/session_display_menu.dart#L365" title="apps/desktop/lib/session/session_display_menu.dart:365">session_display_menu.dart · 365</a> <a href="../apps/desktop/lib/lan/host_controller.dart" title="apps/desktop/lib/lan/host_controller.dart">host_controller.dart</a></td></tr>
+<tr data-group="AV" data-status="有实现" data-priority="维护">
+<th scope="row"><small>AV-06　画面与音频</small>远端分辨率切换</th>
+<td><span class="tag s3">有实现</span> <span class="prio">维护</span></td>
+<td>物理分辨率有应用、确认及 15 秒回滚，与虚拟显示器无关。</td><td>拔屏、取消和断线恢复测试，尊重本机用户后续修改。</td>
+<td><a href="../apps/agent/src/resolution.rs#L9" title="apps/agent/src/resolution.rs:9">resolution.rs · 9</a> <a href="../apps/desktop/lib/session/session_display_modes.dart" title="apps/desktop/lib/session/session_display_modes.dart">session_display_modes.dart</a></td></tr>
+<tr data-group="AV" data-status="待实测" data-priority="P1">
+<th scope="row"><small>AV-07　画面与音频</small>记住已确认的分辨率</th>
+<td><span class="tag s2">待实测</span> <span class="prio">P1</span></td>
+<td>能记住确认后的屏幕模式，支持提示保存失败。</td><td>换显示器、转屏和更新后标识变化时，禁止误套旧模式。</td>
+<td><a href="../apps/desktop/lib/session/session_display_modes.dart#L233" title="apps/desktop/lib/session/session_display_modes.dart:233">session_display_modes.dart · 233</a> <a href="../apps/desktop/lib/lan/physical_display_mode.dart" title="apps/desktop/lib/lan/physical_display_mode.dart">physical_display_mode.dart</a></td></tr>
+<tr data-group="AV" data-status="受限" data-priority="P1">
+<th scope="row"><small>AV-08　画面与音频</small>远端系统音频</th>
+<td><span class="tag s1">受限</span> <span class="prio">P1</span></td>
+<td>系统声和主控端音量已有，被控扬声器独立静音仍为预告。</td><td>切蓝牙、拔耳机、重连和双会话验证原设备与音量恢复。</td>
+<td><a href="../crates/nexdesk-media/src/sound.rs" title="crates/nexdesk-media/src/sound.rs">sound.rs</a> <a href="../apps/desktop/lib/session/session_volume_menu.dart" title="apps/desktop/lib/session/session_volume_menu.dart">session_volume_menu.dart</a> <a href="../apps/desktop/lib/settings/settings_page.dart#L333" title="apps/desktop/lib/settings/settings_page.dart:333">settings_page.dart · 333</a></td></tr>
+<tr data-group="AV" data-status="有实现" data-priority="P1">
+<th scope="row"><small>AV-09　画面与音频</small>媒体状态与诊断</th>
+<td><span class="tag s3">有实现</span> <span class="prio">P1</span></td>
+<td>可查线路、RTT、视频尺寸、解码帧率和多个启动阶段。</td><td>按能力提供分阶段耗时、原因说明及脱敏导出，缺少数据不填零。</td>
+<td><a href="../apps/desktop/lib/lan/media_diagnostics.dart#L158" title="apps/desktop/lib/lan/media_diagnostics.dart:158">media_diagnostics.dart · 158</a> <a href="../apps/desktop/lib/session/session_diagnostics_card.dart" title="apps/desktop/lib/session/session_diagnostics_card.dart">session_diagnostics_card.dart</a></td></tr>
+<tr data-group="IO" data-status="待实测" data-priority="P0">
+<th scope="row"><small>IO-01　输入与剪贴板</small>鼠标操作</th>
+<td><span class="tag s2">待实测</span> <span class="prio">P0</span></td>
+<td>远端指针与缩放、输入后移动恢复有实现及模拟测试。</td><td>Win ↔ Mac 复测打字后移动、跨屏、缩放、失焦以及拖拽中断。</td>
+<td><a href="../apps/desktop/test/cursor_sync_test.dart#L35" title="apps/desktop/test/cursor_sync_test.dart:35">cursor_sync_test.dart · 35</a> <a href="../apps/desktop/lib/lan/remote_surface.dart" title="apps/desktop/lib/lan/remote_surface.dart">remote_surface.dart</a></td></tr>
+<tr data-group="IO" data-status="有实现" data-priority="维护">
+<th scope="row"><small>IO-02　输入与剪贴板</small>键盘与组合键</th>
+<td><span class="tag s3">有实现</span> <span class="prio">维护</span></td>
+<td>物理键、跨系统修饰键映射、保留快捷键和失焦释放已有代码。</td><td>分别核对左右修饰键、小键盘、快捷键和系统占用。</td>
+<td><a href="../apps/desktop/lib/lan/remote_modifiers.dart" title="apps/desktop/lib/lan/remote_modifiers.dart">remote_modifiers.dart</a> <a href="../apps/desktop/lib/settings/settings_page.dart#L482" title="apps/desktop/lib/settings/settings_page.dart:482">settings_page.dart · 482</a></td></tr>
+<tr data-group="IO" data-status="受限" data-priority="P1">
+<th scope="row"><small>IO-03　输入与剪贴板</small>键盘布局和输入法</th>
+<td><span class="tag s1">受限</span> <span class="prio">P1</span></td>
+<td>被控端输入法、本机 Unicode 直输及 Mac 按键处理已实现。直输受平台和授权限制。</td><td>区分物理键与输入源操作，用实际输入和候选词验收。</td>
+<td><a href="../apps/desktop/lib/lan/remote_local_ime.dart" title="apps/desktop/lib/lan/remote_local_ime.dart">remote_local_ime.dart</a> <a href="../crates/nexdesk-platform/src/macos_keyboard.rs" title="crates/nexdesk-platform/src/macos_keyboard.rs">macos_keyboard.rs</a> <a href="../apps/agent/src/desktop_session.rs#L341" title="apps/agent/src/desktop_session.rs:341">desktop_session.rs · 341</a></td></tr>
+<tr data-group="IO" data-status="有实现" data-priority="维护">
+<th scope="row"><small>IO-04　输入与剪贴板</small>文本剪贴板</th>
+<td><span class="tag s3">有实现</span> <span class="prio">维护</span></td>
+<td>可同步文本，Windows 与 Mac 间可按需传图。文件操作另有路径。</td><td>验证失焦、敏感窗口、混合剪贴板、尺寸上限和关闭后的清理。</td>
+<td><a href="../apps/desktop/lib/session/session_clipboard.dart" title="apps/desktop/lib/session/session_clipboard.dart">session_clipboard.dart</a> <a href="../crates/nexdesk-session/src/collaboration.rs#L14" title="crates/nexdesk-session/src/collaboration.rs:14">collaboration.rs · 14</a></td></tr>
+<tr data-group="IO" data-status="有实现" data-priority="维护">
+<th scope="row"><small>IO-05　输入与剪贴板</small>控制权和输入恢复</th>
+<td><span class="tag s3">有实现</span> <span class="prio">维护</span></td>
+<td>已获控制可暂停并恢复，仅观看时可依能力申请控制。</td><td>保持两个动作的区别，测试双主控竞争与断开释放。</td>
+<td><a href="../apps/desktop/lib/lan/session_tools.dart#L404" title="apps/desktop/lib/lan/session_tools.dart:404">session_tools.dart · 404</a> <a href="../crates/nexdesk-platform/src/lib.rs#L135" title="crates/nexdesk-platform/src/lib.rs:135">lib.rs · 135</a></td></tr>
+<tr data-group="FS" data-status="有实现" data-priority="维护">
+<th scope="row"><small>FS-01　文件传输</small>本地与远端目录浏览</th>
+<td><span class="tag s3">有实现</span> <span class="prio">维护</span></td>
+<td>有双栏、目录跳转、隐藏文件、改名与删除。删除目前会提示永久删除。</td><td>增加操作影响预览，在支持的平台评估回收站。</td>
+<td><a href="../apps/desktop/lib/transfer/dual_pane_file_browser.dart#L852" title="apps/desktop/lib/transfer/dual_pane_file_browser.dart:852">dual_pane_file_browser.dart · 852</a> <a href="../apps/desktop/lib/transfer/file_paths.dart" title="apps/desktop/lib/transfer/file_paths.dart">file_paths.dart</a></td></tr>
+<tr data-group="FS" data-status="有实现" data-priority="维护">
+<th scope="row"><small>FS-02　文件传输</small>双向文件传输</th>
+<td><span class="tag s3">有实现</span> <span class="prio">维护</span></td>
+<td>独立收件、双栏上传下载与进度通知有实现。</td><td>核实接收文件和开放目录相互独立，拒收不影响画面。</td>
+<td><a href="../apps/desktop/lib/transfer/transfer_center.dart" title="apps/desktop/lib/transfer/transfer_center.dart">transfer_center.dart</a> <a href="../apps/agent/src/desktop_session.rs#L304" title="apps/agent/src/desktop_session.rs:304">desktop_session.rs · 304</a></td></tr>
+<tr data-group="FS" data-status="存在断点" data-priority="P1">
+<th scope="row"><small>FS-03　文件传输</small>文件夹递归与拖放</th>
+<td><span class="tag s0">存在断点</span> <span class="prio">P1</span></td>
+<td>双栏文件面板支持拖放。默认桌面视频会话没有文件写入权限，直接拖入画面、从剪贴板粘贴文件仍检查该权限。</td><td>转到有预览的独立收件申请，禁止给视频会话补全盘读写。</td>
+<td><a href="../apps/agent/src/desktop_host/file_access.rs#L136" title="apps/agent/src/desktop_host/file_access.rs:136">file_access.rs · 136</a> <a href="../apps/desktop/lib/session/session_file_overlay.dart#L74" title="apps/desktop/lib/session/session_file_overlay.dart:74">session_file_overlay.dart · 74</a> <a href="../apps/desktop/lib/session/session_file_overlay.dart#L282" title="apps/desktop/lib/session/session_file_overlay.dart:282">session_file_overlay.dart · 282</a></td></tr>
+<tr data-group="FS" data-status="有实现" data-priority="维护">
+<th scope="row"><small>FS-04　文件传输</small>冲突与提交</th>
+<td><span class="tag s3">有实现</span> <span class="prio">维护</span></td>
+<td>同名冲突、替换提醒和校验已有实现。</td><td>验证同名并发、磁盘不足、权限变化与最终提交状态。</td>
+<td><a href="../apps/desktop/lib/transfer/transfer_conflicts.dart#L76" title="apps/desktop/lib/transfer/transfer_conflicts.dart:76">transfer_conflicts.dart · 76</a> <a href="../crates/nexdesk-files/src/transfer.rs" title="crates/nexdesk-files/src/transfer.rs">transfer.rs</a></td></tr>
+<tr data-group="FS" data-status="受限" data-priority="P1">
+<th scope="row"><small>FS-05　文件传输</small>任务管理与断点续传</th>
+<td><span class="tag s1">受限</span> <span class="prio">P1</span></td>
+<td>队列有暂停、继续、断点重试和持久记录。历史列表与跨重启恢复队列是不同能力。</td><td>设计重新核对设备、源文件、目标和授权后再恢复。</td>
+<td><a href="../apps/desktop/lib/transfer/transfer_center.dart#L796" title="apps/desktop/lib/transfer/transfer_center.dart:796">transfer_center.dart · 796</a> <a href="../apps/desktop/lib/transfer/transfer_history.dart" title="apps/desktop/lib/transfer/transfer_history.dart">transfer_history.dart</a></td></tr>
+<tr data-group="FS" data-status="待实测" data-priority="P1">
+<th scope="row"><small>FS-06　文件传输</small>文件传输让出带宽</th>
+<td><span class="tag s2">待实测</span> <span class="prio">P1</span></td>
+<td>有并发限制和媒体拥塞控制。尚缺独立文件连接抢占同一上行时的体验数据。</td><td>同网对照空载与双向大文件，测输入确认、音频断续和吞吐，再定限速。</td>
+<td><a href="../apps/desktop/lib/transfer/transfer_center.dart#L151" title="apps/desktop/lib/transfer/transfer_center.dart:151">transfer_center.dart · 151</a> <a href="../crates/nexdesk-transport/src/congestion.rs" title="crates/nexdesk-transport/src/congestion.rs">congestion.rs</a></td></tr>
+<tr data-group="FS" data-status="有实现" data-priority="维护">
+<th scope="row"><small>FS-07　文件传输</small>文件授权边界</th>
+<td><span class="tag s3">有实现</span> <span class="prio">维护</span></td>
+<td>允许收件、逐次询问、指定目录及全部可访问目录按策略分开。范围变更可撤销。</td><td>重连后不得扩大权限，空目录、仅可信和已失效目录均需有明确原因。</td>
+<td><a href="../apps/desktop/lib/settings/settings_receiver.dart#L309" title="apps/desktop/lib/settings/settings_receiver.dart:309">settings_receiver.dart · 309</a> <a href="../apps/agent/src/desktop_host/file_access.rs#L144" title="apps/agent/src/desktop_host/file_access.rs:144">file_access.rs · 144</a></td></tr>
+<tr data-group="WEB" data-status="存在断点" data-priority="P0">
+<th scope="row"><small>WEB-01　浏览器</small>浏览器控制电脑</th>
+<td><span class="tag s0">存在断点</span> <span class="prio">P0</span></td>
+<td>浏览器使用 WebRTC 和六位旧配对。桌面使用长安全密码或强制 Native 时无法直接互通。</td><td>在身份认证层支持统一密码，保留旧端兼容提示，连接前说明所需引擎。</td>
+<td><a href="../apps/web/src/main.tsx#L371" title="apps/web/src/main.tsx:371">main.tsx · 371</a> <a href="../apps/web/wasm/src/lib.rs#L27" title="apps/web/wasm/src/lib.rs:27">lib.rs · 27</a> <a href="../apps/desktop/lib/settings/settings_page.dart#L746" title="apps/desktop/lib/settings/settings_page.dart:746">settings_page.dart · 746</a></td></tr>
+<tr data-group="WEB" data-status="存在断点" data-priority="P0">
+<th scope="row"><small>WEB-02　浏览器</small>浏览器剪贴板和文件</th>
+<td><span class="tag s0">存在断点</span> <span class="prio">P0</span></td>
+<td>有文件面板与通道，但显示取决于视频会话授权。桌面托管被控端会分离文件会话。</td><td>为网页建立独立的收件与浏览申请，未支持时去除误导性承诺。</td>
+<td><a href="../apps/web/src/protocol.ts#L561" title="apps/web/src/protocol.ts:561">protocol.ts · 561</a> <a href="../apps/web/src/main.tsx#L803" title="apps/web/src/main.tsx:803">main.tsx · 803</a> <a href="../apps/agent/src/desktop_host/file_access.rs#L136" title="apps/agent/src/desktop_host/file_access.rs:136">file_access.rs · 136</a></td></tr>
+<tr data-group="WEB" data-status="待实测" data-priority="P1">
+<th scope="row"><small>WEB-03　浏览器</small>内网部署</th>
+<td><span class="tag s2">待实测</span> <span class="prio">P1</span></td>
+<td>有同源 Web 服务与自托管配置。</td><td>验证断公网、内网证书、离线静态资源及目录异常恢复。</td>
+<td><a href="../docs/deployment.md" title="docs/deployment.md">deployment.md</a> <a href="../apps/signaling/src/main.rs#L303" title="apps/signaling/src/main.rs:303">main.rs · 303</a></td></tr>
+<tr data-group="WEB" data-status="待实测" data-priority="P1">
+<th scope="row"><small>WEB-04　浏览器</small>浏览器交互约束</th>
+<td><span class="tag s2">待实测</span> <span class="prio">P1</span></td>
+<td>有触控、快捷键、重新连接和焦点处理。系统保留键受浏览器限制。</td><td>在 Chrome、Edge、Safari、Firefox 分别核对输入、声音和文件对话框。</td>
+<td><a href="../apps/web/src/surface.tsx" title="apps/web/src/surface.tsx">surface.tsx</a> <a href="../apps/web/src/touch.ts" title="apps/web/src/touch.ts">touch.ts</a> <a href="../apps/web/src/main.tsx#L226" title="apps/web/src/main.tsx:226">main.tsx · 226</a></td></tr>
+<tr data-group="OPS" data-status="有实现" data-priority="维护">
+<th scope="row"><small>OPS-01　部署与运维</small>可自托管的设备目录和信令</th>
+<td><span class="tag s3">有实现</span> <span class="prio">维护</span></td>
+<td>设备目录、信令、健康和部署文档已有。未见完整团队账号后台。</td><td>提供安装后可自测的注册、路由与证书检查。</td>
+<td><a href="../apps/signaling/src/main.rs#L303" title="apps/signaling/src/main.rs:303">main.rs · 303</a> <a href="../docs/deployment.md" title="docs/deployment.md">deployment.md</a></td></tr>
+<tr data-group="OPS" data-status="待实测" data-priority="P0">
+<th scope="row"><small>OPS-02　部署与运维</small>可自托管的 NAT 中继</th>
+<td><span class="tag s2">待实测</span> <span class="prio">P0</span></td>
+<td>有 ICE、中继配置与短期凭据逻辑。成功拿到中继地址不能证明首帧可用。</td><td>分别验证直连、强制中继、凭据失效、换网与受限出站。</td>
+<td><a href="../apps/signaling/src/main.rs#L216" title="apps/signaling/src/main.rs:216">main.rs · 216</a> <a href="../crates/nexdesk-session/src/native_ice.rs" title="crates/nexdesk-session/src/native_ice.rs">native_ice.rs</a></td></tr>
+<tr data-group="OPS" data-status="受限" data-priority="P0">
+<th scope="row"><small>OPS-03　部署与运维</small>安装、升级与回滚</th>
+<td><span class="tag s1">受限</span> <span class="prio">P0</span></td>
+<td>Windows、Mac、Linux 有安装包与便携包流程。测试签名、正式分发和应用内更新仍有差距。</td><td>先做固定签名与覆盖升级验收，再按渠道提供版本检查、回滚和发布清单。</td>
+<td><a href="../docs/releases/1.0.3.md#L29" title="docs/releases/1.0.3.md:29">1.0.3.md · 29</a> <a href="../.github/workflows/package-release.yml#L304" title=".github/workflows/package-release.yml:304">package-release.yml · 304</a></td></tr>
+<tr data-group="OPS" data-status="受限" data-priority="P1">
+<th scope="row"><small>OPS-04　部署与运维</small>故障与服务可观测性</th>
+<td><span class="tag s1">受限</span> <span class="prio">P1</span></td>
+<td>服务有路由与握手计数，客户端有脱敏诊断，缺跨阶段成功率和质量基线。</td><td>把发起、授权、首帧和可操作分开计数，保持自托管与本地可用。</td>
+<td><a href="../apps/signaling/src/metrics.rs#L100" title="apps/signaling/src/metrics.rs:100">metrics.rs · 100</a> <a href="../apps/desktop/lib/settings/feedback_page.dart" title="apps/desktop/lib/settings/feedback_page.dart">feedback_page.dart</a></td></tr>
+<tr data-group="CLI" data-status="受限" data-priority="P1">
+<th scope="row"><small>CLI-01　终端与扩展</small>独立终端主控</th>
+<td><span class="tag s1">受限</span> <span class="prio">P1</span></td>
+<td>独立终端可连设备，输入解析仍限六位字母数字。</td><td>复用统一凭据解析和非回显输入，避免把口令放入命令行。</td>
+<td><a href="../apps/cli/src/main.rs#L174" title="apps/cli/src/main.rs:174">main.rs · 174</a> <a href="../crates/nexdesk-session/src/lan.rs#L613" title="crates/nexdesk-session/src/lan.rs:613">lan.rs · 613</a></td></tr>
+<tr data-group="CLI" data-status="有实现" data-priority="维护">
+<th scope="row"><small>CLI-02　终端与扩展</small>ANSI、Kitty、Sixel</th>
+<td><span class="tag s3">有实现</span> <span class="prio">维护</span></td>
+<td>有 ANSI、Kitty、Sixel 后端和能力探测。</td><td>分别验证普通终端、tmux、SSH 的回退。</td>
+<td><a href="../apps/cli/src/render.rs#L7" title="apps/cli/src/render.rs:7">render.rs · 7</a></td></tr>
+<tr data-group="CLI" data-status="有实现" data-priority="维护">
+<th scope="row"><small>CLI-03　终端与扩展</small>局部缩放与平移</th>
+<td><span class="tag s3">有实现</span> <span class="prio">维护</span></td>
+<td>支持缩放、平移和坐标换算。</td><td>测极端窗口尺寸下的四角点击和窗口变化。</td>
+<td><a href="../apps/cli/src/render.rs#L79" title="apps/cli/src/render.rs:79">render.rs · 79</a></td></tr>
+<tr data-group="CLI" data-status="有实现" data-priority="维护">
+<th scope="row"><small>CLI-04　终端与扩展</small>持续本地命令模式</th>
+<td><span class="tag s3">有实现</span> <span class="prio">维护</span></td>
+<td>有本地命令、画质、选屏、静音、统计等操作。</td><td>确认本地命令不进入被控端，切换前释放按键。</td>
+<td><a href="../apps/cli/src/desktop.rs#L32" title="apps/cli/src/desktop.rs:32">desktop.rs · 32</a> <a href="../apps/cli/src/main.rs#L38" title="apps/cli/src/main.rs:38">main.rs · 38</a></td></tr>
+<tr data-group="CLI" data-status="受限" data-priority="P1">
+<th scope="row"><small>CLI-05　终端与扩展</small>Pi 扩展</th>
+<td><span class="tag s1">受限</span> <span class="prio">P1</span></td>
+<td>Pi 有扩展与桥接，密码输入仍限制为六位。</td><td>与 CLI 同步更新，测试失败后焦点与终端状态恢复。</td>
+<td><a href="../extensions/pi/index.ts#L337" title="extensions/pi/index.ts:337">index.ts · 337</a> <a href="../apps/cli/src/bridge.rs" title="apps/cli/src/bridge.rs">bridge.rs</a></td></tr>
+<tr data-group="CLI" data-status="受限" data-priority="维护">
+<th scope="row"><small>CLI-06　终端与扩展</small>远程 Shell</th>
+<td><span class="tag s1">受限</span> <span class="prio">维护</span></td>
+<td>有远程终端与独立批准，仅设备 ID 等符合条件的会话可用。</td><td>保留单独确认及撤销，入口直接显示受限原因。</td>
+<td><a href="../apps/desktop/lib/settings/settings_page.dart#L660" title="apps/desktop/lib/settings/settings_page.dart:660">settings_page.dart · 660</a> <a href="../apps/agent/src/shell.rs" title="apps/agent/src/shell.rs">shell.rs</a> <a href="../apps/agent/src/desktop_session.rs#L345" title="apps/agent/src/desktop_session.rs:345">desktop_session.rs · 345</a></td></tr>
+<tr data-group="MOB" data-status="受限" data-priority="P1">
+<th scope="row"><small>MOB-01　手机和平板</small>手机和平板主控</th>
+<td><span class="tag s1">受限</span> <span class="prio">P1</span></td>
+<td>Android、iOS 和 iPadOS 复用 HTTPS Web 主控。没有发现完整手机被控端。</td><td>先补网页协议适配、软键盘、文件选择和系统分享，区分主控与被控。</td>
+<td><a href="../apps/desktop/lib/mobile/mobile_home.dart#L52" title="apps/desktop/lib/mobile/mobile_home.dart:52">mobile_home.dart · 52</a> <a href="../docs/m6-m7.md#L5" title="docs/m6-m7.md:5">m6-m7.md · 5</a></td></tr>
+<tr data-group="MOB" data-status="待实测" data-priority="P1">
+<th scope="row"><small>MOB-02　手机和平板</small>移动网络和生命周期</th>
+<td><span class="tag s2">待实测</span> <span class="prio">P1</span></td>
+<td>已有生命周期和恢复逻辑。后台回收、Wi-Fi 与蜂窝互切需实机验证。</td><td>恢复前复核设备身份与原授权，失效时明确要求重连。</td>
+<td><a href="../apps/desktop/lib/mobile/mobile_home.dart" title="apps/desktop/lib/mobile/mobile_home.dart">mobile_home.dart</a> <a href="../apps/web/src/main.tsx#L226" title="apps/web/src/main.tsx:226">main.tsx · 226</a> <a href="../apps/web/src/protocol.ts#L807" title="apps/web/src/protocol.ts:807">protocol.ts · 807</a></td></tr>
+<tr data-group="PRE" data-status="仅预告" data-priority="P2">
+<th scope="row"><small>PRE-01　界面预告</small>隐私屏</th>
+<td><span class="tag s4">仅预告</span> <span class="prio">P2</span></td>
+<td>隐私屏。设置与会话详情各有一个禁用开关。</td><td>按平台验证，启用需被控端许可，持续显示状态，提供本机退出与异常恢复。</td>
+<td><a href="../apps/desktop/lib/settings/settings_page.dart#L349" title="apps/desktop/lib/settings/settings_page.dart:349">settings_page.dart · 349</a> <a href="../apps/desktop/lib/session/session_security_popover.dart#L157" title="apps/desktop/lib/session/session_security_popover.dart:157">session_security_popover.dart · 157</a></td></tr>
+<tr data-group="PRE" data-status="仅预告" data-priority="P2">
+<th scope="row"><small>PRE-02　界面预告</small>关闭被控显示器</th>
+<td><span class="tag s4">仅预告</span> <span class="prio">P2</span></td>
+<td>关闭被控显示器。仅会话详情有禁用开关，与黑色遮挡、锁屏、保活不同。</td><td>先限定支持的显示设备，验证恢复和继续采集，失败时明确提示。</td>
+<td><a href="../apps/desktop/lib/session/session_security_popover.dart#L158" title="apps/desktop/lib/session/session_security_popover.dart:158">session_security_popover.dart · 158</a> <a href="../apps/desktop/test/floating_session_menu_test.dart#L384" title="apps/desktop/test/floating_session_menu_test.dart:384">floating_session_menu_test.dart · 384</a></td></tr>
+<tr data-group="PRE" data-status="仅预告" data-priority="P2">
+<th scope="row"><small>PRE-03　界面预告</small>虚拟屏幕</th>
+<td><span class="tag s4">仅预告</span> <span class="prio">P2</span></td>
+<td>虚拟屏幕。设置和会话详情重复出现，当前选屏只针对已有显示器。</td><td>优先 Windows 单虚拟屏原型，验收热拔插、退出清理和布局恢复。</td>
+<td><a href="../apps/desktop/lib/settings/settings_page.dart#L346" title="apps/desktop/lib/settings/settings_page.dart:346">settings_page.dart · 346</a> <a href="../apps/desktop/lib/session/session_security_popover.dart#L159" title="apps/desktop/lib/session/session_security_popover.dart:159">session_security_popover.dart · 159</a></td></tr>
+<tr data-group="PRE" data-status="仅预告" data-priority="P2">
+<th scope="row"><small>PRE-04　界面预告</small>被控静音运行</th>
+<td><span class="tag s4">仅预告</span> <span class="prio">P2</span></td>
+<td>被控静音运行。现有音量菜单调节主控播放，不满足被控端独立静音。</td><td>先做音频路由验证，覆盖设备切换、断线及多个会话竞争。</td>
+<td><a href="../apps/desktop/lib/settings/settings_page.dart#L333" title="apps/desktop/lib/settings/settings_page.dart:333">settings_page.dart · 333</a> <a href="../apps/desktop/lib/session/session_volume_menu.dart" title="apps/desktop/lib/session/session_volume_menu.dart">session_volume_menu.dart</a></td></tr>
+</tbody></table><p id="empty" hidden>没有匹配项。请放宽筛选条件或点击「重置」。</p></div>
+</section><p class="foot">P0 建议在相应功能对外承诺前验证或修复，P1 优先改善日常体验，P2 先验证平台可行性，维护项保留回归测试。各项并非独立缺陷，数量不能换算成完成率。<br>页面可离线筛选，不上传、不保存搜索内容。源码链接相对于仓库 docs 目录，行号以本次工作区为准。部分浏览器只会打开源文件，请按旁边的行号定位。</p>
+</main>
+<script>
+const byId=id=>document.getElementById(id);
+const query=byId('q'),group=byId('group'),priority=byId('priority');
+const states=Array.from(document.querySelectorAll('[data-state]'));
+const entries=Array.from(document.querySelectorAll('tbody tr'),row=>({
+ row, text:(row.innerText+' '+Array.from(row.querySelectorAll('a'),a=>a.title).join(' ')).toLowerCase()
+}));
+let state='';
+function refresh(){
+ const words=query.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+ let shown=0;
+ const totals={'':0};
+ for(const {row,text} of entries){
+  const attrs=row.dataset;
+  const match=(!group.value||group.value===attrs.group)&&(!priority.value||priority.value===attrs.priority)&&words.every(word=>text.includes(word));
+  if(match){totals['']++;totals[attrs.status]=(totals[attrs.status]||0)+1}
+  row.hidden=!match||!!state&&state!==attrs.status;
+  if(!row.hidden)shown++;
+ }
+ for(const button of states){
+  button.setAttribute('aria-pressed',String(state===button.dataset.state));
+  button.querySelector('b').textContent=totals[button.dataset.state]||0;
+ }
+ byId('count').textContent=shown+' / '+entries.length+' 项';
+ byId('empty').hidden=shown!==0;
+ document.querySelector('.sheet').scrollTop=0;
+}
+for(const b of states)b.addEventListener('click',()=>{state=b.dataset.state;refresh()});
+byId('clear').addEventListener('click',()=>{state=query.value=group.value=priority.value='';refresh();query.focus()});
+query.addEventListener('input',refresh);
+group.addEventListener('change',refresh);
+priority.addEventListener('change',refresh);
+refresh();
+</script></body></html>

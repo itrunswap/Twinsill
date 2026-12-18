@@ -29,6 +29,7 @@ Map<String, Object?> sanitizedDesktopDiagnostics({
   required String? directoryStatus,
   required Object? history,
   String? receiverExitStatus,
+  DesktopBuildInfo? build,
   Iterable<ReceiverStage> receiverStages = const [],
   Iterable<SessionMediaReport> media = const [],
 }) {
@@ -36,6 +37,8 @@ Map<String, Object?> sanitizedDesktopDiagnostics({
     'connected',
     'ended',
     'declined',
+    'approval_unknown',
+    'approval_timeout',
     'unreachable',
     'credentials',
     'identity',
@@ -50,6 +53,9 @@ Map<String, Object?> sanitizedDesktopDiagnostics({
   };
   return {
     'app': 'Twinsill',
+    'build': ?build?.number,
+    'architecture': ?build?.architecture,
+    'core': ?build?.core,
     if (version != null &&
         RegExp(r'^v?[0-9]+\.[0-9]+\.[0-9]+(?:[-+.][a-zA-Z0-9.-]+)?$')
             .hasMatch(version))
@@ -99,6 +105,7 @@ class FeedbackPage extends StatefulWidget {
 class _FeedbackPageState extends State<FeedbackPage> {
   final _description = TextEditingController();
   bool _working = false;
+  late final _buildInfo = DesktopBuildInfo.load(widget.host?.native.local);
   late Future<List<Map<String, Object?>>> _events = _readEvents();
 
   @override
@@ -109,11 +116,13 @@ class _FeedbackPageState extends State<FeedbackPage> {
 
   Future<String> _diagnostics() async {
     final host = widget.host;
+    final build = await _buildInfo;
     final history = await host?.native.local({'operation': 'session_history'});
     return const JsonEncoder.withIndent('  ').convert(
       sanitizedDesktopDiagnostics(
         platform: Platform.operatingSystem,
-        version: await loadDesktopVersion(),
+        version: build.version,
+        build: build,
         receiverReady:
             host?.endpoint != null || host?.directoryStatus == 'online',
         directoryStatus: host?.directoryStatus,
@@ -214,6 +223,11 @@ class _FeedbackPageState extends State<FeedbackPage> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         spacing: NdSpace.lg,
         children: [
+          FutureBuilder<DesktopBuildInfo>(
+            future: _buildInfo,
+            builder: (_, result) =>
+                Text('关于邻窗　${result.data?.summary ?? '正在读取版本信息…'}'),
+          ),
           LayoutBuilder(
             builder: (_, box) {
               final width = box.maxWidth >= 618

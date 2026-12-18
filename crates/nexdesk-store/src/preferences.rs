@@ -77,7 +77,9 @@ pub struct DesktopPreferences {
     pub port: u16,
     pub source: String,
     pub share_root: String,
-    #[serde(skip_serializing_if = "FileAccessScope::is_share_root")]
+    // An omitted field in a legacy request means ShareRoot. Only a *new*
+    // installation or an explicit change opts in to the interactive mode.
+    #[serde(default, skip_serializing_if = "FileAccessScope::is_share_root")]
     pub file_access_scope: FileAccessScope,
     pub allow_shell: bool,
     #[serde(alias = "unattended", deserialize_with = "read_approval_policy")]
@@ -111,7 +113,7 @@ impl Default for DesktopPreferences {
             port: DEFAULT_LAN_PORT,
             source: String::new(),
             share_root: String::new(),
-            file_access_scope: FileAccessScope::ShareRoot,
+            file_access_scope: FileAccessScope::AskEachTime,
             allow_shell: false,
             approval_policy: ApprovalPolicy::Manual,
             download_root: String::new(),
@@ -125,6 +127,10 @@ impl Default for DesktopPreferences {
 
 impl DesktopPreferences {
     pub fn validated(mut self) -> Result<Self, StoreError> {
+        if self.file_access_scope == FileAccessScope::AskEachTime {
+            // A downgraded receiver sees full_system=0 and an empty root.
+            self.share_root.clear();
+        }
         if self.approval_policy == ApprovalPolicy::TrustedOnly {
             self.allow_shell = false;
         }
@@ -150,11 +156,15 @@ impl DesktopPreferences {
             || !valid_path(&self.share_root)
             || !valid_path(&self.download_root)
             || !matches!(self.quality.as_str(), "auto" | "clear" | "smooth")
-            || !(10..=60).contains(&self.fps)
+            || !(self.fps == 0 || (10..=240).contains(&self.fps))
             || self
                 .video
                 .max_mbps
                 .is_some_and(|rate| !(1..=80).contains(&rate))
+            || self
+                .permissions
+                .request_capabilities
+                .includes(Capabilities::FILE_DROP)
             || !Capabilities::ALL.without(Capabilities::SHELL).includes(
                 self.permissions
                     .request_capabilities
@@ -196,6 +206,23 @@ fn valid_path(path: &str) -> bool {
     path.is_empty() || (path.len() <= 2048 && !path.contains('\0') && Path::new(path).is_absolute())
 }
 
+pub(super) fn initialize_file_access(db: &rusqlite::Connection) -> Result<(), StoreError> {
+    // Do not acquire the write lock on every Store::open (one per operation).
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM desktop_file_access)",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        db.execute(
+            "INSERT OR IGNORE INTO desktop_file_access (id,full_system,ask_version)
+             SELECT 1,0,NOT EXISTS(SELECT 1 FROM desktop_preferences)
+                        AND NOT EXISTS(SELECT 1 FROM lan_listener)",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn desktop_preferences(&self) -> Result<DesktopPreferences, StoreError> {
         // All helpers use this connection. Their reads therefore share the
@@ -206,13 +233,23 @@ impl Store {
         Ok(settings)
     }
 
-    fn read_desktop_preferences(&self) -> Result<DesktopPreferences, StoreError> {
+    pub(super) fn read_desktop_preferences(&self) -> Result<DesktopPreferences, StoreError> {
         let transport_engine = self.transport_engine()?;
+        let (full_system, ask_version) = self
+            .db
+            .query_row(
+                "SELECT full_system,ask_version FROM desktop_file_access WHERE id=1",
+                [],
+                |row| Ok((row.get::<_, u8>(0)?, row.get::<_, u8>(1)?)),
+            )
+            .optional()?
+            .unwrap_or_default();
         let settings = self
             .db
             .query_row(
                 "SELECT use_self_hosted,directory,lan_allowed,address,port,source,
-                        share_root,allow_shell,download_root,quality,fps
+                        share_root,allow_shell,download_root,quality,
+                        COALESCE((SELECT fps FROM video_fps_overrides WHERE scope='desktop'),fps)
                  FROM desktop_preferences WHERE id=1",
                 [],
                 |row| {
@@ -241,20 +278,34 @@ impl Store {
             )
             .optional()?;
         if let Some(mut settings) = settings {
-            if self
-                .db
-                .query_row(
-                    "SELECT full_system FROM desktop_file_access WHERE id=1",
-                    [],
-                    |row| row.get::<_, bool>(0),
-                )
-                .optional()?
-                .unwrap_or(false)
-            {
-                settings.file_access_scope = FileAccessScope::FullSystem;
-            }
+            settings.file_access_scope = match (full_system, ask_version) {
+                (1, 0) => FileAccessScope::FullSystem,
+                (0, 1) if settings.share_root.is_empty() => FileAccessScope::AskEachTime,
+                _ => FileAccessScope::ShareRoot,
+            };
             settings.approval_policy = self.approval_policy()?;
             settings.permissions = self.desktop_permissions()?;
+            // The legacy table is constrained to 0..63. Keep it backward-readable.
+            // Never silently add unattended delivery to an upgraded installation.
+            let previous = settings.permissions.allowed_capabilities;
+            let allow_drop = self
+                .db
+                .query_row("SELECT enabled FROM desktop_inbox WHERE id=1", [], |row| {
+                    row.get::<_, bool>(0)
+                })
+                .optional()?
+                .unwrap_or_else(|| {
+                    previous.includes(Capabilities::FILE_WRITE)
+                        && matches!(
+                            settings.approval_policy,
+                            ApprovalPolicy::Manual | ApprovalPolicy::TrustedDevices
+                        )
+                });
+            settings.permissions.allowed_capabilities = if allow_drop {
+                previous.with(Capabilities::FILE_DROP)
+            } else {
+                previous.without(Capabilities::FILE_DROP)
+            };
             settings.video = self.desktop_video_preferences()?;
             settings.lan_discovery_disabled = !self
                 .db
@@ -296,6 +347,11 @@ impl Store {
         else {
             return Ok(DesktopPreferences {
                 transport_engine,
+                file_access_scope: if (full_system, ask_version) == (0, 1) {
+                    FileAccessScope::AskEachTime
+                } else {
+                    FileAccessScope::ShareRoot
+                },
                 ..DesktopPreferences::default()
             });
         };
@@ -306,6 +362,7 @@ impl Store {
             port,
             source,
             share_root,
+            file_access_scope: FileAccessScope::ShareRoot,
             transport_engine,
             ..DesktopPreferences::default()
         }
@@ -368,9 +425,18 @@ impl Store {
     ) -> Result<DesktopPreferences, StoreError> {
         let mut settings = settings.validated()?;
         let transaction = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let inbox_changed: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM desktop_preferences p JOIN desktop_file_access f ON f.id=p.id
+             WHERE p.id=1 AND (p.download_root<>?1 OR p.share_root<>?2 OR f.full_system<>?3 OR f.ask_version<>?4))",
+            params![&settings.download_root,&settings.share_root,
+                settings.file_access_scope==FileAccessScope::FullSystem,
+                settings.file_access_scope==FileAccessScope::AskEachTime], |row| row.get(0))?;
         // Receiver settings may have been loaded before an engine change.
         // Persist the shared engine only through the workspace settings API.
         settings.transport_engine = self.transport_engine()?;
+        // Keep legacy receiver rows in the historical 10..=60 range. This
+        // preference is independent from the viewer's workspace default.
+        let extended_fps = settings.fps == 0 || settings.fps > 60;
         transaction.execute(
             "INSERT INTO desktop_preferences VALUES (1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
              ON CONFLICT(id) DO UPDATE SET use_self_hosted=excluded.use_self_hosted,
@@ -389,13 +455,67 @@ impl Store {
                 settings.allow_shell,
                 settings.download_root,
                 settings.quality,
-                settings.fps,
+                if extended_fps { 30 } else { settings.fps },
+            ],
+        )?;
+        if extended_fps {
+            transaction.execute(
+                "INSERT INTO video_fps_overrides VALUES ('desktop',?1)",
+                [settings.fps],
+            )?;
+        }
+        let files = Capabilities::FILE_READ.with(Capabilities::FILE_WRITE);
+        let allowed = settings
+            .permissions
+            .allowed_capabilities
+            .intersection(files);
+        let full_system = settings.file_access_scope == FileAccessScope::FullSystem;
+        let ask = settings.file_access_scope == FileAccessScope::AskEachTime;
+        let trusted = matches!(
+            settings.approval_policy,
+            ApprovalPolicy::TrustedDevices | ApprovalPolicy::TrustedOnly
+        );
+        // Retiring a direction, changing the receive location or disabling
+        // trust invalidates the old grant even if later switched back.
+        let permitted = settings.permissions.allowed_capabilities;
+        transaction.execute(
+            "UPDATE trusted_controller SET capabilities=capabilities & ~?1
+             WHERE ?2 OR (capabilities & ?3)<>0 AND ?4 OR
+             ?5",
+            params![
+                crate::trusted::QUICK_CONSENT_MASK,
+                !trusted
+                    || !settings.permissions.allow_control
+                    || !permitted.includes(Capabilities::FILE_DROP),
+                2u32 << 27,
+                !permitted.includes(Capabilities::CLIPBOARD),
+                inbox_changed
+            ],
+        )?;
+        // Invalidate the grant, not just its current lookup. Reopening a
+        // previously disabled folder or raising the limit cannot resurrect it.
+        transaction.execute(
+            "DELETE FROM trusted_file_controller
+             WHERE ?1 OR full_system<>?2 OR share_root<>?3 OR (capabilities & ?4)<>capabilities
+                OR EXISTS(SELECT 1 FROM desktop_permissions
+                           WHERE id=1 AND (allowed_capabilities & ?5)<>0)",
+            params![
+                ask || !trusted,
+                full_system,
+                if full_system {
+                    ""
+                } else {
+                    &settings.share_root
+                },
+                allowed.bits(),
+                files.without(allowed).bits(),
             ],
         )?;
         transaction.execute(
-            "INSERT INTO desktop_file_access (id,full_system) VALUES (1,?1)
-             ON CONFLICT(id) DO UPDATE SET full_system=excluded.full_system",
-            [settings.file_access_scope == FileAccessScope::FullSystem],
+            "INSERT INTO desktop_file_access (id,full_system,ask_version) VALUES (1,?1,?2)
+             ON CONFLICT(id) DO UPDATE SET full_system=excluded.full_system,
+                ask_version=excluded.ask_version",
+            [full_system, ask],
         )?;
         transaction.execute(
             "INSERT INTO desktop_access_policy (id,unattended) VALUES (1,?1)
@@ -431,6 +551,10 @@ impl Store {
         )?;
         let permissions = settings.permissions;
         transaction.execute(
+            "INSERT INTO desktop_inbox VALUES (1,?1) ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled",
+            [permissions.allowed_capabilities.includes(Capabilities::FILE_DROP)],
+        )?;
+        transaction.execute(
             "INSERT INTO desktop_permissions VALUES (1,?1,?2,?3,?4,?5)
              ON CONFLICT(id) DO UPDATE SET request_control=excluded.request_control,
                 request_capabilities=excluded.request_capabilities,
@@ -441,7 +565,7 @@ impl Store {
                 permissions.request_capabilities.bits(),
                 permissions.device_authorization,
                 permissions.allow_control,
-                permissions.allowed_capabilities.bits(),
+                permissions.allowed_capabilities.without(Capabilities::FILE_DROP).bits(),
             ],
         )?;
         transaction.commit()?;
@@ -487,10 +611,215 @@ mod file_scope_tests {
     use super::*;
 
     #[test]
-    fn file_access_defaults_to_a_share_and_persists_explicit_changes() -> Result<(), StoreError> {
+    fn inbox_permission_survives_restart_without_changing_legacy_masks() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir().unwrap();
+        for allowed in [
+            Capabilities::FILE_DROP,
+            Capabilities::FILE_READ.with(Capabilities::FILE_WRITE),
+            Capabilities::FILE_READ.with(Capabilities::FILE_DROP),
+            Capabilities::default(),
+        ] {
+            let store = Store::open_in(dir.path())?;
+            let mut prefs = store.desktop_preferences()?;
+            prefs.permissions.allowed_capabilities = allowed;
+            prefs.download_root = dir.path().to_string_lossy().into_owned();
+            store.save_desktop_preferences(prefs.clone())?;
+            let (legacy, enabled): (u32, bool) = store.db.query_row(
+                "SELECT allowed_capabilities,enabled FROM desktop_permissions
+                 JOIN desktop_inbox USING(id) WHERE id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(legacy, allowed.without(Capabilities::FILE_DROP).bits());
+            assert_eq!(enabled, allowed.includes(Capabilities::FILE_DROP));
+            drop(store);
+
+            let restored = Store::open_in(dir.path())?.desktop_preferences()?;
+            assert_eq!(restored, prefs);
+            assert!(restored.share_root.is_empty());
+            assert_eq!(restored.file_access_scope, FileAccessScope::AskEachTime);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_inbox_requires_prior_write_and_an_interactive_policy() -> Result<(), StoreError> {
+        let store = Store::open_at(Path::new(":memory:"))?;
+        for (policy, interactive) in [
+            (ApprovalPolicy::Manual, true),
+            (ApprovalPolicy::TrustedDevices, true),
+            (ApprovalPolicy::Password, false),
+            (ApprovalPolicy::TrustedOnly, false),
+        ] {
+            for (legacy, write) in [
+                (Capabilities::default(), false),
+                (Capabilities::FILE_READ, false),
+                (Capabilities::FILE_WRITE, true),
+                (Capabilities::FILE_READ.with(Capabilities::FILE_WRITE), true),
+            ] {
+                let mut prefs = DesktopPreferences {
+                    approval_policy: policy,
+                    file_access_scope: FileAccessScope::FullSystem,
+                    share_root: std::env::temp_dir().to_string_lossy().into_owned(),
+                    ..DesktopPreferences::default()
+                };
+                prefs.permissions.allowed_capabilities = legacy.with(Capabilities::AUDIO);
+                store.save_desktop_preferences(prefs.clone())?;
+                // Simulate the first open after upgrading a profile with no inbox preference.
+                store
+                    .db
+                    .execute("DELETE FROM desktop_inbox WHERE id=1", [])?;
+                if interactive && write {
+                    prefs.permissions.allowed_capabilities = prefs
+                        .permissions
+                        .allowed_capabilities
+                        .with(Capabilities::FILE_DROP);
+                }
+                let migrated = store.desktop_preferences()?;
+                assert_eq!(migrated, prefs, "{policy:?} {legacy:?}");
+                store.save_desktop_preferences(migrated)?;
+                assert_eq!(store.desktop_preferences()?, prefs);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn enabling_inbox_never_extends_trusted_device_grants() -> Result<(), StoreError> {
+        use nexdesk_session::controller::ControllerIdentity;
+
+        let store = Store::open_at(Path::new(":memory:"))?;
+        let prefs = DesktopPreferences {
+            approval_policy: ApprovalPolicy::TrustedDevices,
+            ..DesktopPreferences::default()
+        };
+        store.save_desktop_preferences(prefs.clone())?;
+        let identity = ControllerIdentity::parse(&"A".repeat(43))?;
+        let granted = Capabilities::CLIPBOARD;
+        store.trust_controller_with_media("lan", &identity, true, granted, true)?;
+        store
+            .db
+            .execute("DELETE FROM desktop_inbox WHERE id=1", [])?;
+        let mut migrated = store.desktop_preferences()?;
+        assert_eq!(migrated, prefs);
+        migrated.approval_policy = ApprovalPolicy::TrustedOnly;
+        store.save_desktop_preferences(migrated)?;
+        assert_eq!(
+            store.controller_grant_with_media("lan", &identity)?,
+            Some((true, granted, true))
+        );
+        assert!(
+            store
+                .controller_grant("https://directory.example.test", &identity)?
+                .is_none()
+        );
+        store.save_desktop_preferences(prefs)?;
+        let invalid = granted.with(Capabilities::FILE_DROP);
+        assert!(
+            store
+                .trust_controller("lan", &identity, true, invalid)
+                .is_err()
+        );
+        // An unscoped grant, including an old manager bit, cannot approve files.
+        store.db.execute(
+            "UPDATE trusted_controller SET capabilities=capabilities | ?1",
+            [Capabilities::FILE_DROP
+                .with(Capabilities::FILE_WRITE)
+                .bits()],
+        )?;
+        assert_eq!(
+            store.controller_grant_with_media("lan", &identity)?,
+            Some((true, granted, true))
+        );
+        let devices = store.trusted_devices()?;
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].capabilities, granted.bits());
+        assert!(devices[0].clipboard_media);
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_profile_writes_ask_marker_before_settings_are_saved()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        for _ in 0..2 {
+            let store = Store::open_in(dir.path())?;
+            assert_eq!(
+                store.db.query_row(
+                    "SELECT full_system,ask_version,EXISTS(SELECT 1 FROM desktop_preferences)
+                     FROM desktop_file_access WHERE id=1",
+                    [],
+                    |row| Ok((
+                        row.get::<_, bool>(0)?,
+                        row.get::<_, u8>(1)?,
+                        row.get::<_, bool>(2)?
+                    ))
+                )?,
+                (false, 1, false)
+            );
+            assert_eq!(
+                store.desktop_preferences()?.file_access_scope,
+                FileAccessScope::AskEachTime
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn migrating_old_scopes_never_enables_ask_or_expands_file_permissions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let root = folder.path().to_string_lossy().into_owned();
+        for (scope, path, caps) in [
+            (FileAccessScope::ShareRoot, "", Capabilities::default()),
+            (FileAccessScope::ShareRoot, "", Capabilities::FILE_READ),
+            (
+                FileAccessScope::ShareRoot,
+                root.as_str(),
+                Capabilities::FILE_READ,
+            ),
+            (
+                FileAccessScope::FullSystem,
+                "",
+                Capabilities::FILE_READ.with(Capabilities::FILE_WRITE),
+            ),
+        ] {
+            let db_dir = tempfile::tempdir()?;
+            let store = Store::open_in(db_dir.path())?;
+            let mut prefs = DesktopPreferences {
+                file_access_scope: scope,
+                share_root: path.to_owned(),
+                ..DesktopPreferences::default()
+            };
+            prefs.permissions.allowed_capabilities = caps;
+            store.save_desktop_preferences(prefs.clone())?;
+            // Simulate the pre-ask schema, including profiles written before
+            // desktop_file_access existed at all.
+            store
+                .db
+                .execute_batch("ALTER TABLE desktop_file_access DROP COLUMN ask_version")?;
+            if path.is_empty() && scope == FileAccessScope::ShareRoot {
+                store.db.execute("DELETE FROM desktop_file_access", [])?;
+            }
+            drop(store);
+            for _ in 0..2 {
+                let store = Store::open_in(db_dir.path())?;
+                assert_eq!(store.desktop_preferences()?, prefs);
+                store.save_desktop_preferences(prefs.clone())?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn file_access_defaults_to_ask_and_persists_explicit_changes() -> Result<(), StoreError> {
         let store = Store::open_at(Path::new(":memory:"))?;
         let mut preferences = store.desktop_preferences()?;
-        assert_eq!(preferences.file_access_scope, FileAccessScope::ShareRoot);
+        assert_eq!(preferences.file_access_scope, FileAccessScope::AskEachTime);
+        assert_eq!(
+            serde_json::to_value(&preferences).unwrap()["file_access_scope"],
+            "ask_each_time"
+        );
         preferences.file_access_scope = FileAccessScope::FullSystem;
         preferences.share_root = std::env::temp_dir().to_string_lossy().into_owned();
         store.save_desktop_preferences(preferences.clone())?;
@@ -503,6 +832,25 @@ mod file_scope_tests {
         let restored = store.desktop_preferences()?;
         assert_eq!(restored.file_access_scope, FileAccessScope::ShareRoot);
         assert_eq!(restored.share_root, preferences.share_root);
+        let legacy = serde_json::to_value(&restored).unwrap();
+        assert!(legacy.get("file_access_scope").is_none());
+        assert_eq!(
+            serde_json::from_value::<DesktopPreferences>(legacy).unwrap(),
+            restored
+        );
+        let legacy: DesktopPreferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.file_access_scope, FileAccessScope::ShareRoot);
+        preferences.file_access_scope = FileAccessScope::AskEachTime;
+        store.save_desktop_preferences(preferences)?;
+        assert!(store.desktop_preferences()?.share_root.is_empty());
+        assert_eq!(
+            store.db.query_row(
+                "SELECT full_system,ask_version FROM desktop_file_access",
+                [],
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, u8>(1)?))
+            )?,
+            (false, 1)
+        );
         Ok(())
     }
 }
@@ -517,7 +865,7 @@ mod tests {
         let store = Store::open_at(Path::new(":memory:"))?;
         let mut settings = store.desktop_preferences()?;
         assert_eq!(settings.permissions.request_capabilities.bits(), 51);
-        assert_eq!(settings.permissions.allowed_capabilities.bits(), 63);
+        assert_eq!(settings.permissions.allowed_capabilities.bits(), 191);
         settings.permissions.request_capabilities = Capabilities::from_bits(35).unwrap();
         store.save_desktop_preferences(settings)?;
         assert_eq!(
@@ -598,6 +946,7 @@ mod tests {
         })?;
         let mut migrated = store.desktop_preferences()?;
         assert!(migrated.use_self_hosted);
+        assert_eq!(migrated.file_access_scope, FileAccessScope::ShareRoot);
         assert_eq!(migrated.directory, "https://private.example.test");
         assert_eq!(migrated.port, 55000);
         assert_eq!(migrated.source, "screen:4");
@@ -699,6 +1048,9 @@ mod tests {
         );
         let mut settings = DesktopPreferences::default();
         settings.permissions.allowed_capabilities = Capabilities::SHELL;
+        assert!(settings.validated().is_err());
+        let mut settings = DesktopPreferences::default();
+        settings.permissions.request_capabilities = Capabilities::FILE_DROP;
         assert!(settings.validated().is_err());
     }
 }

@@ -280,6 +280,33 @@ void main() {
     },
   );
 
+  test('native control availability is distinct from the granted controls', () {
+    final allowed = DesktopInfo.fromJson({'can_request_control': true});
+    final blocked = DesktopInfo.fromJson({'can_request_control': false});
+    expect(allowed.canInput, isFalse);
+    expect(allowed.canRequestControl, isTrue);
+    expect(allowed.matches(blocked), isFalse);
+    expect(blocked.inputRestriction, isNotNull);
+    for (final reason in [
+      'input_disabled',
+      'input_view_only',
+      'input_unavailable',
+      'input_requires_screen',
+    ]) {
+      final session = _DiagnosticSession(canInput: false)
+        ..info = DesktopInfo.fromJson({
+          'desktop': {'notice': reason},
+        });
+      expect(session.controlAction(true), SessionControlAction.view);
+      expect(session.canRequestControl, isFalse);
+    }
+    final session = _DiagnosticSession(canInput: false)..info = allowed;
+    expect(session.controlAction(true), SessionControlAction.request);
+    expect(session.canRequestControl, isTrue);
+    session.switchingDisplay = true;
+    expect(session.canRequestControl, isFalse);
+  });
+
   testWidgets('security reflects active grants and uses real session actions', (
     tester,
   ) async {
@@ -299,12 +326,11 @@ void main() {
         findsOneWidget,
       );
     }
-    Finder toggle(String label) => find.byWidgetPredicate(
-      (widget) => widget is NdSwitch && widget.label == label,
-    );
-    await tester.tap(toggle('允许键鼠控制'));
-    await tester.pumpAndSettle();
-    expect(tester.widget<NdSwitch>(toggle('允许键鼠控制')).value, isFalse);
+    await _tap(tester, '暂停操作');
+    expect(find.text('键鼠控制 · 操作已暂停'), findsOneWidget);
+    await _tap(tester, '恢复操作');
+    expect(find.text('键鼠控制 · 可控制'), findsOneWidget);
+    expect(session.collaboration.controlRequests, 0);
     await _tap(tester, '已外放');
     expect(session.volume, 0);
     await _tap(tester, '已静音');
@@ -334,7 +360,43 @@ void main() {
     );
     expect(lock.onChanged, isNull);
     await _tap(tester, '申请控制');
+    expect(find.textContaining('画面会暂时中断'), findsOneWidget);
+    expect(session.collaboration.controlRequests, 0);
+    await _tap(tester, '继续观看');
+    expect(session.collaboration.controlRequests, 0);
+    await _tap(tester, '申请控制');
+    await _tap(tester, '确认申请');
     expect(session.collaboration.controlRequests, 1);
+  });
+
+  testWidgets('approval changes while confirming invalidate control requests', (
+    tester,
+  ) async {
+    final session = _DiagnosticSession(canInput: false);
+    await _showPopovers(tester, session);
+    await _tap(tester, '打开安全状态');
+    await _tap(tester, '申请控制');
+    session.info = const DesktopInfo(
+      canRequestControl: false,
+      notice: 'input_disabled',
+    );
+    await _tap(tester, '确认申请');
+    expect(session.collaboration.controlRequests, 0);
+  });
+
+  testWidgets('restricted sessions show the reason without a control action', (
+    tester,
+  ) async {
+    final session = _DiagnosticSession(canInput: false)
+      ..info = const DesktopInfo(
+        canRequestControl: false,
+        notice: 'input_unavailable',
+      );
+    await _showPopovers(tester, session);
+    await _tap(tester, '打开安全状态');
+    expect(find.text('对方电脑暂时无法接受键鼠操作'), findsOneWidget);
+    expect(find.text('申请控制'), findsNothing);
+    expect(find.text('恢复操作'), findsNothing);
   });
 
   testWidgets('network diagnostics updates the Native UDP FEC count', (
@@ -468,6 +530,8 @@ class _DiagnosticSession extends Fake implements SessionDisplayController {
   final ready = true;
   @override
   final displayAvailable = true;
+  @override
+  bool switchingDisplay = false;
   @override
   final measurements = SurfaceMeasurements();
   @override

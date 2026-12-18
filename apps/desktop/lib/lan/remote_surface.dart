@@ -16,7 +16,7 @@ import 'remote_modifiers.dart';
 
 enum SurfaceScale {
   fit('自动适应窗口'),
-  original('1:1 原始像素'),
+  original('原始比例 (1:1)'),
   enlarge('放大到 200%');
 
   const SurfaceScale(this.label);
@@ -94,7 +94,12 @@ typedef DesktopActionSender = bool Function(
   bool down,
 });
 
+// Wire 11 also means that capture embeds the cursor. Only wire 12 allows
+// local movement to override a temporary hide without painting two cursors.
+const _temporarilyHidden = 12;
+
 MouseCursor remoteCursor(int kind) {
+  if (kind == _temporarilyHidden) return SystemMouseCursors.none;
   const shapes = [
     SystemMouseCursors.basic,
     SystemMouseCursors.text,
@@ -169,6 +174,7 @@ class RemoteSurface extends StatefulWidget {
   final RemoteKeyMapping? modifierMapping;
   // A wall sends physical keys to its controller, which maps each target.
   final bool mapAtDestination;
+
   final List<SessionHotkey> ignoredShortcuts;
   final Future<bool> Function()? beforePaste;
   final VoidCallback? afterCopy;
@@ -198,7 +204,11 @@ class _RemoteSurfaceState extends State<RemoteSurface>
   bool get _current => _appActive && _route?.isCurrent != false;
   int _keyEpoch = 0;
   StreamSubscription<int>? _cursorSubscription;
-  MouseCursor _cursor = SystemMouseCursors.basic;
+  int _cursorKind = 0;
+  bool _pointerActive = false;
+  MouseCursor get _cursor => _cursorKind == _temporarilyHidden && _pointerActive
+      ? SystemMouseCursors.basic
+      : remoteCursor(_cursorKind);
   bool get _usesRemoteCursor => widget.canInput && widget.onOpenPreview == null;
   bool _appActive = true;
   final _localIme = RemoteLocalIme();
@@ -265,18 +275,29 @@ class _RemoteSurfaceState extends State<RemoteSurface>
 
   void _listenCursor() {
     _cursorSubscription?.cancel();
-    _cursor = SystemMouseCursors.basic;
+    _cursorKind = 0;
+    _pointerActive = false;
     _cursorSubscription = widget.cursorChanges?.call(widget.viewer).listen((
       kind,
     ) {
-      final cursor = remoteCursor(kind);
-      if (!mounted || cursor == _cursor) return;
+      if (!mounted || kind == _cursorKind) return;
       if (_usesRemoteCursor) {
-        setState(() => _cursor = cursor);
+        setState(() => _cursorKind = kind);
       } else {
-        _cursor = cursor;
+        _cursorKind = kind;
       }
     });
+  }
+
+  // The Mac may stay hidden after synthetic mouse movement, or the hide
+  // message may arrive after the user has already moved. Local activity wins
+  // until typing resumes. Never rebuild the texture on every mouse move.
+  void _setPointerActive(bool active) {
+    if (_pointerActive == active) return;
+    _pointerActive = active;
+    if (_cursorKind == _temporarilyHidden && _usesRemoteCursor) {
+      setState(() {});
+    }
   }
 
   Timer? _pendingMove;
@@ -329,6 +350,7 @@ class _RemoteSurfaceState extends State<RemoteSurface>
     }
     _syncLocalIme();
     if (old.viewer != widget.viewer ||
+        old.generation != widget.generation ||
         old.cursorChanges != widget.cursorChanges) {
       _listenCursor();
     }
@@ -418,6 +440,25 @@ class _RemoteSurfaceState extends State<RemoteSurface>
   KeyEventResult _key(FocusNode _, KeyEvent event) {
     if (!_current) return KeyEventResult.ignored;
     final physical = event.physicalKey;
+    final caps = physical == PhysicalKeyboardKey.capsLock;
+    if (widget.canInput &&
+        event is KeyDownEvent &&
+        !event.synthesized &&
+        !caps &&
+        !_isModifier(physical)) {
+      _setPointerActive(false);
+    }
+    if (caps && defaultTargetPlatform == TargetPlatform.windows) {
+      // Flutter synchronizes the local lock LED with synthesized down/up
+      // pairs. Only a real press may start a lock, but a synthesized up can
+      // finish a real press. Filter before a mixed wall fans out the HID key.
+      final held = _pressedMappedKeys.containsKey(physical);
+      if (event is KeyRepeatEvent ||
+          event is KeyDownEvent && (event.synthesized || held) ||
+          event is KeyUpEvent && event.synthesized && !held) {
+        return KeyEventResult.handled;
+      }
+    }
     // Windows can report VK_PROCESSKEY before the first composing update.
     // Let the platform handle it without running session or ancestor shortcuts.
     if (_localImeEnabled && (_localIme.isComposing || _isImeKey(event))) {
@@ -481,6 +522,14 @@ class _RemoteSurfaceState extends State<RemoteSurface>
       return KeyEventResult.skipRemainingHandlers;
     }
     if (!widget.canInput) return KeyEventResult.ignored;
+    if (caps &&
+        defaultTargetPlatform == TargetPlatform.windows &&
+        widget.remoteOs == 'macOS') {
+      // In remote mode Caps Lock follows the same ordered HID path as Shift.
+      // In local mode the IME already commits the intended letter case.
+      if (_localImeEnabled) return KeyEventResult.skipRemainingHandlers;
+      if (!widget.focus.hasPrimaryFocus) return KeyEventResult.ignored;
+    }
     final usage = physical.usbHidUsage;
     if (usage < 0x00070004 || usage > 0x000700e7) return KeyEventResult.ignored;
     if (!widget.forwardShortcuts) {
@@ -713,13 +762,16 @@ class _RemoteSurfaceState extends State<RemoteSurface>
   }
 
   void _trackCursor(Offset position, Size size) {
-    _cursorPosition.value = size.contains(position) ? position : null;
+    final inside = size.contains(position);
+    _cursorPosition.value = inside ? position : null;
+    if (inside) _setPointerActive(true);
   }
 
   void _wheel(Offset position, Offset delta, Size size) {
     if (!_current || !widget.canInput || size.isEmpty || !delta.isFinite) {
       return;
     }
+    _trackCursor(position, size);
     final direction = widget.invertWheel ? -1 : 1;
     final units =
         Offset(delta.dx, -delta.dy) *

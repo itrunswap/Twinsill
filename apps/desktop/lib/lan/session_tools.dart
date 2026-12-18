@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -69,9 +70,8 @@ class SessionToolActions {
     await showSessionTerminal(context, arguments);
   }
 
-  bool get hasFiles =>
-      session.allows(CollaborationCapability.fileRead) ||
-      session.allows(CollaborationCapability.fileWrite);
+  bool get hasFiles => session.hasFileGrant;
+  bool get canOpenFileManager => session.canOpenFileManager;
   bool get canType => session.canLocalIme;
 
   // Only physical input is synchronized. Recheck before each queued text
@@ -107,6 +107,12 @@ class SessionToolActions {
         NdMenuItem(
           '使用被控端输入法',
           selected: !local,
+          hint:
+              !syncing &&
+                  defaultTargetPlatform == TargetPlatform.windows &&
+                  session.info.remoteOs == 'macOS'
+              ? 'Caps Lock 按原键发送，切换输入法可使用下方菜单'
+              : null,
           onPressed: syncing ? null : () => onChanged(RemoteImeMode.remote),
         ),
         NdMenuItem(
@@ -240,10 +246,13 @@ class SessionToolActions {
         ],
         if (granted &&
             session.info.clipboardMediaSupported &&
-            session.allows(CollaborationCapability.fileRead))
+            (session.canReceiveCopiedFiles ||
+                session.allows(CollaborationCapability.fileRead)))
           NdMenuItem(
             '取回远端剪贴板文件',
-            hint: '仅限共享范围，确认后下载',
+            hint: session.canReceiveCopiedFiles
+                ? '保存到本机收件目录，同名保留两份'
+                : '仅限共享范围，确认后下载',
             onPressed: !syncing && session.canControl
                 ? () => _run(
                     (_, _) => session.clipboard.download(
@@ -334,10 +343,55 @@ class SessionToolActions {
   });
 
   void files() {
-    if (context.mounted && hasFiles) {
+    if (context.mounted && canOpenFileManager) {
       unawaited(requestSessionFiles(context, session));
     }
   }
+
+  List<Widget> fileItems({VoidCallback? onBrowse}) => [
+    if (session.info.canRequestQuickFiles && session.canControl)
+      NdMenuItem(
+        '申请本次传文件',
+        glyph: NdGlyph.upload,
+        hint: '请对方在连接状态栏中选择是否允许，获准后可直接拖入文件',
+        onPressed: () => _run((backend, viewer) async {
+          final generation = session.info.generation;
+          final response = await backend.remote(viewer, 'ask_quick_files');
+          if (session.viewer == viewer &&
+              session.info.generation == generation &&
+              !session.canSendQuickFiles) {
+            _notice(
+              response['ok'] != null
+                  ? '已申请，请对方在邻窗连接状态栏中选择是否允许。'
+                  : '未能提交申请，请联系对方。',
+            );
+          }
+        }),
+      ),
+    NdMenuItem(
+      '发送文件',
+      glyph: NdGlyph.upload,
+      hint: session.canSendQuickFiles
+          ? '选好即发送到对方收件目录，同名保留两份'
+          : '前往文件中心选择要发送的文件或文件夹',
+      onPressed: canOpenFileManager
+          ? () => openSessionSender(context, session)
+          : null,
+    ),
+    if (session.canSendQuickFiles)
+      NdMenuItem(
+        '发送文件夹',
+        glyph: NdGlyph.folder,
+        hint: '选择后直接发送，保留目录结构',
+        onPressed: () => openSessionSender(context, session, folder: true),
+      ),
+    NdMenuItem(
+      '浏览对方文件',
+      glyph: NdGlyph.folder,
+      hint: '在双栏窗口中浏览对方允许访问的目录',
+      onPressed: canOpenFileManager ? onBrowse ?? files : null,
+    ),
+  ];
 
   Future<void> copyRemoteInfo() async {
     final id = session.launch.address;
@@ -355,8 +409,66 @@ class SessionToolActions {
     }
   }
 
+  ({SessionControlAction action, VoidCallback? onPressed, String? hint})
+  controlButton(bool paused, VoidCallback toggle) {
+    final action = session.controlAction(paused);
+    final VoidCallback? onPressed = !session.controlAvailable
+        ? null
+        : switch (action) {
+            SessionControlAction.view => null,
+            SessionControlAction.request => requestControl,
+            _ => toggle,
+          };
+    return (
+      action: action,
+      onPressed: onPressed,
+      hint: switch (action) {
+        SessionControlAction.view => session.info.inputRestriction,
+        SessionControlAction.request => '需要重新连接，观看可能中断',
+        _ => null,
+      },
+    );
+  }
+
+  static final _controlRequests = <(SessionDisplayController, int)>{};
+
   Future<void> requestControl() => _run((backend, viewer) async {
-    await backend.request(viewer, {'operation': 'request_control'});
+    final key = (session, viewer);
+    if (!session.canRequestControl || !_controlRequests.add(key)) return;
+    final connectedAt = session.connectedAt;
+    try {
+      final confirmed = await NdModal.show<bool>(
+        context,
+        builder: (context) => NdModal(
+          title: '申请键鼠控制？',
+          actions: [
+            NdButton(
+              variant: NdButtonVariant.ghost,
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('继续观看'),
+            ),
+            NdButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('确认申请'),
+            ),
+          ],
+          child: Text(
+            '将重新连接「${session.launch.label}」并申请键鼠控制，画面会暂时中断。如果对方拒绝或确认超时，当前观看将结束。',
+          ),
+        ),
+      );
+      if (!context.mounted ||
+          confirmed != true ||
+          session.viewer != viewer ||
+          session.connectedAt != connectedAt ||
+          !identical(backend, session.collaboration) ||
+          !session.canRequestControl) {
+        return;
+      }
+      await backend.request(viewer, {'operation': 'request_control'});
+    } finally {
+      _controlRequests.remove(key);
+    }
   });
 
   String? get lockOnDisconnectHint => !session.info.sessionSecuritySupported

@@ -123,10 +123,11 @@ function launch(origin: string, device: string, control: boolean): Bridge {
 export class DesktopComponent {
   private child?: Bridge;
   private code = "";
+  private invalidPassword = false;
   private line = "";
   private pending = "";
   private frame: string[] = [];
-  private status = "输入六位连接密码";
+  private status = "输入连接密码（6 至 24 位可见英文字符，不含空格）";
   private fingerprint = "";
   private fingerprintView?: { columns: number; rows: number };
   private mode: "password" | "waiting" | "local" | "remote" = "password";
@@ -334,11 +335,32 @@ export class DesktopComponent {
     }
     const character = decodeKittyPrintable(data) ?? data;
     if (this.mode === "password") {
-      if (matchesKey(data, "enter") && this.code.length === 6) this.start();
-      else if (matchesKey(data, "backspace"))
+      if (this.invalidPassword) {
+        if (matchesKey(data, "enter") || matchesKey(data, "backspace")) {
+          this.invalidPassword = false;
+          this.status = "请重新输入连接密码";
+        }
+      } else if (matchesKey(data, "enter")) {
+        if (/^[!-~]{6,24}$/u.test(this.code)) this.start();
+        else this.status = "请输入 6 至 24 位连接密码";
+      } else if (matchesKey(data, "backspace")) {
         this.code = this.code.slice(0, -1);
-      else if (/^[A-Za-z0-9]$/u.test(character) && this.code.length < 6)
-        this.code += character;
+        this.status = "输入连接密码";
+      } else {
+        // Accept terminal bracketed paste as one edit. Never submit a valid
+        // prefix after a rejected key or a paste that exceeds the limit.
+        const pasted = /^\x1b\[200~([\s\S]*)\x1b\[201~$/u.exec(data);
+        if (!pasted && character.startsWith("\x1b")) return;
+        const next = this.code + (pasted?.[1] ?? character);
+        if (/^[!-~]{1,24}$/u.test(next)) {
+          this.code = next;
+          this.status = "输入连接密码";
+        } else {
+          this.code = "";
+          this.invalidPassword = true;
+          this.status = "输入无效，已清空。按回车后重新输入 6 至 24 位密码，不含空格";
+        }
+      }
     } else if (
       this.mode === "waiting" &&
       this.fingerprint &&

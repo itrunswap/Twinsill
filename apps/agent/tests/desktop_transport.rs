@@ -16,6 +16,7 @@ use nexdesk_session::{
     connect_desktop,
     control::{Action, ActionKind, ControlMessage},
     pairing::{AccessCode, HostIdentity},
+    transport::FileSessionIssue,
 };
 use nexdesk_store::{Store, WorkspacePreferences};
 use serde_json::{Value, json};
@@ -185,11 +186,24 @@ impl Fixture {
         prefer_hardware_decode: bool,
         video_enabled: bool,
     ) -> Result<ConnectedDesktop, SessionError> {
+        self.attempt_with_delivery(engine, prefer_hardware_decode, video_enabled, &[])
+            .await
+    }
+
+    async fn attempt_with_delivery(
+        &mut self,
+        engine: TransportPreference,
+        prefer_hardware_decode: bool,
+        video_enabled: bool,
+        delivery: &[(String, Option<u64>)],
+    ) -> Result<ConnectedDesktop, SessionError> {
         let (address, code, pin) = self.credentials().await;
         let file_transfer_peer = self.file_transfer_peer.clone();
         let system_cursor = video_enabled && self.system_cursor;
         let capabilities = if video_enabled {
             Capabilities::CLIPBOARD
+        } else if !delivery.is_empty() {
+            Capabilities::FILE_DROP
         } else {
             Capabilities::FILE_READ.with(Capabilities::FILE_WRITE)
         };
@@ -197,6 +211,11 @@ impl Fixture {
             let offer = self.event("request").await;
             assert_eq!(offer["request_input"], false);
             assert_eq!(offer["video_enabled"], video_enabled);
+            if !delivery.is_empty() {
+                assert_eq!(offer["capabilities"], Capabilities::FILE_DROP.bits());
+                assert_eq!(offer["delivery"], json!(delivery));
+                assert_eq!(offer["inbox"], json!(self.root.path().join("inbox")));
+            }
             self.send(
                 json!({"command": "decide", "request": offer["request"], "decision": "view", "capabilities": capabilities}),
             );
@@ -217,6 +236,7 @@ impl Fixture {
                 start_chroma_444: false,
                 native_diagnostics: None,
                 file_transfer_peer: file_transfer_peer.as_ref(),
+                delivery,
                 video_enabled,
             },
             |_| async { true },
@@ -336,6 +356,304 @@ async fn file_only_session(engine: TransportPreference) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn file_only_native_session_does_not_require_a_display() {
     file_only_session(TransportPreference::NativeUdp).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_inbox_does_not_block_disabling_the_manager() {
+    let mut fixture = Fixture::start("h264", &["--managed"]);
+    assert_eq!(fixture.event("ready").await["managed"], true);
+    let store = Store::open_in(fixture.root.path()).unwrap();
+    let mut settings = nexdesk_store::DesktopPreferences {
+        download_root: fixture
+            .root
+            .path()
+            .join("offline")
+            .to_string_lossy()
+            .into_owned(),
+        file_access_scope: nexdesk_files::FileAccessScope::FullSystem,
+        id_receive_disabled: true,
+        lan_allowed: false,
+        ..Default::default()
+    };
+    store.save_desktop_preferences(settings.clone()).unwrap();
+    settings.permissions.allowed_capabilities = Capabilities::FILE_DROP;
+    fixture.send(json!({
+        "command": "apply_settings",
+        "config": {
+            "request": 1, "save": true, "default_directory": "", "source": "",
+            "settings": settings,
+        }
+    }));
+    let result = fixture.event("settings_result").await;
+    assert!(result["error"].is_null(), "{result}");
+    let saved = store.desktop_preferences().unwrap();
+    assert_eq!(
+        saved.permissions.allowed_capabilities,
+        Capabilities::FILE_DROP
+    );
+    assert_eq!(saved.download_root, settings.download_root);
+    assert!(!fixture.root.path().join("offline").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_empty_share_requires_informed_approval_and_stops_independently() {
+    let engine = TransportPreference::NativeUdp;
+    let mut fixture = Fixture::start("h264", &["--managed"]);
+    let mut ready = fixture.event("ready").await;
+    let address = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    fixture.send(json!({
+        "command": "apply_settings",
+        "config": {
+            "request": 1, "save": false, "default_directory": "", "source": "",
+            "lan_address": address.ip().to_string(),
+            "settings": {
+                "port": address.port(), "transport_engine": engine,
+                "lan_discovery_disabled": true, "id_receive_disabled": true,
+                "file_access_scope": "ask_each_time", "share_root": ""
+            }
+        }
+    }));
+    let settings = fixture.event("settings_result").await;
+    assert_eq!(settings["endpoint"], address.to_string(), "{settings}");
+    ready["port"] = json!(address.port());
+    fixture.ready = Some(ready);
+    fixture.set_transport(engine);
+
+    // An old host UI doesn't acknowledge the new per-session scope.
+    assert!(matches!(
+        fixture.attempt_session(engine, true, false).await,
+        Err(SessionError::Files(FileSessionIssue::Declined))
+    ));
+    let (address, code, pin) = fixture.credentials().await;
+    let files = Capabilities::FILE_READ.with(Capabilities::FILE_WRITE);
+    let request = connect_desktop(
+        address,
+        code,
+        Some(pin),
+        DesktopRequest {
+            input: false,
+            resume: None,
+            capabilities: Some(files),
+            controller: None,
+            force_relay: false,
+            system_cursor: false,
+            transport_engine: engine,
+            prefer_hardware_decode: true,
+            start_chroma_444: false,
+            native_diagnostics: None,
+            file_transfer_peer: None,
+            delivery: &[],
+            video_enabled: false,
+        },
+        |_| async { true },
+        || {},
+    );
+    let grant = async {
+        let offer = fixture.event("request").await;
+        assert_eq!(offer["ask_file_access"], true);
+        assert_eq!(offer["share"], "");
+        assert_eq!(offer["can_remember_files"], false);
+        assert_eq!(offer["capabilities"], files.bits());
+        fixture.send(json!({
+            "command": "decide", "request": offer["request"], "decision": "view",
+            "confirm_file_access": true, "capabilities": Capabilities::FILE_READ,
+        }));
+        offer["request"].clone()
+    };
+    let (session, id) = tokio::join!(request, grant);
+    let mut session = session.unwrap();
+    assert_eq!(session.capabilities, Some(Capabilities::FILE_READ));
+    let mut pipes = session.connection.view.take_pipes().unwrap();
+    let pipe = pipes.files.as_mut().unwrap();
+    assert_eq!(
+        tokio::join!(pipe.wait_open(), pipes.control.wait_open()),
+        (true, true)
+    );
+    assert!(
+        pipes
+            .control
+            .send(&ControlMessage::Action(Action::heartbeat(false)).pack())
+    );
+    let active = fixture.event("active").await;
+    assert_eq!(active["request"], id);
+    assert_eq!(active["capabilities"], Capabilities::FILE_READ.bits());
+    assert_eq!(active["share"], "");
+    let (page, _) = exchange_file(
+        pipe,
+        1,
+        FileRequest::List {
+            path: RelativePath::default(),
+            after: None,
+        },
+        vec![],
+    )
+    .await;
+    let Ok(FileReply::Page { page }) = page else {
+        panic!("missing virtual root")
+    };
+    assert_eq!(page.scope, Some(nexdesk_files::FileAccessScope::FullSystem));
+    assert!(!page.mount_paths.is_empty());
+    // Only synthetic paths. No real file or folder is modified by this test.
+    let path = RelativePath(vec!["nonexistent-volume".into(), "test.txt".into()]);
+    for (index, operation) in [
+        FileRequest::Directory {
+            id: 1,
+            path: path.clone(),
+            conflict: Conflict::KeepBoth,
+        },
+        FileRequest::Rename {
+            from: path.clone(),
+            to: path.clone(),
+        },
+        FileRequest::WriteOpen {
+            id: 2,
+            path: path.clone(),
+            stamp: Stamp {
+                size: 1,
+                sha256: [0; 32],
+            },
+            conflict: Conflict::Replace,
+        },
+        FileRequest::WriteBlock { id: 2, offset: 0 },
+        FileRequest::Commit { id: 2 },
+        FileRequest::Delete { path },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (reply, _) = exchange_file(pipe, 2 + index as u64, operation, vec![]).await;
+        assert!(matches!(reply, Err(FileError::Denied)), "{reply:?}");
+    }
+    fixture.send(json!({"command":"stop_file_access", "session":id}));
+    assert_eq!(fixture.event("ended").await["request"], id);
+    session.connection.view.close_native().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_drop_native_uses_approved_inbox_and_manifest_without_a_share() {
+    let engine = TransportPreference::NativeUdp;
+    let mut fixture = Fixture::start("h264", &["--managed"]);
+    let inbox = fixture.root.path().join("inbox");
+    std::fs::create_dir(&inbox).unwrap();
+    std::fs::write(inbox.join("sample.txt"), b"keep me").unwrap();
+    let mut ready = fixture.event("ready").await;
+    assert_eq!(ready["managed"], true);
+    let address = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    fixture.send(json!({
+        "command": "apply_settings",
+        "config": {
+            "request": 1, "save": false, "default_directory": "", "source": "",
+            "lan_address": address.ip().to_string(),
+            "settings": {
+                "port": address.port(), "transport_engine": engine,
+                "lan_discovery_disabled": true, "id_receive_disabled": true,
+                "download_root": inbox, "share_root": ""
+            }
+        }
+    }));
+    let settings = fixture.event("settings_result").await;
+    assert_eq!(settings["endpoint"], address.to_string(), "{settings}");
+    assert_eq!(settings["settings"]["share_root"], "");
+    ready["port"] = json!(address.port());
+    fixture.ready = Some(ready);
+    fixture.set_transport(engine);
+
+    let data = b"new contents";
+    let size = data.len() as u64;
+    let delivery = [
+        ("sample.txt".to_owned(), Some(size)),
+        ("photos".to_owned(), None),
+    ];
+    let mut connected = fixture
+        .attempt_with_delivery(engine, true, false, &delivery)
+        .await
+        .unwrap();
+    assert_eq!(connected.capabilities, Some(Capabilities::FILE_DROP));
+    let mut pipes = connected.connection.view.take_pipes().unwrap();
+    let files = pipes.files.as_mut().unwrap();
+    assert_eq!(
+        tokio::join!(files.wait_open(), pipes.control.wait_open()),
+        (true, true)
+    );
+    assert!(
+        pipes
+            .control
+            .send(&ControlMessage::Action(Action::heartbeat(false)).pack())
+    );
+    let path = RelativePath(vec!["sample.txt".into()]);
+    let open = |name: &str, size, conflict| FileRequest::WriteOpen {
+        id: 10,
+        path: RelativePath(vec![name.into()]),
+        stamp: Stamp {
+            size,
+            sha256: ring::digest::digest(&ring::digest::SHA256, data)
+                .as_ref()
+                .try_into()
+                .unwrap(),
+        },
+        conflict,
+    };
+    for (index, request) in [
+        FileRequest::List {
+            path: RelativePath(vec![]),
+            after: None,
+        },
+        FileRequest::Stat { path: path.clone() },
+        FileRequest::Delete { path },
+        open("sample.txt", size, Conflict::Replace),
+        open("other.txt", size, Conflict::KeepBoth),
+        open("sample.txt", size + 1, Conflict::KeepBoth),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (result, _) = exchange_file(files, index as u64 + 1, request, Vec::new()).await;
+        assert!(matches!(result, Err(FileError::Denied)), "{result:?}");
+    }
+    let (opened, _) = exchange_file(
+        files,
+        7,
+        open("sample.txt", size, Conflict::KeepBoth),
+        Vec::new(),
+    )
+    .await;
+    assert!(
+        matches!(opened, Ok(FileReply::Destination { .. })),
+        "{opened:?}"
+    );
+    let (written, _) = exchange_file(
+        files,
+        8,
+        FileRequest::WriteBlock { id: 10, offset: 0 },
+        data.to_vec(),
+    )
+    .await;
+    assert!(matches!(written, Ok(FileReply::Written { offset }) if offset == size));
+    let (complete, _) = exchange_file(files, 9, FileRequest::Commit { id: 10 }, Vec::new()).await;
+    let Ok(FileReply::Complete { name: Some(name) }) = complete else {
+        panic!("expected a published upload, got {complete:?}");
+    };
+    assert_ne!(name, "sample.txt");
+    assert_eq!(std::fs::read(inbox.join(name)).unwrap(), data);
+    assert_eq!(std::fs::read(inbox.join("sample.txt")).unwrap(), b"keep me");
+    let create = FileRequest::Directory {
+        id: 11,
+        path: RelativePath(vec!["photos".into()]),
+        conflict: Conflict::KeepBoth,
+    };
+    let (created, _) = exchange_file(files, 10, create, Vec::new()).await;
+    assert!(
+        matches!(created, Ok(FileReply::Directory { name: Some(ref name) }) if name == "photos")
+    );
+    assert!(inbox.join("photos").is_dir());
+    assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 3);
+    connected.connection.view.close_native().await;
 }
 
 async fn exchange_file(
@@ -524,6 +842,23 @@ async fn file_only_webrtc_session_does_not_require_a_display() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_requests_report_an_unavailable_share_before_prompting() {
+    for engine in [
+        TransportPreference::NativeUdp,
+        #[cfg(feature = "webrtc")]
+        TransportPreference::WebRtc,
+    ] {
+        let mut fixture = Fixture::start("h264", &[]);
+        fixture.set_transport(engine);
+        let result = fixture.attempt_session(engine, true, false).await;
+        assert!(matches!(
+            result,
+            Err(SessionError::Files(FileSessionIssue::ShareUnavailable))
+        ));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_desktop_and_companion_files_have_independent_lifetimes() {
     #[cfg(target_os = "macos")]
     if !mac_hardware_available().await {
@@ -554,6 +889,7 @@ async fn native_desktop_and_companion_files_have_independent_lifetimes() {
                 start_chroma_444: false,
                 native_diagnostics: None,
                 file_transfer_peer: None,
+                delivery: &[],
                 video_enabled,
             },
             |_| async { true },
@@ -619,6 +955,87 @@ async fn native_desktop_and_companion_files_have_independent_lifetimes() {
 
     list_shared_sample(second_pipes.files.as_mut().unwrap(), 2).await;
     second.connection.view.close_native().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn declined_companion_does_not_interrupt_desktop_or_prevent_retry() {
+    #[cfg(target_os = "macos")]
+    if !mac_hardware_available().await {
+        assert!(std::env::var_os("NEXDESK_REQUIRE_NATIVE_TEST").is_none());
+        return;
+    }
+    let share = tempfile::tempdir().unwrap();
+    std::fs::write(share.path().join("sample.txt"), b"sample").unwrap();
+    let mut fixture = Fixture::start("h264", &["--share-root", share.path().to_str().unwrap()]);
+    let engine = TransportPreference::NativeUdp;
+    fixture.set_transport(engine);
+    let mut desktop = fixture.attempt(engine).await.unwrap();
+    assert_eq!(desktop.capabilities, Some(Capabilities::CLIPBOARD));
+    let mut pipes = desktop.connection.view.take_pipes().unwrap();
+    let rpc = pipes.collaboration.as_mut().unwrap();
+    let ready = tokio::join!(pipes.control.wait_open(), rpc.wait_open());
+    assert_eq!(ready, (true, true));
+    assert!(
+        pipes
+            .control
+            .send(&ControlMessage::Action(Action::heartbeat(true)).pack())
+    );
+    desktop_diagnostics(rpc, 1).await;
+
+    let (address, code, pin) = fixture.credentials().await;
+    let files = Capabilities::FILE_READ.with(Capabilities::FILE_WRITE);
+    let request = connect_desktop(
+        address,
+        code,
+        Some(pin),
+        DesktopRequest {
+            input: false,
+            resume: None,
+            capabilities: Some(files),
+            controller: None,
+            force_relay: false,
+            system_cursor: false,
+            transport_engine: engine,
+            prefer_hardware_decode: true,
+            start_chroma_444: false,
+            native_diagnostics: None,
+            file_transfer_peer: None,
+            delivery: &[],
+            video_enabled: false,
+        },
+        |_| async { true },
+        || {},
+    );
+    let decline = async {
+        let offer = fixture.event("request").await;
+        assert_eq!(offer["video_enabled"], false);
+        assert_eq!(offer["request_input"], false);
+        assert_eq!(offer["capabilities"], files.bits());
+        fixture.send(json!({
+            "command": "decide", "request": offer["request"], "decision": "deny", "capabilities": 0
+        }));
+    };
+    let (denied, ()) = tokio::join!(request, decline);
+    assert!(matches!(
+        denied,
+        Err(SessionError::Files(FileSessionIssue::Declined))
+    ));
+    desktop_diagnostics(rpc, 2).await;
+
+    let mut retry = fixture.attempt_session(engine, true, false).await.unwrap();
+    assert_eq!(retry.capabilities, Some(files));
+    let mut transfer = retry.connection.view.take_pipes().unwrap();
+    let file_pipe = transfer.files.as_mut().unwrap();
+    assert!(file_pipe.wait_open().await);
+    assert!(
+        transfer
+            .control
+            .send(&ControlMessage::Action(Action::heartbeat(false)).pack())
+    );
+    list_shared_sample(file_pipe, 1).await;
+    retry.connection.view.close_native().await;
+    desktop_diagnostics(rpc, 3).await;
+    desktop.connection.view.close_native().await;
 }
 
 async fn desktop_diagnostics(pipe: &mut ControlPipe, id: u64) {
@@ -796,6 +1213,10 @@ async fn desktop_connects_with_exactly_the_selected_engine() {
         let Some(ControlMessage::State(state)) = ControlMessage::unpack(&packet) else {
             panic!("expected desktop state");
         };
+        // The fixture publishes a pattern, not a controllable desktop. Both
+        // transports must tell the viewer why requesting input is unavailable.
+        assert!(!state.can_input);
+        assert_eq!(state.notice, "input_requires_screen");
         let security = state.security.unwrap();
         assert_eq!(security.clipboard_sync, Some(true));
         assert_eq!(security.clipboard_media, Some(true));
@@ -906,8 +1327,17 @@ async fn software_decode_uses_the_selected_transport_and_publishes_frames() {
 
 #[cfg(feature = "webrtc")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fresh_receiver_accepts_a_concrete_webrtc_offer() {
+    let mut fixture = Fixture::start("h264", &[]);
+    let auto = fixture.attempt(TransportPreference::WebRtc).await.unwrap();
+    assert_eq!(auto.connection.view.engine(), TransportEngine::WebRtc);
+}
+
+#[cfg(feature = "webrtc")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn receiver_engine_is_exclusive_and_a_saved_change_applies_live() {
     let mut fixture = Fixture::start("h264", &[]);
+    fixture.set_transport(TransportPreference::NativeUdp);
     assert!(matches!(
         fixture.attempt(TransportPreference::WebRtc).await,
         Err(SessionError::TransportMismatch)
@@ -1145,6 +1575,7 @@ async fn true_color_can_switch_without_reconnecting() {
             start_chroma_444: false,
             native_diagnostics: None,
             file_transfer_peer: None,
+            delivery: &[],
             video_enabled: true,
         },
         |_| async { true },

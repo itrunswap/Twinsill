@@ -20,10 +20,13 @@ class _Canvas {
   final events = <(DesktopAction, int, bool)>[];
   final paste = Completer<bool>();
   int copies = 0, pastes = 0, releases = 0;
+  int? rejectKeyNumber;
 
   Future<void> show({
     String remote = 'macOS',
     int viewer = 1,
+    int generation = 1,
+    bool canInput = true,
     WorkspacePreferences preferences = const WorkspacePreferences(),
     bool wall = false,
     bool Function(KeyEvent)? shortcut,
@@ -36,8 +39,8 @@ class _Canvas {
           focus: focus,
           frameWidth: 640,
           frameHeight: 480,
-          generation: 1,
-          canInput: true,
+          generation: generation,
+          canInput: canInput,
           imeMode: shortcut == null
               ? RemoteImeMode.remote
               : RemoteImeMode.local,
@@ -65,7 +68,10 @@ class _Canvas {
                 if (action != DesktopAction.move) {
                   events.add((action, code, down));
                 }
-                if (action == DesktopAction.key) keys.add((code, down));
+                if (action == DesktopAction.key) {
+                  keys.add((code, down));
+                  if (keys.length == rejectKeyNumber) return false;
+                }
                 if (action == DesktopAction.release) releases++;
                 return true;
               },
@@ -89,6 +95,204 @@ void main() {
   const ctrlCode = 0x700e0;
   const cmdCode = 0x700e3;
   const vCode = 0x70019;
+  const caps = LogicalKeyboardKey.capsLock;
+  const rawCaps = [(0x70039, true), (0x70039, false)];
+  group('Windows controlling macOS', () {
+    testWidgets('Caps sends immediate HID edges on short and long presses', (
+      t,
+    ) async {
+      final canvas = _Canvas(t);
+      await canvas.show();
+      for (final duration in [Duration.zero, const Duration(seconds: 1)]) {
+        canvas.keys.clear();
+        await t.sendKeyDownEvent(caps);
+        expect(canvas.keys, [rawCaps.first]);
+        await t.pump(duration);
+        await t.sendKeyRepeatEvent(caps);
+        expect(canvas.keys, [rawCaps.first]);
+        await t.sendKeyUpEvent(caps);
+        expect(canvas.keys, rawCaps);
+        await t.pump(const Duration(seconds: 1));
+        expect(canvas.keys, rawCaps);
+      }
+    }, variant: win);
+
+    testWidgets('Caps preserves simultaneous keys, mapping and drag order', (
+      t,
+    ) async {
+      final canvas = _Canvas(t);
+      await canvas.show();
+      for (final (key, code) in [
+        (shift, 0x700e1),
+        (ctrl, cmdCode),
+        (LogicalKeyboardKey.keyA, 0x70004),
+      ]) {
+        canvas.keys.clear();
+        await t.sendKeyDownEvent(key);
+        await t.sendKeyEvent(caps);
+        await t.sendKeyUpEvent(key);
+        await t.sendKeyDownEvent(caps);
+        await t.sendKeyEvent(key);
+        await t.sendKeyUpEvent(caps);
+        expect(canvas.keys, [
+          (code, true),
+          ...rawCaps,
+          (code, false),
+          rawCaps.first,
+          (code, true),
+          (code, false),
+          rawCaps.last,
+        ]);
+      }
+      canvas.events.clear();
+      final mouse = await t.startGesture(
+        t.getCenter(find.byType(RemoteSurface)),
+        kind: PointerDeviceKind.mouse,
+      );
+      await t.sendKeyEvent(caps);
+      await mouse.up();
+      expect(canvas.events, [
+        (DesktopAction.button, 1, true),
+        (DesktopAction.key, 0x70039, true),
+        (DesktopAction.key, 0x70039, false),
+        (DesktopAction.button, 1, false),
+      ]);
+    }, variant: win);
+
+    testWidgets('only a physical Caps down starts a pair', (t) async {
+      final canvas = _Canvas(t);
+      await canvas.show();
+      final focus = canvas.focus;
+      void dispatch(KeyEvent event) => focus.onKeyEvent!(focus, event);
+      const up = KeyUpEvent(
+        physicalKey: PhysicalKeyboardKey.capsLock,
+        logicalKey: caps,
+        timeStamp: Duration.zero,
+        synthesized: true,
+      );
+      dispatch(
+        const KeyDownEvent(
+          physicalKey: PhysicalKeyboardKey.capsLock,
+          logicalKey: caps,
+          timeStamp: Duration.zero,
+          synthesized: true,
+        ),
+      );
+      dispatch(up);
+      expect(canvas.keys, isEmpty);
+      await t.sendKeyDownEvent(caps);
+      dispatch(
+        const KeyDownEvent(
+          physicalKey: PhysicalKeyboardKey.capsLock,
+          logicalKey: caps,
+          timeStamp: Duration.zero,
+        ),
+      );
+      dispatch(up);
+      expect(canvas.keys, rawCaps);
+      await t.sendKeyUpEvent(caps);
+      expect(canvas.keys, rawCaps);
+    }, variant: win);
+
+    testWidgets(
+      'releasing an interrupted press never leaks an up to a new session',
+      (t) async {
+        final canvas = _Canvas(t);
+        await canvas.show();
+        Future<void> interrupt(Future<void> Function() change) async {
+          canvas.keys.clear();
+          final before = canvas.releases;
+          await t.sendKeyDownEvent(caps);
+          expect(canvas.keys, [rawCaps.first]);
+          await change();
+          expect(canvas.releases, greaterThan(before));
+          await t.sendKeyUpEvent(caps);
+          expect(canvas.keys, [rawCaps.first]);
+        }
+
+        await interrupt(() async {
+          canvas.focus.unfocus();
+          await t.pump();
+          canvas.focus.requestFocus();
+          await t.pump();
+        });
+        await interrupt(() async {
+          await canvas.show(canInput: false);
+          await canvas.show();
+        });
+        await interrupt(() => canvas.show(viewer: 2));
+        await interrupt(() => canvas.show(viewer: 2, generation: 2));
+        await interrupt(() async {
+          t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+          t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+          await t.pump();
+        });
+        await interrupt(() => t.pumpWidget(const SizedBox.shrink()));
+      },
+      variant: win,
+    );
+
+    testWidgets(
+      'a failed Caps edge releases the input lease and permits a new press',
+      (t) async {
+        for (final edge in [1, 2]) {
+          final canvas = _Canvas(t)..rejectKeyNumber = edge;
+          await canvas.show();
+          await t.sendKeyEvent(caps);
+          expect(canvas.keys, rawCaps.take(edge));
+          expect(canvas.releases, 1);
+          await t.sendKeyEvent(caps);
+          expect(canvas.keys, [...rawCaps.take(edge), ...rawCaps]);
+          await t.pumpWidget(const SizedBox.shrink());
+        }
+      },
+      variant: win,
+    );
+
+    testWidgets(
+      'Caps follows a pending paste and is discarded on session change',
+      (t) async {
+        for (final change in [false, true]) {
+          final canvas = _Canvas(t);
+          await canvas.show();
+          await t.sendKeyDownEvent(ctrl);
+          await t.sendKeyEvent(v);
+          await t.sendKeyUpEvent(ctrl);
+          await t.sendKeyEvent(caps);
+          expect(canvas.keys, [(cmdCode, true)]);
+          if (change) await canvas.show(generation: 2);
+          canvas.paste.complete(true);
+          await t.pump();
+          expect(canvas.keys, [
+            (cmdCode, true),
+            if (!change) ...[
+              (vCode, true),
+              (vCode, false),
+              (cmdCode, false),
+              ...rawCaps,
+            ],
+          ]);
+          await t.pumpWidget(const SizedBox.shrink());
+        }
+      },
+      variant: win,
+    );
+
+    testWidgets('Caps respects local IME and view-only sessions', (t) async {
+      final canvas = _Canvas(t);
+      await canvas.show(canInput: false);
+      await t.sendKeyEvent(caps);
+      await canvas.show(shortcut: (_) => false);
+      await t.sendKeyEvent(caps);
+      expect(canvas.keys, isEmpty);
+      await canvas.show();
+      await t.sendKeyEvent(caps);
+      expect(canvas.keys, rawCaps);
+      await canvas.show(remote: 'Windows');
+      await t.sendKeyEvent(caps);
+      expect(canvas.keys, [...rawCaps, ...rawCaps]);
+    }, variant: win);
+  });
 
   testWidgets(
     'printable Shift shortcut takes priority outside composition',

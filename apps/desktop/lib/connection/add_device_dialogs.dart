@@ -62,7 +62,6 @@ final class AddDeviceSelection {
         'address': target.address,
         'port': int.parse(target.port),
         'code': target.code,
-        'security': target.security,
         'remember': target.remember,
         if (group != null) 'group': group,
       },
@@ -237,7 +236,6 @@ Future<List<Map<String, Object?>>?> prepareDeviceRequests(
     if (credential == null) return null;
     requests[index].addAll({
       'code': credential.code,
-      'security': credential.security,
       'remember': credential.remember,
     });
   }

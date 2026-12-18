@@ -8,11 +8,30 @@ import 'package:flutter/widgets.dart' show AppLifecycleListener;
 import '../connection/desktop_settings.dart';
 import '../connection/password_policy.dart';
 import '../connection/directory_origin.dart';
+import '../connection/session_permissions.dart';
 import '../connection/transport_engine.dart';
 import '../transfer/host_transfer_notice.dart';
 import '../ui/brand.dart';
+import 'native_collaboration.dart'
+    show CollaborationCapability, canReadFiles, canWriteFiles, isFileDelivery;
 import 'native_desktop.dart';
 import 'receiver_diagnostics.dart';
+
+part 'host_permissions.dart';
+
+enum QuickFiles {
+  off('关闭'),
+  receive('仅接收对方发来的文件'),
+  both('允许双向传文件');
+
+  const QuickFiles(this.label);
+  final String label;
+  static QuickFiles parse(Object? value) => switch (value) {
+    'both' => both,
+    'receive' => receive,
+    _ => off,
+  };
+}
 
 final class HostRequest {
   const HostRequest(
@@ -24,6 +43,12 @@ final class HostRequest {
     this.directory,
     this.controller, {
     this.controlNotice,
+    this.quickLimit = QuickFiles.off,
+    this.delivery = const [],
+    this.inbox = '',
+    this.share,
+    this.askFileAccess = false,
+    this.canRememberFiles = false,
     this.videoEnabled = true,
   });
   final int id;
@@ -34,8 +59,65 @@ final class HostRequest {
   final bool directory;
   final String? controller;
   final String? controlNotice;
+  final QuickFiles quickLimit;
+  final List<(String, int?)> delivery;
+  final String inbox;
+  final String? share;
+  final bool askFileAccess;
+  final bool canRememberFiles;
   final bool videoEnabled;
+
+  static const shell = 64;
+  bool get requestsShell => capabilities & shell != 0;
+  bool get isDesktop => videoEnabled && !requestsShell;
+  bool get isFileManagement =>
+      !videoEnabled && !requestsShell && !isFileDelivery(capabilities);
+  bool get canRemember =>
+      controller?.isNotEmpty == true &&
+      (isDesktop ||
+          (isFileManagement &&
+              canRememberFiles &&
+              !askFileAccess &&
+              share != null));
+
+  static final fileMask =
+      CollaborationCapability.fileRead.bit |
+      CollaborationCapability.fileWrite.bit;
+
+  // The transport also uses 'view' for a dedicated file or terminal session.
+  // A desktop viewing decision grants only the requested system audio.
+  int approvedCapabilities(String decision) {
+    if (decision != 'view' && decision != 'control') return 0;
+    if (requestsShell) return shell;
+    if (!videoEnabled) {
+      if (isFileDelivery(capabilities)) {
+        return capabilities;
+      }
+      // A receiver must describe the boundary before the user can consent.
+      return share == null ? 0 : capabilities & fileMask;
+    }
+    return capabilities &
+        (canControl && decision == 'control'
+            ? SessionPermissions.approvalLimit.capabilities & ~fileMask
+            : SessionPermissions.viewing.capabilities);
+  }
 }
+
+String fileAccessLabel(int capabilities) {
+  if (canReadFiles(capabilities)) {
+    return canWriteFiles(capabilities) ? '读写' : '只读';
+  }
+  return canWriteFiles(capabilities) ? '仅写入' : '已关闭';
+}
+
+typedef HostFileAccess = ({
+  int id,
+  String peer,
+  String? share,
+  int capabilities,
+  bool starting,
+  bool unattended,
+});
 
 typedef HostSourceProbe = ({List<HostSource> sources, bool recordingDenied});
 
@@ -58,7 +140,9 @@ final class HostSource {
 }
 
 typedef _IncomingSession = ({
+  QuickFiles quick,
   String peer,
+  String? share,
   String grant,
   int capabilities,
   bool directory,
@@ -74,6 +158,8 @@ final class HostController extends ChangeNotifier {
     this.onFileTransfer,
     this.onFileSessionEnded,
   }) : _platform = Platform.operatingSystem,
+       _permissions = Platform.isMacOS ? _permissionCommand : null,
+       _openPrivacy = _openPrivacySettings,
        _startReceiver = _startManaged,
        _interfaces = _listInterfaces,
        _sources = _listSources;
@@ -86,9 +172,12 @@ final class HostController extends ChangeNotifier {
     this.onFileSessionEnded,
     required this._platform,
     required this._startReceiver,
+    this._permissions,
+    Future<bool> Function(MacPermission)? openPrivacy,
     Future<List<String>> Function()? interfaces,
     Future<HostSourceProbe?> Function()? listSources,
-  }) : _interfaces = interfaces ?? (() async => const ['127.0.0.1']),
+  }) : _openPrivacy = openPrivacy ?? ((_) async => false),
+       _interfaces = interfaces ?? (() async => const ['127.0.0.1']),
        _sources =
            listSources ??
            (() async => (
@@ -104,6 +193,8 @@ final class HostController extends ChangeNotifier {
   final Future<Process> Function() _startReceiver;
   final Future<List<String>> Function() _interfaces;
   final Future<HostSourceProbe?> Function() _sources;
+  final Future<MacPermissionStatus> Function(MacPermission?)? _permissions;
+  final Future<bool> Function(MacPermission) _openPrivacy;
 
   final NativeDesktop native;
   final String defaultDirectory;
@@ -140,6 +231,36 @@ final class HostController extends ChangeNotifier {
   Timer? _retryTimer, _stableTimer;
   final _requests = <int, HostRequest>{};
   final _incoming = <int, _IncomingSession>{};
+  final _quickRequests = <int, QuickFiles>{};
+  Iterable<({int id, String peer, QuickFiles mode, QuickFiles limit})>
+  get quickSessions sync* {
+    for (final entry in _incoming.entries) {
+      final session = entry.value;
+      if (!session.videoEnabled || session.starting) continue;
+      final limit = _quickRequests[entry.key] ?? session.quick;
+      if (limit != QuickFiles.off) {
+        yield (
+          id: entry.key,
+          peer: session.peer,
+          mode: session.quick,
+          limit: limit,
+        );
+      }
+    }
+  }
+
+  void setQuickFiles(int id, QuickFiles mode) {
+    if (_disposed ||
+        !quickSessions.any((s) => s.id == id && mode.index <= s.limit.index)) {
+      return;
+    }
+    _current?.send({
+      'command': 'set_quick_files',
+      'session': id,
+      'mode': mode.name,
+    });
+  }
+
   final _diagnostics = ReceiverDiagnostics();
   bool _incomingStarting = false;
   final _approvals = <int, ({bool directory, Timer timer})>{};
@@ -157,14 +278,23 @@ final class HostController extends ChangeNotifier {
   bool _sourcePending = false;
   bool _syncingSource = false;
   AppLifecycleListener? _lifecycle;
+  MacPermissionStatus? _permissionStatus;
+  String? _permissionIssue;
+  MacPermission? _requestingPermission;
+  bool _checkingPermissions = false;
+  bool _permissionsDeferred = false;
+  bool _recheckAfterPermissionRequest = false;
+  int _permissionRevision = 0;
+  bool get _recordingUnavailable =>
+      _recordingDenied || _permissionStatus?.recording == false;
 
   String? get sourceIssue {
     final config = settingsDraft;
     if (config.usesNativeUdp && config.source == 'picker') {
-      return 'Native UDP 无法使用系统选屏窗口。请改选自动或具体显示器，或切换至 WebRTC。';
+      return '当前连接方式无法使用系统选屏窗口。请改选自动或具体显示器。';
     }
     if (_discoveryFailed) return _settingsError('discovery');
-    if (_recordingDenied && config.source != 'picker') {
+    if (_recordingUnavailable && config.source != 'picker') {
       return _settingsError('recording_denied');
     }
     if (_sourceError != null) return _sourceError;
@@ -185,6 +315,24 @@ final class HostController extends ChangeNotifier {
   List<ReceiverStage> get receiverStages => _diagnostics.stages;
   Listenable get receiverStageUpdates => _diagnostics;
   bool get incomingStarting => _incomingStarting;
+
+  Iterable<HostFileAccess> get fileSessions sync* {
+    for (final entry in _incoming.entries) {
+      final session = entry.value;
+      if (session.videoEnabled ||
+          session.capabilities & HostRequest.fileMask == 0) {
+        continue;
+      }
+      yield (
+        id: entry.key,
+        peer: session.peer,
+        share: session.share,
+        capabilities: session.capabilities,
+        starting: session.starting,
+        unattended: session.unattended,
+      );
+    }
+  }
 
   void clearReceiverDiagnostics() {
     _diagnostics.clear();
@@ -259,15 +407,12 @@ final class HostController extends ChangeNotifier {
       loading = false;
       _notify();
       if (!_disposed) {
-        if (Platform.isMacOS) {
+        if (_platform == 'macos' && _permissions != null) {
           _lifecycle = AppLifecycleListener(
             onResume: () {
               if (_settingsLoaded &&
-                  (_discoveryFailed ||
-                      _resolvedSource == null ||
-                      _resolvedSource == '' ||
-                      sources.every((s) => s.id == 'picker'))) {
-                unawaited(refreshDevices());
+                  (_receiving(settings) || _permissionStatus != null)) {
+                unawaited(checkSystemPermissions());
               }
             },
           );
@@ -510,7 +655,7 @@ final class HostController extends ChangeNotifier {
   }
 
   String _sourceFor(DesktopSettings config) =>
-      _recordingDenied && config.source != 'picker'
+      _recordingUnavailable && config.source != 'picker'
       ? ''
       : HostSource.resolve(config, sources);
 
@@ -534,7 +679,10 @@ final class HostController extends ChangeNotifier {
     }
   }
 
-  bool affectsCurrentSession(DesktopSettings config) {
+  bool affectsCurrentSession(
+    DesktopSettings config, {
+    bool ignoreFileAccess = false,
+  }) {
     final modes = {
       for (final session in _incoming.values) session.directory,
       for (final approval in _approvals.values) approval.directory,
@@ -543,10 +691,17 @@ final class HostController extends ChangeNotifier {
     };
     if (modes.isEmpty) return false;
     final approvalChanges = config.approvalPolicy != settings.approvalPolicy;
+    final previous = settings.permissions.incoming;
+    final fileMask = ignoreFileAccess ? HostRequest.fileMask : 0;
+    final requiredPermissions = SessionPermissions(
+      control: previous.control,
+      capabilities: previous.capabilities & ~fileMask,
+    );
     if (_sourceFor(config) != _sourceFor(settings) ||
-        config.fileAccessScope != settings.fileAccessScope ||
-        config.shareRoot != settings.shareRoot ||
-        !config.permissions.incoming.permits(settings.permissions.incoming) ||
+        !ignoreFileAccess &&
+            (config.fileAccessScope != settings.fileAccessScope ||
+                config.shareRoot != settings.shareRoot) ||
+        !config.permissions.incoming.permits(requiredPermissions) ||
         approvalChanges &&
             (unattendedSession ||
                 _incoming.values.any((item) => item.unattended) ||
@@ -708,6 +863,8 @@ final class HostController extends ChangeNotifier {
         }
       });
     }
+    final wasReceiving = _receiving(settings);
+    final inputEnabled = settings.permissions.incoming.control;
     if (save) {
       final value = response['settings'] as Map;
       settings = DesktopSettings.fromJson(value.cast<String, Object?>());
@@ -728,6 +885,17 @@ final class HostController extends ChangeNotifier {
     lanIssue = _receiverIssue(response['lan_issue']);
     shareIssue = _receiverIssue(response['share_issue']);
     issue = null;
+    if (_permissions != null && _platform == 'macos') {
+      if (!_receiving(settings)) {
+        _resetPermissionCheck();
+      } else if (!wasReceiving ||
+          inputEnabled != settings.permissions.incoming.control ||
+          !receiver.checkedPermissions) {
+        receiver.checkedPermissions = true;
+        _permissionsDeferred = false;
+        unawaited(checkSystemPermissions());
+      }
+    }
   }
 
   Future<void> _saveWithoutReceiver(DesktopSettings config) async {
@@ -798,41 +966,26 @@ final class HostController extends ChangeNotifier {
     }
   }
 
-  Future<void> requestSystemPermissions() async {
-    String? error;
-    try {
-      final result = await Process.run(_executable, ['permissions']);
-      final granted =
-          result.exitCode == 0 &&
-          switch (jsonDecode(result.stdout as String)) {
-            {'available': true} => true,
-            _ => false,
-          };
-      if (!granted) {
-        error = '请在系统设置中授权录屏和辅助功能。';
-      }
-    } on ProcessException {
-      error = '无法打开系统授权。';
-    } on FormatException {
-      error = '无法读取系统授权状态。';
-    }
-    if (_disposed) return;
-    // Screen recording may already be granted even when input is denied.
-    await refreshDevices();
-    if (_disposed) return;
-    if (_current != null || !_restartBlocked) issue = error;
-    _notify();
-  }
-
   void decide(
     HostRequest pending,
     String decision, {
     int capabilities = 0,
+    String? saveTo,
     bool rememberController = false,
+    QuickFiles quickFiles = QuickFiles.off,
   }) {
     // Request IDs are local to the receiver process and restart from one.
     // A closing dialog from an older receiver must never authorize a new peer.
     if (_disposed || !identical(request, pending)) return;
+    if (decision != 'view' &&
+        (decision != 'control' || !pending.isDesktop || !pending.canControl)) {
+      decision = 'deny';
+    }
+    capabilities &= pending.approvedCapabilities(decision);
+    if (pending.isFileManagement) {
+      capabilities &= settings.permissions.incoming.capabilities;
+      if (capabilities == 0) decision = 'deny';
+    }
     final id = pending.id;
     if (decision != 'deny') {
       _approvals[id]?.timer.cancel();
@@ -845,12 +998,34 @@ final class HostController extends ChangeNotifier {
       'command': 'decide',
       'request': id,
       'decision': decision,
+      if (decision == 'control' &&
+          pending.canControl &&
+          pending.isDesktop &&
+          quickFiles != QuickFiles.off &&
+          quickFiles.index <= pending.quickLimit.index &&
+          settings.permissions.incoming.capabilities &
+                  CollaborationCapability.fileDrop.bit !=
+              0)
+        'quick_files': quickFiles.name,
+      if (pending.delivery.isNotEmpty && decision != 'deny' && saveTo != null)
+        'save_to': saveTo,
       if (capabilities != 0) 'capabilities': capabilities,
-      if (rememberController) 'remember_controller': true,
+      if (decision != 'deny' &&
+          pending.isFileManagement &&
+          pending.askFileAccess)
+        'confirm_file_access': true,
+      if (decision != 'deny' && rememberController && pending.canRemember)
+        'remember_controller': true,
     });
   }
 
   void revoke() => _current?.send({'command': 'revoke'});
+
+  void stopFileAccess(int sessionId) {
+    if (!_disposed && fileSessions.any((item) => item.id == sessionId)) {
+      _current?.send({'command': 'stop_file_access', 'session': sessionId});
+    }
+  }
 
   void abortFileTransfer(int sessionId) {
     if (_incoming.containsKey(sessionId)) {
@@ -1013,14 +1188,18 @@ final class HostController extends ChangeNotifier {
     }
   }
 
-  String _controlNotice(bool displays) {
-    if (!settings.permissions.incoming.control) {
-      return '请在「设置 → 权限」的「允许的权限上限」中开启键鼠控制。';
+  String _controlNotice(Object? reason, bool displays) {
+    if (reason == 'input_view_only') {
+      return '本机仅授权此设备观看画面。';
     }
-    if (!displays) {
-      return '当前共享来源仅支持观看。可在「设置 → 共享」选择具体显示器后重新连接。';
+    if (reason == 'input_disabled' || !settings.permissions.incoming.control) {
+      return '本机已关闭「允许远程键鼠控制」。可在「设置 → 安全与授权」中开启。';
     }
-    return Platform.isMacOS
+    // Older receivers report only the shared source and can_input.
+    if (reason == 'input_requires_screen' || (reason == null && !displays)) {
+      return '当前共享来源仅支持观看。可在「设置 → 安全与授权」选择具体显示器后重新连接。';
+    }
+    return _platform == 'macos'
         ? '键鼠输入暂不可用。请在 macOS「隐私与安全性 → 辅助功能」中检查 邻窗 Twinsill 的权限。'
         : '系统的键鼠输入暂不可用。';
   }
@@ -1028,6 +1207,9 @@ final class HostController extends ChangeNotifier {
   void _event(_HostProcess process, Map<String, Object?> event) {
     if (_disposed || !identical(process, _current)) return;
     switch (event['event']) {
+      case 'permission_status':
+        // Completed through receiver.exchange; don't notify with stale state.
+        return;
       case 'settings_result':
         final pending = _unconfirmed;
         if (pending == null || pending.id != event['request']) return;
@@ -1045,21 +1227,47 @@ final class HostController extends ChangeNotifier {
         }
         _applyDeferredWhenIdle();
       case 'request':
-        final requestedControl = event['request_input'] == true;
-        final canControl = requestedControl && event['can_input'] == true;
+        final videoEnabled = event['video_enabled'] != false;
+        final requestedControl = videoEnabled && event['request_input'] == true;
+        final reason = event['input_notice'];
+        final canControl =
+            requestedControl &&
+            reason == null &&
+            event['can_input'] == true &&
+            settings.permissions.incoming.control;
         final displays = event['displays'] == true;
         final id = event['request'] as int;
+        final bits = event['capabilities'] as int? ?? 0;
+        final fileRequest =
+            !videoEnabled &&
+            !isFileDelivery(bits) &&
+            bits & HostRequest.shell == 0;
         _requests[id] = HostRequest(
           id,
           event['peer'] as String,
           canControl,
           displays,
-          event['capabilities'] as int? ?? 0,
+          fileRequest
+              ? bits &
+                    settings.permissions.incoming.capabilities &
+                    HostRequest.fileMask
+              : bits,
           event['mode'] == 'id',
           event['controller'] as String?,
-          videoEnabled: event['video_enabled'] != false,
+          quickLimit: canControl
+              ? QuickFiles.parse(event['quick_limit'])
+              : QuickFiles.off,
+          delivery: [
+            for (final item in (event['delivery'] as List? ?? const []))
+              if (item case [final String name, final int? size]) (name, size),
+          ],
+          inbox: event['inbox'] as String? ?? '',
+          share: event['share'] as String?,
+          askFileAccess: event['ask_file_access'] == true,
+          canRememberFiles: event['can_remember_files'] == true,
+          videoEnabled: videoEnabled,
           controlNotice: requestedControl && !canControl
-              ? _controlNotice(displays)
+              ? _controlNotice(reason, displays)
               : null,
         );
         request = _requests.values.firstOrNull;
@@ -1071,11 +1279,19 @@ final class HostController extends ChangeNotifier {
         _diagnostics.add(event);
         // Only the feedback timeline listens to these fine-grained updates.
         return;
+      case 'quick_request':
+        final id = event['request'];
+        if (id is int && _incoming[id]?.videoEnabled == true) {
+          _quickRequests[id] = QuickFiles.parse(event['quick_limit']);
+        }
       case 'starting':
       case 'active':
         final id = event['request'] as int;
+        _quickRequests.remove(id);
         _incoming[id] = (
+          quick: QuickFiles.parse(event['quick_files']),
           peer: event['peer'] as String,
+          share: event['share'] as String? ?? _incoming[id]?.share,
           grant: event['grant'] as String,
           capabilities: event['capabilities'] as int? ?? 0,
           directory: event['mode'] == 'id',
@@ -1086,6 +1302,7 @@ final class HostController extends ChangeNotifier {
         _updateIncoming();
         _approvalFinished(id);
       case 'ended':
+        _quickRequests.remove(event['request']);
         if (event['request'] case final int id) _diagnostics.finish(id);
         if (_incoming.remove(event['request']) != null) {
           onFileSessionEnded?.call(event['request'] as int);
@@ -1131,6 +1348,7 @@ final class HostController extends ChangeNotifier {
     _stableTimer?.cancel();
     _stableTimer = null;
     _current = null;
+    _resetPermissionCheck();
     if (_unconfirmed?.save == true) _reloadAfterExit = true;
     _unconfirmed = null;
     _requests.clear();
@@ -1143,6 +1361,7 @@ final class HostController extends ChangeNotifier {
         null;
     _directoryGeneration = null;
     _incoming.clear();
+    _quickRequests.clear();
     onFileSessionEnded?.call(null);
     _updateIncoming();
     issue = _receiverFailure(process);
@@ -1331,11 +1550,14 @@ final class _HostProcess {
               final event = (jsonDecode(line) as Map).cast<String, Object?>();
               switch (event['event']) {
                 case 'ready':
+                  supportsPermissionStatus =
+                      event['supports_permission_status'] == true;
                   if (!ready.isCompleted) ready.complete(event);
                 case 'directory':
                   final generation = event['generation'] as int? ?? 0;
                   final cached = presence?['generation'] as int? ?? 0;
                   if (generation >= cached) presence = event;
+                case 'permission_status':
                 case 'settings_result':
                   final result = _settings.remove(event['request']);
                   result?.complete(event);
@@ -1370,6 +1592,8 @@ final class _HostProcess {
   int? exitCode;
   int? windowsFault;
   bool closed = false;
+  bool supportsPermissionStatus = false;
+  bool checkedPermissions = false;
   bool _stopping = false;
 
   Future<Map<String, Object?>> apply(int id, Map<String, Object?> settings) =>

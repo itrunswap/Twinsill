@@ -441,21 +441,27 @@ struct PreviewTexture::DropTarget final : IDropTarget {
   }
 
   HRESULT STDMETHODCALLTYPE Drop(IDataObject* data, DWORD, POINTL position, DWORD* effect) override {
-    DragLeave();
-    if (!effect) return E_POINTER;
-    const bool copy = (*effect & DROPEFFECT_COPY) && data && owner_ && owner_->drops_;
+    if (!effect) {
+      DragLeave();
+      return E_POINTER;
+    }
+    const bool copy = files_ && point_ && (*effect & DROPEFFECT_COPY) && data && owner_ && owner_->drops_;
     *effect = DROPEFFECT_NONE;
     if (copy) {
       auto format = Files();
       STGMEDIUM medium{};
       if (SUCCEEDED(data->GetData(&format, &medium))) {
-        if (owner_ && owner_->drops_ && medium.tymed == TYMED_HGLOBAL && medium.hGlobal) {
+        // GetData can pump messages. The target may have been disabled.
+        if (files_ && point_ && owner_ && owner_->drops_ && medium.tymed == TYMED_HGLOBAL && medium.hGlobal) {
           owner_->PublishFileDrop(reinterpret_cast<HDROP>(medium.hGlobal), POINT{position.x, position.y});
           *effect = DROPEFFECT_COPY;
         }
         ::ReleaseStgMedium(&medium);
       }
     }
+    // The Dart drop handler needs the original hover's session identity.
+    // Clearing it before filesDropped would let a switched tab accept the drop.
+    DragLeave();
     return S_OK;
   }
 

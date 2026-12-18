@@ -15,6 +15,8 @@ mod clipboard;
 #[allow(unsafe_code)]
 mod cursor;
 mod display;
+#[cfg(any(target_os = "macos", test))]
+mod macos_keyboard;
 mod remote_devices;
 pub use cursor::SystemCursor;
 #[cfg(target_os = "macos")]
@@ -35,9 +37,12 @@ pub use native::{
     set_keep_display_awake, set_prevent_sleep, shutdown_computer,
 };
 #[cfg(target_os = "macos")]
-pub use native::{capture_display_ids, screen_recording_allowed};
+pub use native::{
+    accessibility_allowed, capture_display_ids, request_accessibility, request_screen_recording,
+    screen_recording_allowed,
+};
 #[cfg(target_os = "windows")]
-pub use native::{file_volumes, prepare_managed_receiver};
+pub use native::{downloads_directory, file_volumes, prepare_managed_receiver};
 
 #[cfg(not(target_os = "windows"))]
 pub fn file_volumes() -> Vec<std::path::PathBuf> {

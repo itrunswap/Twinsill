@@ -24,6 +24,7 @@ import '../session/session_file_overlay.dart';
 import '../session/session_popovers.dart';
 import 'native_collaboration.dart';
 import 'native_desktop.dart';
+import 'remote_modifiers.dart';
 import 'remote_surface.dart';
 import 'session_status.dart';
 import 'session_tools.dart';
@@ -496,7 +497,6 @@ class _LanSessionScreenState extends State<LanSessionScreen>
 
   void _refresh(int id) {
     if (_viewer != id) return;
-    final wasReadOnly = _session.ready && !_info.canInput;
     final update = _session.refresh(
       enableDefaultLock: _preferences.lockRemoteOnDisconnect,
     );
@@ -521,9 +521,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     }
     if (update.releaseInput) _release();
     if (update.changed) {
-      setState(() {
-        if (wasReadOnly && _info.canInput) _controlPaused = false;
-      });
+      setState(() {});
       _notifyDeck();
     }
     if (_active &&
@@ -582,7 +580,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
               _qualityDefaultsDone = true;
               _applied = applied;
             });
-            if (!applied.matches(quality)) {
+            if (!quality.accepts(applied)) {
               NdToastOverlay.show(context, '被控端只应用了部分画质设置。');
             }
           })
@@ -785,29 +783,17 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     if (viewer == null || !canControl) {
       return;
     }
-    for (final key in keys) {
-      if (!widget.native.send(
+    final sent = sendRemoteChord(
+      keys,
+      (key, down) => widget.native.send(
         viewer,
         DesktopAction.key,
         generation: _info.generation,
         code: key,
-        down: true,
-      )) {
-        _release();
-        return;
-      }
-    }
-    for (final key in keys.reversed) {
-      if (!widget.native.send(
-        viewer,
-        DesktopAction.key,
-        generation: _info.generation,
-        code: key,
-      )) {
-        _release();
-        return;
-      }
-    }
+        down: down,
+      ),
+    );
+    if (!sent) _release();
   }
 
   Future<void> _fullscreen(bool enabled, {bool remember = false}) =>
@@ -908,10 +894,6 @@ class _LanSessionScreenState extends State<LanSessionScreen>
                   child: SessionDisplayMenu(
                     session: this,
                     modes: _modes,
-                    independentWindow: true,
-                    windowChromeHeight: widget.deckTab != null && !_full
-                        ? SessionWindow.deckTitleBarHeight
-                        : 0,
                     onOpenChanged: _setMenu,
                     layout: (context, _, displayBranch) {
                       final surface = active && texture != null
@@ -977,9 +959,22 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   }
 
   void _toggleControl() {
+    final id = _viewer;
+    if (id == null || !_active || !controlAvailable || !_info.canInput) return;
+    if (_controlPaused) {
+      _refresh(id);
+      if (_viewer != id ||
+          !controlAvailable ||
+          !_info.canInput ||
+          _modes.busy ||
+          _modes.preview != null) {
+        return;
+      }
+    }
     _release();
     setState(() => _controlPaused = !_controlPaused);
     _notifyDeck();
+    if (!_controlPaused) _requestRemoteFocus();
   }
 
   void _setMenu(bool open) {
@@ -1057,6 +1052,8 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     final notice =
         _switching ||
         _info.mediaInterrupted ||
+        !_info.canInput ||
+        _controlPaused ||
         const {
           'display_changed',
           'capture_unavailable',
@@ -1132,7 +1129,8 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     String display = '',
   }) =>
       (!_closing || _ownsViewer) &&
-      (action == DesktopAction.release || _acceptsInput && _appFocused) &&
+      (action == DesktopAction.release ||
+          viewer == _viewer && _acceptsInput && _appFocused && canControl) &&
       widget.native.send(
         viewer,
         action,
@@ -1344,9 +1342,9 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     2 when _switching => '正在切换显示器…',
     2 when _info.notice == 'display_changed' => '显示器发生变化，已切换到可用来源',
     2 when _info.notice == 'capture_unavailable' => '无法切换到该显示器',
-    2 when _info.notice == 'input_unavailable' => '系统拒绝了键鼠权限，当前仅观看',
-    2 when _info.canInput && _controlPaused => '已连接 · 控制已暂停',
-    2 => _info.canInput ? '已连接 · 可控制' : '已连接 · 仅观看',
+    2 when !_info.canInput && _info.inputRestriction != null =>
+      '仅观看 · ${_info.inputRestriction}',
+    2 => '已连接 · ${controlAction(_controlPaused).status}',
     _ => sessionProgress(_frames.status),
   };
 

@@ -13,6 +13,34 @@ final class ClipboardDownloads extends ValueNotifier<TransferCenter?> {
   int? _viewer;
   bool _disposed = false;
 
+  void attach(TransferCenter center, TransferTarget target) {
+    if (_disposed || !center.available) {
+      throw const CollaborationIssue('unavailable');
+    }
+    if (value != null && (value != center || _viewer != target.viewer)) {
+      dismiss();
+    }
+    center.setSessions(this, [target]);
+    _viewer = target.viewer;
+    value = center;
+  }
+
+  void upload(
+    BuildContext context,
+    int viewer,
+    String label,
+    List<String> paths, {
+    required bool Function() authorized,
+  }) {
+    final center = TransferScope.of(context);
+    if (center == null || !center.available) {
+      throw const CollaborationIssue('unavailable');
+    }
+    final target = (viewer: viewer, label: label);
+    attach(center, target);
+    center.uploadPaths(paths, [target], authorized: authorized);
+  }
+
   void dismiss() {
     value?.setSessions(this, []);
     _viewer = null;
@@ -29,8 +57,9 @@ final class ClipboardDownloads extends ValueNotifier<TransferCenter?> {
   Future<void> download(
     BuildContext context,
     ClipboardTransfer pipe,
-    String label,
-  ) async {
+    String label, {
+    bool Function()? authorized,
+  }) async {
     final center = TransferScope.of(context);
     if (center == null || !center.available) {
       throw const CollaborationIssue('unavailable');
@@ -40,21 +69,23 @@ final class ClipboardDownloads extends ValueNotifier<TransferCenter?> {
     final selection = await pipe.files(revision);
     await center.refreshDownloadRoot();
     final configured = center.downloadRoot.value;
-    final root = configured == null || configured.isEmpty
-        ? await defaultDownloadDirectory()
-        : configured;
+    final defaultInbox = configured == null || configured.isEmpty;
+    final root = defaultInbox ? await defaultDownloadDirectory() : configured;
     pipe.check();
     if (root == null || root.isEmpty) {
       throw const CollaborationIssue('unavailable');
     }
     if (!context.mounted) return;
-    final accepted = await confirmClipboardFiles(
-      context,
-      selection.items,
-      '从「$label」的共享目录 /${selection.source.join('/')} 下载到本机 $root。',
-      upload: false,
-    );
-    if (accepted != true) return;
+    final accepted =
+        authorized != null ||
+        await confirmClipboardFiles(
+              context,
+              selection.items,
+              '从「$label」的共享目录 /${selection.source.join('/')} 下载到本机 $root。',
+              upload: false,
+            ) ==
+            true;
+    if (!accepted) return;
     pipe.check();
     if ((await pipe.probe()).version != revision.version ||
         configured != center.downloadRoot.value) {
@@ -65,15 +96,13 @@ final class ClipboardDownloads extends ValueNotifier<TransferCenter?> {
     final pinned = await pipe.backend.request(pipe.viewer, {
       'operation': 'local_root',
       'path': root,
+      if (defaultInbox) 'default_inbox': true,
     });
     pipe.check();
     if (!pinned.containsKey('ok') || configured != center.downloadRoot.value) {
       throw const CollaborationIssue('changed');
     }
-    if (value != null && (value != center || _viewer != pipe.viewer)) dismiss();
-    center.setSessions(this, [target]);
-    _viewer = pipe.viewer;
-    value = center;
+    attach(center, target);
     try {
       await center.downloadSelection(
         target,
@@ -81,6 +110,7 @@ final class ClipboardDownloads extends ValueNotifier<TransferCenter?> {
         destination: const [],
         items: selection.items,
         conflict: 'keep_both',
+        authorized: authorized,
       );
     } on CollaborationIssue {
       if (!_disposed &&

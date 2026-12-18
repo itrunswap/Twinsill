@@ -5,6 +5,48 @@ import { DesktopComponent } from "./index.ts";
 
 const fingerprint = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefg";
 
+test("connection passwords preserve case, punctuation and leading zeroes without echo", () => {
+  for (const password of ["000AbC", "aB!23+?", "0".repeat(24)]) {
+    const { view } = fixture(80);
+    view.mode = "password";
+    view.fingerprint = "";
+    let submitted;
+    view.start = () => {
+      submitted = view.code;
+    };
+    for (const key of password) view.handleInput(key);
+    assert(!view.render(80).join("").includes(password));
+    view.handleInput("\r");
+    assert.equal(submitted, password);
+  }
+});
+
+test("invalid or overlong passwords cannot fall through to a truncated credential", () => {
+  const { view } = fixture(80);
+  view.mode = "password";
+  let submitted;
+  view.start = () => {
+    submitted = view.code;
+  };
+  for (const invalid of [
+    "12345",
+    "0".repeat(25),
+    "0".repeat(31),
+    "A abc123",
+    "AbC123 ",
+    "AbC123中",
+  ]) {
+    view.code = "";
+    for (const key of invalid) view.handleInput(key);
+    view.handleInput("\r");
+    assert.equal(submitted, undefined);
+  }
+  view.code = "";
+  view.handleInput("\x1b[200~AbC123!\x1b[201~");
+  view.handleInput("\r");
+  assert.equal(submitted, "AbC123!");
+});
+
 function fixture(columns) {
   const terminal = { columns, rows: 24 };
   const view = new DesktopComponent(

@@ -97,6 +97,8 @@ abstract final class WallWindow {
       sendConnectionRequest(_channel, 'connectTargets', requests);
 
   static Future<bool> requestConnect() => _operation('requestConnect');
+  static Future<bool> openSender(int viewer) =>
+      _operation('openSender', viewer);
   static Future<bool> popOutSession(SessionWindowLaunch session) =>
       _operation('popOutSession', session.encode());
   static Future<bool> sessionEnded(String? issue) =>
@@ -189,6 +191,7 @@ abstract final class WallWindow {
     Future<String?> Function(List<Map<String, Object?>>)? connectTargets,
     Future<bool> Function(SessionWindowLaunch)? popOutSession,
     Future<int?> Function(int, int, List<String>)? requestFiles,
+    Future<bool> Function(int viewer)? openSender,
     void Function(String?)? sessionEnded,
     VoidCallback? closed,
   }) {
@@ -216,6 +219,8 @@ abstract final class WallWindow {
                   ]);
                 case ('requestConnect', _):
                   await requestConnect?.call();
+                case ('openSender', final int viewer):
+                  return openSender?.call(viewer) ?? false;
                 case ('popOutSession', final String json):
                   return popOutSession?.call(SessionWindowLaunch.decode(json));
                 case (

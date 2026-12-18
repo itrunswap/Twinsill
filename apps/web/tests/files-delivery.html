@@ -1,0 +1,193 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>Isolated inbox transfers and grant changes</title>
+<!-- Serve with Vite, after building the browser WASM. -->
+<div id="test-root"></div>
+<script type="module">
+  import { act, createElement, StrictMode } from "react";
+  import { createRoot } from "react-dom/client";
+  import { FileContent, fileIntent } from "../src/files";
+  import { browserCore, Capability } from "../src/protocol";
+
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const root = createRoot(document.querySelector("#test-root"));
+  const check = (condition, message) => {
+    if (!condition) throw Error(message);
+  };
+  const status = () => document.querySelector("output")?.textContent;
+  const mount = async (
+    intent,
+    request,
+    overrides = {},
+    pendingCancels = new Set(),
+  ) => {
+    const session = {
+      purpose: intent.purpose,
+      capabilities: intent.capabilities,
+      files: {
+        request,
+        onOpen(callback) {
+          let listening = true;
+          queueMicrotask(() => {
+            if (listening) callback();
+          });
+          return () => {
+            listening = false;
+          };
+        },
+      },
+      ...overrides,
+    };
+    await act(() =>
+      root.render(
+        createElement(
+          StrictMode,
+          null,
+          createElement(FileContent, {
+            session,
+            batch: intent.batch,
+            pendingCancels,
+          }),
+        ),
+      ),
+    );
+  };
+  const unmount = () => act(() => root.render(null));
+  const delivery = () =>
+    fileIntent(
+      "deliver",
+      [new File([], "first.txt"), new File([], "second.txt")],
+      false,
+    );
+  try {
+    await browserCore();
+    const calls = [];
+    const record = async (request) => {
+      calls.push(request);
+      if (request.kind === "write_open")
+        return { value: { status: { state: "writing", offset: 0 } } };
+      if (request.kind === "commit") return { value: { kind: "complete" } };
+      throw Error(request.kind);
+    };
+    const batch = delivery();
+    await mount(batch, record);
+    check(
+      calls.map((message) => message.kind).join() ===
+        "write_open,commit,write_open,commit",
+      "unexpected read, duplicate or missing upload",
+    );
+    check(
+      calls[0].id !== calls[2].id && calls[0].id === batch.batch.entries[0].id,
+      "wrong delivery ID",
+    );
+    check(
+      calls[0].path.join("/") === "first.txt" &&
+        calls[0].conflict === "keep_both",
+      "wrong destination",
+    );
+    check(status()?.includes("已发送 2"), "missing completion");
+    await unmount();
+    calls.length = 0;
+    await mount(batch, record);
+    check(!calls.length, "completed files replayed");
+    await unmount();
+
+    // A recovered sender may still own an open writer. Replaying the same
+    // approved ID must preserve the offset and still clean unrelated writers.
+    const body = new Uint8Array([1, 2, 3, 4]);
+    const restored = fileIntent(
+      "deliver",
+      [
+        {
+          name: "partial.bin",
+          size: body.length,
+          slice: (start, end) => ({
+            arrayBuffer: async () => body.slice(start, end).buffer,
+          }),
+        },
+      ],
+      false,
+    );
+    const current = restored.batch.entries[0].id;
+    const pending = new Set([98, current]);
+    const resumed = [];
+    await mount(
+      restored,
+      async (request, bytes) => {
+        resumed.push(request.kind + ":" + request.id);
+        if (request.kind === "cancel") return { value: { kind: "canceled" } };
+        if (request.kind === "write_open")
+          return { value: { status: { state: "writing", offset: 2 } } };
+        if (request.kind === "write_block") {
+          check(
+            request.offset === 2 && bytes.join() === "3,4",
+            "incorrect suffix",
+          );
+          return { value: { offset: 4 } };
+        }
+        if (request.kind === "commit") return { value: { kind: "complete" } };
+        throw Error(request.kind);
+      },
+      {},
+      pending,
+    );
+    check(
+      resumed.join() ===
+        `cancel:98,write_open:${current},write_block:${current},commit:${current}` &&
+        !pending.size &&
+        restored.batch.completed === 1,
+      "resume discarded the current partial upload " + resumed.join(),
+    );
+    await unmount();
+
+    const wrong = delivery();
+    wrong.batch.entries.reverse();
+    await mount(wrong, record);
+    check(
+      !calls.length && status()?.includes("清单"),
+      "changed manifest accepted",
+    );
+    await unmount();
+    await mount(delivery(), record, { capabilities: Capability.FileWrite });
+    check(!calls.length && status()?.includes("授权"), "wrong grant accepted");
+    await unmount();
+
+    const uncertain = delivery();
+    await mount(
+      uncertain,
+      async (request) => {
+        if (request.kind === "commit") throw Error("disconnected");
+        if (request.kind === "cancel") return { value: { kind: "canceled" } };
+        return record(request);
+      },
+      { cancelReportsCommit: false },
+    );
+    check(
+      uncertain.batch.stopped &&
+        !document.querySelector("button") &&
+        status()?.includes("尚未确认"),
+      "duplicate retry on an ambiguous commit",
+    );
+    await unmount();
+
+    const browse = fileIntent("browse", [], false);
+    await mount(browse, async (request) => {
+      check(
+        request.kind === "list",
+        "unexpected write when opening a read-only manager",
+      );
+      return { value: { page: { entries: [], next: null } } };
+    });
+    check(
+      document.querySelector(".files") &&
+        !document.querySelector('input[type="file"]'),
+      "upload exposed on read-only grant",
+    );
+    await unmount();
+    document.body.textContent =
+      "PASS inbox isolation, strict rendering, commit safety and read-only browsing";
+  } catch (e) {
+    document.body.textContent = "FAIL " + e.message + " " + status();
+    throw e;
+  }
+</script>

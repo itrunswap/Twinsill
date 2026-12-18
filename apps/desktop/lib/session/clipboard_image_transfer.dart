@@ -41,6 +41,7 @@ final class ClipboardImageTransfer {
     Object local,
     Future<Object> Function() stamp, {
     required bool send,
+    bool silent = false,
   }) async {
     transfer.check();
     final board = LocalClipboardMedia.port;
@@ -59,11 +60,11 @@ final class ClipboardImageTransfer {
     var commitSent = false;
     void update(int count, int total) {
       pipe.check();
-      progress.value = '$title ${100 * count ~/ total}%';
+      if (!silent) progress.value = '$title ${100 * count ~/ total}%';
     }
 
     Future<ClipboardRevision> run() async {
-      progress.value = title;
+      if (!silent) progress.value = title;
       pipe.check();
       if (send) {
         final bytes = await board.readPng(local);
@@ -77,7 +78,7 @@ final class ClipboardImageTransfer {
             pipe.check();
             commitSent = true;
             _committing = true;
-            progress.value = '正在提交图片';
+            if (!silent) progress.value = '正在提交图片';
           },
         );
         if (await stamp() != local) throw const CollaborationIssue('changed');

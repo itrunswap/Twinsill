@@ -3,6 +3,41 @@ import CoreVideo
 
 @main
 enum CheckMacPresentation {
+  static func checkFileOffer(_ window: NSWindow) {
+    func make(_ names: [String], _ stamp: Int = 50) -> RemoteFileSelection? {
+      RemoteFileSelection(["id": "offer", "stamp": stamp, "items": names] as [String: Any],
+                          clipboardStamp: 50)
+    }
+    precondition(make([]) == nil)
+    precondition(make(["目录"], 49) == nil)
+    precondition(make(["目录", "目录"]) == nil)
+    precondition(make(["../文件"]) == nil)
+    precondition(make(["/Users/other"]) == nil)
+    precondition(make((0...32).map { String($0) }) == nil)
+    let offer = make(["空目录", "测试文件.txt"])!
+    precondition(offer.count == 2 && offer.stamp == 50)
+    precondition(offer.canPresent(key: true, active: true, visible: true))
+    precondition(!offer.canPresent(key: false, active: false, visible: true))
+    let explicit = RemoteFileSelection(["id": "copy", "stamp": 50, "items": ["文档"],
+                                        "explicitCopy": true] as [String: Any], clipboardStamp: 50)!
+    precondition(explicit.canPresent(key: false, active: false, visible: true))
+    precondition(!explicit.canPresent(key: false, active: true, visible: true))
+    precondition(!explicit.canPresent(key: false, active: false, visible: false))
+    let banner = SessionFileOfferBanner(window: window) { _, _, _ in
+      preconditionFailure("Merely presenting an offer must never request file data")
+    }
+    let count = window.contentView!.subviews.count
+    let focused = window.firstResponder
+    precondition(banner.show(offer))
+    precondition(banner.show(offer))
+    window.contentView?.layoutSubtreeIfNeeded()
+    precondition(window.firstResponder === focused)
+    precondition(window.contentView!.subviews.count == count + 1)
+    precondition(!banner.revoke("stale"))
+    precondition(banner.revoke("offer"))
+    precondition(window.contentView!.subviews.count == count)
+  }
+
   static func main() {
     _ = NSApplication.shared
     for screen in [NSRect(x: 0, y: 24, width: 1920, height: 1080),
@@ -23,6 +58,7 @@ enum CheckMacPresentation {
       if screen.width == 1920 {
         precondition(size == NSSize(width: 1280, height: 758))
         precondition(window.contentMinSize == NSSize(width: 640, height: 400))
+        checkFileOffer(window)
       }
       print("usable screen \(screen), initial content \(size) points")
     }

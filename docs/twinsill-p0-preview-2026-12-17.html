@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>邻窗 Twinsill · P0 交互演示</title>
+<style>
+:root{--ink:#182742;--muted:#53657e;--line:#dce5f0;--blue:#145cde;--soft:#eef5ff;--green:#05745c}
+*{box-sizing:border-box} [hidden]{display:none!important}
+body{background:#f4f7fb;color:var(--ink);margin:0;font:15px/1.65 "Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+main{max-width:1136px;margin:auto;padding:32px 24px}header,nav,.row,footer,.cell{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header,.row,footer,.cell{justify-content:space-between}
+h1,h2,h3,p{margin:0}h1{font-size:23px;letter-spacing:-.5px}h2{font-size:18px}h3{font-size:16px}p{margin:8px 0 16px;color:var(--muted)}small,.sub,footer{color:var(--muted);font-size:13px}
+a{color:var(--blue);text-decoration:none}a:hover{text-decoration:underline}
+.brand{display:flex;gap:12px;align-items:center}.logo{background:linear-gradient(145deg,#377fff,#3943c7);display:grid;place-items:center;border-radius:12px;width:44px;height:44px;color:white;font-size:24px;font-weight:bold}.tag{font-size:12px;border-radius:7px;padding:4px 9px;color:var(--blue);background:var(--soft);white-space:nowrap}.good{color:var(--green);background:#e3f7ee}
+button,select{font:inherit;color:inherit;background:white;border:1px solid #d1deef;border-radius:9px;cursor:pointer;padding:8px 13px;font-size:14px;max-width:100%}
+button:hover{background:var(--soft);color:var(--blue);border-color:#a4bff2}button:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid #86b6ff;outline-offset:2px}
+.primary{background:var(--blue);color:white;border-color:var(--blue)}.primary:hover{background:#0c4bbf;color:white}
+nav{margin:26px 0 20px;border-bottom:1px solid var(--line);gap:20px}
+nav button{padding:10px 1px;font-size:15px;background:none;border:0;border-bottom:3px solid transparent;border-radius:0}nav button[aria-pressed=true]{color:var(--blue);font-weight:650;border-color:var(--blue)}
+section{display:grid;grid-template-columns:minmax(295px,1fr) minmax(0,2.1fr);gap:20px}
+.card,.device{background:#fff;border:1px solid var(--line);border-radius:17px;box-shadow:0 6px 18px #233e6310;padding:23px}
+.card label{display:block;margin-top:18px;color:var(--muted);font-size:13px}select{display:block;margin-top:5px;width:100%;color:var(--ink)}.actions{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0}
+.sample{background:var(--soft);color:#1646a5;border:1px dashed #85aef1;padding:16px 10px;cursor:grab;width:100%}.sample b,.sample span{display:block}.sample span{font-size:12px;margin-top:6px}
+.device{padding:0;overflow:hidden;display:flex;flex-direction:column}.bar{padding:14px 20px;border-bottom:1px solid var(--line)}
+.scene{flex:1;position:relative;min-height:440px;background:radial-gradient(ellipse at 90% 15%,#c0e6f5,transparent 69%),linear-gradient(155deg,#e0ebff 20%,#c8d9fa 55%,#9aaeeb);padding:32px 28px}
+.scene.over{box-shadow:inset 0 0 0 4px var(--blue)}.sheet,.dialog,.toast{background:white;border-radius:14px;box-shadow:0 10px 34px #13295023;padding:18px}.sheet{max-width:455px;min-height:176px}.sheet .row{border-bottom:1px solid var(--line);padding-bottom:10px;margin-bottom:14px}
+#pic{height:82px;width:154px;background:linear-gradient(155deg,#d7edff 40%,#358bbb 41% 58%,#18688f 59%);border-radius:6px;margin-top:10px;display:grid;place-items:center;color:white;font-weight:bold}
+.toast{position:absolute;right:16px;bottom:16px;width:min(335px,calc(100% - 32px));border:1px solid #ccd9ea}.toast button{padding:4px 10px;font-size:13px}
+#dropHint{position:absolute;inset:0;display:grid;place-items:center;text-align:center;background:#eff6ffed;color:var(--blue);font-weight:bold;pointer-events:none;padding:12px}
+progress{width:100%;display:block;height:10px;accent-color:var(--blue);margin:12px 0}#where{margin:4px 0 9px}
+.preview{display:grid;place-items:center;padding:30px 18px;background:#dee7f4;min-height:365px}
+.dialog{max-width:410px;width:100%;padding:24px}.dialog .row{margin-top:20px}.dialog summary{font-size:13px;color:var(--muted);cursor:pointer}details div{margin-top:5px;font-size:13px;background:#f2f6fc;padding:10px;border-radius:8px}
+.cell{padding:15px 0;border-bottom:1px solid var(--line)}.cell:last-child{border:0}.cell small{display:block;margin-top:4px}
+#reset{margin-top:18px}footer{margin-top:22px}footer a{margin-right:16px}
+@media(max-width:820px){main{padding:18px 12px}section{grid-template-columns:1fr;gap:14px}.scene{padding:22px 16px;min-height:378px}.card{padding:18px}nav{gap:14px;margin-top:16px}nav button{font-size:14px}.actions{grid-template-columns:repeat(auto-fit,minmax(114px,1fr))}h1{font-size:20px}}
+</style>
+</head>
+<body>
+<main>
+<header><div class="brand"><div class="logo" aria-hidden="true">↗</div><div><h1>邻窗 Twinsill · P0 交互演示</h1><small>第二版　/　Windows 控制 Mac　/　2026.12.17</small></div></div><span class="tag good">离线原型 · 不连接设备，不读取文件或剪贴板</span></header>
+<nav aria-label="演示场景"><button id="tab0" aria-pressed="true" aria-controls="panel0">文件与剪贴板</button><button id="tab1" aria-pressed="false" aria-controls="panel1">连接提示</button><button id="tab2" aria-pressed="false" aria-controls="panel2">画质与预告</button></nav>
+<section id="panel0">
+<div class="card">
+<h2>在 Windows 上操作</h2>
+<p class="sub">把下面的示例拖进远控画面，或点一下模拟松开鼠标。无需使用真实文件。</p>
+<button class="sample" id="sample" draggable="true"><b>拖动这 3 项　↗</b><span>项目资料夹　报价单.pdf　封面.png</span></button>
+<div class="actions"><button id="send">粘贴到 Mac</button><button id="receive">粘贴回 Windows</button><button id="text">粘贴文字</button><button id="shot">粘贴截图</button></div>
+<label for="grant">模拟被控端给本次连接的文件权限</label>
+<select id="grant"><option value="both">允许双向传文件</option><option value="in">仅接收 Windows 发来的文件</option><option value="off">关闭传文件</option></select>
+<p class="sub">可在传输中切换权限。文件粘贴目标为已授权的文件夹。文字和截图使用独立的剪贴板权限，示例中已开启。</p>
+</div>
+<div class="device"><div class="bar row"><b>MacBook Pro　·　远控画面</b><span class="tag good">模拟连接中</span></div>
+<div class="scene" id="scene">
+<div class="sheet"><div class="row"><b>备忘录</b><small>文字与截图直接插入</small></div>
+<div id="note" class="sub">试试左侧的「粘贴文字」或「粘贴截图」。</div><div id="pic" hidden>示例截图</div></div>
+<div class="toast" id="toast" hidden>
+<h3 id="heading" role="status"></h3><div class="sub" id="where"></div>
+<progress id="meter" max="100" value="0" aria-label="本批传输进度"></progress>
+<div class="row"><small id="percent"></small><button id="cancel">取消</button></div>
+</div>
+<div id="dropHint" hidden></div>
+</div></div>
+</section>
+<section id="panel1" hidden>
+<div class="card"><h2>连接与传输提示</h2><p>先告诉用户遇到了什么问题，再给出能做的下一步。展开详情才能看到技术原因。</p>
+<label for="cause">切换提示 · 共 19 种</label><select id="cause"></select><p class="sub">选项 08 和 10 对应你提到的两个网络错误。按钮仅演示下一步，不会发起请求。</p></div>
+<div class="card preview"><div class="dialog"><h2 id="title"></h2><p id="description"></p><details id="more"><summary>查看详情</summary><div id="tech"></div></details>
+<div class="row"><small id="result" role="status"></small><button id="retry" class="primary"></button></div></div></div>
+</section>
+<section id="panel2" hidden>
+<div class="card"><h2>画质模式</h2><p class="sub">选择「高清」，再把带宽改成 20 Mbps，看看菜单怎么显示。</p>
+<label for="preset">画质</label><select id="preset"><option>自动</option><option>流畅</option><option selected>高清</option><option>超清</option><option>原画</option></select>
+<label for="rate">带宽限制</label><select id="rate"><option value="">跟随档位</option><option value="6">6 Mbps</option><option value="12">12 Mbps</option><option value="20">20 Mbps</option><option value="24">24 Mbps</option><option value="48">48 Mbps</option></select>
+<div class="cell"><b id="quality"></b><small id="limit"></small></div><button id="reset">恢复高清默认值</button>
+</div>
+<div class="card"><h2>保留 4 项预告，覆盖 6 处入口</h2><p class="sub">这里汇总展示，产品内仍放在原位置。展开每项可查看用途。</p>
+<div class="cell"><details><summary style="cursor:pointer"><b>被控静音运行</b>　<small>连接设置</small></summary><div>这台电脑的扬声器静音，远端仍能听到声音。</div></details><span class="tag">计划支持</span></div>
+<div class="cell"><details><summary style="cursor:pointer"><b>虚拟屏幕</b>　<small>连接设置 · 会话安全详情</small></summary><div>为被控电脑增加一块独立的显示区域。</div></details><span class="tag">计划支持</span></div>
+<div class="cell"><details><summary style="cursor:pointer"><b>隐私屏</b>　<small>连接设置 · 会话安全详情</small></summary><div>经本机允许后遮挡物理屏幕，保留本机退出方式。</div></details><span class="tag">计划支持</span></div>
+<div class="cell"><details><summary style="cursor:pointer"><b>关闭被控显示器</b>　<small>会话安全详情</small></summary><div>在支持的设备上关闭实体显示器并继续远控。</div></details><span class="tag">计划支持</span></div>
+</div>
+</section>
+<footer><div><a href="twinsill-p0-plan-2026-12-17.md">完整方案 ↗</a><a href="twinsill-p0-acceptance-2026-12-17.md">逐项验收表 ↗</a></div><span>仅评审交互，进度、速度及授权均为模拟数据。</span></footer>
+</main>
+<script>
+'use strict';
+const el=id=>document.getElementById(id);
+for(let i=0;i<3;i++){
+  el('tab'+i).onclick=()=>{
+    for(let j=0;j<3;j++){
+      el('tab'+j).setAttribute('aria-pressed',String(j===i));
+      el('panel'+j).hidden=j!==i;
+    }
+  };
+}
+let jobs=[],timer=null,dismiss=null,dragging=false,blocked=false;
+const permitted=out=>el('grant').value==='both'||(!out&&el('grant').value==='in');
+function notice(title,where,caption,delay){
+  clearTimeout(dismiss);
+  el('toast').hidden=false;
+  el('heading').textContent=title;
+  el('where').textContent=where;
+  el('meter').hidden=true;
+  el('percent').textContent=caption;
+  el('cancel').textContent='关闭';
+  if(delay) dismiss=setTimeout(()=>el('toast').hidden=true,delay);
+}
+function progress(){
+  const job=jobs[0];
+  el('toast').hidden=false;
+  el('heading').textContent=job.n>=100?'正在保存':job.out?'正在发送 3 项 · 发往办公电脑':'正在接收 3 项 · 来自办公电脑';
+  el('where').textContent=job.dest;
+  el('meter').hidden=false;
+  el('meter').value=Math.min(100,job.n);
+  el('percent').textContent=Math.min(100,job.n)+'% · 8 MB/s'+(jobs.length>1?' · 另有 '+(jobs.length-1)+' 批排队':'')+(blocked?' · 部分操作未获准':'');
+  el('cancel').textContent='取消本批';
+}
+function next(cancelled){
+  clearInterval(timer);
+  const job=jobs.shift();
+  if(jobs.length) return start();
+  notice(cancelled?'已取消本批传输':job.out?'已发送 3 项':'已接收 3 项',job.dest,cancelled?'已完成的文件保留':'已保存到目标文件夹',3000);
+}
+function start(){
+  progress();
+  timer=setInterval(()=>{
+    jobs[0].n+=2;
+    if(jobs[0].n>108) next(false);
+    else progress();
+  },130);
+}
+function transfer(out,dest){
+  clearTimeout(dismiss);
+  if(!permitted(out)){
+    if(jobs.length){blocked=true;progress();return}
+    notice('本次远控未允许此方向传文件',out?'Mac 尚未允许向 Windows 发送文件。':'Mac 已关闭本次文件接收。','未传输文件',0);
+    return;
+  }
+  if(!jobs.length) blocked=false;
+  jobs.push({out,dest,n:0});
+  if(jobs.length===1) start();
+  else progress();
+}
+el('cancel').onclick=()=>{if(jobs.length) next(true);else el('toast').hidden=true};
+el('grant').onchange=()=>{
+  const active=jobs[0];
+  const before=jobs.length;
+  jobs=jobs.filter(job=>permitted(job.out));
+  blocked=jobs.length!==before;
+  if(!active)return;
+  if(jobs.length){progress();return}
+  clearInterval(timer);
+  notice('传输已停止','本次连接的文件权限已更改。','已完成的文件保留',0);
+};
+el('sample').onclick=()=>transfer(false,'Mac · 下载 / Twinsill');
+el('send').onclick=()=>transfer(false,'Mac · Finder / 项目资料');
+el('receive').onclick=()=>transfer(true,'Windows · 文档 / 设计稿');
+el('text').onclick=()=>el('note').textContent='本周五交付设计稿，请查看附件。';
+el('shot').onclick=()=>{
+  if(el('note').className==='sub'&&el('note').textContent.startsWith('试试'))el('note').textContent='';
+  el('pic').hidden=false;
+};
+function endDrag(){el('dropHint').hidden=true;el('scene').classList.remove('over')}
+el('sample').ondragstart=e=>{dragging=true;e.dataTransfer.setData('text/plain','Twinsill demo');e.dataTransfer.effectAllowed='copy'};
+el('sample').ondragend=()=>{dragging=false;endDrag()};
+document.ondragover=e=>e.preventDefault();
+document.ondrop=e=>{e.preventDefault();endDrag();dragging=false};
+el('scene').ondragover=e=>{
+  e.preventDefault();
+  if(!dragging)return;
+  el('scene').classList.add('over');
+  el('dropHint').textContent=permitted(false)?'松开发送到 MacBook Pro · 接收文件夹':'对方已关闭文件接收';
+  el('dropHint').hidden=false;
+};
+el('scene').ondragleave=e=>{if(!el('scene').contains(e.relatedTarget))endDrag()};
+el('scene').ondrop=e=>{e.preventDefault();if(dragging)el('sample').onclick();dragging=false;endDrag()};
+const cases=[["设备不在线","对方电脑暂时不在线","请确认对方电脑已开机、联网，并打开了邻窗。","重新连接"],["识别码服务无响应","暂时联系不上连接服务","请检查本机网络，稍后再试。","重试"],["配对失败","无法验证连接密码","请核对密码和大小写。如果对方换过密码，请输入新密码。","重新输入"],["身份改变","这台设备的身份有变化","请先向对方核实设备，再决定是否继续。","查看设备信息"],["明确拒绝","对方拒绝了这次连接","可以先联系对方，确认方便后再连接。","关闭"],["审批超时","还没收到对方确认","请提醒对方查看邻窗里的连接请求。","重新申请"],["旧端合并返回","这次连接没有获得允许","请和对方确认是否收到了请求。","关闭"],["ICE 超时或失败，设备 ID","两台电脑暂时连不上","请确认两边网络正常，再试一次。仍然失败时，可换个网络试试。","重新连接"],["ICE 超时或失败，局域网","局域网连接没有成功","请核对对方的地址，并确认两台电脑能在当前网络中互相访问。","检查地址"],["必须经 TURN 但无可用服务","帮助两台电脑连接的服务暂时不可用","请稍后重试。如果一直失败，请把问题详情发给管理员。","稍后重试"],["已确认的引擎不兼容","两端的连接方式不匹配","请把两台电脑的「设置 → 网络与代理 → 连接方式」改为「自动」。","打开设置"],["已通过审批但首帧未到","已获允许，暂时看不到画面","请确认对方仍在共享屏幕，再重新连接。","重新连接"],["本机解码失败","这台电脑暂时无法显示画面","可以尝试兼容显示方式后重新连接。","用兼容方式重试"],["已确认 Mac 未授权录屏","对方的 Mac 尚未允许共享屏幕","请对方在 Mac 的「隐私与安全性 → 录屏与系统录音」中允许邻窗。","查看步骤"],["只有辅助功能缺失","可以看画面，暂时不能操作","请对方在 Mac 的「隐私与安全性 → 辅助功能」中允许邻窗。","继续观看"],["没有对应的方向授权","本次远控还没开启传文件","对方允许后，本次连接中可以直接拖放和粘贴。","申请本次传文件"],["接收目录不可写","文件没能保存","请在接收文件的电脑上选择可写入的文件夹。","查看保存位置"],["空间不足","接收电脑的空间不足","请释放空间后再试。已完成的文件会保留。","重试未完成项"],["提交结果未知","文件可能已经保存","请先检查接收文件夹，避免重复发送。","查看传输记录"]];
+cases.forEach((c,i)=>{
+  const opt=document.createElement('option');
+  opt.textContent=String(i+1).padStart(2,'0')+'　'+c[1];
+  el('cause').appendChild(opt);
+});
+el('cause').onchange=()=>{
+  const [why,title,description,action]=cases[el('cause').selectedIndex];
+  el('title').textContent=title;
+  el('description').textContent=description;
+  el('more').open=false;
+  el('tech').textContent='模拟原因 · '+why;
+  el('retry').textContent=action;
+  el('result').textContent='';
+};
+el('cause').selectedIndex=7;
+el('cause').onchange();
+el('retry').onclick=()=>el('result').textContent='演示动作 · '+el('retry').textContent;
+function quality(){
+  const i=el('preset').selectedIndex;
+  const name=['自动','流畅','高清','超清','原画'][i];
+  const rate=el('rate').value;
+  el('quality').textContent=name+' · '+['远端尺寸','最高 1080p','最高 1080p','最高 1440p','远端尺寸'][i];
+  el('limit').textContent=rate?rate+' Mbps（手动）':i===0?'带宽随网络调整':[0,6,12,24,48][i]+' Mbps';
+  el('reset').textContent='恢复'+name+'默认值';
+  el('reset').hidden=!rate;
+}
+el('reset').onclick=el('preset').onchange=()=>{el('rate').value='';quality()};
+el('rate').onchange=quality;
+quality();
+</script>
+</body>
+</html>

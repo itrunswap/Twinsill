@@ -596,6 +596,121 @@ void main() {
     },
   );
 
+  test('endpoint reuse requires a live manager with the same authenticated identity', () async {
+    final backend = _Files();
+    final preview = _ViewerPreview();
+    final desktop = _Desktop(backend, preview: preview);
+    final center = TransferCenter.withTransport(
+      backend.request,
+      backend.inspect,
+    );
+    final manager = FileSessionManager(
+      desktop,
+      center,
+      onEnded: (_) {},
+      localIdentity: () => (name: null, code: null),
+    );
+    addTearDown(center.dispose);
+    addTearDown(manager.dispose);
+    final session = (await manager.add(_launch(7)))!;
+    FileSession? matching(String? key) =>
+        manager.reusableSessionFor(session.target, identity: key);
+    expect(matching(null), isNull);
+    expect(matching('different'), isNull);
+    expect(matching('verified'), same(session));
+    desktop.identities[77] = 'different';
+    final result = await manager.companionResult(_launch(77, video: true), 77);
+    expect(result.issue, contains('设备身份'));
+    expect(result.session, isNull);
+    expect(desktop.companionRequests, isEmpty);
+    desktop.identities[9] = 'different';
+    expect(await manager.add(_launch(9)), isNull);
+    expect(preview.stopped, [9]);
+    expect(manager.sessionFor(session.target), same(session));
+    preview.statuses[7] = 11;
+    expect(matching('verified'), isNull);
+    preview.statuses[7] = 2;
+    backend.grant = CollaborationCapability.fileRead.bit;
+    expect(
+      matching('verified')?.capabilities,
+      CollaborationCapability.fileRead.bit,
+    );
+    backend.grant = 0;
+    expect(matching('verified'), isNull);
+    expect(await manager.show(session), isFalse);
+  });
+
+  test('pending file approval cannot be joined by a different peer using the same address', () async {
+    final backend = _Files();
+    final preview = _ViewerPreview()..statuses[7] = 9;
+    final desktop = _Desktop(backend, preview: preview)
+      ..identities[78] = 'another-peer';
+    final center = TransferCenter.withTransport(
+      backend.request,
+      backend.inspect,
+    );
+    final manager = FileSessionManager(
+      desktop,
+      center,
+      onEnded: (_) {},
+      localIdentity: () => (name: null, code: null),
+    );
+    addTearDown(center.dispose);
+    addTearDown(manager.dispose);
+    final first = manager.companionResult(_launch(77, video: true), 77);
+    final second = manager.companionResult(_launch(78, video: true), 78);
+    preview.statuses[7] = 2;
+    expect((await first).session?.viewer, 7);
+    expect((await second).session, isNull);
+    expect(desktop.companionRequests, [77]);
+  });
+
+  test(
+    'a failed explicit request leaves the desktop intact and can be retried',
+    () async {
+      final backend = _Files();
+      final preview = _ViewerPreview();
+      final native = _Desktop(backend, preview: preview);
+      final center = TransferCenter.withTransport(
+        backend.request,
+        backend.inspect,
+      );
+      final manager = FileSessionManager(
+        native,
+        center,
+        onEnded: (_) {},
+        localIdentity: () => (name: null, code: null),
+      );
+      addTearDown(center.dispose);
+      addTearDown(manager.dispose);
+      final desktop = _launch(77, video: true);
+      Future<CompanionConnectResult> request() => manager.companionResult(
+        desktop,
+        77,
+        notify: false,
+        requestAccess: true,
+      );
+      preview.statuses[7] = 49;
+      final denied = await request();
+      expect(denied.session, isNull);
+      expect(denied.issue, contains('拒绝'));
+      expect(preview.stopped, [7]);
+      expect(manager.sessions, isEmpty);
+      preview.statuses[7] = 2;
+      backend.grant = CollaborationCapability.fileRead.bit;
+      final approved = await request();
+      expect(
+        approved.session?.capabilities,
+        CollaborationCapability.fileRead.bit,
+      );
+      expect(approved.session?.launch.videoEnabled, isFalse);
+      expect((await request()).session, same(approved.session));
+      expect(native.explicitRequests, [77, 77]);
+      expect(native.companionRequests, isEmpty);
+      expect(preview.stopped, [7]);
+    },
+  );
+
   test('a full viewer pool reports a connection issue and releases the pending slot', () async {
     final backend = _Files();
     final native = _Desktop(backend)..full = true;
@@ -863,7 +978,19 @@ void main() {
 class _Desktop extends MenuDesktopFixture {
   _Desktop(_Files backend, {super.preview}) : super(collaboration: backend);
 
+  final identities = <int, String>{};
+  @override
+  DesktopInfo inspect(int viewer) =>
+      DesktopInfo(identity: identities[viewer] ?? 'verified');
+
   final companionRequests = <int>[];
+  final explicitRequests = <int>[];
+  @override
+  int requestCompanionFiles(int viewer) {
+    explicitRequests.add(viewer);
+    return 7;
+  }
+
   bool full = false;
   bool hasHistory = true;
   @override

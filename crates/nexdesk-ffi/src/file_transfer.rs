@@ -31,7 +31,7 @@ use tokio::{
 };
 
 use crate::{
-    collaboration::{Context, FileFeatures},
+    collaboration::{Context, FileFeatures, Link},
     cursor::{Post, post_integer, post_string},
     desktop::Target,
     rpc::{CallError, PendingReply, Rpc},
@@ -185,11 +185,22 @@ impl Direction {
         }
     }
 
-    fn permissions(self) -> Capabilities {
-        match self {
-            Self::Upload => Capabilities::FILE_WRITE,
-            Self::Download => Capabilities::FILE_READ,
+    fn permitted(self, grant: Capabilities, drop_only: bool) -> bool {
+        if drop_only {
+            return grant == Capabilities::FILE_DROP && matches!(self, Self::Upload);
         }
+        match self {
+            Self::Upload => grant.includes(Capabilities::FILE_WRITE),
+            Self::Download => grant.includes(Capabilities::FILE_READ),
+        }
+    }
+
+    fn permitted_on(self, link: &Link, drop_only: bool) -> bool {
+        self.permitted(link.capabilities, drop_only)
+            || matches!(
+                (self, drop_only, link.quick_files.load(Relaxed)),
+                (Self::Upload, true, 1 | 3) | (Self::Download, false, 3)
+            )
     }
 
     fn is_download(self) -> bool {
@@ -361,6 +372,9 @@ impl ResumeState {
 }
 
 struct Job {
+    // A delivery to the inbox must not resume in the file manager's share.
+    quick_link: Option<Arc<AtomicU8>>,
+    drop_only: bool,
     resume: Arc<Mutex<ResumeState>>,
     progress: Mutex<Progress>,
     action: watch::Sender<Control>,
@@ -459,7 +473,14 @@ impl Job {
     }
 
     fn canceled(&self, context: &Context) -> bool {
-        *self.action.borrow() == Control::Cancel || context.ended.load(Relaxed)
+        *self.action.borrow() == Control::Cancel
+            || context.ended.load(Relaxed)
+            || self.quick_link.as_ref().is_some_and(|pinned| {
+                !context.link().is_some_and(|link| {
+                    Arc::ptr_eq(pinned, &link.quick_files)
+                        && self.spec.direction.permitted_on(&link, self.drop_only)
+                })
+            })
     }
 
     fn committing(&self) -> bool {
@@ -469,7 +490,8 @@ impl Job {
     }
 
     fn dispatching(&self, context: &Context) -> bool {
-        *self.action.borrow() == Control::Resume && !context.ended.load(Relaxed)
+        let running = *self.action.borrow() == Control::Resume;
+        running && !self.canceled(context)
     }
 
     fn cancel(&self) {
@@ -518,6 +540,13 @@ impl Files {
             .cloned()
             .ok_or(FileError::Missing)?;
         let phase = job.progress.lock().map_err(|_| FileError::Io)?.phase;
+        if job.quick_link.as_ref().is_some_and(|pinned| {
+            !context
+                .link()
+                .is_some_and(|link| Arc::ptr_eq(pinned, &link.quick_files))
+        }) {
+            return Err(FileError::Disconnected);
+        }
         if !matches!(phase, Phase::Failed | Phase::Canceled) {
             return Err(FileError::Denied);
         }
@@ -527,15 +556,31 @@ impl Files {
             job.root.clone(),
             job.local_base.clone(),
             job.resume.clone(),
+            job.drop_only,
         )
     }
 
     pub async fn set_root(&self, path: String) -> Result<(), FileError> {
+        self.pin_root(path, false).await
+    }
+
+    pub async fn set_inbox_root(&self, path: String) -> Result<(), FileError> {
+        self.pin_root(path, true).await
+    }
+
+    async fn pin_root(&self, path: String, default_inbox: bool) -> Result<(), FileError> {
         if path.is_empty() || path.len() > 2048 {
             return Err(FileError::Invalid);
         }
         let selected = PathBuf::from(&path);
-        let root = disk(move || Root::open(&selected)).await?;
+        let root = disk(move || {
+            if default_inbox {
+                Root::open_default_inbox(Some(&selected))
+            } else {
+                Root::open(&selected)
+            }
+        })
+        .await?;
         *self.local.lock().map_err(|_| FileError::Io)? = Some((path, Arc::new(root)));
         Ok(())
     }
@@ -567,7 +612,9 @@ impl Files {
         if remote {
             let link = context
                 .link()
-                .filter(|link| link.capabilities.any_files())
+                .filter(|link| {
+                    link.capabilities.any_files() && link.capabilities != Capabilities::FILE_DROP
+                })
                 .ok_or(FileError::Denied)?;
             let pipe = link.files.ok_or(FileError::Disconnected)?;
             let root = path.0.is_empty() && after.is_none();
@@ -617,7 +664,9 @@ impl Files {
         }
         let link = context
             .link()
-            .filter(|link| link.capabilities.any_files())
+            .filter(|link| {
+                link.capabilities.any_files() && link.capabilities != Capabilities::FILE_DROP
+            })
             .ok_or(FileError::Denied)?;
         if !link.file_features.stat_and_suspend {
             // Never send an unknown request variant to an older peer.
@@ -906,6 +955,24 @@ impl Files {
         })
     }
 
+    // A paused job waits on its action channel, not on transport updates.
+    // Wake just the affected jobs. Independent deliveries and managers have
+    // their own reconnect semantics, and 3 -> 1 still permits uploads.
+    pub(crate) fn retire_revoked_quick(&self, link: &Link) {
+        if let Ok(jobs) = self.jobs.lock() {
+            for job in jobs.values() {
+                if job
+                    .quick_link
+                    .as_ref()
+                    .is_some_and(|owner| Arc::ptr_eq(owner, &link.quick_files))
+                    && !job.spec.direction.permitted_on(link, job.drop_only)
+                {
+                    job.cancel();
+                }
+            }
+        }
+    }
+
     pub fn cancel_all(&self) {
         let mut records = Vec::new();
         if let Ok(jobs) = self.jobs.lock() {
@@ -946,7 +1013,43 @@ impl Files {
             .map_err(|_| FileError::Io)?
             .clone()
             .ok_or(FileError::Denied)?;
-        self.start_at(context, spec, root, PathBuf::from(label), Arc::default())
+        // A pane-relative selection never represents an approved delivery.
+        self.start_at(
+            context,
+            spec,
+            root,
+            PathBuf::from(label),
+            Arc::default(),
+            false,
+        )
+    }
+
+    // Staging for a shell paste must not change the viewer's usual local
+    // directory (or be redirected by a simultaneous manual download).
+    pub async fn stage_download(
+        &self,
+        context: Arc<Context>,
+        spec: TransferSpec,
+        path: String,
+    ) -> Result<u64, FileError> {
+        let link = context.link().ok_or(FileError::Disconnected)?;
+        if path.len() > 2048 || !spec.direction.is_download() || link.quick_files.load(Relaxed) != 3
+        {
+            return Err(FileError::Denied);
+        }
+        let base = PathBuf::from(path);
+        if !base.is_absolute() {
+            return Err(FileError::Invalid);
+        }
+        let selected = base.clone();
+        let root = disk(move || Root::open(&selected)).await?;
+        if !context
+            .link()
+            .is_some_and(|current| Arc::ptr_eq(&current.quick_files, &link.quick_files))
+        {
+            return Err(FileError::Disconnected);
+        }
+        self.start_at(context, spec, Arc::new(root), base, Arc::default(), false)
     }
 
     pub async fn upload_path(
@@ -956,12 +1059,19 @@ impl Files {
         destination: RelativePath,
         conflict: Conflict,
     ) -> Result<u64, FileError> {
-        let link = context
-            .link()
-            .filter(|link| link.capabilities.includes(Capabilities::FILE_WRITE))
-            .ok_or(FileError::Denied)?;
+        let link = context.link().ok_or(FileError::Denied)?;
+        let drop_only =
+            link.capabilities == Capabilities::FILE_DROP || link.quick_files.load(Relaxed) != 0;
+        if !Direction::Upload.permitted_on(&link, drop_only) {
+            return Err(FileError::Denied);
+        }
         let (parent, name) = picked_path(path)?;
-        let destination = if destination.0.is_empty() {
+        let destination = if drop_only {
+            if !destination.0.is_empty() || conflict == Conflict::Replace {
+                return Err(FileError::Denied);
+            }
+            destination
+        } else if destination.0.is_empty() {
             let known = link
                 .remote_upload
                 .lock()
@@ -997,7 +1107,7 @@ impl Files {
             conflict,
             replace_indices: None,
         };
-        self.start_at(context, spec, root, parent, Arc::default())
+        self.start_at(context, spec, root, parent, Arc::default(), drop_only)
     }
 
     fn start_at(
@@ -1007,6 +1117,7 @@ impl Files {
         root: Arc<Root>,
         local_base: PathBuf,
         resume: Arc<Mutex<ResumeState>>,
+        drop_only: bool,
     ) -> Result<u64, FileError> {
         spec.source.validate()?;
         spec.destination.validate()?;
@@ -1022,9 +1133,17 @@ impl Files {
         for item in &spec.items {
             spec.source.child(item.clone())?;
         }
-        if !context
-            .link()
-            .is_some_and(|link| link.capabilities.includes(spec.direction.permissions()))
+        let link = context.link().ok_or(FileError::Disconnected)?;
+        if !spec.direction.permitted_on(&link, drop_only) {
+            return Err(FileError::Denied);
+        }
+        let quick_link = (link.quick_files.load(Relaxed) != 0).then(|| link.quick_files.clone());
+        if quick_link.is_some()
+            && (spec.conflict != Conflict::KeepBoth
+                || !spec.destination.0.is_empty()
+                || spec.items.len() > 32
+                || (spec.direction.is_download()
+                    && !matches!(spec.source.0.as_slice(),[key] if key.starts_with("copy-"))))
         {
             return Err(FileError::Denied);
         }
@@ -1064,6 +1183,8 @@ impl Files {
             .unconfirmed
             .is_some();
         let job = Arc::new(Job {
+            quick_link,
+            drop_only,
             resume,
             progress: Mutex::new(Progress {
                 id,
@@ -1193,6 +1314,9 @@ struct FrozenPlan {
 }
 
 struct Item {
+    // A delivery claim is consumed once per approved item. Retrying an
+    // interrupted job must reuse the ID from its frozen selection.
+    delivery_id: Option<u64>,
     source: RelativePath,
     entry: Entry,
     parent: Option<usize>,
@@ -1208,7 +1332,7 @@ impl Work {
         let mut action = self.job.action.subscribe();
         loop {
             let current = *action.borrow_and_update();
-            if current == Control::Cancel || self.context.ended.load(Relaxed) {
+            if current == Control::Cancel || self.job.canceled(&self.context) {
                 return Err(FileError::Canceled);
             }
             if current == Control::Pause {
@@ -1309,7 +1433,7 @@ impl Work {
         };
         let path = parent.child(item.entry.name.clone())?;
         if item.entry.kind == EntryKind::Directory {
-            return match self.directory(path, item.conflict).await? {
+            return match self.directory(path, item).await? {
                 Some(name) => Ok(ItemOutcome::Directory(parent.child(name)?)),
                 None => Ok(ItemOutcome::Skipped),
             };
@@ -1349,7 +1473,10 @@ impl Work {
             cached
         } else {
             let link = self.context.link().ok_or(FileError::Disconnected)?;
-            if !link.file_features.cancel_reports_commit {
+            if !self.spec.direction.permitted_on(&link, self.job.drop_only) {
+                return Err(FileError::Denied);
+            }
+            if self.job.quick_link.is_none() && !link.file_features.cancel_reports_commit {
                 // Legacy Canceled cannot distinguish an aborted writer from
                 // an already published file. Never blindly overwrite it.
                 return Err(FileError::Invalid);
@@ -1456,6 +1583,7 @@ impl Work {
                 size = size.saturating_add(entry.size);
             }
             plan.push(Item {
+                delivery_id: self.job.drop_only.then(|| self.context.next()),
                 source,
                 entry,
                 parent,
@@ -1543,15 +1671,16 @@ impl Work {
     async fn directory(
         &self,
         path: RelativePath,
-        conflict: Conflict,
+        item: &Item,
     ) -> Result<Option<String>, FileError> {
+        let conflict = item.conflict;
         if self.spec.direction.is_download() {
             let root = self.root.clone();
             disk(move || root.create_directory(&path, conflict)).await
         } else {
             let (FileReply::Directory { name }, _) = self
                 .retry_call(&FileRequest::Directory {
-                    id: self.context.next(),
+                    id: item.delivery_id.unwrap_or_else(|| self.context.next()),
                     path,
                     conflict,
                 })
@@ -1580,7 +1709,7 @@ impl Work {
         if stamp.size != item.entry.size {
             return Err(FileError::Changed);
         }
-        let id = self.context.next();
+        let id = item.delivery_id.unwrap_or_else(|| self.context.next());
         let request = FileRequest::WriteOpen {
             id,
             path: destination,
@@ -1989,7 +2118,9 @@ impl Work {
         // Only writers that attempted WriteOpen need cleanup. New opens drain
         // these IDs first, so at most the active and parked jobs can accumulate.
         // The reader ID is shared and must never be replayed on a new pipe.
-        if id != 0 {
+        // Quick transfers have no cross-link resume or cleanup. In particular
+        // a later video connection must never receive the previous writer ID.
+        if id != 0 && self.job.quick_link.is_none() {
             if let Ok(mut pending) = self.context.files.pending_cancels.lock() {
                 pending.insert(id);
             }
@@ -2000,6 +2131,30 @@ impl Work {
     }
 
     async fn cancel_remote(&self, id: u64) {
+        if let Some(owner) = &self.job.quick_link {
+            let Some(link) = self.context.link() else {
+                return;
+            };
+            if Arc::ptr_eq(owner, &link.quick_files)
+                && self.spec.direction.permitted_on(&link, self.job.drop_only)
+                && (id != 0 || self.slot.is_some())
+                && let Some(pipe) = link.files.filter(|pipe| !pipe.closed())
+            {
+                let _ = self
+                    .context
+                    .files
+                    .send_cancel(&self.context, &pipe, id)
+                    .await;
+            }
+            return;
+        }
+        // A newly granted connection can point at a different root. Do not
+        // send the previous delivery's cleanup request to that connection.
+        if self.context.link().is_some_and(|link| {
+            self.job.drop_only != (link.capabilities == Capabilities::FILE_DROP)
+        }) {
+            return;
+        }
         self.remember_cancel(id);
         // A parked writer has already released its permit. Let the scheduled
         // flush own cleanup instead of racing it on a second RPC.
@@ -2043,10 +2198,15 @@ impl Work {
                 }
                 let current = link.borrow_and_update().clone();
                 if let Some(link) = current {
-                    if !link
-                        .capabilities
-                        .includes(self.spec.direction.permissions())
+                    if self
+                        .job
+                        .quick_link
+                        .as_ref()
+                        .is_some_and(|owner| !Arc::ptr_eq(owner, &link.quick_files))
                     {
+                        return Err(FileError::Canceled);
+                    }
+                    if !self.spec.direction.permitted_on(&link, self.job.drop_only) {
                         return Err(FileError::Denied);
                     }
                     if let Some(files) = link.files.filter(|pipe| !pipe.closed()) {
@@ -2060,6 +2220,17 @@ impl Work {
                             Err(TransferError::Lost) => {}
                             Err(error) if !self.spec.direction.is_download() => {
                                 return Err(error.file());
+                            }
+                            // The signed quick-file extension always speaks v2,
+                            // even when a video offer carries no manager bits.
+                            _ if self.job.quick_link.is_some() => {
+                                return Ok((
+                                    files,
+                                    FileFeatures {
+                                        stat_and_suspend: true,
+                                        cancel_reports_commit: true,
+                                    },
+                                ));
                             }
                             _ => return Ok((files, link.file_features)),
                         }
@@ -2299,6 +2470,134 @@ mod pipeline_tests {
         (0..(2 * PIPELINE_DEPTH + 3) * BLOCK + 17)
             .map(|index| ((index / BLOCK * 17 + index) % 251) as u8)
             .collect()
+    }
+
+    #[tokio::test]
+    async fn paused_quick_jobs_retire_on_permission_change_and_reconnect() {
+        let local = tempfile::tempdir().unwrap();
+        let file = local.path().join(NAME);
+        fs::write(&file, b"approved upload").unwrap();
+        for replace_link in [false, true] {
+            let (context, _commands) = Context::new(None);
+            let (pipe, mut peer) = pair(PIPELINE_DEPTH);
+            context.set_test_file_profile(pipe, Capabilities::CLIPBOARD, false);
+            let security = |value| {
+                Some(nexdesk_session::control::SessionSecurity {
+                    quick_files: value,
+                    clipboard_sync: Some(true),
+                    clipboard_media: Some(true),
+                    ..Default::default()
+                })
+            };
+            context.note_session_security(security(Some(3)));
+            let _gate = context.files.gate.acquire().await.unwrap();
+            let id = context
+                .files
+                .upload_path(
+                    context.clone(),
+                    file.to_string_lossy().into_owned(),
+                    RelativePath::default(),
+                    Conflict::KeepBoth,
+                )
+                .await
+                .unwrap();
+            context.files.control(id, Control::Pause).unwrap();
+            wait_phase(&context, id, Phase::Paused).await;
+            context.note_session_security(security(Some(1)));
+            assert!(*context.files.jobs.lock().unwrap()[&id].action.borrow() == Control::Pause);
+            if replace_link {
+                let (pipe, _) = pair(PIPELINE_DEPTH);
+                context.set_test_file_profile(pipe, Capabilities::CLIPBOARD, false);
+                context.note_session_security(security(Some(3)));
+            } else {
+                context.note_session_security(security(None));
+            }
+            wait_phase(&context, id, Phase::Canceled).await;
+            assert!(context.files.retry(context.clone(), id).is_err());
+            assert!(!context.files.busy());
+            assert!(peer.requests.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn video_files_restrict_downloads_and_pin_the_stage_without_manager_permissions() {
+        let remote = tempfile::tempdir().unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let local = tempfile::tempdir().unwrap();
+        fs::write(remote.path().join(NAME), b"selection").unwrap();
+        let root = Root::open(remote.path()).unwrap();
+        let mut store = TransferStore::default();
+        let (context, _commands) = Context::new(None);
+        let (pipe, mut peer) = pair(PIPELINE_DEPTH);
+        context.set_test_file_profile(pipe, Capabilities::CLIPBOARD, false);
+        context
+            .files
+            .set_root(local.path().to_string_lossy().into_owned())
+            .await
+            .unwrap();
+        let required = |grant| {
+            context.note_session_security(Some(nexdesk_session::control::SessionSecurity {
+                quick_files: Some(grant),
+                clipboard_sync: Some(true),
+                clipboard_media: Some(true),
+                ..Default::default()
+            }))
+        };
+        let spec = |key: &str| TransferSpec {
+            direction: Direction::Download,
+            source: RelativePath(vec![key.into()]),
+            destination: RelativePath::default(),
+            items: vec![NAME.into()],
+            conflict: Conflict::KeepBoth,
+            replace_indices: None,
+        };
+        for grant in [0, 1, 2, 4] {
+            required(grant);
+            assert!(matches!(
+                context.files.start(context.clone(), spec("copy-1")),
+                Err(FileError::Denied)
+            ));
+        }
+        required(3);
+        assert!(matches!(
+            context.files.start(context.clone(), spec("other")),
+            Err(FileError::Denied)
+        ));
+        assert!(matches!(
+            context
+                .files
+                .list(&context, true, RelativePath::default(), None)
+                .await,
+            Err(FileError::Denied)
+        ));
+        let id = context
+            .files
+            .stage_download(
+                context.clone(),
+                spec("copy-1"),
+                stage.path().to_string_lossy().into_owned(),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for _ in 0..3 {
+                let (rpc, mut req, bytes) = peer.request::<FileRequest>().await;
+                match &mut req {
+                    FileRequest::Stat { path } | FileRequest::ReadOpen { path, .. } => {
+                        assert_eq!(path.0.remove(0), "copy-1");
+                    }
+                    FileRequest::ReadBlock { .. } => {}
+                    _ => panic!("unexpected file or directory access"),
+                }
+                let (response, body) = answer(&root, &mut store, req, &bytes);
+                peer.respond(rpc, &response, body).await;
+            }
+        })
+        .await
+        .unwrap();
+        wait_phase(&context, id, Phase::Complete).await;
+        assert_eq!(fs::read(stage.path().join(NAME)).unwrap(), b"selection");
+        assert!(!local.path().join(NAME).exists());
     }
 
     async fn begin(context: &Arc<Context>, path: &std::path::Path, direction: Direction) -> u64 {

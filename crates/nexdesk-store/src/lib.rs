@@ -15,8 +15,9 @@ pub use preferences::{ApprovalPolicy, DesktopPermissions, DesktopPreferences};
 pub use transfer_history::{TransferHistoryEntry, TransferHistoryRecord};
 pub use trusted::{TrustedDevice, controller_key};
 pub use workspace::{
-    AssistLayout, DeviceCoverStyle, DevicesLayout, RemoteImeMode, SessionPreset,
-    SessionWindowChrome, WorkspacePreferences, WorkspaceProxy, WorkspaceThemeMode,
+    AssistLayout, DeviceCoverStyle, DevicesLayout, RemoteImeMode, SavedQuality, SessionPreset,
+    SessionQualityPreset, SessionWindowChrome, WorkspacePreferences, WorkspaceProxy,
+    WorkspaceThemeMode,
 };
 
 use std::{
@@ -825,7 +826,8 @@ impl Store {
                 id INTEGER PRIMARY KEY CHECK (id=1), unattended INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS desktop_file_access (
-                id INTEGER PRIMARY KEY CHECK (id=1), full_system INTEGER NOT NULL
+                id INTEGER PRIMARY KEY CHECK (id=1), full_system INTEGER NOT NULL,
+                ask_version INTEGER NOT NULL DEFAULT 0 CHECK (ask_version IN (0,1))
              );
              CREATE TABLE IF NOT EXISTS desktop_transport (
                 id INTEGER PRIMARY KEY CHECK (id=1), force_relay INTEGER NOT NULL
@@ -839,9 +841,34 @@ impl Store {
              CREATE TABLE IF NOT EXISTS workspace_preferences (
                 id INTEGER PRIMARY KEY CHECK (id=1), json TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS workspace_transport_policy (
+                id INTEGER PRIMARY KEY CHECK (id=1)
+             );
+             CREATE TRIGGER IF NOT EXISTS clear_workspace_transport_on_update
+                AFTER UPDATE ON workspace_preferences
+                BEGIN DELETE FROM workspace_transport_policy WHERE id=NEW.id; END;
+             CREATE TRIGGER IF NOT EXISTS clear_workspace_transport_on_insert
+                AFTER INSERT ON workspace_preferences
+                BEGIN DELETE FROM workspace_transport_policy WHERE id=NEW.id; END;
              CREATE TABLE IF NOT EXISTS workspace_keyboard_preferences (
                 id INTEGER PRIMARY KEY CHECK (id=1), json TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS video_fps_overrides (
+                scope TEXT PRIMARY KEY CHECK (scope IN ('desktop','workspace')),
+                fps INTEGER NOT NULL CHECK (fps=0 OR (scope='desktop' AND fps BETWEEN 61 AND 240))
+             );
+             CREATE TRIGGER IF NOT EXISTS clear_workspace_fps_on_update
+                AFTER UPDATE ON workspace_preferences
+                BEGIN DELETE FROM video_fps_overrides WHERE scope='workspace'; END;
+             CREATE TRIGGER IF NOT EXISTS clear_workspace_fps_on_insert
+                AFTER INSERT ON workspace_preferences
+                BEGIN DELETE FROM video_fps_overrides WHERE scope='workspace'; END;
+             CREATE TRIGGER IF NOT EXISTS clear_desktop_fps_on_update
+                AFTER UPDATE ON desktop_preferences
+                BEGIN DELETE FROM video_fps_overrides WHERE scope='desktop'; END;
+             CREATE TRIGGER IF NOT EXISTS clear_desktop_fps_on_insert
+                AFTER INSERT ON desktop_preferences
+                BEGIN DELETE FROM video_fps_overrides WHERE scope='desktop'; END;
              CREATE TABLE IF NOT EXISTS device_session_presets (
                 mode TEXT NOT NULL, identity TEXT NOT NULL, json TEXT NOT NULL,
                 updated_at INTEGER NOT NULL,
@@ -850,6 +877,9 @@ impl Store {
              CREATE TABLE IF NOT EXISTS desktop_video (
                 id INTEGER PRIMARY KEY CHECK (id=1), resolution INTEGER, max_mbps INTEGER,
                 codec INTEGER, software INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS desktop_inbox (
+                id INTEGER PRIMARY KEY CHECK (id=1), enabled INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS desktop_permissions (
                 id INTEGER PRIMARY KEY CHECK (id=1), request_control INTEGER NOT NULL,
@@ -860,6 +890,14 @@ impl Store {
              CREATE TABLE IF NOT EXISTS trusted_controller (
                 scope TEXT NOT NULL, identity TEXT NOT NULL, input INTEGER NOT NULL,
                 capabilities INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+                PRIMARY KEY(scope, identity)
+             );
+             CREATE TABLE IF NOT EXISTS trusted_file_controller (
+                scope TEXT NOT NULL, identity TEXT NOT NULL, full_system INTEGER NOT NULL,
+                share_root TEXT NOT NULL, root_identity TEXT NOT NULL,
+                capabilities INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+                CHECK ((full_system=1 AND share_root='' AND root_identity='')
+                    OR (full_system=0 AND share_root<>'' AND root_identity<>'')),
                 PRIMARY KEY(scope, identity)
              );
              CREATE TABLE IF NOT EXISTS session_event (
@@ -892,6 +930,13 @@ impl Store {
                 ensure_column(&db, table, column, "TEXT NOT NULL DEFAULT ''")?;
             }
         }
+        ensure_column(
+            &db,
+            "desktop_file_access",
+            "ask_version",
+            "INTEGER NOT NULL DEFAULT 0 CHECK (ask_version IN (0,1))",
+        )?;
+        preferences::initialize_file_access(&db)?;
         workspace::split_inline_keyboard_preferences(&db)?;
         let credential_lock_path =
             (path != Path::new(":memory:")).then(|| path.with_file_name("credentials.lock"));

@@ -1,3 +1,4 @@
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
 import '../../devices/device_identity.dart';
@@ -13,6 +14,58 @@ int ndDeviceGridColumns(double width) => width >= 568
     : width >= 380
     ? 2
     : 1;
+
+/// Double-click the device surface with a mouse. Wrap nested controls in
+/// [shortcut] to exclude them even when disabled, without delaying their taps.
+class NdDeviceActivation extends StatefulWidget {
+  const NdDeviceActivation({
+    super.key,
+    required this.onActivate,
+    required this.child,
+  });
+
+  final VoidCallback? onActivate;
+  final Widget child;
+
+  static Widget shortcut(Widget child) => Builder(
+    builder: (context) => Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerDown: (event) {
+        // Hit testing visits this child before the enclosing device surface.
+        context.findAncestorStateOfType<_NdDeviceActivationState>()?._excluded =
+            event.pointer;
+      },
+      child: child,
+    ),
+  );
+
+  @override
+  State<NdDeviceActivation> createState() => _NdDeviceActivationState();
+}
+
+class _NdDeviceActivationState extends State<NdDeviceActivation> {
+  int? _excluded;
+  late final _doubleClick = DoubleTapGestureRecognizer(
+    supportedDevices: const {PointerDeviceKind.mouse},
+  )..onDoubleTap = () => widget.onActivate?.call();
+
+  @override
+  void dispose() {
+    _doubleClick.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Listener(
+    behavior: HitTestBehavior.opaque,
+    onPointerDown: (event) {
+      if (event.pointer != _excluded && widget.onActivate != null) {
+        _doubleClick.addPointer(event);
+      }
+    },
+    child: widget.child,
+  );
+}
 
 class NdViewModeToggle extends StatelessWidget {
   const NdViewModeToggle({
@@ -345,22 +398,24 @@ class NdQuickConnectCapsule extends StatelessWidget {
     required this.onControl,
     required this.onFiles,
     this.compact = false,
+    this.returnToSession = false,
   });
 
   final VoidCallback? onControl, onFiles;
-  final bool compact;
+  final bool compact, returnToSession;
 
   @override
   Widget build(BuildContext context) {
     final p = context.nd;
+    final controlLabel = returnToSession ? '返回会话' : '远程控制';
     Widget segment(bool control) {
       final action = control ? onControl : onFiles;
       final enabled = action != null;
       return Tooltip(
-        message: control ? '远程控制' : '文件传输',
+        message: control ? controlLabel : '文件传输',
         excludeFromSemantics: true,
         child: NdTappable(
-          semanticLabel: control ? '远程控制' : '文件',
+          semanticLabel: control ? controlLabel : '文件',
           onPressed: action,
           builder: (context, states) {
             final highlighted =
@@ -396,7 +451,7 @@ class NdQuickConnectCapsule extends StatelessWidget {
                             color: foreground,
                           ),
                           Text(
-                            '远控',
+                            returnToSession ? '返回' : '远控',
                             style: NdTextStyle.tableHeader.copyWith(
                               color: foreground,
                             ),

@@ -12,6 +12,7 @@ use cap_std::{
     ambient_authority,
     fs::{Dir, File, Metadata, OpenOptions},
 };
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
 use crate::{Conflict, FileAccessScope, FileError, MAX_ITEMS};
@@ -21,6 +22,7 @@ const PAGE_SIZE: usize = 64;
 const PAGE_JSON_LIMIT: usize = 12 * 1024;
 const MAX_DEPTH: usize = 32;
 const MAX_PATH_BYTES: usize = 960;
+const INBOX_FOLDER: &str = "Twinsill";
 pub const MAX_DIRECTORY_ENTRIES: usize = 200_000;
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -148,6 +150,10 @@ pub struct Page {
     pub management: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_upload: Option<RelativePath>,
+    /// Display hints on an authorized virtual root page only. The keys, never
+    /// the absolute paths, are the first segment of subsequent file requests.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mount_paths: BTreeMap<String, String>,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -168,6 +174,7 @@ impl Page {
             scope,
             management: true,
             default_upload,
+            mount_paths: BTreeMap::new(),
         };
         let mut scratch = Vec::new();
         let mut bytes = json_len(&page, &mut scratch)?;
@@ -262,6 +269,33 @@ fn clipboard_suffix<'a>(absolute: &'a Path, base: &Path, pinned: &Dir) -> Option
 }
 
 impl Root {
+    /// Only local trust records use this binding. A replacement at the same
+    /// path must be approved separately, including across host restarts.
+    pub fn shared_identity(&self, expected: &Path) -> Result<String, FileError> {
+        let Scope::Shared { path, directory } = &self.0 else {
+            return Err(FileError::Invalid);
+        };
+        if path != expected || !self.shared_path_is_current() {
+            return Err(FileError::Denied);
+        }
+        let (device, file) = file_identity(&directory.dir_metadata()?);
+        Ok(format!("{device:x}:{file:x}"))
+    }
+
+    /// A session continues to operate on pinned handles, never on the newly
+    /// opened path. Fail closed if the approved folder disappeared or moved.
+    pub fn shared_path_is_current(&self) -> bool {
+        let Scope::Shared { path, directory } = &self.0 else {
+            return true;
+        };
+        let Ok(pinned) = directory.dir_metadata() else {
+            return false;
+        };
+        pin_inbox_folder(path, false)
+            .and_then(|current| current.dir_metadata().map_err(FileError::from))
+            .is_ok_and(|current| file_identity(&current) == file_identity(&pinned))
+    }
+
     /// Map an OS clipboard selection to a name under this session's pinned
     /// root. Only the final relative name is used for file operations.
     pub fn clipboard_path(&self, absolute: &Path) -> Result<RelativePath, FileError> {
@@ -312,6 +346,60 @@ impl Root {
             path: path.to_owned(),
             directory: Dir::open_ambient_dir(path, ambient_authority())?,
         }))
+    }
+
+    /// Pin the receiving location only after the user has chosen to receive.
+    /// Never create or fall back from a missing explicitly configured directory.
+    pub fn open_inbox(configured: &str) -> Result<Self, FileError> {
+        if configured.is_empty() {
+            return Self::open_default_inbox(None);
+        }
+        let path = Path::new(configured);
+        Self::writable_inbox(path.to_owned(), pin_inbox_folder(path, false)?)
+    }
+
+    /// A local download may supply the path shown for confirmation. Do not
+    /// write elsewhere if the OS download folder changed in the meantime.
+    pub fn open_default_inbox(expected: Option<&Path>) -> Result<Self, FileError> {
+        // On Windows UserDirs verifies the path, which loses the configured
+        // destination when a redirected drive is offline. Fail closed instead.
+        #[cfg(windows)]
+        let downloads = nexdesk_platform::downloads_directory();
+        #[cfg(not(windows))]
+        let downloads = directories::UserDirs::new().map(|user| {
+            user.download_dir()
+                .map_or_else(|| user.home_dir().join("Downloads"), Path::to_owned)
+        });
+        Self::inbox_under(downloads.as_deref(), expected)
+    }
+
+    fn inbox_under(downloads: Option<&Path>, expected: Option<&Path>) -> Result<Self, FileError> {
+        let downloads = downloads.ok_or(FileError::ChooseDirectory)?;
+        let path = downloads.join(INBOX_FOLDER);
+        if expected.is_some_and(|selected| selected != path) {
+            return Err(FileError::Changed);
+        }
+        let parent = pin_inbox_folder(downloads, true)?;
+        let directory = inbox_child(&parent, INBOX_FOLDER, true)?;
+        Self::writable_inbox(path, directory)
+    }
+
+    fn writable_inbox(path: PathBuf, directory: Dir) -> Result<Self, FileError> {
+        // Read-only flags do not account for ACLs, macOS privacy or network
+        // shares. Exercise the same exclusive creation needed by staging.
+        let mut nonce = [0; 16];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| FileError::Io)?;
+        let probe = format!(".nexdesk-{:032x}.probe", u128::from_le_bytes(nonce));
+        let mut options = OpenOptions::new();
+        options
+            .write(true)
+            .create_new(true)
+            .follow(FollowSymlinks::No);
+        drop(directory.open_with(&probe, &options)?);
+        directory.remove_file(&probe)?;
+        Ok(Self(Scope::Shared { path, directory }))
     }
 
     /// Only pass volumes discovered locally by the host, never paths from the wire.
@@ -429,6 +517,12 @@ impl Root {
 
     /// Look up one selected entry without scanning its siblings. Mount IDs
     /// use the same host-provided names as the virtual root listing.
+    pub fn selection_identity(&self, path: &RelativePath) -> Result<(u64, u64), FileError> {
+        let (parent, name) = self.parent(path)?;
+        Ok(file_identity(&item_metadata(&parent, name)?))
+    }
+
+    /// Look up a single file or directory without exposing sibling entries.
     pub fn stat(&self, path: &RelativePath) -> Result<Entry, FileError> {
         if let (Scope::System(mounts), [id]) = (&self.0, path.0.as_slice()) {
             path.validate()?;
@@ -454,7 +548,7 @@ impl Root {
                     .filter(|(name, _)| after.is_none_or(|cursor| name.as_str() > cursor))
                     .take(PAGE_SIZE + 1)
                     .map(|(name, mount)| mount.entry(name));
-                return Page::bounded(
+                let mut page = Page::bounded(
                     entries,
                     Some(FileAccessScope::FullSystem),
                     ["downloads", "home"]
@@ -462,7 +556,30 @@ impl Root {
                         .find(|id| mounts.contains_key(*id))
                         .map(|id| RelativePath(vec![id.into()])),
                     0,
-                );
+                )?;
+                // Keep the listing and its cursor usable even for unusually long
+                // paths. Clients without a hint can still navigate by mount ID.
+                let mut scratch = Vec::new();
+                let mut bytes = json_len(&page, &mut scratch)?;
+                for entry in &page.entries {
+                    let path = &mounts[&entry.name].path;
+                    let Some(value) = path.to_str().filter(|_| path.is_absolute()) else {
+                        continue;
+                    };
+                    let extra = if page.mount_paths.is_empty() {
+                        br#","mount_paths":{}"#.len()
+                    } else {
+                        1 // comma
+                    } + json_len(&entry.name, &mut scratch)?
+                        + 1
+                        + json_len(&value, &mut scratch)?;
+                    if bytes + extra <= PAGE_JSON_LIMIT {
+                        page.mount_paths
+                            .insert(entry.name.clone(), value.to_owned());
+                        bytes += extra;
+                    }
+                }
+                return Ok(page);
             }
             Scope::System(_) => Some(FileAccessScope::FullSystem),
         };
@@ -517,6 +634,14 @@ impl Root {
         conflict: Conflict,
     ) -> Result<Option<String>, FileError> {
         let (parent, basename) = self.parent(path)?;
+        Self::create_directory_in(&parent, basename, conflict)
+    }
+
+    pub(crate) fn create_directory_in(
+        parent: &Dir,
+        basename: &str,
+        conflict: Conflict,
+    ) -> Result<Option<String>, FileError> {
         for index in 1..=256 {
             let name = collision_name(basename, index, false)?;
             match parent.create_dir(&name) {
@@ -525,7 +650,7 @@ impl Root {
                     Conflict::KeepBoth => {}
                     Conflict::Skip => return Ok(None),
                     Conflict::Replace => {
-                        open_child(&parent, &name)?;
+                        open_child(parent, &name)?;
                         return Ok(Some(name));
                     }
                 },
@@ -719,12 +844,46 @@ fn item_metadata(parent: &Dir, name: &str) -> Result<Metadata, FileError> {
     Ok(metadata)
 }
 
-fn file_identity(metadata: &Metadata) -> (u64, u64) {
+pub(crate) fn file_identity(metadata: &Metadata) -> (u64, u64) {
     use cap_fs_ext::MetadataExt;
     (metadata.dev(), metadata.ino())
 }
 
-fn open_child(parent: &Dir, name: &str) -> Result<Dir, FileError> {
+fn pin_inbox_folder(path: &Path, create: bool) -> Result<Dir, FileError> {
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(FileError::Invalid);
+    }
+    if let Some(parent) = path.parent() {
+        let folder = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(FileError::Invalid)?;
+        let parent = Dir::open_ambient_dir(parent, ambient_authority())?;
+        return inbox_child(&parent, folder, create);
+    }
+    // An explicitly selected volume root has no parent.
+    let directory = Dir::open_ambient_dir(path, ambient_authority())?;
+    if redirected(&directory.dir_metadata()?) {
+        return Err(FileError::Denied);
+    }
+    Ok(directory)
+}
+
+fn inbox_child(parent: &Dir, name: &str, create: bool) -> Result<Dir, FileError> {
+    match open_child(parent, name) {
+        Err(FileError::Missing) if create => {
+            match parent.create_dir(name) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+            open_child(parent, name)
+        }
+        result => result,
+    }
+}
+
+pub(crate) fn open_child(parent: &Dir, name: &str) -> Result<Dir, FileError> {
     let directory = parent.open_dir_nofollow(name).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             FileError::Missing
@@ -778,6 +937,114 @@ mod tests {
 
     fn path(parts: &[&str]) -> RelativePath {
         RelativePath(parts.iter().map(|part| (*part).to_owned()).collect())
+    }
+
+    #[test]
+    fn inbox_creates_only_the_default_and_pins_the_displayed_folder()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().join("Moved Downloads");
+        let target = base.join("Twinsill");
+        assert!(matches!(
+            Root::inbox_under(Some(&base), Some(&base)),
+            Err(FileError::Changed)
+        ));
+        assert!(!base.exists());
+        let inbox = Root::inbox_under(Some(&base), Some(&target))?;
+        assert_eq!(inbox.display_path(&path(&[])), target.to_string_lossy());
+        assert_eq!(std::fs::read_dir(&target)?.count(), 0);
+        std::fs::write(base.join("other.txt"), b"unrelated")?;
+        std::fs::write(target.join("received.txt"), b"test")?;
+        assert!(inbox.stat(&path(&["other.txt"])).is_err());
+        let reopened = Root::inbox_under(Some(&base), None)?;
+        assert_eq!(reopened.stat(&path(&["received.txt"]))?.size, 4);
+        assert_eq!(std::fs::read_dir(&target)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn inbox_never_substitutes_an_unknown_or_offline_downloads_location()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let redirected = temp.path().join("offline-volume").join("Downloads");
+        let expected = redirected.join("Twinsill");
+        for confirmation in [None, Some(expected.as_path())] {
+            assert!(matches!(
+                Root::inbox_under(None, confirmation),
+                Err(FileError::ChooseDirectory)
+            ));
+            assert!(Root::inbox_under(Some(&redirected), confirmation).is_err());
+        }
+        assert_eq!(std::fs::read_dir(temp.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn inbox_preserves_custom_path_and_refuses_unavailable_locations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let target = temp.path().join("Selected");
+        let selected = target.to_str().unwrap();
+        assert!(Root::open_inbox("relative").is_err());
+        assert!(Root::open_inbox(selected).is_err());
+        assert!(!target.exists());
+        std::fs::create_dir(&target)?;
+        let inbox = Root::open_inbox(selected)?;
+        assert_eq!(inbox.display_path(&path(&[])), selected);
+        assert_eq!(std::fs::read_dir(&target)?.count(), 0);
+        let occupied = target.join("Twinsill");
+        std::fs::write(&occupied, b"existing")?;
+        assert!(Root::inbox_under(Some(&target), None).is_err());
+        assert_eq!(std::fs::read(&occupied)?, b"existing");
+        Ok(())
+    }
+
+    #[test]
+    fn inbox_does_not_follow_linked_destinations() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let link = temp.path().join("Twinsill");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(other.path(), &link)?;
+        #[cfg(windows)]
+        if let Err(error) = std::os::windows::fs::symlink_dir(other.path(), &link) {
+            if error.raw_os_error() == Some(1314) {
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+        assert!(Root::inbox_under(Some(temp.path()), None).is_err());
+        assert!(Root::open_inbox(link.to_str().unwrap()).is_err());
+        assert_eq!(std::fs::read_dir(other.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_folder_replacement_requires_new_approval() -> Result<(), Box<dyn std::error::Error>> {
+        let base = tempfile::tempdir()?;
+        let path = base.path().join("shared");
+        std::fs::create_dir(&path)?;
+        let shared = Root::open(&path)?;
+        assert!(shared.shared_path_is_current());
+        let identity = shared.shared_identity(&path)?;
+        assert_eq!(shared.shared_identity(base.path()), Err(FileError::Denied));
+        // Windows does not allow renaming an open directory. Reopen the
+        // original handle under its new name to model the stale binding.
+        drop(shared);
+        let original = base.path().join("original");
+        std::fs::rename(&path, &original)?;
+        let shared = Root(Scope::Shared {
+            path: path.clone(),
+            directory: Dir::open_ambient_dir(original, ambient_authority())?,
+        });
+        assert_eq!(shared.shared_identity(&path), Err(FileError::Denied));
+        assert!(!shared.shared_path_is_current());
+        std::fs::create_dir(&path)?;
+        assert!(!shared.shared_path_is_current());
+        let replacement = Root::open(&path)?;
+        assert_ne!(identity, replacement.shared_identity(&path)?);
+        assert!(replacement.shared_path_is_current());
+        Ok(())
     }
 
     #[test]
@@ -987,8 +1254,20 @@ mod tests {
             },
         )])));
         let page = root.page(&path(&[]), None)?;
+        assert!(root.shared_path_is_current());
         assert_eq!(page.scope, Some(FileAccessScope::FullSystem));
         assert_eq!(page.default_upload, Some(path(&["downloads"])));
+        assert_eq!(
+            page.mount_paths["downloads"],
+            directory.path().to_string_lossy()
+        );
+        assert!(
+            root.page(&path(&["downloads"]), None)?
+                .mount_paths
+                .is_empty()
+        );
+        let shared = Root::open(directory.path())?.page(&path(&[]), None)?;
+        assert!(serde_json::to_value(shared)?.get("mount_paths").is_none());
         assert_eq!(page.entries.len(), 1);
         assert_eq!(page.entries[0].name, "downloads");
         assert_eq!(
@@ -1026,6 +1305,33 @@ mod tests {
             Err(FileError::Denied)
         );
         assert!(directory.path().join("item.txt").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn mount_paths_are_optional_per_page_and_bounded() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let mut mounts = BTreeMap::new();
+        for (name, path) in [
+            ("a", directory.path().to_owned()),
+            ("b", directory.path().join("x".repeat(PAGE_JSON_LIMIT))),
+            ("c", directory.path().to_owned()),
+        ] {
+            mounts.insert(
+                name.to_owned(),
+                Mount {
+                    label: name.to_owned(),
+                    path,
+                    directory: Dir::open_ambient_dir(directory.path(), ambient_authority())?,
+                },
+            );
+        }
+        let root = Root(Scope::System(mounts));
+        let page = root.page(&RelativePath::default(), Some("a"))?;
+        assert_eq!(page.entries.len(), 2);
+        assert_eq!(page.mount_paths.len(), 1);
+        assert_eq!(page.mount_paths["c"], directory.path().to_string_lossy());
+        assert!(serde_json::to_vec(&page)?.len() <= PAGE_JSON_LIMIT);
         Ok(())
     }
 
@@ -1240,6 +1546,7 @@ mod tests {
     {
         let page: Page = serde_json::from_str(r#"{"entries":[],"next":null}"#)?;
         assert_eq!(page.omitted, 0);
+        assert!(page.mount_paths.is_empty());
         assert!(serde_json::to_value(&page)?.get("omitted").is_none());
         assert_eq!(page.scope, None);
         assert!(!page.management);

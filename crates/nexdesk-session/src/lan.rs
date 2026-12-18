@@ -17,12 +17,13 @@ use crate::{
     controller::{ControllerKey, ControllerProof},
     native_ice::{NativeDiagnostics, PendingNative},
     pairing::{
-        AccessCode, ClientConfirmation, ClientPairing, ConnectionSecret, HTTP_BODY_LIMIT,
-        HostIdentity, LoginChallenge, LoginConfirmation, NativeSessionKey, PairingError,
-        PairingScope, ProtectedAnswer, SignalKey,
+        AccessCode, ClientConfirmation, ClientPairing, ConnectionSecret, CredentialKind,
+        HTTP_BODY_LIMIT, HostIdentity, LoginChallenge, LoginConfirmation, NativeSessionKey,
+        PairingError, PairingScope, ProtectedAnswer, SignalKey,
     },
     transport::{
-        NATIVE_DESCRIPTION, NativeFallbackReason, TransportCapabilities, TransportRejection,
+        FileSessionIssue, NATIVE_DESCRIPTION, NativeFallbackReason, TransportCapabilities,
+        TransportRejection,
     },
 };
 
@@ -32,6 +33,14 @@ pub enum SessionError {
     Rejected,
     #[error("the host declined the desktop request")]
     Declined,
+    #[error("the user declined the desktop request")]
+    UserDeclined,
+    #[error("the desktop request expired while awaiting approval")]
+    ApprovalTimeout,
+    #[error(transparent)]
+    Files(#[from] FileSessionIssue),
+    #[error("the host did not confirm support for receive-only file transfers")]
+    FileDropUnconfirmed,
     #[error("the host no longer permits this session to resume")]
     ResumeExpired,
     #[error("the host does not expose the desktop LAN protocol")]
@@ -82,6 +91,9 @@ pub struct ConnectedViewer {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DesktopOffer {
+    /// Top-level display names and sizes (None for a directory). Included in the signed offer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivery: Vec<(String, Option<u64>)>,
     pub sdp: String,
     pub request_input: bool,
     pub resume: Option<String>,
@@ -96,6 +108,77 @@ pub struct DesktopOffer {
         skip_serializing_if = "video_enabled"
     )]
     pub video_enabled: bool,
+}
+
+impl DesktopOffer {
+    // Old controllers don't understand the new rejection enum. Keep 403 for
+    // them. Both native and WebRTC peers sign this attribute with the offer.
+    // Included before signing. Old peers ignore this extension, and neither
+    // end treats its presence as consent to use the file pipe.
+    const QUICK_FILES: &str = "a=x-nexdesk-quick-files:1";
+
+    pub fn requests_quick_files(&self) -> bool {
+        self.video_enabled
+            && self.request_input
+            && self
+                .capabilities
+                .is_some_and(|caps| !caps.any_files() && !caps.includes(Capabilities::SHELL))
+            && self
+                .sdp
+                .lines()
+                .take_while(|line| !line.starts_with("m="))
+                .any(|line| line == Self::QUICK_FILES)
+    }
+
+    fn advertise_quick_files(&mut self) {
+        if self.video_enabled
+            && self.request_input
+            && self.capabilities.is_some()
+            && let Some(at) = self.sdp.find("\nm=")
+        {
+            self.sdp
+                .insert_str(at + 1, &format!("{}\r\n", Self::QUICK_FILES));
+        }
+    }
+
+    const FILE_ERRORS: &str = "a=x-nexdesk-file-errors:1";
+    const APPROVAL_ERRORS: &str = "a=x-nexdesk-approval-errors:1";
+
+    fn advertise_approval_errors(&mut self) {
+        if self.video_enabled
+            && let Some(at) = self.sdp.find("\nm=")
+        {
+            self.sdp
+                .insert_str(at + 1, &format!("{}\r\n", Self::APPROVAL_ERRORS));
+        }
+    }
+
+    pub fn supports_approval_errors(&self) -> bool {
+        self.video_enabled
+            && self
+                .sdp
+                .lines()
+                .take_while(|line| !line.starts_with("m="))
+                .any(|line| line == Self::APPROVAL_ERRORS)
+    }
+
+    fn advertise_file_errors(&mut self) {
+        if !self.video_enabled
+            && let Some(at) = self.sdp.find("\nm=")
+        {
+            self.sdp
+                .insert_str(at + 1, &format!("{}\r\n", Self::FILE_ERRORS));
+        }
+    }
+
+    pub fn supports_file_errors(&self) -> bool {
+        !self.video_enabled
+            && self
+                .sdp
+                .lines()
+                .take_while(|line| !line.starts_with("m="))
+                .any(|line| line == Self::FILE_ERRORS)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -116,6 +199,20 @@ pub struct DesktopAnswer {
 }
 
 impl DesktopAnswer {
+    // A rejection must not simultaneously contain a grant or a proposed
+    // transport. In particular an ambiguous reply cannot start a new offer.
+    fn rejection_only(&self, ext: &TransportCapabilities) -> bool {
+        self.resume.is_empty()
+            && self.capabilities.is_none()
+            && self.grant == Grant::View
+            && ext.rejection.is_some()
+            && ext.transport_engines.is_empty()
+            && ext.native_transport.is_none()
+            && !ext.native_gather_failed
+            && (ext.rejection != Some(TransportRejection::EngineMismatch)
+                || ext.native_video_issue.is_none())
+    }
+
     // Legacy hosts close the file pipe on unknown request kinds. Advertise
     // extensions inside the authenticated SDP, keeping the strict JSON stable.
     const FILE_OPS_V2: &str = "a=x-nexdesk-file-ops:2";
@@ -204,6 +301,82 @@ mod file_profile_tests {
     use super::*;
 
     #[test]
+    fn an_engine_mismatch_must_not_include_a_grant_or_an_engine() {
+        let mut answer = DesktopAnswer {
+            sdp: NATIVE_DESCRIPTION.into(),
+            grant: Grant::View,
+            resume: String::new(),
+            capabilities: None,
+            remote: None,
+            video_enabled: true,
+        };
+        let mut ext = TransportCapabilities::rejected(TransportRejection::EngineMismatch);
+        assert!(answer.rejection_only(&ext));
+        answer.grant = Grant::Control;
+        assert!(!answer.rejection_only(&ext));
+        answer.grant = Grant::View;
+        answer.resume = "x".repeat(43);
+        assert!(!answer.rejection_only(&ext));
+        answer.resume.clear();
+        answer.capabilities = Some(Capabilities::CLIPBOARD);
+        assert!(!answer.rejection_only(&ext));
+        answer.capabilities = None;
+        ext.transport_engines.push("webrtc".into());
+        assert!(!answer.rejection_only(&ext));
+    }
+
+    #[test]
+    fn desktop_approval_errors_only_opt_in_for_video() {
+        let mut offer: DesktopOffer = serde_json::from_str(
+            r#"{"sdp":"v=0\r\nm=video\r\n","request_input":false,"resume":null}"#,
+        )
+        .unwrap();
+        assert!(!offer.supports_approval_errors());
+        offer.advertise_approval_errors();
+        assert!(offer.supports_approval_errors());
+        assert!(!offer.supports_file_errors());
+        offer.video_enabled = false;
+        assert!(!offer.supports_approval_errors());
+    }
+
+    #[test]
+    fn quick_files_is_scoped_to_a_control_offer() {
+        let mut offer:DesktopOffer=serde_json::from_str(
+            r#"{"sdp":"v=0\r\nm=application\r\n","request_input":true,"resume":null,"capabilities":51}"#
+        ).unwrap();
+        assert!(!offer.requests_quick_files());
+        offer.advertise_quick_files();
+        assert!(offer.requests_quick_files());
+        offer.request_input = false;
+        assert!(!offer.requests_quick_files());
+        offer.request_input = true;
+        offer.capabilities = Some(Capabilities::FILE_READ);
+        assert!(!offer.requests_quick_files());
+        offer.capabilities = Some(Capabilities::CLIPBOARD);
+        offer.video_enabled = false;
+        assert!(!offer.requests_quick_files());
+    }
+
+    #[test]
+    fn file_errors_are_opt_in_and_only_for_file_offers() {
+        let mut offer: DesktopOffer = serde_json::from_str(
+            r#"{"sdp":"v=0\r\nm=application\r\n","request_input":false,"resume":null}"#,
+        )
+        .unwrap();
+        offer.advertise_file_errors();
+        assert_eq!(offer.sdp, "v=0\r\nm=application\r\n");
+        offer.video_enabled = false;
+        assert!(!offer.supports_file_errors());
+        offer.advertise_file_errors();
+        assert!(offer.supports_file_errors());
+        offer.video_enabled = true;
+        assert!(!offer.supports_file_errors());
+        offer.video_enabled = false;
+        offer.sdp = "v=0\r\nm=application\r\na=x-nexdesk-file-errors:1\r\n".into();
+        assert!(!offer.supports_file_errors());
+    }
+
+    #[test]
     fn file_operations_are_opt_in_and_do_not_change_the_answer_schema()
     -> Result<(), serde_json::Error> {
         let mut answer = DesktopAnswer {
@@ -255,6 +428,7 @@ fn video_enabled(value: &bool) -> bool {
 }
 
 pub struct ConnectedDesktop {
+    pub credential: CredentialKind,
     pub connection: DesktopConnection,
     pub grant: Grant,
     pub resume: Zeroizing<String>,
@@ -273,6 +447,7 @@ pub struct DesktopConnection {
 
 #[derive(Clone, Copy)]
 pub struct DesktopRequest<'a> {
+    pub delivery: &'a [(String, Option<u64>)],
     pub input: bool,
     pub resume: Option<&'a str>,
     pub capabilities: Option<Capabilities>,
@@ -310,7 +485,16 @@ impl PreparedTransport {
         }
     }
 
-    fn offer_error(&self, error: SessionError) -> SessionError {
+    fn offer_error(&self, error: SessionError, options: DesktopRequest<'_>) -> SessionError {
+        // Legacy hosts reject unknown file-only capabilities as a malformed
+        // offer (400). Neither transport can prove the peer's version from
+        // that response. Report the unconfirmed mode and never retry as write.
+        if !options.video_enabled
+            && options.capabilities == Some(Capabilities::FILE_DROP)
+            && matches!(error, SessionError::InvalidResponse)
+        {
+            return SessionError::FileDropUnconfirmed;
+        }
         if matches!(self, Self::Native(_))
             && matches!(
                 error,
@@ -417,10 +601,20 @@ async fn gather_native(
         }
         Ok((codecs, chroma_444))
     };
-    let ((codecs, chroma_444), mut pending) = tokio::try_join!(
+    let (capabilities, pending) = tokio::join!(
         capabilities,
         PendingNative::gather_with_diagnostics(ice, loopback, diagnostics.clone()),
-    )?;
+    );
+    let (codecs, chroma_444) = match capabilities {
+        Ok(value) => value,
+        Err(reason) => {
+            if let Ok(pending) = pending {
+                pending.close().await;
+            }
+            return Err(reason);
+        }
+    };
+    let mut pending = pending?;
     pending.set_codecs(codecs);
     pending.candidates.chroma_444 = chroma_444;
     pending.candidates.disable_444_on_start = chroma_444 && !start_chroma_444;
@@ -468,9 +662,19 @@ pub async fn connect_desktop<F: Future<Output = bool>>(
     } else {
         ("m2", PairingScope::Desktop)
     };
-    let (client, request) = ClientPairing::start_in(code, scope)?;
+    let code = code.into();
     let pair = async {
-        let challenge = post(&http, &format!("{base}/{path}/pair/start"), &request, None).await?;
+        let url = format!("{base}/{path}/pair/start");
+        let (client, request) = ClientPairing::start_automatic(code.clone(), scope)?;
+        let (client, challenge) = match post(&http, &url, &request, None).await {
+            // Old axum hosts reject unknown JSON fields before admission.
+            // Never try a second credential after receiving a challenge or a 401.
+            Err(SessionError::ProtocolUpgrade) => {
+                let (legacy, request) = ClientPairing::start_in(code, scope)?;
+                (legacy, post(&http, &url, &request, None).await?)
+            }
+            result => (client, result?),
+        };
         let pairing = confirm_peer(client, challenge, trusted_host).await?;
         if !confirm_identity(pairing.identity).await {
             return Err(SessionError::Unconfirmed);
@@ -483,7 +687,7 @@ pub async fn connect_desktop<F: Future<Output = bool>>(
         pair,
         prepare_transport(options, None, address.ip().is_loopback()),
     )?;
-    let identity = pairing.identity;
+    let peer = (pairing.identity, pairing.credential);
     let native_key = transport.native_key(&pairing)?;
     let (proof, answer_key) =
         protect_desktop(&desktop_sdp(&transport, options)?, pairing, options, None)?;
@@ -495,9 +699,9 @@ pub async fn connect_desktop<F: Future<Output = bool>>(
         Some(Duration::from_secs(40)),
     )
     .await
-    .map_err(|error| transport.offer_error(error))?;
+    .map_err(|error| transport.offer_error(error, options))?;
     finish_desktop(
-        transport, native_key, answer_key, response, identity, options, None,
+        transport, native_key, answer_key, response, peer, options, None,
     )
     .await
 }
@@ -535,18 +739,40 @@ pub async fn connect_via_directory<F: Future<Output = bool>>(
 ) -> Result<ConnectedDesktop, SessionError> {
     check_transport(options.transport_engine)?;
     let remote = RemoteIdentity::new(directory.origin(), &device);
-    let route = directory.open(&device).await.map_err(directory_error)?;
-    let (client, request) = ClientPairing::start_in(code, PairingScope::Directory)?;
-    let challenge: LoginChallenge = directory
-        .pair(&route, PairStep::Start, &request)
-        .await
-        .map_err(directory_error)?;
+    let mut route = directory.open(&device).await.map_err(directory_error)?;
+    let code = code.into();
+    let (client, request) = if route.pairing.is_some() {
+        ClientPairing::start_automatic(code.clone(), PairingScope::Directory)?
+    } else {
+        ClientPairing::start_in(code.clone(), PairingScope::Directory)?
+    };
+    let (client, challenge): (_, LoginChallenge) =
+        match directory.pair(&route, PairStep::Start, &request).await {
+            // Pre-upgrade agents reject the unknown field with 400 at deserialization.
+            // A failed start consumes its route. Never downgrade a scoped route.
+            Err(DirectoryError::BadRequest) if request.automatic() => {
+                let replacement = directory.open(&device).await.map_err(directory_error)?;
+                if replacement.pairing != route.pairing {
+                    return Err(SessionError::ProtocolUpgrade);
+                }
+                route = replacement;
+                let (legacy, request) = ClientPairing::start_in(code, PairingScope::Directory)?;
+                (
+                    legacy,
+                    directory
+                        .pair(&route, PairStep::Start, &request)
+                        .await
+                        .map_err(directory_error)?,
+                )
+            }
+            result => (client, result.map_err(directory_error)?),
+        };
     if challenge.proof_version != route.pairing {
         return Err(SessionError::InvalidResponse);
     }
     let pairing = confirm_peer(client, challenge, trusted_host).await?;
-    let identity = pairing.identity;
-    if !confirm_identity(identity).await {
+    let peer = (pairing.identity, pairing.credential);
+    if !confirm_identity(peer.0).await {
         return Err(SessionError::Unconfirmed);
     }
     let mut ice = if route.pairing.is_some() {
@@ -587,13 +813,13 @@ pub async fn connect_via_directory<F: Future<Output = bool>>(
     } else {
         directory.pair(&route, PairStep::Finish, &proof).await
     }
-    .map_err(|error| transport.offer_error(directory_error(error)))?;
+    .map_err(|error| transport.offer_error(directory_error(error), options))?;
     finish_desktop(
         transport,
         native_key,
         answer_key,
         response,
-        identity,
+        peer,
         options,
         Some(&remote),
     )
@@ -624,7 +850,9 @@ fn directory_error(error: DirectoryError) -> SessionError {
         DirectoryError::Busy => SessionError::Busy,
         DirectoryError::Expired => SessionError::ResumeExpired,
         DirectoryError::UpgradeRequired => SessionError::ProtocolUpgrade,
-        DirectoryError::Origin | DirectoryError::InvalidResponse => SessionError::InvalidResponse,
+        DirectoryError::Origin | DirectoryError::InvalidResponse | DirectoryError::BadRequest => {
+            SessionError::InvalidResponse
+        }
     }
 }
 
@@ -646,6 +874,7 @@ fn protect_desktop(
     remote: Option<&RemoteIdentity>,
 ) -> Result<(LoginConfirmation, SignalKey), SessionError> {
     let mut offer = DesktopOffer {
+        delivery: options.delivery.to_vec(),
         sdp: sdp.to_owned(),
         request_input: options.input,
         resume: options.resume.map(str::to_owned),
@@ -654,7 +883,10 @@ fn protect_desktop(
         controller_proof: None,
         video_enabled: options.video_enabled,
     };
-    if options.capabilities.is_some_and(Capabilities::any_files)
+    offer.advertise_quick_files();
+    offer.advertise_file_errors();
+    offer.advertise_approval_errors();
+    if (options.capabilities.is_some_and(Capabilities::any_files) || offer.requests_quick_files())
         && let Some(peer) = options.file_transfer_peer
     {
         peer.advertise(&mut offer.sdp);
@@ -676,27 +908,45 @@ async fn finish_desktop(
     native_key: Option<NativeSessionKey>,
     answer_key: SignalKey,
     response: ProtectedAnswer,
-    identity: HostIdentity,
+    (identity, credential): (HostIdentity, CredentialKind),
     options: DesktopRequest<'_>,
     remote: Option<&RemoteIdentity>,
 ) -> Result<ConnectedDesktop, SessionError> {
     let clear = Zeroizing::new(answer_key.open(&response.answer)?);
     let answer: DesktopAnswer = serde_json::from_str(&clear)
-        .map_err(|_| transport.offer_error(SessionError::InvalidResponse))?;
+        .map_err(|_| transport.offer_error(SessionError::InvalidResponse, options))?;
     if answer.remote.as_ref() != remote {
         return Err(SessionError::InvalidResponse);
     }
     let advertised = TransportCapabilities::from_sdp(&answer.sdp);
-    if let Some(rejection) = advertised
-        .as_ref()
-        .and_then(TransportCapabilities::rejection_reason)
+    if let Some(ext) = advertised.as_ref()
+        && let Some(rejection) = ext.rejection_reason()
     {
+        // A protected mismatch can start one new connection immediately.
+        // Drain the previous allocation before handing that decision to FFI.
+        match transport {
+            PreparedTransport::Native(pending) => pending.close().await,
+            #[cfg(feature = "webrtc")]
+            PreparedTransport::WebRtc(_) => {}
+        }
+        if !answer.rejection_only(ext) {
+            return Err(SessionError::InvalidResponse);
+        }
         return Err(match rejection {
             TransportRejection::EngineMismatch => SessionError::TransportMismatch,
+            TransportRejection::Declined if options.video_enabled => SessionError::UserDeclined,
+            TransportRejection::ApprovalTimeout if options.video_enabled => {
+                SessionError::ApprovalTimeout
+            }
+            TransportRejection::Declined | TransportRejection::ApprovalTimeout => {
+                SessionError::InvalidResponse
+            }
             TransportRejection::WebRtcUnavailable => SessionError::WebRtcUnavailable,
             TransportRejection::WebRtcStartupFailed => MediaError::WebRtc.into(),
             TransportRejection::CaptureUnavailable => MediaError::CaptureUnavailable.into(),
             TransportRejection::Native(reason) => reason.into(),
+            TransportRejection::Files(reason) if !options.video_enabled => reason.into(),
+            TransportRejection::Files(_) => SessionError::InvalidResponse,
         });
     }
     if answer.video_enabled != options.video_enabled
@@ -732,6 +982,7 @@ async fn finish_desktop(
         }
     };
     Ok(ConnectedDesktop {
+        credential,
         file_ops_v2: answer.advertises(DesktopAnswer::FILE_OPS_V2),
         cancel_reports_commit: answer.advertises(DesktopAnswer::CANCEL_RESULT),
         connection: DesktopConnection {
@@ -886,6 +1137,7 @@ async fn post<In: Serialize, Out: DeserializeOwned>(
         403 => return Err(SessionError::Declined),
         404 => return Err(SessionError::Unsupported),
         410 => return Err(SessionError::ResumeExpired),
+        422 if url.ends_with("/pair/start") => return Err(SessionError::ProtocolUpgrade),
         429 | 503 => return Err(SessionError::Busy),
         _ => return Err(SessionError::InvalidResponse),
     }
@@ -960,6 +1212,7 @@ mod tests {
             start_chroma_444: true,
             native_diagnostics: None,
             file_transfer_peer: None,
+            delivery: &[],
             video_enabled: true,
         };
         for scope in [PairingScope::Legacy, PairingScope::Collaboration] {

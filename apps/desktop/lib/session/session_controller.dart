@@ -104,6 +104,8 @@ final class SessionController {
       releaseInput:
           displayChanged ||
           reconnecting ||
+          lostReady ||
+          !previousInfo.mediaInterrupted && info.mediaInterrupted ||
           previousInfo.canInput && !info.canInput,
       sourceChanged:
           info.sourceWidth > 0 &&
