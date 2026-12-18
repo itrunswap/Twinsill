@@ -253,6 +253,7 @@ class SettingsPage extends StatelessWidget {
     return switch (section) {
       SettingsCategory.general => [
         _BackgroundSettings(
+          host: host,
           preventSleep: _row(
             '防止电脑休眠',
             NativeDesktop.supportsPreventSleep

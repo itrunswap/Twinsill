@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import os
 import sqlite3
@@ -46,6 +47,47 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(set(entries), {"Rust libwebrtc 1", "Rust turn 1"})
         for files in entries.values():
             self.assertIn("LICENSE-APACHE", {path.name for path in files})
+
+    def test_windows_bundle_contains_read_only_service_diagnostics_and_license(self):
+        script = Path(__file__).with_name("package-desktop.py")
+        spec = importlib.util.spec_from_file_location("desktop_package", script)
+        desktop = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {"notices": notices}):
+            spec.loader.exec_module(desktop)
+        desktop.ROOT = self.root
+        manifest = self.root / "apps/desktop/pubspec.yaml"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text("version: 1.0.3+20\n", encoding="utf-8")
+        bundle = self.root / "bundle"
+        (bundle / "data").mkdir(parents=True)
+        for name in ("twinsill_desktop.exe", "twinsill-agent.exe", "twinsill-cli.exe",
+                     "nexdesk_ffi.dll", "flutter_windows.dll", "msvcp140.dll",
+                     "vcruntime140.dll", "vcruntime140_1.dll"):
+            (bundle / name).touch()
+        with patch.object(desktop.sys, "platform", "win32"), patch.object(desktop.subprocess, "run") as run:
+            with self.assertRaises(FileNotFoundError):
+                desktop.package(bundle, bundle, bundle)
+            (bundle / "twinsill-service.exe").write_bytes(b"diagnostics")
+            output = desktop.package(bundle, bundle, bundle)
+        with zipfile.ZipFile(output) as archive:
+            self.assertEqual(archive.read("twinsill-service.exe"), b"diagnostics")
+        command = run.call_args.args[0]
+        self.assertEqual(command[-3:], [
+            "--extra", "twinsill-service.exe (nexdesk-service, Apache-2.0)",
+            str(self.root / "LICENSE"),
+        ])
+        inventory = self.root / "NOTICES.txt"
+        cli("notices.py", inventory, "--extra", command[-2], notices.ROOT / "LICENSE")
+        text = inventory.read_text(encoding="utf-8")
+        self.assertIn("twinsill-service.exe", text)
+        self.assertIn("Apache License", text)
+
+    def test_windows_installer_keeps_user_scope_as_default(self):
+        setup = Path(__file__).with_name("windows-setup.iss").read_text(encoding="utf-8")
+        self.assertIn("PrivilegesRequired=lowest", setup.splitlines())
+        self.assertIn("PrivilegesRequiredOverridesAllowed=dialog", setup.splitlines())
+        self.assertIn(r"DefaultDirName={autopf}\Twinsill", setup.splitlines())
+        self.assertNotIn("installservice", setup.lower())
 
     def test_android_signing_restores_configured_key_and_escapes_properties(self):
         env = {

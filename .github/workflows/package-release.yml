@@ -267,7 +267,7 @@ jobs:
           $env:Path = "$(Join-Path $vs 'Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin');$env:Path"
           cargo fetch --locked --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo build --locked --release -p nexdesk-agent -p nexdesk-ffi -p nexdesk-cli -p nexdesk-signaling
+          cargo build --locked --release -p nexdesk-agent -p nexdesk-ffi -p nexdesk-cli -p nexdesk-signaling -p nexdesk-service
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           npm.cmd --prefix apps/web ci --no-audit --no-fund
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -284,6 +284,8 @@ jobs:
           python tools/release/package-server.py target/release/twinsill-signaling.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Expand-Archive -LiteralPath "target/release-$env:VERSION/Twinsill-$env:VERSION-Desktop-Windows-x64.zip" -DestinationPath "$env:RUNNER_TEMP/check"
+          & "$env:RUNNER_TEMP/check/twinsill-service.exe" --version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & "$env:RUNNER_TEMP/check/twinsill-cli.exe" check-id 012345678
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Build, install and verify Windows setup
@@ -297,7 +299,7 @@ jobs:
           $setup = Join-Path $out "Twinsill-$env:VERSION-Desktop-Windows-x64-Setup.exe"
           $installed = Join-Path $env:RUNNER_TEMP 'installed'
           $silent = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
-          $install = Start-Process -FilePath $setup -ArgumentList ($silent + @('/SP-', "/DIR=`"$installed`"")) -WindowStyle Hidden -PassThru -Wait
+          $install = Start-Process -FilePath $setup -ArgumentList ($silent + @('/CURRENTUSER', '/SP-', "/DIR=`"$installed`"")) -WindowStyle Hidden -PassThru -Wait
           if ($install.ExitCode) { throw "Setup failed with exit code $($install.ExitCode)" }
           foreach ($file in Get-ChildItem -LiteralPath $payload -Recurse -File) {
             $relative = [IO.Path]::GetRelativePath($payload, $file.FullName)
@@ -306,6 +308,8 @@ jobs:
               throw "Installed file mismatch $relative"
             }
           }
+          & "$installed/twinsill-service.exe" status
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & "$installed/twinsill-cli.exe" check-id 012345678
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $uninstall = Start-Process -FilePath "$installed/unins000.exe" -ArgumentList $silent -WindowStyle Hidden -PassThru -Wait

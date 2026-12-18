@@ -13,7 +13,12 @@ use std::{
 use portable_pty::{CommandBuilder, PtySize};
 use windows_sys::Win32::{
     Foundation::WAIT_TIMEOUT,
-    Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
+    Security::{
+        GetTokenInformation, IsValidSid, IsWellKnownSid, SID_AND_ATTRIBUTES, TOKEN_ELEVATION,
+        TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, TokenElevation,
+        TokenGroups, TokenSessionId, TokenUser, WinAnonymousSid, WinBuiltinAdministratorsSid,
+        WinLocalServiceSid, WinLocalSystemSid, WinNetworkServiceSid, WinServiceSid,
+    },
     System::{
         Console::{
             COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, PSEUDOCONSOLE_INHERIT_CURSOR,
@@ -35,26 +40,111 @@ use windows_sys::Win32::{
     },
 };
 
-pub(super) fn ordinary_user() -> bool {
-    let mut token = ptr::null_mut();
-    // SAFETY: The output points to a writable HANDLE and success transfers ownership.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return false;
+#[derive(Default)]
+struct Account {
+    session: u32,
+    service: bool,
+    elevated: bool,
+    administrator: bool,
+}
+
+impl Account {
+    fn user_session(&self) -> bool {
+        !self.service && self.session != 0 && self.session != u32::MAX
     }
-    let token = unsafe { OwnedHandle::from_raw_handle(token) };
-    let mut elevation = TOKEN_ELEVATION::default();
+
+    fn shell_allowed(&self) -> bool {
+        self.user_session() && !self.elevated && !self.administrator
+    }
+}
+
+// These four local queries return structures aligned to at most pointer width.
+// Keep their buffers alive while examining SIDs embedded in the token data.
+fn token_data(
+    token: &OwnedHandle,
+    kind: TOKEN_INFORMATION_CLASS,
+    min: usize,
+) -> Option<Vec<usize>> {
+    let mut len = 0;
+    // SAFETY: A null buffer with zero capacity requests only the required length.
+    unsafe { GetTokenInformation(token.as_raw_handle(), kind, ptr::null_mut(), 0, &mut len) };
+    if !(min..=1024 * 1024).contains(&(len as usize)) {
+        return None;
+    }
+    let mut data = vec![0usize; (len as usize).div_ceil(size_of::<usize>())];
     let mut written = 0;
-    // SAFETY: The buffer and size correspond to TOKEN_ELEVATION for this token query.
+    // SAFETY: The allocation contains at least len writable bytes.
     let ok = unsafe {
         GetTokenInformation(
             token.as_raw_handle(),
-            TokenElevation,
-            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
-            size_of::<TOKEN_ELEVATION>() as u32,
+            kind,
+            data.as_mut_ptr().cast(),
+            len,
             &mut written,
         )
     };
-    ok != 0 && elevation.TokenIsElevated == 0
+    (ok != 0 && written == len).then_some(data)
+}
+
+fn current_account() -> Option<Account> {
+    let mut token = ptr::null_mut();
+    // SAFETY: Only inspect this process. A successful query transfers one handle.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return None;
+    }
+    // SAFETY: This is the single owner of the handle returned above.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let session = token_data(&token, TokenSessionId, size_of::<u32>())?;
+    let elevation = token_data(&token, TokenElevation, size_of::<TOKEN_ELEVATION>())?;
+    let user = token_data(&token, TokenUser, size_of::<TOKEN_USER>())?;
+    let groups = token_data(&token, TokenGroups, size_of::<TOKEN_GROUPS>())?;
+    // SAFETY: Each successful query returned the indicated Win32 structure.
+    // SIDs are provided by Windows and remain valid in their original allocation.
+    unsafe {
+        let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        if sid.is_null() || IsValidSid(sid) == 0 {
+            return None;
+        }
+        let mut account = Account {
+            session: *session.as_ptr().cast::<u32>(),
+            elevated: (*elevation.as_ptr().cast::<TOKEN_ELEVATION>()).TokenIsElevated != 0,
+            service: [
+                WinLocalSystemSid,
+                WinLocalServiceSid,
+                WinNetworkServiceSid,
+                WinAnonymousSid,
+            ]
+            .into_iter()
+            .any(|kind| IsWellKnownSid(sid, kind) != 0),
+            administrator: false,
+        };
+        let count = (*groups.as_ptr().cast::<TOKEN_GROUPS>()).GroupCount as usize;
+        let offset = std::mem::offset_of!(TOKEN_GROUPS, Groups);
+        if count > (size_of_val(groups.as_slice()) - offset) / size_of::<SID_AND_ATTRIBUTES>() {
+            return None;
+        }
+        let first = groups
+            .as_ptr()
+            .byte_add(offset)
+            .cast::<SID_AND_ATTRIBUTES>();
+        for group in std::slice::from_raw_parts(first, count) {
+            if group.Sid.is_null() || IsValidSid(group.Sid) == 0 {
+                return None;
+            }
+            // A UAC-filtered administrator SID is deny-only, not absent.
+            account.administrator |= IsWellKnownSid(group.Sid, WinBuiltinAdministratorsSid) != 0;
+            account.service |= IsWellKnownSid(group.Sid, WinServiceSid) != 0;
+        }
+        Some(account)
+    }
+}
+
+pub(super) fn user_session() -> bool {
+    current_account().is_some_and(|account| account.user_session())
+}
+
+pub(super) fn ordinary_user() -> bool {
+    current_account().is_some_and(|account| account.shell_allowed())
 }
 
 pub(super) fn command() -> io::Result<CommandBuilder> {
@@ -314,6 +404,52 @@ impl Drop for Process {
 mod tests {
     use super::*;
     use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::JobObjects::IsProcessInJob};
+
+    #[test]
+    fn current_process_token_is_readable_without_elevation() {
+        let account = current_account().expect("query own process identity");
+        assert_eq!(account.shell_allowed(), ordinary_user());
+        assert_eq!(account.user_session(), user_session());
+    }
+
+    #[test]
+    fn no_remote_terminal_for_service_elevated_or_filtered_admin_tokens() {
+        let regular = || Account {
+            session: 1,
+            ..Default::default()
+        };
+        assert!(regular().shell_allowed());
+        for account in [
+            Account {
+                service: true,
+                ..regular()
+            },
+            Account {
+                session: 0,
+                ..regular()
+            },
+            Account {
+                session: u32::MAX,
+                ..regular()
+            },
+        ] {
+            assert!(!account.user_session());
+            assert!(!account.shell_allowed());
+        }
+        for account in [
+            Account {
+                elevated: true,
+                ..regular()
+            },
+            Account {
+                administrator: true,
+                ..regular()
+            },
+        ] {
+            assert!(account.user_session());
+            assert!(!account.shell_allowed());
+        }
+    }
 
     #[test]
     fn shell_is_in_its_job_and_failed_assignment_terminates_the_child() -> io::Result<()> {

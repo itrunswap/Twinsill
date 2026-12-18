@@ -23,7 +23,7 @@ Windows 的独立 Opus 依赖 `audiopus_sys` 需要 CMake 编译。可单独安�
 ```powershell
 rustup override set 1.96.0
 $env:LK_CUSTOM_WEBRTC = & .\tools\m1\prepare-windows.ps1
-cargo build --locked --release -p nexdesk-agent -p nexdesk-ffi -p nexdesk-cli
+cargo build --locked --release -p nexdesk-agent -p nexdesk-ffi -p nexdesk-cli -p nexdesk-service
 $native = (Resolve-Path target\release).Path
 
 Push-Location apps\desktop
@@ -32,6 +32,7 @@ flutter build windows --release --no-pub
 $bundle = 'build\windows\x64\runner\Release'
 Copy-Item -LiteralPath @(
     "$native\twinsill-agent.exe",
+    "$native\twinsill-service.exe",
     "$native\nexdesk_ffi.dll",
     "$native\twinsill-cli.exe"
 ) -Destination $bundle
@@ -53,8 +54,8 @@ Get-FileHash 'target\Twinsill-Desktop-Windows-x64.zip' -Algorithm SHA256
 默认版包含 Native UDP 和 WebRTC，可在「设置 → 网络与代理」手动选择。纯 Native UDP 版支持局域网及 ID 连接的 UDP 打洞和 TURN UDP 中继。M1 浏览器预览及 WebRTC 会话由默认版提供。Flutter 使用同一套桌面界面，构建变体由随包分发的 Rust 文件决定。
 
 ```powershell
-cargo build --locked --release --no-default-features -p nexdesk-agent -p nexdesk-ffi -p nexdesk-cli --target-dir target/native-only
-cargo tree --locked --no-default-features -p nexdesk-agent -p nexdesk-ffi -p nexdesk-cli
+cargo build --locked --release --no-default-features -p nexdesk-agent -p nexdesk-ffi -p nexdesk-cli -p nexdesk-service --target-dir target/native-only
+cargo tree --locked --no-default-features -p nexdesk-agent -p nexdesk-ffi -p nexdesk-cli -p nexdesk-service
 $env:CARGO_TARGET_DIR = (Resolve-Path target/native-only).Path
 $flutterRoot = Split-Path (Split-Path (Get-Command flutter.bat).Source)
 .\tools\m1\build-windows-preview.ps1 -FlutterRoot $flutterRoot -Configuration Release -NativeOnly -SkipCargo
@@ -215,6 +216,6 @@ macOS 预览包使用 ad hoc 签名。遇到辅助功能或录屏授权失效时
 
 正式标签构建和 `draft_commit` 都要求完整签名配置。只想验证分支时，手动运行工作流，选择分支，填写与源码一致的版本号并勾选 `preview_only`。此模式仅保存 Actions 产物，不需要草稿，也不上传到发行页。四项 Secrets 均为空时才会使用一次性测试密钥。部分配置缺失时工作流会报错。
 
-四种桌面目标各提供便携包和安装包。Windows 使用 Inno Setup 6 打包并在临时目录静默安装、逐文件校验和卸载。macOS 使用 `pkgbuild`，Linux 使用 `dpkg-deb`，两者都解开安装包与原始便携版比对并运行 CLI 检查。Windows 和 Linux 另有自托管包。
+四种桌面目标各提供便携包和安装包。Windows 使用 Inno Setup 6 打包并以 `/CURRENTUSER` 在临时目录静默安装、逐文件校验和卸载。安装范围只影响文件和快捷方式。[服务状态工具](unattended-service.md)只查询本机状态。macOS 使用 `pkgbuild`，Linux 使用 `dpkg-deb`，两者都解开安装包与原始便携版比对并运行 CLI 检查。Windows 和 Linux 另有自托管包。
 
 汇总任务会校验十四个包并生成 `SHA256SUMS.txt`。仅重建 Linux、单独更新 macOS 或跳过 Windows 时，清单会同时覆盖草稿中保留的平台包。各平台构建任务保持只读。版本检查和汇总任务使用 `contents: write` 读取草稿，只有最终上传任务会更新草稿。公开发布前仍需核对[发行资产清单](releases/1.0.3.md#发行资产)和工作流结果。macOS 脚本另外生成两个 ZIP 的校验文件。Windows 用户可用 `Get-FileHash -Algorithm SHA256 -LiteralPath <下载文件>` 核对所下载的归档。发布后从公开发行页复查下载地址和校验文件。

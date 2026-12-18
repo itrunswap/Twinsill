@@ -1996,6 +1996,7 @@ fn status(error: SessionError) -> u32 {
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum LocalOperation {
     BuildInfo,
+    ServiceStatus,
     DirectoryHealth {
         origin: String,
     },
@@ -2153,6 +2154,10 @@ fn workspace_snapshot(settings: WorkspacePreferences) -> Value {
 }
 
 fn local_operation(operation: LocalOperation) -> Result<Value, StoreError> {
+    // Read-only system diagnostics must not open a user profile or vault.
+    if matches!(operation, LocalOperation::ServiceStatus) {
+        return Ok(json!(nexdesk_service::status().as_str()));
+    }
     if matches!(operation, LocalOperation::BuildInfo) {
         return Ok(json!({
             "version": option_env!("NEXDESK_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
@@ -2214,6 +2219,7 @@ fn local_operation(operation: LocalOperation) -> Result<Value, StoreError> {
     };
     match operation {
         LocalOperation::BuildInfo
+        | LocalOperation::ServiceStatus
         | LocalOperation::DirectoryPresence { .. }
         | LocalOperation::DirectoryHealth { .. }
         | LocalOperation::SetPreventSleep { .. }
@@ -2380,6 +2386,29 @@ pub(crate) unsafe fn write_json(value: &impl Serialize, output: *mut u8, capacit
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_diagnostics_are_read_only_and_report_a_known_state() {
+        let request = serde_json::from_value(json!({"operation":"service_status"})).unwrap();
+        let status = local_operation(request).unwrap();
+        assert!(matches!(
+            status.as_str(),
+            Some(
+                "running"
+                    | "stopped"
+                    | "paused"
+                    | "pending"
+                    | "not_installed"
+                    | "unavailable"
+                    | "access_denied"
+                    | "unsupported"
+            )
+        ));
+        assert!(
+            serde_json::from_value::<LocalOperation>(json!({"operation":"install_service"}))
+                .is_err()
+        );
+    }
 
     #[test]
     fn only_ready_view_grants_can_request_control() {

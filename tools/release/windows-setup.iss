@@ -16,7 +16,9 @@ VersionInfoVersion={#AppVersion}.0
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
-DefaultDirName={localappdata}\Programs\Twinsill
+PrivilegesRequiredOverridesAllowed=dialog
+; Scope applies to files and shortcuts only. The receiver runs as the signed-in user.
+DefaultDirName={autopf}\Twinsill
 DisableProgramGroupPage=yes
 SetupIconFile=..\..\apps\desktop\windows\runner\resources\app_icon.ico
 UninstallDisplayIcon={app}\twinsill_desktop.exe
@@ -33,5 +35,5 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{userprograms}\Twinsill"; Filename: "{app}\twinsill_desktop.exe"; WorkingDir: "{app}"
-Name: "{userdesktop}\Twinsill"; Filename: "{app}\twinsill_desktop.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autoprograms}\Twinsill"; Filename: "{app}\twinsill_desktop.exe"; WorkingDir: "{app}"
+Name: "{autodesktop}\Twinsill"; Filename: "{app}\twinsill_desktop.exe"; WorkingDir: "{app}"; Tasks: desktopicon
