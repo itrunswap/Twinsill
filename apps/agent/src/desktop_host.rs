@@ -1451,7 +1451,7 @@ impl DesktopHost {
         self.persistent.then(|| {
             tokio::task::spawn_blocking(move || {
                 let mode = if directory { "id" } else { "lan" };
-                let _ = nexdesk_store::Store::open()
+                let _ = nexdesk_store::Store::shared()
                     .and_then(|store| store.record_session("incoming", mode, outcome));
             })
         })
@@ -1660,7 +1660,11 @@ impl DesktopHost {
             .spawn(move || {
                 let mut stdin = io::stdin().lock();
                 let mut line = Vec::with_capacity(256);
-                while read_command(&mut stdin, &mut line) {
+                while let Some(size) = read_command(&mut stdin, &mut line) {
+                    if size == CommandSize::TooLarge {
+                        report(json!({"error":"command_too_large"}));
+                        continue;
+                    }
                     let command = serde_json::from_slice::<LocalCommand>(&line);
                     zeroize::Zeroize::zeroize(line.as_mut_slice());
                     if let Ok(command) = command
@@ -1675,9 +1679,197 @@ impl DesktopHost {
             let _ = shutdown.send(true);
             return;
         }
-        tokio::spawn(async move {
+        // A single ordered worker owns ManagedReceivers. Never wait for
+        // settings, credential rotation or display probes in the approval loop.
+        let (settings, mut queued) = mpsc::channel(16);
+        let mut shutdown_in = shutdown.subscribe();
+        let owner = self.clone();
+        let worker = tokio::spawn(async move {
             let mut receivers = managed.then(ManagedReceivers::default);
-            let mut shutdown_in = shutdown.subscribe();
+            while let Some(command) = queued.recv().await {
+                match command {
+                    LocalCommand::ApplySettings { config } => {
+                        if let Some(receivers) = &mut receivers {
+                            receivers.apply(&owner, &host, *config).await;
+                        }
+                    }
+                    LocalCommand::SettingsStatus { request } => {
+                        if let Some(status) = receivers
+                            .as_ref()
+                            .and_then(|state| state.settings_status(request))
+                        {
+                            report(status);
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
+                    LocalCommand::PermissionStatus { request } => {
+                        if managed {
+                            // A slow TCC service must not hold up approval or revocation.
+                            tokio::task::spawn_blocking(move || {
+                                let mut event = crate::mac_permission_status();
+                                event["event"] = json!("permission_status");
+                                event["request"] = json!(request);
+                                report(event);
+                            });
+                        }
+                    }
+                    LocalCommand::RefreshSource { request, source } => {
+                        if let Some(receivers) = &mut receivers {
+                            receivers.refresh_source(&owner, request, source).await;
+                        }
+                    }
+                    LocalCommand::RevokeController {
+                        request,
+                        scope,
+                        identity,
+                    } => {
+                        let owner = owner.clone();
+                        let result = tokio::task::spawn_blocking(move || {
+                            let _guard = owner
+                                .trust_changes
+                                .lock()
+                                .map_err(|_| nexdesk_store::StoreError::Invalid)?;
+                            let identity = ControllerIdentity::parse(&identity)?;
+                            nexdesk_store::Store::shared()?.revoke_controller(&scope, &identity)?;
+                            owner.revoke_controller(&scope, &identity)
+                        })
+                        .await;
+                        let ok = matches!(result, Ok(Ok(())));
+                        report(json!({"event":"settings_result", "request":request, "ok":ok}));
+                    }
+                    LocalCommand::Configure { source, path } => {
+                        let selected = tokio::task::spawn_blocking(move || {
+                            let target = capture_target(&source)?;
+                            let root = if path.is_empty() {
+                                None
+                            } else {
+                                Some(Arc::new(Root::open(&PathBuf::from(path)).ok()?))
+                            };
+                            Some((target, root))
+                        })
+                        .await;
+                        if let Ok(Some((target, root))) = selected {
+                            owner.configure_shared(Some(Some(target)), Some(root));
+                            report(json!({"event":"configure_result", "ok":true}));
+                        } else {
+                            report(json!({"event":"configure_result", "ok":false}));
+                        }
+                    }
+                    LocalCommand::SetSource { source } => {
+                        let selection = source.clone();
+                        if let Ok(Some(target)) =
+                            tokio::task::spawn_blocking(move || capture_target(&selection)).await
+                        {
+                            owner.configure_shared(Some(Some(target)), None);
+                            report(json!({"event":"source_result", "source":source, "ok":true}));
+                        } else {
+                            report(json!({"event":"source_result", "source":source, "ok":false}));
+                        }
+                    }
+                    #[cfg(debug_assertions)]
+                    LocalCommand::FixtureDropTransport => {
+                        if !owner.persistent {
+                            owner
+                                .fixture_drop
+                                .send_modify(|value| *value = value.wrapping_add(1));
+                        }
+                    }
+                    LocalCommand::Rotate {
+                        directory,
+                        request,
+                        password,
+                    } => {
+                        let chosen = password
+                            .map(|password| {
+                                let password = zeroize::Zeroizing::new(password);
+                                AccessCode::parse(password.as_bytes())
+                            })
+                            .transpose();
+                        let Ok(chosen) = chosen else {
+                            if let Some(request) = request {
+                                report(
+                                    json!({"event":"settings_result", "request":request, "error":"invalid_code"}),
+                                );
+                            }
+                            continue;
+                        };
+                        let config_host = host.clone();
+                        let persist = owner.persistent;
+                        match tokio::task::spawn_blocking(move || {
+                            config_host.rotate(persist, directory, chosen)
+                        })
+                        .await
+                        {
+                            Ok(Ok(code)) => {
+                                owner.revoke_mode(directory);
+                                report(
+                                    json!({"event":"code", "code":code_text(&code), "directory":directory}),
+                                );
+                                if let Some(request) = request {
+                                    report(
+                                        json!({"event":"settings_result", "request":request, "ok":true}),
+                                    );
+                                }
+                            }
+                            _ if request.is_some() => report(
+                                json!({"event":"settings_result", "request":request, "error":"credential_store"}),
+                            ),
+                            _ => report(json!({"event":"issue", "code":"credential_store"})),
+                        }
+                    }
+                    LocalCommand::PasswordPolicy {
+                        directory,
+                        mode,
+                        password,
+                        request,
+                    } => {
+                        let password = password
+                            .map(|password| {
+                                let password = zeroize::Zeroizing::new(password);
+                                ConnectionSecret::parse(
+                                    password.as_bytes(),
+                                    CredentialKind::Security,
+                                )
+                            })
+                            .transpose();
+                        if !owner.persistent {
+                            report(
+                                json!({"event":"settings_result", "request":request, "error":"credential_store"}),
+                            );
+                            continue;
+                        }
+                        let Ok(password) = password else {
+                            report(
+                                json!({"event":"settings_result", "request":request, "error":"invalid_security_password"}),
+                            );
+                            continue;
+                        };
+                        let config_host = host.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            config_host.configure_authentication(directory, mode, password)
+                        })
+                        .await
+                        {
+                            Ok(Ok((mode, configured))) => {
+                                owner.revoke_mode(directory);
+                                report_password_policy(directory, mode, configured);
+                                report(
+                                    json!({"event":"settings_result", "request":request, "ok":true}),
+                                );
+                            }
+                            _ => report(
+                                json!({"event":"settings_result", "request":request, "error":"credential_store"}),
+                            ),
+                        }
+                    }
+                    LocalCommand::ReloadDirectoryProxy => {
+                        host.proxy_revision.send_replace(());
+                    }
+                    _ => unreachable!("urgent commands are handled by the dispatcher"),
+                }
+            }
+        });
+        tokio::spawn(async move {
             loop {
                 let command = tokio::select! {
                     _ = shutdown_in.changed() => None,
@@ -1719,185 +1911,18 @@ impl DesktopHost {
                     Some(LocalCommand::AbortFileTransfer { session }) => {
                         self.abort_file_transfer(session);
                     }
-                    Some(LocalCommand::ApplySettings { config }) => {
-                        if let Some(receivers) = &mut receivers {
-                            receivers.apply(&self, &host, *config).await;
-                        }
-                    }
-                    Some(LocalCommand::SettingsStatus { request }) => {
-                        if let Some(status) = receivers
-                            .as_ref()
-                            .and_then(|state| state.settings_status(request))
-                        {
-                            report(status);
-                        }
-                    }
-                    #[cfg(target_os = "macos")]
-                    Some(LocalCommand::PermissionStatus { request }) => {
-                        if managed {
-                            // A slow TCC service must not hold up approval or revocation.
-                            tokio::task::spawn_blocking(move || {
-                                let mut event = crate::mac_permission_status();
-                                event["event"] = json!("permission_status");
-                                event["request"] = json!(request);
-                                report(event);
-                            });
-                        }
-                    }
-                    Some(LocalCommand::RefreshSource { request, source }) => {
-                        if let Some(receivers) = &mut receivers {
-                            receivers.refresh_source(&self, request, source).await;
-                        }
-                    }
-                    Some(LocalCommand::RevokeController {
-                        request,
-                        scope,
-                        identity,
-                    }) => {
-                        let owner = self.clone();
-                        let result = tokio::task::spawn_blocking(move || {
-                            let _guard = owner
-                                .trust_changes
-                                .lock()
-                                .map_err(|_| nexdesk_store::StoreError::Invalid)?;
-                            let identity = ControllerIdentity::parse(&identity)?;
-                            nexdesk_store::Store::open()?.revoke_controller(&scope, &identity)?;
-                            owner.revoke_controller(&scope, &identity)
-                        })
-                        .await;
-                        let ok = matches!(result, Ok(Ok(())));
-                        report(json!({"event":"settings_result", "request":request, "ok":ok}));
-                    }
-                    Some(LocalCommand::Configure { source, path }) => {
-                        let selected = tokio::task::spawn_blocking(move || {
-                            let target = capture_target(&source)?;
-                            let root = if path.is_empty() {
-                                None
-                            } else {
-                                Some(Arc::new(Root::open(&PathBuf::from(path)).ok()?))
-                            };
-                            Some((target, root))
-                        })
-                        .await;
-                        if let Ok(Some((target, root))) = selected {
-                            self.configure_shared(Some(Some(target)), Some(root));
-                            report(json!({"event":"configure_result", "ok":true}));
-                        } else {
-                            report(json!({"event":"configure_result", "ok":false}));
-                        }
-                    }
-                    Some(LocalCommand::SetSource { source }) => {
-                        let selection = source.clone();
-                        if let Ok(Some(target)) =
-                            tokio::task::spawn_blocking(move || capture_target(&selection)).await
-                        {
-                            self.configure_shared(Some(Some(target)), None);
-                            report(json!({"event":"source_result", "source":source, "ok":true}));
-                        } else {
-                            report(json!({"event":"source_result", "source":source, "ok":false}));
-                        }
-                    }
-                    #[cfg(debug_assertions)]
-                    Some(LocalCommand::FixtureDropTransport) => {
-                        if !self.persistent {
-                            self.fixture_drop
-                                .send_modify(|value| *value = value.wrapping_add(1));
-                        }
-                    }
-                    Some(LocalCommand::Rotate {
-                        directory,
-                        request,
-                        password,
-                    }) => {
-                        let chosen = password
-                            .map(|password| {
-                                let password = zeroize::Zeroizing::new(password);
-                                AccessCode::parse(password.as_bytes())
-                            })
-                            .transpose();
-                        let Ok(chosen) = chosen else {
-                            if let Some(request) = request {
-                                report(
-                                    json!({"event":"settings_result", "request":request, "error":"invalid_code"}),
-                                );
-                            }
-                            continue;
-                        };
-                        let owner = host.clone();
-                        let persist = self.persistent;
-                        match tokio::task::spawn_blocking(move || {
-                            owner.rotate(persist, directory, chosen)
-                        })
-                        .await
-                        {
-                            Ok(Ok(code)) => {
-                                self.revoke_mode(directory);
-                                report(
-                                    json!({"event":"code", "code":code_text(&code), "directory":directory}),
-                                );
-                                if let Some(request) = request {
-                                    report(
-                                        json!({"event":"settings_result", "request":request, "ok":true}),
-                                    );
-                                }
-                            }
-                            _ if request.is_some() => report(
-                                json!({"event":"settings_result", "request":request, "error":"credential_store"}),
-                            ),
-                            _ => report(json!({"event":"issue", "code":"credential_store"})),
-                        }
-                    }
-                    Some(LocalCommand::PasswordPolicy {
-                        directory,
-                        mode,
-                        password,
-                        request,
-                    }) => {
-                        let password = password
-                            .map(|password| {
-                                let password = zeroize::Zeroizing::new(password);
-                                ConnectionSecret::parse(
-                                    password.as_bytes(),
-                                    CredentialKind::Security,
-                                )
-                            })
-                            .transpose();
-                        if !self.persistent {
-                            report(
-                                json!({"event":"settings_result", "request":request, "error":"credential_store"}),
-                            );
-                            continue;
-                        }
-                        let Ok(password) = password else {
-                            report(
-                                json!({"event":"settings_result", "request":request, "error":"invalid_security_password"}),
-                            );
-                            continue;
-                        };
-                        let owner = host.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            owner.configure_authentication(directory, mode, password)
-                        })
-                        .await
-                        {
-                            Ok(Ok((mode, configured))) => {
-                                self.revoke_mode(directory);
-                                report_password_policy(directory, mode, configured);
-                                report(
-                                    json!({"event":"settings_result", "request":request, "ok":true}),
-                                );
-                            }
-                            _ => report(
-                                json!({"event":"settings_result", "request":request, "error":"credential_store"}),
-                            ),
-                        }
-                    }
-                    Some(LocalCommand::ReloadDirectoryProxy) => {
-                        host.proxy_revision.send_replace(());
-                    }
                     Some(LocalCommand::Stop) | None => break,
+                    Some(command) => match settings.try_send(command) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            report(json!({"error":"command_queue_full"}))
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                    },
                 }
             }
+            worker.abort();
+            let _ = worker.await;
             // Let a pending disconnect lock finish before signalling shutdown.
             if let Some(lock) = self.revoke_with_lock(nexdesk_platform::lock_screen) {
                 let _ = lock.await;
@@ -1927,23 +1952,29 @@ impl Drop for Prompt<'_> {
     }
 }
 
-fn read_command(stdin: &mut impl BufRead, line: &mut Vec<u8>) -> bool {
+#[derive(Debug, PartialEq)]
+enum CommandSize {
+    Valid,
+    TooLarge,
+}
+
+fn read_command(stdin: &mut impl BufRead, line: &mut Vec<u8>) -> Option<CommandSize> {
     loop {
-        let Ok(bytes) = stdin.fill_buf() else {
-            return false;
-        };
+        let bytes = stdin.fill_buf().ok()?;
         if bytes.is_empty() {
-            return false;
+            return None;
         }
         let newline = bytes.iter().position(|byte| *byte == b'\n');
         let length = newline.map_or(bytes.len(), |i| i + 1);
         if line.len() + length > 12 * 1024 {
-            return false;
+            zeroize::Zeroize::zeroize(line);
+            stdin.skip_until(b'\n').ok()?;
+            return Some(CommandSize::TooLarge);
         }
         line.extend_from_slice(&bytes[..length]);
         stdin.consume(length);
         if newline.is_some() {
-            return true;
+            return Some(CommandSize::Valid);
         }
     }
 }
@@ -2003,6 +2034,28 @@ fn code_text(code: &AccessCode) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_command_drains_only_that_line() {
+        let mut input = vec![b'x'; 32 * 1024];
+        input.extend_from_slice(b"\n{\"command\":\"revoke\"}\n");
+        let mut stdin = io::BufReader::with_capacity(127, input.as_slice());
+        let mut line = Vec::new();
+        assert_eq!(
+            read_command(&mut stdin, &mut line),
+            Some(CommandSize::TooLarge)
+        );
+        assert!(line.is_empty());
+        assert_eq!(
+            read_command(&mut stdin, &mut line),
+            Some(CommandSize::Valid)
+        );
+        assert!(matches!(
+            serde_json::from_slice(&line),
+            Ok(LocalCommand::Revoke)
+        ));
+        assert_eq!(read_command(&mut stdin, &mut line), None);
+    }
 
     #[test]
     fn source_refresh_preserves_file_sessions_and_waits_for_video() -> Result<(), StatusCode> {

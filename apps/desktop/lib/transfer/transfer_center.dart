@@ -127,6 +127,7 @@ final class TransferCenter extends ChangeNotifier {
     : this._(
         desktop?.collaboration?.request,
         desktop?.collaboration?.inspect,
+        revision: desktop?.infoRevision,
         readDownloadRoot: desktop == null
             ? null
             : () async {
@@ -144,13 +145,21 @@ final class TransferCenter extends ChangeNotifier {
   TransferCenter.withTransport(
     TransferRequest request,
     TransferInspect inspect, {
+    int? Function(int)? revision,
     Duration Function()? elapsed,
     bool? workspace,
-  }) : this._(request, inspect, elapsed: elapsed, workspace: workspace);
+  }) : this._(
+         request,
+         inspect,
+         revision: revision,
+         elapsed: elapsed,
+         workspace: workspace,
+       );
 
   TransferCenter._(
     this._request,
     this._inspect, {
+    this._revision,
     Duration Function()? elapsed,
     this._readDownloadRoot,
     Stream<String>? downloadRootChanges,
@@ -171,6 +180,9 @@ final class TransferCenter extends ChangeNotifier {
   static const _windowPortName = 'dev.nexdesk.transfer_center';
   final TransferRequest? _request;
   final TransferInspect? _inspect;
+  final int? Function(int)? _revision;
+  final _revisions = <int, int>{};
+  final _confirmMissing = <int, Map<String, Object?>>{};
   final Duration Function() _clock;
   final Future<String?> Function()? _readDownloadRoot;
   late final StreamSubscription<String>? _rootEvents;
@@ -347,6 +359,9 @@ final class TransferCenter extends ChangeNotifier {
     } else {
       _owners[owner] = next;
     }
+    // A new subscriber also needs the current snapshot for existing viewers.
+    _revisions.clear();
+    _confirmMissing.clear();
     final previous = Map.of(_sessions);
     _sessions
       ..clear()
@@ -384,16 +399,29 @@ final class TransferCenter extends ChangeNotifier {
   void _poll() {
     final snapshots = <int, Map<String, Object?>>{};
     for (final target in _sessions.values) {
+      final revision = _revision?.call(target.viewer);
+      final confirmation = _confirmMissing.remove(target.viewer);
+      if (revision != null && _revisions[target.viewer] == revision) {
+        // A disappearing job needs two observations. A stable revision
+        // confirms the last snapshot without another FFI allocation.
+        if (confirmation != null) snapshots[target.viewer] = confirmation;
+        continue;
+      }
       final info = _inspect!(target.viewer);
+      if (revision != null && info.isNotEmpty) {
+        _revisions[target.viewer] = revision;
+      }
       snapshots[target.viewer] = {
         'tasks': info['tasks'],
         'local_root': info['local_root'],
       };
     }
+    if (snapshots.isEmpty && _sessions.isNotEmpty) return;
     for (final MapEntry(key: owner, value: targets) in _owners.entries) {
-      if (owner is SendPort) {
+      if (owner is SendPort && targets.keys.any(snapshots.containsKey)) {
         owner.send({
-          for (final viewer in targets.keys) viewer: snapshots[viewer],
+          for (final viewer in targets.keys)
+            if (snapshots.containsKey(viewer)) viewer: snapshots[viewer],
         });
       }
     }
@@ -454,7 +482,11 @@ final class TransferCenter extends ChangeNotifier {
         for (final task in tasksFor(target.viewer)) {
           if (task._nativeId case final id?
               when !task.terminal && !seen.contains(id)) {
-            if (++task._missing >= 2) _fail(task, 'disconnected');
+            if (++task._missing >= 2) {
+              _fail(task, 'disconnected');
+            } else if (_revisions.containsKey(target.viewer)) {
+              _confirmMissing[target.viewer] = snapshot.cast<String, Object?>();
+            }
           }
         }
         _hidden.removeWhere(

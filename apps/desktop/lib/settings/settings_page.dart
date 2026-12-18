@@ -1061,7 +1061,7 @@ class SettingsPage extends StatelessWidget {
         Padding(
           padding: const EdgeInsets.only(top: NdSpace.md),
           child: Text(
-            '界面使用 Inter 和 HarmonyOS Sans SC 字体。',
+            '西文和数字使用 Inter，中文使用系统字体。',
             style: NdTextStyle.caption.copyWith(color: context.nd.textMuted),
           ),
         ),

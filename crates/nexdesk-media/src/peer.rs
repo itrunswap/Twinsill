@@ -2317,7 +2317,7 @@ fn valid_candidate(line: &str, routed: bool, relay_only: bool) -> bool {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(PartialEq, Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct MediaStats {
     pub transport_engine: TransportEngine,
@@ -2401,7 +2401,7 @@ pub enum TransportEngine {
     NativeUdp,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(PartialEq, Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoLimitation {
     None,
@@ -2410,7 +2410,7 @@ pub enum VideoLimitation {
     Other,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(PartialEq, Clone, Debug, Deserialize, Serialize)]
 pub struct IcePathStats {
     pub protocol: String,
     /// The selected local relay candidate's client-to-TURN transport.

@@ -285,7 +285,7 @@ private final class HostNoticeWindows {
            let arguments = call.arguments as? [String: Any],
            let revision = arguments["revision"] as? Int,
            revision > 0, revision <= self.revision, revision >= self.lastSizedRevision,
-           let height = arguments["height"] as? Int, (1...4096).contains(height) {
+           let height = arguments["height"] as? Int, (1...8192).contains(height) {
           self.lastSizedRevision = revision
           self.layout(height: CGFloat(height))
         }
@@ -1295,7 +1295,8 @@ private final class RemoteTexture: NSObject, FlutterTexture {
     let dimensions = backend.dimensions(viewer)
     let width = UInt32(dimensions >> 32)
     let height = UInt32(truncatingIfNeeded: dimensions)
-    guard width > 0, height > 0, width <= 4096, height <= 4096 else { return nil }
+    guard width > 0, height > 0, width <= 8192, height <= 8192,
+          width * height <= 8192 * 4320 else { return nil }
     guard let image = sourcePool.buffer(width: Int(width), height: Int(height)),
           CVPixelBufferLockBaseAddress(image, []) == kCVReturnSuccess else { return nil }
     defer { CVPixelBufferUnlockBaseAddress(image, []) }
@@ -1382,7 +1383,8 @@ private final class RemoteTextureChannel {
             let sw = args["sourceWidth"] as? Int, let sh = args["sourceHeight"] as? Int,
             let tw = args["targetWidth"] as? Int, let th = args["targetHeight"] as? Int,
             let shadows = args["liftShadows"] as? Bool,
-            [sw, sh, tw, th].allSatisfy({ (0...4096).contains($0) }) else { result(false); return }
+            [sw, sh, tw, th].allSatisfy({ (0...8192).contains($0) }),
+            sw * sh <= 8192 * 4320, tw * th <= 8192 * 4320 else { result(false); return }
       let settings = VideoPresentation(sourceWidth: sw, sourceHeight: sh, targetWidth: tw,
                                        targetHeight: th, liftShadows: shadows)
       registration.texture.configure(settings)

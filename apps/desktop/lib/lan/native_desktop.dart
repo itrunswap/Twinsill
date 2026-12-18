@@ -133,6 +133,13 @@ interface class NativeDesktop {
             _Read
           >('nexdesk_m2_info') {
     _snapshot = _json?.open('nexdesk_m2_info_snapshot');
+    const symbol = 'nexdesk_m2_info_revision';
+    _revision = library.providesSymbol(symbol)
+        ? library.lookupFunction<
+            ffi.Uint64 Function(ffi.Uint64),
+            int Function(int)
+          >(symbol)
+        : null;
   }
 
   final NativePreview preview;
@@ -241,6 +248,9 @@ interface class NativeDesktop {
   final _Read _info;
   final NativeJson? _json;
   late final JsonOpen? _snapshot;
+  late final int Function(int)? _revision;
+
+  int? infoRevision(int viewer) => _revision?.call(viewer);
 
   bool get supportsDirectory => _directory != null;
 
@@ -488,7 +498,7 @@ interface class NativeDesktop {
     final wire = request['operation'] == 'set_recent_group'
         ? {...request, 'operation': 'recent_group'}
         : request;
-    return Isolate.run(() => _localOperation(path, wire));
+    return _LocalWorker.forPath(path).request(wire);
   }
 }
 
@@ -538,8 +548,97 @@ extension NativeDesktopTransferHistory on NativeDesktop {
   }
 }
 
-Object? _localOperation(String path, Map<String, Object?> request) {
-  final library = ffi.DynamicLibrary.open(path);
+// Each Flutter engine lazily starts one worker. Calls share the library and
+// symbol bindings. No native handles or credential buffers cross isolates.
+final class _LocalWorker {
+  static final _workers = <String, _LocalWorker>{};
+  static _LocalWorker forPath(String path) =>
+      _workers.putIfAbsent(path, () => _LocalWorker(path));
+
+  final _ready = Completer<SendPort>();
+  final _pending = <int, Completer<Object?>>{};
+  final _events = ReceivePort();
+  int _next = 0;
+  bool _closed = false;
+
+  _LocalWorker(String path) {
+    void close() {
+      if (_closed) return;
+      _closed = true;
+      _workers.remove(path);
+      _events.close();
+      final error = LocalSettingsIssue('unavailable');
+      if (!_ready.isCompleted) _ready.completeError(error);
+      for (final reply in _pending.values) {
+        reply.completeError(error);
+      }
+      _pending.clear();
+    }
+
+    _events.listen((message) {
+      switch (message) {
+        case final SendPort port:
+          _ready.complete(port);
+        case (final int id, final String? error, final Object? value):
+          final reply = _pending.remove(id);
+          if (error == null) {
+            reply?.complete(value);
+          } else {
+            reply?.completeError(LocalSettingsIssue(error));
+          }
+        default:
+          close();
+      }
+    });
+    unawaited(
+      Isolate.spawn(
+        _run,
+        (path, _events.sendPort),
+        onExit: _events.sendPort,
+        onError: _events.sendPort,
+        debugName: 'twinsill-local',
+      ).then<void>((_) {}, onError: (Object _) => close()),
+    );
+  }
+
+  Future<Object?> request(Map<String, Object?> request) async {
+    final port = await _ready.future;
+    if (_closed) throw LocalSettingsIssue('unavailable');
+    final id = ++_next;
+    final reply = _pending[id] = Completer<Object?>();
+    try {
+      port.send((id, request));
+      return await reply.future;
+    } finally {
+      _pending.remove(id);
+    }
+  }
+
+  static Future<void> _run((String, SendPort) start) async {
+    final (path, reply) = start;
+    final library = ffi.DynamicLibrary.open(path);
+    final requests = ReceivePort();
+    try {
+      final execute = _bindLocal(library);
+      reply.send(requests.sendPort);
+      await for (final message in requests) {
+        final (id, request) = message as (int, Map<String, Object?>);
+        try {
+          reply.send((id, null, execute(request)));
+        } on LocalSettingsIssue catch (error) {
+          reply.send((id, error.code, null));
+        } catch (_) {
+          reply.send((id, 'invalid_request', null));
+        }
+      }
+    } finally {
+      requests.close();
+      library.close();
+    }
+  }
+}
+
+Object? Function(Map<String, Object?>) _bindLocal(ffi.DynamicLibrary library) {
   final json = NativeJson.tryLoad(library);
   final snapshot = json?.exchange('nexdesk_m2_local_snapshot');
   final exchange = snapshot != null
@@ -553,29 +652,33 @@ Object? _localOperation(String path, Map<String, Object?> request) {
           ),
           _Local
         >('nexdesk_m2_local');
-  final bytes = utf8.encode(jsonEncode(request));
-  return using((arena) {
-    final input = _bytes(arena, bytes);
-    try {
-      Map<String, Object?>? reply;
-      if (snapshot != null) {
-        reply = json?.read(snapshot(input, bytes.length));
-      } else if (exchange != null) {
-        const capacity = 64 * 1024;
-        final result = arena<ffi.Uint8>(capacity);
-        final count = exchange(input, bytes.length, result, capacity);
-        if (count != 0) reply = decodeNativeJson(result, count);
+  return (request) {
+    final bytes = utf8.encode(jsonEncode(request));
+    return using((arena) {
+      final input = _bytes(arena, bytes);
+      try {
+        Map<String, Object?>? reply;
+        if (snapshot != null) {
+          reply = json?.read(snapshot(input, bytes.length));
+        } else if (exchange != null) {
+          const capacity = 64 * 1024;
+          final result = arena<ffi.Uint8>(capacity);
+          final count = exchange(input, bytes.length, result, capacity);
+          if (count != 0) reply = decodeNativeJson(result, count);
+        }
+        if (reply == null) throw LocalSettingsIssue('invalid_request');
+        if (reply['error'] case final String code) {
+          throw LocalSettingsIssue(code);
+        }
+        return reply['ok'];
+      } finally {
+        if (bytes.isNotEmpty) {
+          input.asTypedList(bytes.length).fillRange(0, bytes.length, 0);
+          bytes.fillRange(0, bytes.length, 0);
+        }
       }
-      if (reply == null) throw LocalSettingsIssue('invalid_request');
-      if (reply['error'] case final String code) throw LocalSettingsIssue(code);
-      return reply['ok'];
-    } finally {
-      if (bytes.isNotEmpty) {
-        input.asTypedList(bytes.length).fillRange(0, bytes.length, 0);
-        bytes.fillRange(0, bytes.length, 0);
-      }
-    }
-  });
+    });
+  };
 }
 
 ffi.Pointer<ffi.Uint8> _bytes(Arena arena, List<int> bytes) {

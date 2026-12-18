@@ -115,7 +115,7 @@ apps/desktop/lib/ui/
 
 #### 桌面发布字体
 
-桌面端内嵌 Inter 4.1 和 HarmonyOS Sans SC 2.400。两套字体均包含官方静态 400、500、600 字重。西文与数字使用 Inter，中文使用 HarmonyOS Sans SC，缺字时回退到平台字体。来源及许可随应用打包。[字体许可](../apps/desktop/assets/fonts/LICENSE.txt)
+桌面端内嵌 Inter 4.1 的 400、500、600 三个字重，用于西文与数字。中文优先使用系统字体，macOS 使用 PingFang SC，Windows 使用 Microsoft YaHei UI，Linux 依次使用 Noto Sans CJK SC 和 WenQuanYi Micro Hei。
 
 如果需要替换中文字体，可将合法获得的 MiSans 静态字重放入 `apps/desktop/assets/fonts/`，在 `pubspec.yaml` 中以 `family: MiSans` 注册后重建应用。使用 MiSans 时应按官方要求在应用内注明。[官方下载](https://hyperos.mi.com/font/download) · [使用说明](https://hyperos.mi.com/font/faq)
 

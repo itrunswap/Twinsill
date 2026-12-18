@@ -52,7 +52,7 @@ D3D11_TEXTURE2D_DESC Texture(UINT width, UINT height, DXGI_FORMAT format, UINT f
 }
 
 bool valid(UINT width, UINT height) {
-  return width && height && width <= 4096 && height <= 4096 && width * height <= 4096 * 2304;
+  return width && height && width <= 8192 && height <= 8192 && width * height <= 8192 * 4320;
 }
 }  // namespace
 
@@ -80,6 +80,8 @@ std::shared_ptr<PreviewDevice> PreviewDevice::Create(IDXGIAdapter* adapter) {
 }
 
 std::shared_ptr<PreviewDevice> PreviewDevice::FromDevice(ID3D11Device* device) {
+  // Feature level 10 and later support at least 8192 per texture axis.
+  if (!device || device->GetFeatureLevel() < D3D_FEATURE_LEVEL_10_0) return nullptr;
   auto preview = std::make_shared<PreviewDevice>();
   ComPtr<ID3D11DeviceContext> context;
   device->GetImmediateContext(&context);

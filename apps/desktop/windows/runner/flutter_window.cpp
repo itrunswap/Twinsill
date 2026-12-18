@@ -207,7 +207,7 @@ class HostNoticeWindow final : public Win32Window {
         const auto revision = SessionId(Field(call.arguments(), "revision"));
         const auto height = SessionId(Field(call.arguments(), "height"));
         if (visible_ && revision > 0 && revision <= revision_ &&
-            revision >= last_sized_revision_ && height > 0 && height <= 4096) {
+            revision >= last_sized_revision_ && height > 0 && height <= 8192) {
           last_sized_revision_ = revision;
           height_ = static_cast<int>(height);
           Layout();

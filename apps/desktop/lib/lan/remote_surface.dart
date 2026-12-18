@@ -865,9 +865,9 @@ class _RemoteSurfaceState extends State<RemoteSurface>
           (tw != width || th != height) &&
           tw > 0 &&
           th > 0 &&
-          tw <= 4096 &&
-          th <= 4096 &&
-          tw * th <= 4096 * 2304;
+          tw <= 8192 &&
+          th <= 8192 &&
+          tw * th <= 8192 * 4320;
       // Match the resampled texture's dimensions so the compositor has no
       // fractional destination edge to scale again.
       final size = windows && resample

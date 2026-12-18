@@ -581,7 +581,12 @@ class _LanSessionScreenState extends State<LanSessionScreen>
           })
           .onError<CollaborationIssue>((error, _) {
             if (!mounted || !current()) return;
-            if (error.transient && _session.quality.retry(() {}, limit: 3)) {
+            if (error.transient &&
+                _session.quality.retry(() {
+                  if (mounted && current() && _session.ready) {
+                    _applySessionDefaults(viewer, _toolbar);
+                  }
+                }, limit: 3)) {
               return;
             }
             _qualityDefaultsDone = true;

@@ -302,7 +302,15 @@ impl Controller {
                     };
                     (target * 85 / 100).max(u64::from(floor))
                 } else {
-                    (received * 85 / 100).max(target * 75 / 100)
+                    // Draining a queue can push aggregate wire throughput above
+                    // the encoder target. Bound the first cut by the target, but
+                    // don't compound it on every report of the same loss burst.
+                    let basis = if self.state == CongestionState::Overuse {
+                        received
+                    } else {
+                        received.min(target)
+                    };
+                    (basis * 85 / 100).max(target * 75 / 100)
                 };
                 self.target = backed_off.clamp(u64::from(MIN_BPS), target) as u32;
             }
@@ -597,6 +605,55 @@ mod tests {
             None,
         );
         assert_eq!(gcc.target, 10_200_000);
+    }
+
+    #[test]
+    fn draining_queue_backs_off_once_even_when_wire_rate_exceeds_target() {
+        let now = Instant::now();
+        let mut gcc = Controller::new(now, 16_000_000, 30_000_000);
+        gcc.report(ReceiverReport::default(), now + PROBE_INTERVAL, true, None);
+        assert_eq!(gcc.target, 19_200_000);
+
+        // A queue drains in a burst. Reordered packets outlive the loss grace
+        // period and the same gap remains in four rolling receiver reports.
+        let mut at = now + PROBE_INTERVAL;
+        for (rx_bps, loss_rate_permille) in [
+            (41_278_122, 317),
+            (41_373_737, 313),
+            (36_948_526, 289),
+            (24_265_204, 281),
+        ] {
+            at += REPORT_INTERVAL;
+            let sample = ReceiverReport {
+                rx_bps,
+                loss_rate_permille,
+                ..Default::default()
+            };
+            gcc.report(sample, at, true, None);
+            assert_eq!(gcc.state, CongestionState::Overuse);
+            assert_eq!(gcc.target, 16_320_000);
+        }
+        at += REPORT_INTERVAL;
+        gcc.report(ReceiverReport::default(), at, true, None);
+        assert_eq!(gcc.state, CongestionState::Recover);
+        gcc.report(ReceiverReport::default(), at + PROBE_INTERVAL, true, None);
+        assert!(gcc.target > 16_320_000);
+    }
+
+    #[test]
+    fn high_wire_rate_cannot_mask_sustained_delay_growth() {
+        let now = Instant::now();
+        let mut gcc = Controller::new(now, 16_000_000, 30_000_000);
+        let sample = ReceiverReport {
+            rx_bps: 20_000_000,
+            owd_gradient_ms: 10,
+            ..Default::default()
+        };
+        for window in 0..u32::from(BACKOFF_WINDOWS) {
+            gcc.report(sample, now + REPORT_INTERVAL * window, true, None);
+        }
+        assert_eq!(gcc.state, CongestionState::Overuse);
+        assert_eq!(gcc.target, 13_600_000);
     }
 
     #[test]

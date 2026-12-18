@@ -19,7 +19,7 @@ pub const AUDIO_CHANNELS: u32 = 2;
 pub const AUDIO_SAMPLES: usize = (AUDIO_RATE * AUDIO_CHANNELS / 100) as usize;
 const QUEUE: usize = 6;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[derive(PartialEq, Clone, Copy, Debug, Default, Deserialize, Serialize)]
 pub struct AudioStatus {
     pub available: bool,
     pub frames: u64,

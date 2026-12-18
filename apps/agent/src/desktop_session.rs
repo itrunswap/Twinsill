@@ -157,8 +157,9 @@ pub(crate) async fn finish_session(
             let (proof, offer) = request.split();
             let pending = host.take_challenge(ip, &route, &proof.id)?;
             (
-                pending
-                    .authenticate(proof)
+                tokio::task::spawn_blocking(move || pending.authenticate(proof))
+                    .await
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
                     .map_err(|_| StatusCode::UNAUTHORIZED)?,
                 offer,
             )
@@ -949,29 +950,63 @@ enum SessionMessage {
 
 struct KeepDisplayAwake;
 
+// Cleanup may run after the next session has already acquired the display.
+// Serialize the platform calls on the blocking pool and keep the assertion
+// enabled until the last session releases it.
+static DISPLAY_USERS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+
+fn update_display_users(users: &mut usize, acquire: bool, set: impl FnOnce(bool) -> bool) -> bool {
+    if acquire {
+        if *users == 0 && !set(true) {
+            return false;
+        }
+        *users += 1;
+    } else {
+        *users -= 1;
+        if *users == 0 {
+            return set(false);
+        }
+    }
+    true
+}
+
 impl KeepDisplayAwake {
     async fn for_session() -> Option<Self> {
         if !cfg!(any(target_os = "windows", target_os = "macos")) {
             return None;
         }
-        let enabled = tokio::task::spawn_blocking(|| {
-            nexdesk_store::Store::open()
+        tokio::task::spawn_blocking(|| {
+            let enabled = nexdesk_store::Store::shared()
                 .and_then(|store| store.workspace_preferences())
-                .is_ok_and(|preferences| preferences.keep_screen_awake_when_controlled)
+                .is_ok_and(|preferences| preferences.keep_screen_awake_when_controlled);
+            if !enabled {
+                return None;
+            }
+            let mut users = DISPLAY_USERS.lock().ok()?;
+            if !update_display_users(&mut users, true, nexdesk_platform::set_keep_display_awake) {
+                return None;
+            }
+            Some(Self)
         })
         .await
-        .unwrap_or(false);
-        if enabled && nexdesk_platform::set_keep_display_awake(true) {
-            Some(Self)
-        } else {
-            None
-        }
+        .ok()
+        .flatten()
     }
 }
 
 impl Drop for KeepDisplayAwake {
     fn drop(&mut self) {
-        nexdesk_platform::set_keep_display_awake(false);
+        let release = || {
+            if let Ok(mut users) = DISPLAY_USERS.lock() {
+                update_display_users(&mut users, false, nexdesk_platform::set_keep_display_awake);
+            }
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(release);
+        } else {
+            // A guard dropped outside Tokio still owns a display assertion.
+            release();
+        }
     }
 }
 
@@ -1226,7 +1261,7 @@ async fn run(session: DesktopSession) {
     }
     collaboration.restore().await;
     peer.stop_capture();
-    // Release before returning the desktop slot to a reconnecting session.
+    // Reconnecting sessions can acquire the display while this release is queued.
     drop(display_awake);
     // A failed attempt to reconnect leaves the original expiry in charge.
     let lock = if video_enabled && slot.connected() {
@@ -1769,6 +1804,22 @@ fn display_choices() -> Result<Vec<Choice>, nexdesk_media::MediaError> {
 mod recovery_tests {
     use super::*;
     use tokio::sync::oneshot;
+
+    #[test]
+    fn late_display_release_does_not_disable_a_reconnected_session() {
+        let mut users = 0;
+        assert!(!update_display_users(&mut users, true, |_| false));
+        assert_eq!(users, 0);
+        let mut changes = Vec::new();
+        for acquire in [true, true, false, false] {
+            assert!(update_display_users(&mut users, acquire, |enabled| {
+                changes.push(enabled);
+                true
+            }));
+        }
+        assert_eq!(changes, [true, false]);
+        assert_eq!(users, 0);
+    }
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[tokio::test(start_paused = true)]

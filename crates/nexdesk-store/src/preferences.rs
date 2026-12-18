@@ -226,17 +226,15 @@ pub(super) fn initialize_file_access(
     fresh: bool,
 ) -> Result<(), StoreError> {
     if fresh {
-        let tx = db.unchecked_transaction()?;
-        tx.execute("INSERT OR IGNORE INTO desktop_first_run VALUES(1)", [])?;
-        tx.execute(
+        db.execute("INSERT OR IGNORE INTO desktop_first_run VALUES(1)", [])?;
+        db.execute(
             "INSERT OR IGNORE INTO desktop_file_access (id,full_system,ask_version) VALUES (1,1,0)",
             [],
         )?;
-        tx.execute(
+        db.execute(
             "INSERT OR IGNORE INTO desktop_access_policy (id,unattended) VALUES (1,?1)",
             [ApprovalPolicy::PasswordAccess as u8],
         )?;
-        tx.commit()?;
     }
     // File grants from before desktop_file_changes allowed uploads only.
     // Preserve that limit until the owner changes it and invalidates the grants.
@@ -248,7 +246,6 @@ pub(super) fn initialize_file_access(
     )? {
         db.execute("INSERT OR IGNORE INTO desktop_file_changes VALUES(1,0)", [])?;
     }
-    // Do not acquire the write lock on every Store::open (one per operation).
     if !db.query_row(
         "SELECT EXISTS(SELECT 1 FROM desktop_file_access)",
         [],
@@ -888,9 +885,9 @@ mod file_scope_tests {
             store.save_desktop_preferences(prefs.clone())?;
             // Simulate the pre-ask schema, including profiles written before
             // desktop_file_access existed at all.
-            store
-                .db
-                .execute_batch("ALTER TABLE desktop_file_access DROP COLUMN ask_version")?;
+            store.db.execute_batch(
+                "PRAGMA user_version=0; ALTER TABLE desktop_file_access DROP COLUMN ask_version",
+            )?;
             if path.is_empty() && scope == FileAccessScope::ShareRoot {
                 store.db.execute("DELETE FROM desktop_file_access", [])?;
             }
@@ -941,7 +938,9 @@ mod file_scope_tests {
             ..Default::default()
         })?;
         store.trust_file_controller("lan", &id, scope, "", None, files)?;
-        store.db.execute("DELETE FROM desktop_file_changes", [])?;
+        store
+            .db
+            .execute_batch("PRAGMA user_version=0; DELETE FROM desktop_file_changes")?;
         drop(store);
 
         let store = Store::open_in(dir.path())?;

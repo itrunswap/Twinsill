@@ -13,7 +13,8 @@ static CFDictionaryRef dictionary(const void **keys, const void **values, CFInde
 }
 
 NexDeskCapturePool *nexdesk_cv_capture_pool(int width, int height) {
-    if (width <= 0 || height <= 0 || width > 4096 || height > 4096) return NULL;
+    if (width <= 0 || height <= 0 || width > 8192 || height > 8192 ||
+        width * height > 8192 * 4320) return NULL;
     NexDeskCapturePool *pool = calloc(1, sizeof(*pool));
     if (!pool) return NULL;
     int format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, count = 8;

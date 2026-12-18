@@ -60,7 +60,14 @@ bool FindCaptureOutput(HMONITOR monitor, IDXGIAdapter1** adapter, IDXGIOutput** 
 }
 
 bool CaptureSurface::Retain(ID3D11Texture2D* texture, const NexDeskDesktopFrame& layout) {
-  Unmap();
+  if (!texture || !layout.width || !layout.height || layout.width > 8192 ||
+      layout.height > 8192 || layout.width * layout.height > 8192 * 4320) return false;
+  if (texture_ && (layout_.width != layout.width || layout_.height != layout.height)) {
+    // The input view, staging copy and output pools all depend on the old size.
+    Reset();
+  } else {
+    Unmap();
+  }
   if (!texture_) {
     texture->GetDevice(&device_);
     device_->GetImmediateContext(&context_);
@@ -78,8 +85,6 @@ bool CaptureSurface::Retain(ID3D11Texture2D* texture, const NexDeskDesktopFrame&
       if (FAILED(device_->CreateTexture2D(&desc, nullptr, &texture_))) return false;
     }
   }
-  if (layout_.width && (layout_.width != layout.width || layout_.height != layout.height))
-    return false;
   const D3D11_BOX visible{0, 0, 0, layout.width, layout.height, 1};
   context_->CopySubresourceRegion(texture_.Get(), 0, 0, 0, 0, texture, 0, &visible);
   layout_ = layout;
@@ -89,7 +94,7 @@ bool CaptureSurface::Retain(ID3D11Texture2D* texture, const NexDeskDesktopFrame&
 bool CaptureSurface::Processor(UINT width, UINT height, UINT coded_width, UINT coded_height,
                                VideoColorSpace preferred) {
   if (!texture_ || width < 2 || height < 2 || width > coded_width || height > coded_height ||
-      coded_width > 4096 || coded_height > 4096 || coded_width * coded_height > 4096 * 2304 ||
+      coded_width > 8192 || coded_height > 8192 || coded_width * coded_height > 8192 * 4320 ||
       ((width | height | coded_width | coded_height) & 1)) return false;
   if (processor_ && width_ == width && height_ == height &&
       coded_width_ == coded_width && coded_height_ == coded_height && requested_ == preferred)
@@ -191,7 +196,7 @@ int CaptureSurface::Blit(NexDeskGpuFrame& frame) {
 int CaptureSurface::Convert444(UINT width, UINT height, UINT coded_width, UINT coded_height,
                                NexDeskGpuFrame& frame) {
   if (!texture_ || width < 2 || height < 2 || width > coded_width || height > coded_height ||
-      coded_width > 4096 || coded_height > 4096 || coded_width * coded_height > 4096 * 2304 ||
+      coded_width > 8192 || coded_height > 8192 || coded_width * coded_height > 8192 * 4320 ||
       ((coded_width | coded_height) & 1)) return -1;
   if (!ayuv_input_) {
     ComPtr<ID3DBlob> vs, ps;
@@ -301,6 +306,7 @@ void CaptureSurface::Reset() {
   video_context_.Reset();
   video_.Reset();
   texture_.Reset();
+  staging_.Reset();
   context_.Reset();
   device_.Reset();
   layout_ = {};

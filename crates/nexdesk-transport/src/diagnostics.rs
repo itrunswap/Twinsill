@@ -36,6 +36,7 @@ pub enum NativeStartupStage {
 
 #[derive(Clone)]
 pub struct NativeDiagnostics {
+    revision: Option<Arc<AtomicU64>>,
     attempt: u64,
     state: Arc<Mutex<AttemptState>>,
 }
@@ -57,6 +58,7 @@ enum Record {
 impl Default for NativeDiagnostics {
     fn default() -> Self {
         Self {
+            revision: None,
             attempt: NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed),
             state: Arc::default(),
         }
@@ -64,6 +66,19 @@ impl Default for NativeDiagnostics {
 }
 
 impl NativeDiagnostics {
+    pub fn with_revision(revision: Arc<AtomicU64>) -> Self {
+        Self {
+            revision: Some(revision),
+            ..Self::default()
+        }
+    }
+
+    fn changed(&self) {
+        if let Some(revision) = &self.revision {
+            revision.fetch_add(1, Ordering::Release);
+        }
+    }
+
     pub fn startup_stage(&self) -> Option<NativeStartupStage> {
         self.state.lock().ok()?.startup
     }
@@ -71,8 +86,10 @@ impl NativeDiagnostics {
     pub fn advance_startup(&self, stage: NativeStartupStage) {
         if let Ok(mut state) = self.state.lock()
             && !state.terminal
+            && state.startup < Some(stage)
         {
-            state.startup = state.startup.max(Some(stage));
+            state.startup = Some(stage);
+            self.changed();
         }
     }
 
@@ -102,6 +119,7 @@ impl NativeDiagnostics {
             && !latest.terminal
             && (!matches!(mode, Record::IfEmpty) || latest.diagnostic.is_none())
         {
+            self.changed();
             latest.terminal = matches!(mode, Record::Terminal);
             latest.diagnostic = Some(NativeDiagnostic {
                 code,

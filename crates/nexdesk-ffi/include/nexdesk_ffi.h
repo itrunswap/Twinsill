@@ -192,6 +192,8 @@ bool nexdesk_m2_cursor_port(uint64_t viewer, int64_t port, bool (*post)(int64_t,
 bool nexdesk_m3_download_directory_port(int64_t port, bool (*post)(int64_t, void *));
 bool nexdesk_m3_download_root_port(int64_t port, bool (*post)(int64_t, void *));
 bool nexdesk_m3_transfer_history_port(int64_t port, bool (*post)(int64_t, void *));
+/* Zero for a missing viewer. Read before fetching m2/m3 JSON snapshots. */
+uint64_t nexdesk_m2_info_revision(uint64_t id);
 size_t nexdesk_m2_info(uint64_t id, uint8_t *output, size_t capacity);
 /* Transfer history operations on the local store:
  * append_transfer_history (entry), list_transfer_history (before_id, limit),

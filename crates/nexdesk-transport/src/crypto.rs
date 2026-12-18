@@ -18,9 +18,12 @@ pub enum Role {
     Controller,
 }
 
-/// Directional material is neither clonable nor printable. Keep the persistent
-/// key in zeroizing storage. ring creates the short-lived ChaCha state in seal/open.
-struct DirectionKey(Zeroizing<[u8; 36]>);
+// Build ring's key schedule once per direction. The temporary HKDF
+// material is zeroized as soon as the key and nonce prefix are separated.
+struct DirectionKey {
+    key: aead::LessSafeKey,
+    prefix: [u8; 4],
+}
 
 struct MaterialLength;
 
@@ -37,18 +40,19 @@ impl DirectionKey {
         prk.expand(&info, MaterialLength)
             .and_then(|output| output.fill(&mut *bytes))
             .map_err(|_| Error::Configuration)?;
-        Ok(Self(bytes))
-    }
-
-    fn key(&self) -> Result<aead::LessSafeKey, Error> {
-        aead::UnboundKey::new(&aead::CHACHA20_POLY1305, &self.0[..32])
-            .map(aead::LessSafeKey::new)
-            .map_err(|_| Error::Configuration)
+        let key = aead::UnboundKey::new(&aead::CHACHA20_POLY1305, &bytes[..32])
+            .map_err(|_| Error::Configuration)?;
+        let mut prefix = [0; 4];
+        prefix.copy_from_slice(&bytes[32..]);
+        Ok(Self {
+            key: aead::LessSafeKey::new(key),
+            prefix,
+        })
     }
 
     fn nonce(&self, sequence: u64) -> aead::Nonce {
         let mut nonce = [0; 12];
-        nonce[..4].copy_from_slice(&self.0[32..]);
+        nonce[..4].copy_from_slice(&self.prefix);
         nonce[4..].copy_from_slice(&sequence.to_be_bytes());
         aead::Nonce::assume_unique_for_key(nonce)
     }
@@ -113,7 +117,7 @@ impl SessionCrypto {
         body[TIMESTAMP_LEN..].copy_from_slice(payload);
         let tag = self
             .tx
-            .key()?
+            .key
             .seal_in_place_separate_tag(self.tx.nonce(sequence), aead::Aad::from(&*aad), body)
             .map_err(|_| Error::Authentication)?;
         out[length..length + TAG_LEN].copy_from_slice(tag.as_ref());
@@ -133,7 +137,7 @@ impl SessionCrypto {
         let (aad, body) = datagram.split_at_mut(HEADER_LEN);
         let plaintext = self
             .rx
-            .key()?
+            .key
             .open_in_place(self.rx.nonce(header.sequence), aead::Aad::from(&*aad), body)
             .map_err(|_| Error::Authentication)?;
         let mut wire = Wire::new(plaintext);

@@ -20,6 +20,60 @@ import '../test_support/session_menu_fixture.dart';
 
 void main() {
   testWidgets(
+    'stable revisions avoid full task polls and new owners get a snapshot',
+    (tester) async {
+      var revision = 1;
+      var reads = 0;
+      final center = TransferCenter.withTransport(
+        (_, _) async => <String, Object?>{},
+        (_) {
+          reads++;
+          return {'tasks': <Object?>[]};
+        },
+        revision: (_) => revision,
+      );
+      const targets = [(viewer: 42, label: 'PC')];
+      center.setSessions('one', targets);
+      await tester.pump(TransferCenter.pollInterval * 3);
+      expect(reads, 1);
+      revision++;
+      await tester.pump(TransferCenter.pollInterval);
+      expect(reads, 2);
+      center.setSessions('two', targets);
+      expect(reads, 3);
+      center.dispose();
+    },
+  );
+
+  testWidgets(
+    'unchanged revision confirms a missing job without a second decode',
+    (tester) async {
+      var revision = 1;
+      var reads = 0;
+      final center = TransferCenter.withTransport(
+        (_, _) async => <String, Object?>{},
+        (_) {
+          reads++;
+          return {
+            'tasks': [
+              if (revision == 1) {'id': 1, 'phase': 'transferring'},
+            ],
+          };
+        },
+        revision: (_) => revision,
+      );
+      center.setSessions('one', const [(viewer: 42, label: 'PC')]);
+      revision++;
+      await tester.pump(TransferCenter.pollInterval);
+      expect(center.tasks.single.terminal, isFalse);
+      await tester.pump(TransferCenter.pollInterval);
+      expect(center.tasks.single.error, 'disconnected');
+      expect(reads, 2);
+      center.dispose();
+    },
+  );
+
+  testWidgets(
     'covers and list rows retain offline identity without repeating IDs',
     (tester) async {
       final center = TransferCenter(null);

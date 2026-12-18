@@ -94,18 +94,33 @@ fn register_port(ports: &Ports, port: i64, send: Option<Post>) -> bool {
     true
 }
 
+fn notify_ports(ports: &Ports, once: bool, send: impl Fn(i64, Post) -> bool) {
+    let Ok(listeners) = ports.lock().map(|ports| ports.clone()) else {
+        return;
+    };
+    for (port, post) in listeners.into_iter().rev() {
+        if send(port, post) {
+            if once {
+                break;
+            }
+        } else if let Ok(mut listeners) = ports.lock() {
+            listeners.retain(|&(p, _)| p != port);
+        }
+    }
+}
+
 pub(crate) fn notify_download_root(root: &str) {
-    if let Ok(path) = CString::new(root)
-        && let Ok(mut listeners) = DOWNLOAD_ROOT_PORTS.lock()
-    {
-        listeners.retain(|&(port, send)| post_string(port, send, &path));
+    if let Ok(path) = CString::new(root) {
+        notify_ports(&DOWNLOAD_ROOT_PORTS, false, |port, send| {
+            post_string(port, send, &path)
+        });
     }
 }
 
 pub(crate) fn notify_transfer_history() {
-    if let Ok(mut listeners) = TRANSFER_HISTORY_PORTS.lock() {
-        listeners.retain(|&(port, send)| post_integer(port, send, 1));
-    }
+    notify_ports(&TRANSFER_HISTORY_PORTS, false, |port, send| {
+        post_integer(port, send, 1)
+    });
 }
 
 async fn notify_download_completed(directory: PathBuf) {
@@ -117,22 +132,17 @@ async fn notify_download_completed(directory: PathBuf) {
             .is_ok_and(|settings| settings.auto_open_download_dir)
             && let Some(text) = directory.to_str()
             && let Ok(path) = CString::new(text)
-            && let Ok(mut listeners) = DOWNLOAD_PORTS.lock()
         {
-            // Deliver once, preferring the newest open window. Removing a
-            // child window restores delivery to the main window.
-            while let Some(&(port, post)) = listeners.last() {
-                if post_string(port, post, &path) {
-                    break;
-                }
-                listeners.pop();
-            }
+            notify_ports(&DOWNLOAD_PORTS, true, |port, send| {
+                post_string(port, send, &path)
+            });
         }
     })
     .await;
 }
 
 pub(crate) struct Files {
+    pub(crate) revision: crate::Revision,
     local: Mutex<Option<(String, Arc<Root>)>>,
     jobs: Mutex<BTreeMap<u64, Arc<Job>>>,
     pending_cancels: Mutex<BTreeSet<u64>>,
@@ -171,6 +181,7 @@ impl Files {
                 .spawn(nexdesk_files::cleanup_stale_transfers);
         });
         Self {
+            revision: Default::default(),
             local: Mutex::new(None),
             jobs: Mutex::new(BTreeMap::new()),
             pending_cancels: Mutex::new(BTreeSet::new()),
@@ -309,6 +320,22 @@ fn is_zero(value: &u64) -> bool {
 }
 
 impl Progress {
+    // The label changes only when a completed item is recorded. Avoid
+    // cloning path strings for every 12 KiB progress increment.
+    fn counters(&self) -> (Phase, u64, u64, usize, u64, u64, usize, bool, bool) {
+        (
+            self.phase,
+            self.bytes,
+            self.size,
+            self.completed,
+            self.skipped,
+            self.omitted,
+            self.items,
+            self.commit_unconfirmed,
+            self.started.is_some(),
+        )
+    }
+
     fn set_plan(&mut self, plan: &FrozenPlan) {
         self.items = plan.items.len();
         self.size = plan.size;
@@ -386,6 +413,7 @@ impl ResumeState {
 }
 
 struct Job {
+    revision: crate::Revision,
     // A delivery to the inbox must not resume in the file manager's share.
     quick_link: Option<Arc<AtomicU8>>,
     drop_only: bool,
@@ -401,7 +429,11 @@ struct Job {
 impl Job {
     fn update(&self, apply: impl FnOnce(&mut Progress)) {
         if let Ok(mut state) = self.progress.lock() {
+            let before = state.counters();
             apply(&mut state);
+            if before != state.counters() {
+                self.revision.changed();
+            }
         }
     }
 
@@ -443,6 +475,7 @@ impl Job {
         }
         let (phase, status) = progress.outcome(error);
         progress.phase = phase;
+        self.revision.changed();
         progress.error = error.or_else(|| (phase == Phase::Failed).then_some(FileError::Invalid));
         progress.commit_unconfirmed &= matches!(
             error,
@@ -596,7 +629,12 @@ impl Files {
             }
         })
         .await?;
-        *self.local.lock().map_err(|_| FileError::Io)? = Some((path, Arc::new(root)));
+        let mut local = self.local.lock().map_err(|_| FileError::Io)?;
+        let changed = local.as_ref().is_none_or(|(label, _)| *label != path);
+        *local = Some((path, Arc::new(root)));
+        if changed {
+            self.revision.changed();
+        }
         Ok(())
     }
 
@@ -840,6 +878,7 @@ impl Files {
 
     pub fn clear_finished(&self, complete_only: bool) -> Result<(), FileError> {
         let mut jobs = self.jobs.lock().map_err(|_| FileError::Io)?;
+        let before = jobs.len();
         jobs.retain(|_, job| {
             !job.progress.lock().is_ok_and(|task| {
                 if complete_only {
@@ -849,6 +888,9 @@ impl Files {
                 }
             })
         });
+        if before != jobs.len() {
+            self.revision.changed();
+        }
         Ok(())
     }
 
@@ -1216,6 +1258,7 @@ impl Files {
             .unconfirmed
             .is_some();
         let job = Arc::new(Job {
+            revision: self.revision.clone(),
             quick_link,
             drop_only,
             resume,
@@ -1244,6 +1287,7 @@ impl Files {
             local_base,
         });
         jobs.insert(id, job.clone());
+        self.revision.changed();
         let target = self.target.clone();
         tokio::spawn(async move {
             let result = Work {
@@ -2503,6 +2547,17 @@ mod port_tests {
 
     extern "C" fn post(_: i64, _: *mut std::ffi::c_void) -> bool {
         true
+    }
+
+    #[test]
+    fn callbacks_run_without_holding_the_port_registry() {
+        let ports = Mutex::new(Vec::new());
+        assert!(register_port(&ports, 1, Some(post)));
+        notify_ports(&ports, false, |_, _| {
+            assert!(ports.try_lock().is_ok());
+            false
+        });
+        assert!(ports.lock().expect("port registry").is_empty());
     }
 
     #[test]

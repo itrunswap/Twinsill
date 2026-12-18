@@ -42,8 +42,8 @@ static OSType pixel_format(bool full_range) {
 }
 
 static bool valid_size(uint32_t w, uint32_t h) {
-    return w >= 2 && h >= 2 && w <= 4096 && h <= 4096 &&
-           ((w | h) & 1) == 0 && w * h <= 4096 * 2304;
+    return w >= 2 && h >= 2 && w <= 8192 && h <= 8192 &&
+           ((w | h) & 1) == 0 && w * h <= 8192 * 4320;
 }
 
 bool nexdesk_vt_encode_rate(NexDeskVTEncoder *encoder, uint32_t mean, uint32_t peak) {

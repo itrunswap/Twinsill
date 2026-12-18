@@ -245,8 +245,8 @@ struct VideoPresentation: Equatable {
   func scales(width: Int, height: Int) -> Bool {
     guard width == sourceWidth, height == sourceHeight, width > 0, height > 0,
           targetWidth > 0, targetHeight > 0,
-          (targetWidth != width || targetHeight != height), targetWidth <= 4096, targetHeight <= 4096,
-          targetWidth * targetHeight <= 4096 * 2304 else { return false }
+          (targetWidth != width || targetHeight != height), targetWidth <= 8192, targetHeight <= 8192,
+          targetWidth * targetHeight <= 8192 * 4320 else { return false }
     // The two aspect-preserving dimensions may round independently by half a pixel.
     return abs(targetWidth * height - targetHeight * width) <= max(width, height)
   }
@@ -330,6 +330,7 @@ final class MacVideoRenderer {
 
   func present(_ source: CVPixelBuffer, as settings: VideoPresentation, accelerated: Bool) -> CVPixelBuffer? {
     let w = CVPixelBufferGetWidth(source), h = CVPixelBufferGetHeight(source)
+    guard w > 0, h > 0, w <= 8192, h <= 8192, w * h <= 8192 * 4320 else { return nil }
     let scale = settings.scales(width: w, height: h)
     guard scale || settings.liftShadows else {
       output.discard()
@@ -406,7 +407,8 @@ final class MacNativeVideoRenderer {
           (2...7).contains(color), CVPixelBufferGetPlaneCount(source) == 2 else { return nil }
     let codedWidth = CVPixelBufferGetWidth(source), codedHeight = CVPixelBufferGetHeight(source)
     let width = visible?.width ?? codedWidth, height = visible?.height ?? codedHeight
-    guard width > 0, height > 0, width <= codedWidth, height <= codedHeight else { return nil }
+    guard width > 0, height > 0, width <= codedWidth, height <= codedHeight,
+          codedWidth <= 8192, codedHeight <= 8192, codedWidth * codedHeight <= 8192 * 4320 else { return nil }
     let scale = settings.scales(width: width, height: height)
     let w = scale ? settings.targetWidth : width
     let h = scale ? settings.targetHeight : height

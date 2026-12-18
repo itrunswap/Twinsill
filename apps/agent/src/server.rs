@@ -74,7 +74,7 @@ pub(crate) struct Host {
 
 struct ReceiverPairing {
     temporary: Arc<HostPairing>,
-    authentication: nexdesk_store::HostAuthentication,
+    authentication: Arc<nexdesk_store::HostAuthentication>,
 }
 
 struct BrowserGrant {
@@ -85,6 +85,7 @@ struct BrowserGrant {
 
 #[derive(Default)]
 struct Admission {
+    generation: [u64; 2],
     starts: VecDeque<(IpAddr, Instant)>,
     directory_starts: VecDeque<(IpAddr, Instant)>,
     pending: HashMap<String, Challenge>,
@@ -131,9 +132,28 @@ impl LoginRoute {
 
 impl Admission {
     fn clear_challenges(&mut self, directory: bool) {
+        self.generation[usize::from(directory)] += 1;
         self.pending.retain(|_, challenge| {
             matches!(challenge.route, LoginRoute::Directory(_)) != directory
         });
+    }
+
+    // OPAQUE runs outside the locks. A credential change must invalidate
+    // work in flight, and concurrent starts must still respect the pool cap.
+    fn check_generation(&self, directory: bool, generation: u64) -> Result<(), StatusCode> {
+        if self.generation[usize::from(directory)] != generation {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        if self
+            .pending
+            .values()
+            .filter(|c| matches!(c.route, LoginRoute::Directory(_)) == directory)
+            .count()
+            >= MAX_CHALLENGES
+        {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        Ok(())
     }
 
     fn start(&mut self, ip: IpAddr, now: Instant, directory: bool) -> Result<(), StatusCode> {
@@ -208,7 +228,7 @@ pub async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
                 None
             };
             let (authentication, directory_authentication) = if persistent {
-                let store = nexdesk_store::Store::open()?;
+                let store = nexdesk_store::Store::shared()?;
                 (
                     store.host_authentication(false, &lan.1)?,
                     directory
@@ -289,13 +309,13 @@ pub async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         media,
         pairing: Mutex::new(ReceiverPairing {
             temporary: Arc::new(pairing),
-            authentication,
+            authentication: Arc::new(authentication),
         }),
         directory_pairing: directory_pairing.zip(directory_authentication).map(
             |((_, temporary), authentication)| {
                 Mutex::new(ReceiverPairing {
                     temporary: Arc::new(temporary),
-                    authentication,
+                    authentication: Arc::new(authentication),
                 })
             },
         ),
@@ -380,7 +400,7 @@ async fn login_start_legacy(
     if host.desktop.is_some() {
         return Err(StatusCode::NOT_FOUND);
     }
-    login_start(&host, source, headers, request, LoginRoute::Preview)
+    login_start(host, source, headers, request, LoginRoute::Preview).await
 }
 
 async fn login_start_desktop(
@@ -398,16 +418,17 @@ async fn login_start_desktop(
         return Err(StatusCode::NOT_FOUND);
     }
     login_start(
-        &host,
+        host,
         source,
         headers,
         request,
         LoginRoute::desktop(uri.path() == "/m3/pair/start"),
     )
+    .await
 }
 
-fn login_start(
-    host: &Host,
+async fn login_start(
+    host: Arc<Host>,
     source: SocketAddr,
     headers: HeaderMap,
     request: LoginRequest,
@@ -421,8 +442,12 @@ fn login_start(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u8>().ok())
         == Some(SCOPED_PAIRING_VERSION);
-    host.start_challenge(source.ip().to_canonical(), route, request, scoped)
-        .map(Json)
+    tokio::task::spawn_blocking(move || {
+        host.start_challenge(source.ip().to_canonical(), route, request, scoped)
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .map(Json)
 }
 
 impl Host {
@@ -444,7 +469,10 @@ impl Host {
             .admission
             .lock()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        admission.start(ip, now, matches!(route, LoginRoute::Directory(_)))?;
+        let directory = matches!(route, LoginRoute::Directory(_));
+        admission.start(ip, now, directory)?;
+        let generation = admission.generation[usize::from(directory)];
+        drop(admission);
         let pairing = if matches!(route, LoginRoute::Directory(_)) {
             self.directory_pairing
                 .as_ref()
@@ -460,27 +488,32 @@ impl Host {
         let pairing = pairing
             .lock()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let mode = pairing.authentication.mode;
+        let temporary = pairing.temporary.clone();
+        let authentication = pairing.authentication.clone();
+        drop(pairing);
+        let mode = authentication.mode;
         let allow_temporary = mode.allows(CredentialKind::Temporary);
-        let security = pairing
-            .authentication
+        let security = authentication
             .security
             .as_ref()
             .filter(|_| scoped && mode.allows(CredentialKind::Security));
         let (login, reply) = if request.automatic() {
-            pairing
-                .temporary
-                .start_automatic(request, scope, allow_temporary, security)
+            temporary.start_automatic(request, scope, allow_temporary, security)
         } else {
             // Old controllers request a specific record. Apply the same host policy.
             let credential = match request.credential {
-                CredentialKind::Temporary if allow_temporary => pairing.temporary.as_ref(),
+                CredentialKind::Temporary if allow_temporary => temporary.as_ref(),
                 CredentialKind::Security => security.ok_or(StatusCode::UNAUTHORIZED)?,
                 _ => return Err(StatusCode::UNAUTHORIZED),
             };
             credential.start_in(request, scope)
         }
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
+        let mut admission = self
+            .admission
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        admission.check_generation(directory, generation)?;
         admission.pending.insert(
             reply.id.clone(),
             Challenge {
@@ -504,8 +537,9 @@ async fn login_finish(
         return Err(StatusCode::NOT_FOUND);
     }
     let pending = host.pending(&headers, source, &request.id)?;
-    let (offer, key) = pending
-        .accept(request)
+    let (offer, key) = tokio::task::spawn_blocking(move || pending.accept(request))
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
     let (peer, answer, slot) = create_peer(&host, &offer).await?;
     let answer = key
@@ -518,7 +552,7 @@ async fn login_finish(
 impl Host {
     pub(crate) async fn forced_transport(&self) -> Result<Option<TransportPreference>, StatusCode> {
         tokio::task::spawn_blocking(|| {
-            let prefs = nexdesk_store::Store::open()?.workspace_preferences()?;
+            let prefs = nexdesk_store::Store::shared()?.workspace_preferences()?;
             Ok::<_, nexdesk_store::StoreError>(
                 (!prefs.transport_auto).then_some(prefs.transport_engine),
             )
@@ -575,12 +609,19 @@ impl Host {
         let LoginProgress::Pending(login) = challenge.login else {
             return Err(StatusCode::UNAUTHORIZED);
         };
+        let generation = admission.generation[1];
+        drop(admission);
         let login = login
             .authenticate(proof)
             .map_err(|_| StatusCode::UNAUTHORIZED)?;
         if !login.scoped() {
             return Err(StatusCode::UNAUTHORIZED);
         }
+        let mut admission = self
+            .admission
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        admission.check_generation(true, generation)?;
         admission.pending.insert(
             id,
             Challenge {
@@ -662,7 +703,7 @@ impl Host {
         self.update_pairing(
             directory,
             |temporary| {
-                nexdesk_store::Store::open()?.save_host_authentication(
+                nexdesk_store::Store::shared()?.save_host_authentication(
                     directory,
                     temporary,
                     mode,
@@ -671,7 +712,7 @@ impl Host {
             },
             |current, authentication| {
                 let configured = authentication.security.is_some();
-                current.authentication = authentication;
+                current.authentication = Arc::new(authentication);
                 (mode, configured)
             },
         )
@@ -695,7 +736,7 @@ impl Host {
         };
         let prepared = prepare(&temporary)?;
 
-        // Match the login lock order and retire challenges from the previous credentials.
+        // Publish credentials and retire pending and in-flight challenges atomically.
         let mut admission = self.admission.lock().map_err(|_| StoreError::Invalid)?;
         let mut current = pairing.lock().map_err(|_| StoreError::Invalid)?;
         let result = apply(&mut current, prepared);
@@ -895,8 +936,9 @@ mod tests {
         let identity = temporary.identity();
         let mut host = pairing_host(temporary.clone())?;
         let security = ConnectionSecret::parse(b"B9c2sA", CredentialKind::Security)?;
-        host.pairing.get_mut().unwrap().authentication.security =
-            Some(temporary.enroll_security(&security)?);
+        Arc::get_mut(&mut host.pairing.get_mut().unwrap().authentication)
+            .unwrap()
+            .security = Some(temporary.enroll_security(&security)?);
         for (mode, password, expected) in [
             (TempOnly, b"Z5Ta9p", Some(CredentialKind::Temporary)),
             (TempOnly, b"B9c2sA", None),
@@ -906,7 +948,9 @@ mod tests {
             (TempAndSecurity, b"Z5Ta9p", Some(CredentialKind::Temporary)),
             (TempAndSecurity, b"BAD001", None),
         ] {
-            host.pairing.get_mut().unwrap().authentication.mode = mode;
+            Arc::get_mut(&mut host.pairing.get_mut().unwrap().authentication)
+                .unwrap()
+                .mode = mode;
             // Isolate the accounting assertion from time spent in debug-mode PAKEs.
             host.admission.get_mut().unwrap().starts.clear();
             let code = ConnectionSecret::entered(password)?;
@@ -1034,6 +1078,18 @@ mod tests {
             assert_eq!(pending.accept(proof)?.0, "offer");
             Ok(())
         })
+    }
+
+    #[test]
+    fn rotation_invalidates_only_in_flight_logins_for_that_route() {
+        let mut admission = Admission::default();
+        admission.clear_challenges(true);
+        assert_eq!(
+            admission.check_generation(true, 0),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        assert!(admission.check_generation(false, 0).is_ok());
+        assert!(admission.check_generation(true, 1).is_ok());
     }
 
     #[test]

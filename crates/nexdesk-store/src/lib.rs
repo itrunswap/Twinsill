@@ -46,6 +46,7 @@ use zeroize::Zeroizing;
 const HOST_ACCOUNT: &str = "local-host-v2";
 const DIRECTORY_HOST_ACCOUNT: &str = "local-id-host-v1";
 const PROFILE_VERSION: u8 = 1;
+const SCHEMA_VERSION: i64 = 1;
 
 // Keep successive connections to a profile ordered even when no Store is open
 // between callbacks. In-memory databases each get their own order book.
@@ -73,6 +74,30 @@ pub fn credential_write_token() -> u64 {
 #[cfg(test)]
 mod recent_tests {
     use super::*;
+
+    #[test]
+    fn versioned_reopens_skip_schema_work() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open_in(dir.path())?;
+        assert_eq!(
+            store
+                .db
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+            SCHEMA_VERSION
+        );
+        store.db.execute_batch("DROP TABLE session_event")?;
+        drop(store);
+        let store = Store::open_in(dir.path())?;
+        assert!(!store.db.table_exists(None, "session_event")?);
+        store.db.pragma_update(None, "user_version", 0)?;
+        drop(store);
+        assert!(
+            Store::open_in(dir.path())?
+                .db
+                .table_exists(None, "session_event")?
+        );
+        Ok(())
+    }
 
     #[test]
     fn lan_pairing_floor_survives_restart_and_password_removal()
@@ -675,22 +700,15 @@ fn ensure_column(
     column: &str,
     definition: &str,
 ) -> Result<(), StoreError> {
-    let exists = || {
-        db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
-            params![table, column],
-            |row| row.get::<_, bool>(0),
-        )
-    };
-    if !exists()? {
-        // A second viewer may have migrated the same profile while we waited.
-        let migration = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
-        if !exists()? {
-            migration.execute_batch(&format!(
-                "ALTER TABLE {table} ADD COLUMN {column} {definition}"
-            ))?;
-        }
-        migration.commit()?;
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+        params![table, column],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        db.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+        ))?;
     }
     Ok(())
 }
@@ -776,6 +794,20 @@ impl Store {
         Self::open_in(dirs.data_local_dir())
     }
 
+    /// Reuse the default profile for short synchronous operations. Release
+    /// the guard before awaiting network or UI work. Explicit profiles stay isolated.
+    pub fn shared() -> Result<std::sync::MutexGuard<'static, Self>, StoreError> {
+        static STORE: std::sync::OnceLock<Mutex<Store>> = std::sync::OnceLock::new();
+        if STORE.get().is_none() {
+            let _ = STORE.set(Mutex::new(Self::open()?));
+        }
+        STORE
+            .get()
+            .ok_or(StoreError::Invalid)?
+            .lock()
+            .map_err(|_| StoreError::Invalid)
+    }
+
     /// Open preferences for an explicit, isolated data directory.
     pub fn open_in(dir: &Path) -> Result<Self, StoreError> {
         if !dir.is_absolute() {
@@ -800,6 +832,38 @@ impl Store {
         if mode != "wal" && mode != "memory" {
             db.pragma_update(None, "journal_mode", "WAL")?;
         }
+        let version = |db: &Connection| {
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+        };
+        if version(&db)? < SCHEMA_VERSION {
+            let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
+            // Another process may have completed migration while we waited.
+            if version(&tx)? < SCHEMA_VERSION {
+                Self::migrate(&tx)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            tx.commit()?;
+        }
+        let credential_lock_path =
+            (path != Path::new(":memory:")).then(|| path.with_file_name("credentials.lock"));
+        let credential_orders = match &credential_lock_path {
+            Some(path) => PROFILE_ORDERS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .entry(path.clone())
+                .or_default()
+                .clone(),
+            None => CredentialOrders::default(),
+        };
+        Ok(Self {
+            db,
+            credential_lock_path,
+            credential_orders,
+            vault,
+        })
+    }
+
+    fn migrate(db: &Transaction<'_>) -> Result<(), StoreError> {
         // An upgraded database may never have saved a settings row. It is
         // still an existing installation and must retain the manual default.
         let fresh: bool = db.query_row(
@@ -963,34 +1027,18 @@ impl Store {
         )?;
         for table in ["lan_recent", "id_recent"] {
             for column in ["host_name", "host_os"] {
-                ensure_column(&db, table, column, "TEXT NOT NULL DEFAULT ''")?;
+                ensure_column(db, table, column, "TEXT NOT NULL DEFAULT ''")?;
             }
         }
         ensure_column(
-            &db,
+            db,
             "desktop_file_access",
             "ask_version",
             "INTEGER NOT NULL DEFAULT 0 CHECK (ask_version IN (0,1))",
         )?;
-        preferences::initialize_file_access(&db, fresh)?;
-        workspace::split_inline_keyboard_preferences(&db)?;
-        let credential_lock_path =
-            (path != Path::new(":memory:")).then(|| path.with_file_name("credentials.lock"));
-        let credential_orders = match &credential_lock_path {
-            Some(path) => PROFILE_ORDERS
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .entry(path.clone())
-                .or_default()
-                .clone(),
-            None => CredentialOrders::default(),
-        };
-        Ok(Self {
-            db,
-            credential_lock_path,
-            credential_orders,
-            vault,
-        })
+        preferences::initialize_file_access(db, fresh)?;
+        workspace::split_inline_keyboard_preferences(db)?;
+        Ok(())
     }
 
     /// Serialize key initialization and credential updates across the agent and clients.
@@ -998,19 +1046,24 @@ impl Store {
         let Some(path) = &self.credential_lock_path else {
             return Ok(LockedVault::new(self, None));
         };
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(StoreError::CredentialLock)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let lock = options.open(path).map_err(StoreError::CredentialLock)?;
         let deadline = Instant::now() + Duration::from_secs(2);
+        let mut backoff = [2, 5, 10].into_iter();
         loop {
             match lock.try_lock() {
                 Ok(()) => return Ok(LockedVault::new(self, Some(lock))),
                 Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(20));
+                    thread::sleep(
+                        Duration::from_millis(backoff.next().unwrap_or(20))
+                            .min(deadline.saturating_duration_since(Instant::now())),
+                    );
                 }
                 Err(TryLockError::WouldBlock) => {
                     return Err(StoreError::CredentialLock(io::ErrorKind::TimedOut.into()));

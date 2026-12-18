@@ -195,8 +195,8 @@ async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 [flag, pin] if flag == "--pin" => Some(pin.parse::<HostIdentity>()?),
                 _ => return Err(invalid("expected --pin HOST_IDENTITY").into()),
             };
-            let code = std::thread::spawn(read_probe_code)
-                .join()
+            let code = tokio::task::spawn_blocking(read_probe_code)
+                .await
                 .map_err(|_| invalid("could not read the pairing code"))??;
             run_probe(target.socket_addr(), code, pin).await?;
         }

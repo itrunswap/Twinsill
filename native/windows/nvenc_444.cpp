@@ -50,8 +50,8 @@ class Encoder444 {
 
   bool Start(ID3D11Device* device, uint32_t width, uint32_t height, uint32_t fps,
              uint32_t bitrate, bool relayed = false) {
-    if (!device || width < 2 || height < 2 || width > 4096 || height > 4096 ||
-        width * height > 4096 * 2304 || ((width | height) & 1) ||
+    if (!device || width < 2 || height < 2 || width > 8192 || height > 8192 ||
+        width * height > 8192 * 4320 || ((width | height) & 1) ||
         fps < 1 || fps > 240 || !bitrate || !Api().Load(api_)) return false;
     device_ = device;
     relayed_ = relayed;

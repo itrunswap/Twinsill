@@ -325,6 +325,10 @@ pub(crate) fn newer(id: u32, than: u32) -> bool {
 }
 
 impl Reassembler {
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.frames.is_empty() || self.key_pending
+    }
+
     pub(crate) fn output_allowed(&self, id: u32) -> bool {
         self.key_floor.is_none_or(|key| id == key || newer(id, key))
     }

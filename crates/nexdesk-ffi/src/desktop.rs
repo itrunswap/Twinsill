@@ -1,10 +1,11 @@
 //! Desktop ABI. The native viewer owns the connection, credentials and input queue.
 
+#[cfg(test)]
+use std::thread;
 use std::{
     net::SocketAddr,
     ptr,
     sync::{Arc, Mutex},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -104,7 +105,8 @@ pub(crate) struct DesktopContext {
     release: watch::Sender<u64>,
     video_visible: watch::Sender<bool>,
     info: Arc<Mutex<DesktopInfo>>,
-    pub(crate) cursor: Mutex<crate::cursor::CursorPorts>,
+    pub(crate) info_revision: crate::Revision,
+    pub(crate) cursor: crate::cursor::CursorPorts,
     collaboration: Option<Arc<Context>>,
     file_companion: Mutex<Option<FileCompanion>>,
 }
@@ -120,7 +122,8 @@ impl DesktopContext {
             release,
             video_visible,
             info: Arc::default(),
-            cursor: Mutex::default(),
+            info_revision: Default::default(),
+            cursor: Default::default(),
             collaboration: None,
             file_companion: Mutex::default(),
         };
@@ -167,6 +170,8 @@ impl DesktopContext {
 
 #[derive(Default, Serialize)]
 struct DesktopInfo {
+    #[serde(skip)]
+    revision: crate::Revision,
     connection_attempt: u32,
     attempted_engine: Option<TransportPreference>,
     identity: Option<String>,
@@ -196,6 +201,7 @@ impl DesktopInfo {
     }
 
     fn begin_attempt(&mut self, diagnostics: Option<NativeDiagnostics>) {
+        self.revision.changed();
         self.connection_attempt = self.connection_attempt.saturating_add(1);
         self.attempted_engine = Some(if diagnostics.is_some() {
             TransportPreference::NativeUdp
@@ -214,6 +220,7 @@ impl DesktopInfo {
         let Some(diagnostics) = &self.native_attempt else {
             return;
         };
+        self.revision.changed();
         if let Some(diagnostic) = diagnostics.latest() {
             self.native_diagnostic_code = Some(diagnostic.code);
         } else {
@@ -661,13 +668,21 @@ fn spawn_viewer(options: ConnectOptions) -> u64 {
         }
         None => (None, None),
     };
+    let info_revision = collaboration
+        .as_ref()
+        .map(|c| c.files.revision.clone())
+        .unwrap_or_default();
     let state = DesktopContext {
         actions,
         trusted,
         release,
         video_visible,
-        info: Arc::default(),
-        cursor: Mutex::default(),
+        info: Arc::new(Mutex::new(DesktopInfo {
+            revision: info_revision.clone(),
+            ..Default::default()
+        })),
+        info_revision,
+        cursor: Default::default(),
         collaboration,
         file_companion: Mutex::default(),
     };
@@ -683,23 +698,15 @@ fn spawn_viewer(options: ConnectOptions) -> u64 {
         cancel: canceled,
         collaboration: operations,
     };
-    if thread::Builder::new()
-        .name("nexdesk-desktop-viewer".into())
-        .spawn(move || {
-            let status = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_or(MEDIA_FAILED, |runtime| {
-                    runtime.block_on(run(&viewer, options, commands))
-                });
-            viewer.set_status(status);
-            viewer.clear();
-        })
-        .is_err()
-    {
+    let Ok(runtime) = crate::runtime() else {
         preview::nexdesk_m1_disconnect(id);
         return 0;
-    }
+    };
+    runtime.spawn(async move {
+        let status = run(&viewer, options, commands).await;
+        viewer.set_status(status);
+        viewer.clear();
+    });
     id
 }
 
@@ -818,6 +825,16 @@ pub unsafe extern "C" fn nexdesk_m2_info(id: u64, output: *mut u8, capacity: usi
             write_json(snapshot, output, capacity)
         })
         .unwrap_or(0)
+    })
+}
+
+/// Zero means the viewer is gone. A live viewer starts at revision one.
+#[unsafe(no_mangle)]
+pub extern "C" fn nexdesk_m2_info_revision(id: u64) -> u64 {
+    crate::ffi_guard(0, || {
+        preview::lookup(id)
+            .and_then(|v| v.desktop.as_ref().map(|d| d.info_revision.read()))
+            .unwrap_or(0)
     })
 }
 
@@ -1101,6 +1118,7 @@ fn record_connected(
         });
         let (saved, logged) = result.unwrap_or((None, false));
         if let Ok(mut info) = info.lock() {
+            info.revision.changed();
             info.saved_credentials = saved;
             info.storage_failed = !logged || saved.is_none();
         }
@@ -1186,8 +1204,8 @@ async fn run_session(
         let renewing = resume.is_some();
         let mut finish_sent = false;
         let mut verified = None;
-        let diagnostics =
-            (transport_engine == TransportPreference::NativeUdp).then(NativeDiagnostics::default);
+        let diagnostics = (transport_engine == TransportPreference::NativeUdp)
+            .then(|| NativeDiagnostics::with_revision(context.info_revision.0.clone()));
         if let Ok(mut info) = context.info.lock() {
             info.begin_attempt(diagnostics.clone());
         }
@@ -1215,6 +1233,7 @@ async fn run_session(
             let confirm = move |identity: HostIdentity| async move {
                 if let Ok(mut info) = context.info.lock() {
                     info.identity = Some(identity.to_string());
+                    info.revision.changed();
                 }
                 if pin.is_some() || confirm_first {
                     *verified = Some(identity);
@@ -1346,10 +1365,9 @@ async fn run_session(
                         .connection
                         .native_fallback_reason
                         .or(fallback_reason);
-                    if let Ok(mut cursor) = context.cursor.lock() {
-                        cursor.update(None);
-                    }
+                    info.revision.changed();
                 }
+                context.cursor.update(None);
                 while commands.actions.try_recv().is_ok() {}
                 if options.video_enabled
                     && let Ok(mut companion) = context.file_companion.lock()
@@ -1408,12 +1426,11 @@ async fn run_session(
                     native.fail_if_empty("controller_link_lost", format!("{reason:?}"));
                 }
                 session.connection.view.close_native().await;
+                context.cursor.update(None);
                 if let Ok(mut info) = context.info.lock() {
                     info.desktop = DesktopState::default();
-                    if let Ok(mut cursor) = context.cursor.lock() {
-                        cursor.update(None);
-                    }
                     info.media_interrupted = false;
+                    info.revision.changed();
                 }
                 viewer.clear();
                 match outcome {
@@ -1614,8 +1631,11 @@ fn resume_media(
     if !ready || link != PeerConnectionState::Connected || !std::mem::take(stalled) {
         return None;
     }
-    if let Ok(mut info) = info.lock() {
+    if let Ok(mut info) = info.lock()
+        && info.media_interrupted
+    {
         info.media_interrupted = false;
+        info.revision.changed();
     }
     Some(RecoveryStage::MediaResumed)
 }
@@ -1751,7 +1771,7 @@ async fn drive(
                 };
                 match ControlMessage::unpack(&message) {
                     Some(ControlMessage::State(mut next)) => {
-                        if let Ok(mut cursor) = context.cursor.lock() { cursor.update(next.cursor_kind); }
+                        context.cursor.update(next.cursor_kind);
                         next.can_input &= session.grant == Grant::Control;
                         if state.can_input && !next.can_input {
                             context.release_input();
@@ -1764,7 +1784,7 @@ async fn drive(
                             feature.note_session_security(next.security);
                         }
                         commands.metadata.send_if_modified(|metadata| metadata.observe(&next));
-                        if let Ok(mut info) = context.info.lock() { info.desktop = next.clone(); }
+                        if let Ok(mut info) = context.info.lock() && info.desktop != next { info.desktop = next.clone(); info.revision.changed(); }
                         state = next;
                     }
                     Some(ControlMessage::End(reason)) => {
@@ -1825,7 +1845,7 @@ async fn drive(
                 }
                 if !stalled && (disconnected || (expects_frame && video.evidence.elapsed() >= INPUT_SILENCE)) {
                     stalled = true;
-                    if let Ok(mut info) = context.info.lock() { info.media_interrupted = true; }
+                    if let Ok(mut info) = context.info.lock() { info.media_interrupted = true; info.revision.changed(); }
                     record(if disconnected { RecoveryStage::IceInterrupted } else { RecoveryStage::MediaStalled });
                     context.release_input();
                 }
@@ -1851,7 +1871,7 @@ async fn drive(
             Some(Ok((sampled, Some(frames)))) = sender_probes.join_next(), if !sender_probes.is_empty() => {
                 if video.observe_sender(sampled, frames) && stalled && view.connection_state() == PeerConnectionState::Connected {
                     stalled = false;
-                    if let Ok(mut info) = context.info.lock() { info.media_interrupted = false; }
+                    if let Ok(mut info) = context.info.lock() && info.media_interrupted { info.media_interrupted = false; info.revision.changed(); }
                     record(RecoveryStage::SourceIdle);
                 }
             }
@@ -1868,6 +1888,10 @@ async fn drive(
                 }
                 if let Some(attachment) = &mut attachment {
                     let status = sound.as_ref().map(nexdesk_media::ReceivedSound::status).unwrap_or_default();
+                    let mut sample = sample;
+                    if let (Some(stats), (_, Some(ms))) = (&mut sample, viewer.render_metrics()) {
+                        stats.render_ms = Some(ms);
+                    }
                     attachment.update_sample(Instant::now(), sample, status);
                 }
             }
@@ -2146,39 +2170,33 @@ fn local_operation(operation: LocalOperation) -> Result<Value, StoreError> {
     }
     if matches!(operation, LocalOperation::DiscoverLan) {
         use nexdesk_session::discovery::{ScanResult, discover};
-        if Store::open()?.desktop_preferences()?.lan_discovery_disabled {
+        if Store::shared()?
+            .desktop_preferences()?
+            .lan_discovery_disabled
+        {
             return Ok(json!(ScanResult::Disabled));
         }
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| StoreError::Invalid)?;
+        let runtime = crate::runtime()?;
         return Ok(json!(runtime.block_on(discover())));
     }
     if let LocalOperation::DirectoryHealth { origin } = operation {
         let origin = origin.parse().map_err(|_| StoreError::Invalid)?;
-        let Ok(proxy) = Store::open()?.directory_proxy() else {
+        let Ok(proxy) = Store::shared()?.directory_proxy() else {
             return Ok(json!("proxy"));
         };
         let Ok(client) = DirectoryClient::with_proxy(origin, proxy.as_ref()) else {
             return Ok(json!("proxy"));
         };
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| StoreError::Invalid)?;
+        let runtime = crate::runtime()?;
         return Ok(json!(runtime.block_on(client.health())));
     }
     if let LocalOperation::DirectoryPresence { origin, device } = operation {
         let origin = origin.parse().map_err(|_| StoreError::Invalid)?;
         let device = device.parse().map_err(|_| StoreError::Invalid)?;
-        let Ok(proxy) = Store::open()?.directory_proxy() else {
+        let Ok(proxy) = Store::shared()?.directory_proxy() else {
             return Ok(json!({"online":null}));
         };
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| StoreError::Invalid)?;
+        let runtime = crate::runtime()?;
         return match runtime.block_on(async {
             DirectoryClient::with_proxy(origin, proxy.as_ref())?
                 .presence(&device)
@@ -2188,7 +2206,7 @@ fn local_operation(operation: LocalOperation) -> Result<Value, StoreError> {
             Err(_) => Ok(json!({"online":null})),
         };
     }
-    let store = Store::open()?;
+    let store = Store::shared()?;
     let address = |endpoint: String| {
         endpoint
             .parse::<SocketAddr>()
