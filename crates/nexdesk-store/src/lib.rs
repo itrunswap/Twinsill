@@ -75,6 +75,26 @@ mod recent_tests {
     use super::*;
 
     #[test]
+    fn lan_pairing_floor_survives_restart_and_password_removal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let addr = "192.0.2.1:53980".parse()?;
+        let store = Store::open_in(dir.path())?;
+        assert_eq!(store.min_pairing_version(addr)?, 1);
+        store.record_pairing_version(addr, 2, credential_write_token())?;
+        drop(store);
+        let store = Store::open_in(dir.path())?;
+        store.record_pairing_version(addr, 1, credential_write_token())?;
+        store.forget(addr, false)?;
+        assert_eq!(store.min_pairing_version(addr)?, 2);
+        let old = credential_write_token();
+        store.forget(addr, true)?;
+        store.record_pairing_version(addr, 2, old)?;
+        assert_eq!(store.min_pairing_version(addr)?, 1);
+        Ok(())
+    }
+
+    #[test]
     fn groups_and_metadata_only_apply_to_the_current_recent_record()
     -> Result<(), Box<dyn std::error::Error>> {
         let addr: SocketAddr = "127.0.0.1:54015".parse()?;
@@ -793,6 +813,9 @@ impl Store {
                 remembered INTEGER NOT NULL, connected_at INTEGER NOT NULL,
                 host_name TEXT NOT NULL DEFAULT '', host_os TEXT NOT NULL DEFAULT ''
              );
+             CREATE TABLE IF NOT EXISTS lan_pairing (
+                endpoint TEXT PRIMARY KEY, min_pairing_version INTEGER NOT NULL DEFAULT 1
+             );
              CREATE TABLE IF NOT EXISTS lan_listener (
                 id INTEGER PRIMARY KEY CHECK (id=1), address TEXT NOT NULL,
                 port INTEGER NOT NULL, source TEXT NOT NULL
@@ -1027,6 +1050,40 @@ impl Store {
         })?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
+    }
+
+    // Independent of first-frame history and password storage. A file-only session
+    // also authenticates the peer, and its next connection must not downgrade.
+    pub fn min_pairing_version(&self, addr: SocketAddr) -> Result<u8, StoreError> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT min_pairing_version FROM lan_pairing WHERE endpoint=?1",
+                [addr.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(1))
+    }
+
+    pub fn record_pairing_version(
+        &self,
+        addr: SocketAddr,
+        version: u8,
+        token: u64,
+    ) -> Result<(), StoreError> {
+        if version < nexdesk_core::SCOPED_PAIRING_VERSION {
+            return Ok(());
+        }
+        let _guard = self.lock_credentials()?;
+        if self.write_is_current(&(String::new(), addr.to_string()), token, false) {
+            self.db.execute(
+                "INSERT INTO lan_pairing(endpoint, min_pairing_version) VALUES(?1, ?2)
+                 ON CONFLICT(endpoint) DO UPDATE SET min_pairing_version=MAX(min_pairing_version, excluded.min_pairing_version)",
+                params![addr.to_string(), version],
+            )?;
+        }
+        Ok(())
     }
 
     pub fn pin(&self, addr: SocketAddr) -> Result<Option<HostIdentity>, StoreError> {
@@ -1278,6 +1335,10 @@ impl Store {
             [addr.to_string()],
         )?;
         if remove_recent {
+            transaction.execute(
+                "DELETE FROM lan_pairing WHERE endpoint=?1",
+                [addr.to_string()],
+            )?;
             self.set_recent_group("", &addr.to_string(), "")?;
         }
         transaction.commit()?;

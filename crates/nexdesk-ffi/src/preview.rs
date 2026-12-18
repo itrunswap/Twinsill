@@ -17,9 +17,10 @@ use std::{
 use nexdesk_core::LanEndpoint;
 use nexdesk_media::PixelFrame;
 use nexdesk_session::{
-    SessionError, connect,
+    LanTrust, SessionError, connect,
     pairing::{AccessCode, HostIdentity, PairingError},
 };
+use nexdesk_store::{Store, credential_write_token};
 use tokio::sync::oneshot;
 
 use crate::desktop::DesktopContext;
@@ -471,20 +472,63 @@ fn run_viewer(
     viewer.clear();
 }
 
+pub(crate) async fn lan_trust(
+    address: SocketAddr,
+    identity: Option<HostIdentity>,
+) -> Result<LanTrust, SessionError> {
+    let min_pairing_version =
+        tokio::task::spawn_blocking(move || Store::open()?.min_pairing_version(address))
+            .await
+            .map_err(|_| SessionError::PairingStorage)?
+            .map_err(|_| SessionError::PairingStorage)?;
+    Ok(LanTrust {
+        identity,
+        min_pairing_version,
+    })
+}
+
+pub(crate) async fn record_pairing(
+    address: SocketAddr,
+    trust: LanTrust,
+    version: u8,
+    token: u64,
+) -> Result<(), SessionError> {
+    if version > trust.min_pairing_version {
+        tokio::task::spawn_blocking(move || {
+            Store::open()?.record_pairing_version(address, version, token)
+        })
+        .await
+        .map_err(|_| SessionError::PairingStorage)?
+        .map_err(|_| SessionError::PairingStorage)?;
+    }
+    Ok(())
+}
+
 async fn receive(
     viewer: &Viewer,
     address: SocketAddr,
     code: AccessCode,
     trusted: Option<HostIdentity>,
 ) -> u32 {
-    let mut session = match connect(address, code, trusted).await {
+    let token = credential_write_token();
+    let Ok(trust) = lan_trust(address, trusted).await else {
+        return MEDIA_FAILED;
+    };
+    let mut session = match connect(address, code, trust).await {
         Ok(session) => session,
         Err(SessionError::Pairing(PairingError::IdentityChanged)) => return HOST_CHANGED,
         Err(SessionError::Rejected | SessionError::Pairing(_)) => return REJECTED,
+        Err(SessionError::PairingDowngrade) => return crate::desktop::PAIRING_DOWNGRADE,
         Err(SessionError::Unreachable) => return UNREACHABLE,
         Err(SessionError::Busy) => return BUSY,
         Err(_) => return MEDIA_FAILED,
     };
+    if record_pairing(address, trust, session.pairing_version, token)
+        .await
+        .is_err()
+    {
+        return MEDIA_FAILED;
+    }
     let mut received = false;
     loop {
         match tokio::time::timeout(Duration::from_secs(8), session.view.next_frame()).await {

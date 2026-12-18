@@ -84,6 +84,14 @@ test("browser file delivery binds exact files to independent writer IDs; browse 
   assert.doesNotMatch(send, /type="checkbox"/);
 });
 
+test("mobile base64 encoding handles full bridge chunks and large unaligned buffers", async () => {
+  const { bytesToBase64 } = await import("../src/mobile-save.ts?encoding");
+  for (const length of [0, 8191, 8192, 8193, 48 * 1024, 1024 * 1024 + 1]) {
+    const data = Uint8Array.from({ length }, (_, i) => i % 256);
+    assert.equal(bytesToBase64(data), Buffer.from(data).toString("base64"));
+  }
+});
+
 test("mobile saving requires a user gesture, chunks with acknowledgement, and discards on cancel", async () => {
   globalThis.location.search = "?client=mobile";
   globalThis.isSecureContext = true;

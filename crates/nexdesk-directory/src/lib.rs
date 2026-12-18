@@ -124,11 +124,26 @@ pub struct IceConfiguration {
 }
 
 impl IceConfiguration {
+    pub fn valid_for(&self, origin: &ServerOrigin) -> bool {
+        // ServerOrigin only permits HTTP for loopback development. An HTTPS
+        // directory cannot grant itself an exception through the response.
+        let allow_private = origin.as_str().starts_with("http://")
+            || std::env::var("NEXDESK_ALLOW_PRIVATE_ICE").as_deref() == Ok("1");
+        self.validate(allow_private)
+    }
+
     pub fn valid(&self) -> bool {
+        self.validate(false)
+    }
+
+    fn validate(&self, allow_private: bool) -> bool {
         self.servers.len() <= 8
             && self.servers.iter().all(|server| {
                 (1..=4).contains(&server.urls.len())
-                    && server.urls.iter().all(|url| valid_ice_url(url))
+                    && server
+                        .urls
+                        .iter()
+                        .all(|url| ice_url_allowed(url, allow_private))
                     && server.username.len() <= 256
                     && server.credential.len() <= 256
             })
@@ -142,25 +157,78 @@ impl IceConfiguration {
     }
 }
 
+/// Validate syntax for locally supplied server configuration.
 pub fn valid_ice_url(value: &str) -> bool {
-    value.len() <= 256
-        && !value
-            .bytes()
-            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
-        && value.split_once(':').is_some_and(|(scheme, endpoint)| {
-            if endpoint.contains(['/', '@', '#', '\\', ',']) {
-                return false;
-            }
-            match endpoint.split_once('?') {
-                Some((address, query)) => {
-                    matches!(scheme, "turn" | "turns")
-                        && !address.is_empty()
-                        && matches!(query, "transport=udp" | "transport=tcp")
-                }
-                None => {
-                    matches!(scheme, "stun" | "stuns" | "turn" | "turns") && !endpoint.is_empty()
-                }
-            }
+    ice_url_allowed(value, true)
+}
+
+fn ice_url_allowed(value: &str, allow_private: bool) -> bool {
+    if value.len() > 256 || !value.is_ascii() {
+        return false;
+    }
+    let Some((scheme @ ("stun" | "stuns" | "turn" | "turns"), endpoint)) = value.split_once(':')
+    else {
+        return false;
+    };
+    let address = match endpoint.split_once('?') {
+        Some((address, "transport=udp" | "transport=tcp"))
+            if matches!(scheme, "turn" | "turns") =>
+        {
+            address
+        }
+        Some(_) => return false,
+        None => endpoint,
+    };
+    let (host, port) = if let Some(rest) = address.strip_prefix('[') {
+        let Some((host, suffix)) = rest.split_once(']') else {
+            return false;
+        };
+        if host.parse::<std::net::Ipv6Addr>().is_err()
+            || !(suffix.is_empty() || suffix.starts_with(':'))
+        {
+            return false;
+        }
+        (host, suffix.strip_prefix(':'))
+    } else {
+        address
+            .split_once(':')
+            .map_or((address, None), |(host, port)| (host, Some(port)))
+    };
+    if port.is_some_and(|p| {
+        !p.bytes().all(|b| b.is_ascii_digit()) || !matches!(p.parse::<u16>(), Ok(1..))
+    }) {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        let ip = ip.to_canonical();
+        return allow_private
+            || !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || match ip {
+                    IpAddr::V4(addr) => {
+                        addr.is_link_local() || addr.is_private() || addr.is_broadcast()
+                    }
+                    IpAddr::V6(addr) => addr.is_unicast_link_local() || addr.is_unique_local(),
+                });
+    }
+
+    // Only DNS labels are accepted. A numeric last label can be interpreted as
+    // an abbreviated, octal or hexadecimal IPv4 address by a downstream parser.
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let last = host.rsplit('.').next().unwrap_or_default();
+    host.len() <= 253
+        && !last.bytes().all(|b| b.is_ascii_digit())
+        && !last
+            .strip_prefix("0x")
+            .or_else(|| last.strip_prefix("0X"))
+            .is_some_and(|v| v.bytes().all(|b| b.is_ascii_hexdigit()))
+        && (allow_private || !last.eq_ignore_ascii_case("localhost"))
+        && host.split('.').all(|part| {
+            (1..=63).contains(&part.len())
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
 }
 
@@ -347,7 +415,7 @@ impl DirectoryClient {
             )
             .await?;
         if token_bytes::<32>(&route.id).is_none()
-            || !route.ice.valid()
+            || !route.ice.valid_for(&self.origin)
             || route
                 .pairing
                 .is_some_and(|version| version != nexdesk_core::SCOPED_PAIRING_VERSION)
@@ -442,7 +510,76 @@ async fn read_json<R: DeserializeOwned>(
 
 #[cfg(test)]
 mod tests {
-    use super::valid_ice_url;
+    use super::{IceConfiguration, IceServer, ice_url_allowed, valid_ice_url};
+
+    #[test]
+    fn invalid_ice_authorities_and_ports_are_never_accepted() {
+        for url in [
+            "turn::3478",
+            "stun:host:0",
+            "stun:host:65536",
+            "turn:host:",
+            "turn:user@host:80",
+            "turn:foo:1:2",
+            "turn:host:+80",
+            "stun:fe80::1",
+            "turn:[::1]stuff",
+            "stun:[not-ip]",
+            "turn:host/other",
+            "turn:a..b",
+            "turn:127.1",
+            "stun:2130706433",
+            "turn:0x7f000001",
+            "stun:0177.0.0.1",
+            "turn:127.0.0.1.",
+            "turn:foo%00",
+            "stun:[fe80::1%25en0]",
+        ] {
+            assert!(!valid_ice_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn private_ice_requires_local_development_or_an_explicit_exception() {
+        for host in [
+            "127.0.0.2",
+            "0.0.0.0",
+            "224.0.0.1",
+            "169.254.169.254",
+            "192.168.1.1",
+            "[::1]",
+            "[::]",
+            "[ff02::1]",
+            "[febf::1]",
+            "[fe80::1]",
+            "[fc00::1]",
+            "[::ffff:127.0.0.1]",
+            "[::ffff:169.254.169.254]",
+            "LOCALHOST.",
+        ] {
+            let url = format!("turn:{host}:3478?transport=udp");
+            assert!(!ice_url_allowed(&url, false), "{url}");
+            assert!(ice_url_allowed(&url, true), "{url}");
+        }
+        assert!(ice_url_allowed("stun:8.8.8.8:3478", false));
+        assert!(ice_url_allowed("turns:[2001:db8::1]:5349", false));
+        let ice = IceConfiguration {
+            servers: vec![IceServer {
+                urls: vec!["stun:127.0.0.1:3478".into()],
+                username: String::new(),
+                credential: String::new(),
+            }],
+            relay_only: false,
+        };
+        assert!(!ice.valid());
+        for origin in ["http://localhost", "http://127.1.2.3", "http://[::1]"] {
+            assert!(ice.valid_for(&origin.parse().unwrap()));
+        }
+        assert_eq!(
+            ice.valid_for(&"https://service.example".parse().unwrap()),
+            std::env::var("NEXDESK_ALLOW_PRIVATE_ICE").as_deref() == Ok("1")
+        );
+    }
 
     #[test]
     fn each_ice_entry_has_one_transport() {

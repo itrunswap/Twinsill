@@ -196,7 +196,7 @@ Wayland 的物理显示模式调整取决于合成器。支持矩阵单独区分
 
 Pi 扩展作为 TypeScript 组件使用 Pi 的 TUI 焦点和渲染生命周期。Rust 子进程提供版本化、本机限定的 IPC，请求管理会话、输入和视口，帧通道按容量与频率限制。Pi 异常退出时子进程清理会话与资源。远程 Shell 另走独立 PTY 能力及授权，由主机生成用户进程并控制撤销、终止和清理。[Pi 扩展 TUI 文档](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/tui.md)
 
-Linux 和 macOS 的清理范围是远程 Shell 的 PTY 进程组及会话。独立于该会话运行的后台进程需要由宿主系统的进程隔离机制管理。
+Linux 和 macOS 都会清理远程 Shell 所在的 PTY 进程组与会话。Linux 还会在终止前通过 `/proc` 检查父子关系，使用 pidfd 清理仍能追溯到 Shell 的子孙进程。内核不支持 pidfd、进程已被重新托管或清理时并发启动新进程，都可能使这项补充检查失效。macOS 没有 Linux cgroup，调用 `setsid()` 脱离原会话的进程可能继续运行。需要严格隔离时，应使用宿主系统的独立沙箱或虚拟机。
 
 ## 本地存储与可观测性
 

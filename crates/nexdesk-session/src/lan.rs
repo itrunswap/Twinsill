@@ -29,6 +29,10 @@ use crate::{
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
+    #[error("refused LAN pairing downgrade: this host previously authenticated with v2")]
+    PairingDowngrade,
+    #[error("cannot verify or persist the LAN pairing version")]
+    PairingStorage,
     #[error("pairing rejected")]
     Rejected,
     #[error("the host declined the desktop request")]
@@ -83,7 +87,34 @@ pub enum SessionError {
     Media(#[from] MediaError),
 }
 
+/// A legacy caller without history can still negotiate with a first-time host.
+#[derive(Clone, Copy)]
+pub struct LanTrust {
+    pub identity: Option<HostIdentity>,
+    pub min_pairing_version: u8,
+}
+
+impl From<Option<HostIdentity>> for LanTrust {
+    fn from(identity: Option<HostIdentity>) -> Self {
+        Self {
+            identity,
+            min_pairing_version: 1,
+        }
+    }
+}
+
+impl LanTrust {
+    fn check_version(self, version: Option<u8>) -> Result<u8, SessionError> {
+        let version = version.unwrap_or(1);
+        if version < self.min_pairing_version {
+            return Err(SessionError::PairingDowngrade);
+        }
+        Ok(version)
+    }
+}
+
 pub struct ConnectedViewer {
+    pub pairing_version: u8,
     pub identity: HostIdentity,
     pub view: DesktopView,
 }
@@ -544,6 +575,7 @@ fn video_enabled(value: &bool) -> bool {
 }
 
 pub struct ConnectedDesktop {
+    pub pairing_version: u8,
     pub credential: CredentialKind,
     pub connection: DesktopConnection,
     pub grant: Grant,
@@ -767,13 +799,14 @@ fn desktop_sdp(
 pub async fn connect_desktop<F: Future<Output = bool>>(
     address: SocketAddr,
     code: impl Into<ConnectionSecret>,
-    trusted_host: Option<HostIdentity>,
+    trusted_host: impl Into<LanTrust>,
     options: DesktopRequest<'_>,
     confirm_identity: impl FnOnce(HostIdentity) -> F,
     waiting_for_consent: impl FnOnce(),
 ) -> Result<ConnectedDesktop, SessionError> {
     check_transport(options.transport_engine)?;
     let http = client()?;
+    let trust = trusted_host.into();
     let base = format!("http://{address}");
     let capabilities = options.capabilities;
     let (path, scope) = if capabilities.is_some() {
@@ -785,28 +818,32 @@ pub async fn connect_desktop<F: Future<Output = bool>>(
     let pair = async {
         let url = format!("{base}/{path}/pair/start");
         let (client, request) = ClientPairing::start_automatic(code.clone(), scope)?;
-        let (client, challenge) = match post(&http, &url, &request, None).await {
+        let (client, challenge): (_, LoginChallenge) = match post(&http, &url, &request, None).await
+        {
             // Old axum hosts reject unknown JSON fields before admission.
             // Never try a second credential after receiving a challenge or a 401.
             Err(SessionError::ProtocolUpgrade) => {
+                // Check before constructing a request that reveals the credential kind.
+                trust.check_version(None)?;
                 let (legacy, request) = ClientPairing::start_in(code, scope)?;
                 (legacy, post(&http, &url, &request, None).await?)
             }
             result => (client, result?),
         };
-        let pairing = confirm_peer(client, challenge, trusted_host).await?;
+        let version = trust.check_version(challenge.proof_version)?;
+        let pairing = confirm_peer(client, challenge, trust.identity).await?;
         if !confirm_identity(pairing.identity).await {
             return Err(SessionError::Unconfirmed);
         }
-        Ok(pairing)
+        Ok((pairing, version))
     };
     // LAN preparation only binds local sockets and probes local codecs. The
     // media offer leaves this process after the host identity is confirmed.
-    let (pairing, transport) = tokio::try_join!(
+    let ((pairing, version), transport) = tokio::try_join!(
         pair,
         prepare_transport(options, None, address.ip().is_loopback()),
     )?;
-    let peer = (pairing.identity, pairing.credential);
+    let peer = (pairing.identity, pairing.credential, version);
     let native_key = transport.native_key(&pairing)?;
     let (proof, answer_key) =
         protect_desktop(&desktop_sdp(&transport, options)?, pairing, options, None)?;
@@ -890,7 +927,11 @@ pub async fn connect_via_directory<F: Future<Output = bool>>(
         return Err(SessionError::InvalidResponse);
     }
     let pairing = confirm_peer(client, challenge, trusted_host).await?;
-    let peer = (pairing.identity, pairing.credential);
+    let peer = (
+        pairing.identity,
+        pairing.credential,
+        route.pairing.unwrap_or(1),
+    );
     if !confirm_identity(peer.0).await {
         return Err(SessionError::Unconfirmed);
     }
@@ -903,7 +944,7 @@ pub async fn connect_via_directory<F: Future<Output = bool>>(
         route.ice.clone()
     };
     ice.relay_only |= options.force_relay;
-    if !ice.valid() {
+    if !ice.valid_for(directory.origin()) {
         return Err(SessionError::RelayUnavailable);
     }
     let shell = options
@@ -1028,7 +1069,7 @@ async fn finish_desktop(
     native_key: Option<NativeSessionKey>,
     answer_key: SignalKey,
     response: ProtectedAnswer,
-    (identity, credential): (HostIdentity, CredentialKind),
+    (identity, credential, pairing_version): (HostIdentity, CredentialKind, u8),
     options: DesktopRequest<'_>,
     remote: Option<&RemoteIdentity>,
 ) -> Result<ConnectedDesktop, SessionError> {
@@ -1102,6 +1143,7 @@ async fn finish_desktop(
         }
     };
     Ok(ConnectedDesktop {
+        pairing_version,
         credential,
         file_changes: !answer.video_enabled
             && answer
@@ -1202,31 +1244,37 @@ fn answer_native_candidates(
 pub async fn connect(
     address: SocketAddr,
     code: AccessCode,
-    trusted_host: Option<HostIdentity>,
+    trusted_host: impl Into<LanTrust>,
 ) -> Result<ConnectedViewer, SessionError> {
+    let trust = trusted_host.into();
     let http = client()?;
     let (client, request) = ClientPairing::start_in(code, PairingScope::Preview)?;
     let base = format!("http://{address}");
     let challenge: LoginChallenge =
         post(&http, &format!("{base}/m1/pair/start"), &request, None).await?;
+    let pairing_version = trust.check_version(challenge.proof_version)?;
     let offer = ControllerOffer::new().await?;
     let sdp = offer.sdp().to_owned();
     let (proof, answer_key, identity) =
-        tokio::task::spawn_blocking(move || client.confirm(challenge, trusted_host, &sdp))
+        tokio::task::spawn_blocking(move || client.confirm(challenge, trust.identity, &sdp))
             .await
             .map_err(|_| SessionError::Rejected)??;
     let response: ProtectedAnswer =
         post(&http, &format!("{base}/m1/pair/finish"), &proof, None).await?;
     let answer = answer_key.open(&response.answer)?;
     let view = DesktopView::WebRtc(Box::new(offer.apply_answer(&answer).await?));
-    Ok(ConnectedViewer { identity, view })
+    Ok(ConnectedViewer {
+        identity,
+        view,
+        pairing_version,
+    })
 }
 
 #[cfg(not(feature = "webrtc"))]
 pub async fn connect(
     _address: SocketAddr,
     _code: AccessCode,
-    _trusted_host: Option<HostIdentity>,
+    _trusted_host: impl Into<LanTrust>,
 ) -> Result<ConnectedViewer, SessionError> {
     Err(SessionError::Unsupported)
 }

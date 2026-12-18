@@ -14,7 +14,7 @@ use axum::{
     routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use nexdesk_core::{PAIRING_HEADER, SCOPED_PAIRING_VERSION, TransportPreference};
+use nexdesk_core::{PAIRING_HEADER, SCOPED_PAIRING_VERSION, TransportPreference, rate_limit_key};
 use nexdesk_directory::ServerOrigin;
 use nexdesk_media::{CaptureTarget, HostMedia, HostPeer, MediaConfig};
 use nexdesk_session::pairing::{
@@ -85,6 +85,7 @@ struct BrowserGrant {
 #[derive(Default)]
 struct Admission {
     starts: VecDeque<(IpAddr, Instant)>,
+    directory_starts: VecDeque<(IpAddr, Instant)>,
     pending: HashMap<String, Challenge>,
 }
 
@@ -134,23 +135,26 @@ impl Admission {
         });
     }
 
-    fn start(&mut self, ip: IpAddr, now: Instant) -> Result<(), StatusCode> {
-        self.starts
-            .retain(|(_, at)| now.saturating_duration_since(*at) < WINDOW);
+    fn start(&mut self, ip: IpAddr, now: Instant, directory: bool) -> Result<(), StatusCode> {
+        let ip = rate_limit_key(ip);
+        let starts = if directory {
+            &mut self.directory_starts
+        } else {
+            &mut self.starts
+        };
+        starts.retain(|(_, at)| now.saturating_duration_since(*at) < WINDOW);
         self.pending
             .retain(|_, challenge| now.saturating_duration_since(challenge.started) < WINDOW);
-        let same_ip = self
-            .starts
-            .iter()
-            .filter(|(source, _)| *source == ip)
+        let same_ip = starts.iter().filter(|(source, _)| *source == ip).count();
+        let pending = self
+            .pending
+            .values()
+            .filter(|c| matches!(c.route, LoginRoute::Directory(_)) == directory)
             .count();
-        if self.pending.len() >= MAX_CHALLENGES
-            || self.starts.len() >= MAX_GLOBAL_STARTS
-            || same_ip >= MAX_STARTS
-        {
+        if pending >= MAX_CHALLENGES || starts.len() >= MAX_GLOBAL_STARTS || same_ip >= MAX_STARTS {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
-        self.starts.push_back((ip, now));
+        starts.push_back((ip, now));
         Ok(())
     }
 
@@ -439,7 +443,7 @@ impl Host {
             .admission
             .lock()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        admission.start(ip, now)?;
+        admission.start(ip, now, matches!(route, LoginRoute::Directory(_)))?;
         let pairing = if matches!(route, LoginRoute::Directory(_)) {
             self.directory_pairing
                 .as_ref()
@@ -1037,13 +1041,49 @@ mod tests {
         let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let start = Instant::now();
         for _ in 0..MAX_STARTS {
-            assert_eq!(gate.start(address, start), Ok(()));
+            assert_eq!(gate.start(address, start, false), Ok(()));
         }
         assert_eq!(
-            gate.start(address, start),
+            gate.start(address, start, false),
             Err(StatusCode::TOO_MANY_REQUESTS)
         );
-        assert_eq!(gate.start(address, start + WINDOW), Ok(()));
+        assert_eq!(gate.start(address, start + WINDOW, false), Ok(()));
+    }
+
+    #[test]
+    fn directory_challenges_cannot_exhaust_lan_and_ipv6_rotations_share_a_budget()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let host = HostPairing::enroll(&AccessCode::parse(b"Z5Ta9p")?)?;
+        let mut gate = Admission::default();
+        let now = Instant::now();
+        let ip = "2001:db8::1".parse()?;
+        for i in 0..MAX_CHALLENGES {
+            let (_, request) = ClientPairing::start(AccessCode::parse(b"Z5Ta9p")?)?;
+            let (login, _) = host.start(request)?;
+            gate.pending.insert(
+                i.to_string(),
+                Challenge {
+                    ip,
+                    route: LoginRoute::Directory(i.to_string()),
+                    started: now,
+                    login: LoginProgress::Pending(Box::new(login)),
+                },
+            );
+        }
+        assert_eq!(
+            gate.start(ip, now, true),
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        );
+        for _ in 0..MAX_STARTS {
+            assert_eq!(gate.start(ip, now, false), Ok(()));
+        }
+        assert_eq!(
+            gate.start("2001:db8::ff".parse()?, now, false),
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        );
+        gate.clear_challenges(true);
+        assert_eq!(gate.start(ip, now, true), Ok(()));
+        Ok(())
     }
 
     #[test]

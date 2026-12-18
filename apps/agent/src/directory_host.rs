@@ -229,7 +229,12 @@ async fn handle(
     request: RoutedRequest,
 ) -> FromHost {
     let call = request.call;
-    let result = if token_bytes::<32>(&request.flow).is_none() || !request.ice.valid() {
+    let result = if token_bytes::<32>(&request.flow).is_none()
+        || !identity
+            .origin
+            .parse::<ServerOrigin>()
+            .is_ok_and(|origin| request.ice.valid_for(&origin))
+    {
         Err(StatusCode::BAD_REQUEST)
     } else {
         handle_pair(host, identity, closed, request).await

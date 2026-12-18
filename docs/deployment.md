@@ -104,14 +104,15 @@ sudo journalctl -u nexdesk-signaling -n 50 --no-pager
 
 ## TURN 与跨网连接
 
-被控端和主控端没有可用的 ICE 直连路径时，需要一个两端都能访问的 TURN 服务。Compose 可以使用附带的 coturn。在 `deploy/.env` 或目录进程环境里配置下面两个变量。
+被控端和主控端没有可用的 ICE 直连路径时，需要一个两端都能访问的 TURN 服务。Compose 可以使用附带的 coturn。在 `deploy/.env` 或目录进程环境里配置下面三个变量。
 
 ```dotenv
+NEXDESK_ENROLLMENT_KEY=填写独立生成的至少32字节随机注册密钥
 NEXDESK_TURN_URLS="turn:desk.example.com:3478?transport=udp turn:desk.example.com:3478?transport=tcp"
 NEXDESK_TURN_SECRET=填写与coturn相同的至少32字符随机值
 ```
 
-使用 `openssl rand -hex 32` 生成专用随机值。云防火墙和系统防火墙开放 3478 TCP/UDP，以及 49160–49287 UDP。此中继端口段含 128 个端口，对应默认的 128 个分配配额。如果服务器在静态 NAT 后，按本机地址和公网地址设置 `NEXDESK_TURN_BIND_IP` 与 `NEXDESK_TURN_EXTERNAL_IP`，后者接受 `公网IP/内网IP`。独立 coturn 使用同一共享密钥和附带的 `deploy/turnserver.conf` 作为基线。
+分别运行 `openssl rand -hex 32` 生成两个独立密钥。云防火墙和系统防火墙开放 3478 TCP/UDP，以及 49160–49287 UDP。此中继端口段含 128 个端口，对应默认的 128 个分配配额。如果服务器在静态 NAT 后，按本机地址和公网地址设置 `NEXDESK_TURN_BIND_IP` 与 `NEXDESK_TURN_EXTERNAL_IP`，后者接受 `公网IP/内网IP`。独立 coturn 使用同一共享密钥和附带的 `deploy/turnserver.conf` 作为基线。
 
 TURN 默认每用户最多 16 个分配，实例总配额为 128，实际容量还受中继端口池限制。Windows 的「连接与媒体统计」显示最近的 Native UDP 故障。主控端与被控端在各自的 `%LOCALAPPDATA%\NexDesk\native-transport.log` 记录候选、桥接与会话结束事件。日志保留当前文件及一份轮转副本，每份上限 256 KiB。设置 `NEXDESK_DATA_DIR` 时，日志写入该目录。
 
@@ -121,11 +122,19 @@ TURN 默认每用户最多 16 个分配，实例总配额为 128，实际容量�
 docker compose --env-file deploy/.env -f deploy/compose.yaml --profile turn up -d --build
 ```
 
-新版目录在被控端核验配对证明后才发放临时 TURN 凭据。启用中继时应同时更新目录（含 Web 页面）、主控端和被控端。涉及旧客户端的会话在常规模式下仍可使用 ICE 直连。公网中继依赖设备注册的信任边界，受管部署可通过 `NEXDESK_ENROLLMENT_KEY` 限制新设备注册。
+新版目录在被控端核验配对证明后才发放临时 TURN 凭据。启用中继时应同时更新目录（含 Web 页面）、主控端和被控端。涉及旧客户端的会话在常规模式下仍可使用 ICE 直连。配置 TURN 后，未提供至少 32 字节的 `NEXDESK_ENROLLMENT_KEY` 时目录拒绝启动。仅在公开测试中可清空注册密钥并显式设置 `NEXDESK_ALLOW_OPEN_ENROLLMENT=1`。
+
+HTTPS 目录下发的 ICE 地址在原生主控和被控端都会校验。默认拒绝回环、未指定、多播、链路本地和内网 IP 字面量。仅在信任的内网部署中，可在两端进程环境设置 `NEXDESK_ALLOW_PRIVATE_ICE=1`。本机回环 HTTP 调试自动允许。此检查不解析 DNS，部署时仍需限制出站访问。
 
 升级后可以暂设 `NEXDESK_ICE_RELAY_ONLY=1`，重启目录，从不同网段建立会话并查看连接方式。该模式会要求旧客户端升级。完成后恢复默认 `0`，由 ICE 优先选用可达路径。
 
 如果设备已在线且被控端同意，但会话停在等待画面，先从公网核对 TURN 的 TCP、UDP 3478，再检查中继 UDP 端口范围。`/healthz` 验证的是 HTTPS 目录和协议版本。TURN 在服务器内网可响应时，还要核对公网入口、云安全组和回程。会话统计出现所选传输路径并开始解码帧后，才算跑通媒体链路。
+
+## 注册限额与撤销清理
+
+每个 IPv4 地址或 IPv6 `/64` 每小时最多注册 10 台新设备，同时在线最多 16 台。现有设备重连不消耗新注册额度。WebSocket 注册响应须在 5 秒内到达。
+
+备份数据库后，可运行 `twinsill-signaling prune-revoked DATABASE --older-than-days 30` 清除撤销已满 30 天的记录。省略天数选项会清除全部撤销记录。旧库没有撤销时间的行从升级时间开始计算。清理同时删除该注册密钥的撤销记录，持有有效注册口令的设备可以重新注册。
 
 ## 客户端接入与维护
 
@@ -133,5 +142,5 @@ docker compose --env-file deploy/.env -f deploy/compose.yaml --profile turn up -
 
 1. 被控电脑在「设置 → 网络与代理」启用自托管，填写域名和 HTTPS 端口。主控桌面使用同一地址，浏览器或移动端打开同一 HTTPS 服务。
 2. 确认设备 ID 在线，输入该 ID 和被控端显示的密码完成连接。单独测试局域网 IP 直连时使用被控端 IP、监听端口和 IP 模式密码。
-3. 需要限制新设备注册时配置 `NEXDESK_ENROLLMENT_KEY`，并在首次注册的被控应用进程环境中提供同一值。
+3. 启用 TURN 或需要限制新设备注册时配置 `NEXDESK_ENROLLMENT_KEY`，并在首次注册的被控应用进程环境中提供同一值。
 4. 保存部署配置、证书及数据库快照。按[升级与回滚](#升级与回滚)核对版本和站点健康。备份文件和配置中的密钥应存放在受控位置。

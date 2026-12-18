@@ -9,7 +9,11 @@ use nexdesk_session::{
     envelope::{decode, encode},
     terminal::{CHUNK, Reply, Request, Size},
 };
-use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+#[cfg(windows)]
+use platform::Process;
+#[cfg(unix)]
+use portable_pty::{Child, MasterPty, native_pty_system};
+use portable_pty::{CommandBuilder, PtySize};
 use tokio::sync::{mpsc, oneshot, watch};
 
 #[allow(unsafe_code)]
@@ -60,15 +64,22 @@ pub(crate) async fn serve(mut pipe: ControlPipe, mut stopped: watch::Receiver<bo
         mut output,
         input,
     } = pty;
+    // Keep draining echoed output and servicing revocation while a paste
+    // waits for space. At most one additional CHUNK is held outside the queue.
+    let mut sending: Option<futures_util::future::BoxFuture<'_, bool>> = None;
     loop {
         tokio::select! {
             biased;
             _ = stopped.changed() => break,
-            packet = pipe.recv() => {
+            result = async { sending.as_mut().unwrap().await }, if sending.is_some() => {
+                if !result { break }
+                sending = None;
+            }
+            packet = pipe.recv(), if sending.is_none() => {
                 let Some((_, request, bytes)) = packet.as_deref().and_then(decode::<Request>) else { break };
                 match request {
                     Request::Input if (1..=CHUNK).contains(&bytes.len()) => {
-                        if input.try_send(bytes).is_err() { break }
+                        sending = Some(Box::pin(send_input(&input, bytes)));
                     }
                     Request::Resize { size } if size.valid() && bytes.is_empty() => {
                         if resize.send(size).is_err() { break }
@@ -88,6 +99,7 @@ pub(crate) async fn serve(mut pipe: ControlPipe, mut stopped: watch::Receiver<bo
             _ = &mut process_done => break,
         }
     }
+    drop(sending);
     drop(input);
     drop(output);
     drop(resize);
@@ -96,6 +108,34 @@ pub(crate) async fn serve(mut pipe: ControlPipe, mut stopped: watch::Receiver<bo
             _ = stopped.changed() => {},
             _ = tokio::time::sleep(Duration::from_millis(50)) => {},
         }
+    }
+}
+
+async fn send_input(input: &mpsc::Sender<Vec<u8>>, bytes: Vec<u8>) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(2), input.send(bytes)).await,
+        Ok(Ok(()))
+    )
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn paste_waits_for_room_and_times_out_only_when_the_writer_stalls() {
+    let (tx, mut rx) = mpsc::channel(64);
+    for i in 0..64 {
+        assert!(send_input(&tx, vec![i]).await);
+    }
+    let (accepted, first) = tokio::join!(send_input(&tx, vec![64]), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        rx.recv().await
+    });
+    assert!(accepted);
+    assert_eq!(first, Some(vec![0]));
+    let start = tokio::time::Instant::now();
+    assert!(!send_input(&tx, vec![65]).await);
+    assert_eq!(start.elapsed(), Duration::from_secs(2));
+    for i in 1..=64 {
+        assert_eq!(rx.recv().await, Some(vec![i]));
     }
 }
 
@@ -119,6 +159,7 @@ struct Pty {
     process_done: oneshot::Receiver<()>,
 }
 
+#[cfg(unix)]
 struct Process {
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
@@ -131,9 +172,15 @@ impl Pty {
             return Err(io::Error::other("Shell requires an ordinary user").into());
         }
         let command = command()?;
-        let pair = native_pty_system().openpty(dimensions(size))?;
-        let mut reader = pair.master.try_clone_reader()?;
-        let mut writer = pair.master.take_writer()?;
+        #[cfg(unix)]
+        let (pair, mut reader, mut writer) = {
+            let pair = native_pty_system().openpty(dimensions(size))?;
+            let reader = pair.master.try_clone_reader()?;
+            let writer = pair.master.take_writer()?;
+            (pair, reader, writer)
+        };
+        #[cfg(windows)]
+        let (console, mut reader, mut writer) = platform::Console::open(dimensions(size))?;
         let (send_output, output) = mpsc::channel(16);
         let (input, mut receive_input) = mpsc::channel::<Vec<u8>>(64);
         #[cfg(windows)]
@@ -168,23 +215,30 @@ impl Pty {
                     }
                 }
             })?;
-        let mut child = pair.slave.spawn_command(command)?;
-        drop(pair.slave);
-        let scope = match platform::ProcessScope::new(child.as_ref()) {
-            Ok(scope) => scope,
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                drop(output);
-                return Err(error.into());
+        #[cfg(unix)]
+        let process = {
+            let mut child = pair.slave.spawn_command(command)?;
+            drop(pair.slave);
+            let scope = match platform::ProcessScope::new(child.as_ref()) {
+                Ok(scope) => scope,
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(output);
+                    return Err(error.into());
+                }
+            };
+            Process {
+                master: pair.master,
+                child,
+                scope,
             }
         };
         #[cfg(windows)]
-        let _ = cursor_ready.recv_timeout(Duration::from_millis(1500));
-        let process = Process {
-            master: pair.master,
-            child,
-            scope,
+        let process = {
+            let process = Process::start(console, &command)?;
+            let _ = cursor_ready.recv_timeout(Duration::from_millis(1500));
+            process
         };
         let (resize, sizes) = watch::channel(size);
         let (done, process_done) = oneshot::channel();
@@ -204,7 +258,7 @@ impl Pty {
 }
 
 impl Process {
-    fn run(mut self, mut sizes: watch::Receiver<Size>) {
+    fn run(self, mut sizes: watch::Receiver<Size>) {
         loop {
             match sizes.has_changed() {
                 Err(_) => return,
@@ -223,18 +277,13 @@ impl Process {
         }
     }
 
-    fn has_exited(&mut self) -> bool {
-        #[cfg(unix)]
-        {
-            self.scope.has_exited()
-        }
-        #[cfg(windows)]
-        {
-            self.child.try_wait().is_ok_and(|status| status.is_some())
-        }
+    #[cfg(unix)]
+    fn has_exited(&self) -> bool {
+        self.scope.has_exited()
     }
 }
 
+#[cfg(unix)]
 impl Drop for Process {
     fn drop(&mut self) {
         self.scope.terminate();

@@ -38,8 +38,8 @@ pub use native::{
 };
 #[cfg(target_os = "macos")]
 pub use native::{
-    accessibility_allowed, capture_display_ids, request_accessibility, request_screen_recording,
-    screen_recording_allowed,
+    accessibility_allowed, capture_display_ids, exclude_from_backup, request_accessibility,
+    request_screen_recording, screen_recording_allowed,
 };
 #[cfg(target_os = "windows")]
 pub use native::{downloads_directory, file_volumes, prepare_managed_receiver};

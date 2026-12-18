@@ -82,6 +82,17 @@ function send(port: MessagePort, message: Request) {
   });
 }
 
+export function bytesToBase64(data: Uint8Array): string {
+  // Keep each call below JavaScriptCore's argument limit. Encode once so
+  // base64 padding is only applied to the end of the bridge message.
+  const step = 8 * 1024;
+  let binary = "";
+  for (let offset = 0; offset < data.length; offset += step) {
+    binary += String.fromCharCode(...data.subarray(offset, offset + step));
+  }
+  return btoa(binary);
+}
+
 export async function saveOnDevice(
   name: string,
   blob: Blob,
@@ -131,7 +142,7 @@ export async function saveOnDevice(
         await blob.slice(offset, offset + chunk).arrayBuffer(),
       );
       signal.throwIfAborted();
-      await request({ chunk: btoa(String.fromCharCode(...data)) });
+      await request({ chunk: bytesToBase64(data) });
     }
     signal.throwIfAborted();
     await request({ finish: true });

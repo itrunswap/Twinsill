@@ -339,12 +339,12 @@ impl Root {
     }
 
     pub fn open(path: &Path) -> Result<Self, FileError> {
-        if !path.is_absolute() {
-            return Err(FileError::Invalid);
-        }
+        // Open the final component without following it. Metadata on an
+        // already resolved target cannot tell us that the root was a link.
+        let directory = pin_inbox_folder(path, false)?;
         Ok(Self(Scope::Shared {
             path: path.to_owned(),
-            directory: Dir::open_ambient_dir(path, ambient_authority())?,
+            directory,
         }))
     }
 
@@ -1000,22 +1000,31 @@ mod tests {
     }
 
     #[test]
-    fn inbox_does_not_follow_linked_destinations() -> Result<(), Box<dyn std::error::Error>> {
+    fn shared_and_inbox_roots_do_not_follow_linked_destinations()
+    -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
-        let other = tempfile::tempdir()?;
+        let other = temp.path().join("target");
+        std::fs::create_dir(&other)?;
         let link = temp.path().join("Twinsill");
         #[cfg(unix)]
-        std::os::unix::fs::symlink(other.path(), &link)?;
+        std::os::unix::fs::symlink(&other, &link)?;
         #[cfg(windows)]
-        if let Err(error) = std::os::windows::fs::symlink_dir(other.path(), &link) {
-            if error.raw_os_error() == Some(1314) {
-                return Ok(());
+        if let Err(error) = std::os::windows::fs::symlink_dir(&other, &link) {
+            if error.raw_os_error() != Some(1314) {
+                return Err(error.into());
             }
-            return Err(error.into());
+            // Without SeCreateSymbolicLinkPrivilege, exercise a real NTFS reparse point.
+            let junction = std::process::Command::new("cmd.exe")
+                .current_dir(temp.path())
+                .args(["/D", "/C", "mklink", "/J", "Twinsill", "target"])
+                .output()?;
+            assert!(junction.status.success(), "{junction:?}");
         }
+        assert_eq!(link.canonicalize()?, other.canonicalize()?);
         assert!(Root::inbox_under(Some(temp.path()), None).is_err());
+        assert!(matches!(Root::open(&link), Err(FileError::Denied)));
         assert!(Root::open_inbox(link.to_str().unwrap()).is_err());
-        assert_eq!(std::fs::read_dir(other.path())?.count(), 0);
+        assert_eq!(std::fs::read_dir(&other)?.count(), 0);
         Ok(())
     }
 

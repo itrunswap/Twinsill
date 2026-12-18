@@ -1,10 +1,35 @@
 #![forbid(unsafe_code)]
 
+use std::net::{IpAddr, Ipv6Addr};
+
 mod cursor;
 mod target;
 pub use cursor::CursorKind;
 
 pub use target::{DEFAULT_LAN_PORT, DeviceId, LanEndpoint, TargetError, local_listener_ip};
+
+/// Quota key only. Authentication and route binding still use the full address.
+pub fn rate_limit_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => IpAddr::V4(ip),
+        IpAddr::V6(ip) => IpAddr::V6(Ipv6Addr::from(u128::from(ip) & (u128::MAX << 64))),
+    }
+}
+
+#[test]
+fn quota_keys_normalize_mapped_ipv4_and_group_ipv6_by_subnet() {
+    for (ip, key) in [
+        ("::ffff:192.0.2.4", "192.0.2.4"),
+        ("192.0.2.5", "192.0.2.5"),
+        ("2001:db8:1:2:3:4:5:6", "2001:db8:1:2::"),
+        ("2001:db8:1:3::1", "2001:db8:1:3::"),
+    ] {
+        assert_eq!(
+            rate_limit_key(ip.parse().unwrap()),
+            key.parse::<IpAddr>().unwrap()
+        );
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]

@@ -87,6 +87,7 @@ const FILE_APPROVAL_TIMEOUT: u32 = 50;
 const FILE_DROP_UNCONFIRMED: u32 = 51;
 const DESKTOP_DECLINED: u32 = 52;
 const DESKTOP_APPROVAL_TIMEOUT: u32 = 53;
+pub(crate) const PAIRING_DOWNGRADE: u32 = 54;
 const MAX_OUTPUT: usize = 64 * 1024;
 const DEVICE_AUTHORIZATION: u32 = 8;
 const AUTO_CONFIRM_IDENTITY: u32 = 16;
@@ -979,7 +980,7 @@ async fn run(viewer: &Viewer, options: ConnectOptions, commands: Commands) -> u3
         DEVICE_OFFLINE => "device_offline",
         DIRECTORY_UNAVAILABLE => "directory_unavailable",
         RELAY_UNAVAILABLE => "relay_unavailable",
-        PROTOCOL_UPGRADE => "protocol_upgrade",
+        PROTOCOL_UPGRADE | PAIRING_DOWNGRADE => "protocol_upgrade",
         DEVICE_KEY_UNAVAILABLE => "device_authorization_unavailable",
         HOST_CHANGED => "identity",
         BUSY => "busy",
@@ -1239,7 +1240,18 @@ async fn run_session(
             };
             match &options.target {
                 Target::Lan(address) => {
-                    connect_desktop(*address, next_code, pin, request, confirm, waiting).await
+                    let trust = preview::lan_trust(*address, pin).await?;
+                    let session =
+                        connect_desktop(*address, next_code, trust, request, confirm, waiting)
+                            .await?;
+                    preview::record_pairing(
+                        *address,
+                        trust,
+                        session.pairing_version,
+                        options.credential_token,
+                    )
+                    .await?;
+                    Ok(session)
                 }
                 Target::Directory(origin, device) => {
                     let proxy = tokio::task::spawn_blocking(|| Store::open()?.directory_proxy())
@@ -1883,6 +1895,8 @@ fn status(error: SessionError) -> u32 {
         SessionError::DirectoryUnavailable => DIRECTORY_UNAVAILABLE,
         SessionError::RelayUnavailable => RELAY_UNAVAILABLE,
         SessionError::ProtocolUpgrade => PROTOCOL_UPGRADE,
+        SessionError::PairingDowngrade => PAIRING_DOWNGRADE,
+        SessionError::PairingStorage => SAVED_CREDENTIAL_UNAVAILABLE,
         SessionError::TransportMismatch => TRANSPORT_MISMATCH,
         SessionError::WebRtcUnavailable => WEBRTC_UNAVAILABLE,
         SessionError::NativeUnavailable => NATIVE_UNAVAILABLE,
@@ -2775,6 +2789,7 @@ mod tests {
         }
         assert_eq!(status(SessionError::UserDeclined), 52);
         assert_eq!(status(SessionError::ApprovalTimeout), 53);
+        assert_eq!(status(SessionError::PairingDowngrade), 54);
     }
 
     #[test]

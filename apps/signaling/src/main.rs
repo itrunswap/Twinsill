@@ -32,7 +32,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use futures_util::{SinkExt, StreamExt};
-use nexdesk_core::{DeviceId, PAIRING_HEADER, SCOPED_PAIRING_VERSION};
+use nexdesk_core::{DeviceId, PAIRING_HEADER, SCOPED_PAIRING_VERSION, rate_limit_key};
 use nexdesk_directory::{
     BODY_LIMIT, DevicePresence, FromHost, IceConfiguration, IceServer, OpenRequest,
     PROTOCOL_VERSION, PairStep, RoutedRequest, SOCKET_LIMIT, ServerOrigin, SessionRoute, ToHost,
@@ -54,6 +54,7 @@ use tokio_util::io::ReaderStream;
 use store::{Enrollment, Registry};
 
 const MAX_ONLINE: usize = 1024;
+const MAX_SOURCE_ONLINE: usize = 16;
 const MAX_ROUTES: usize = 512;
 const MAX_DEVICE_ROUTES: usize = 8;
 const MAX_SOURCE_ROUTES: usize = 4;
@@ -90,7 +91,21 @@ struct Live {
     registrations: HashMap<IpAddr, usize>,
 }
 
+impl Live {
+    fn can_connect(&self, device: &DeviceId, source: IpAddr) -> bool {
+        let key = rate_limit_key(source);
+        (self.devices.len() < MAX_ONLINE || self.devices.contains_key(device))
+            && self
+                .devices
+                .iter()
+                .filter(|(id, entry)| *id != device && entry.source == key)
+                .count()
+                < MAX_SOURCE_ONLINE
+    }
+}
+
 struct Device {
+    source: IpAddr,
     lease: u64,
     send: mpsc::Sender<Dispatch>,
     scoped: bool,
@@ -150,7 +165,7 @@ struct IcePolicy {
 }
 
 impl IcePolicy {
-    fn read() -> Result<Self, io::Error> {
+    fn read() -> io::Result<(Self, Option<[u8; 32]>)> {
         fn urls(name: &str, kinds: &[&str]) -> Result<Vec<String>, io::Error> {
             let raw = env::var(name).unwrap_or_default();
             let values: Vec<String> = raw
@@ -172,6 +187,11 @@ impl IcePolicy {
         }
         let stun = urls("NEXDESK_STUN_URLS", &["stun", "stuns"])?;
         let turn = urls("NEXDESK_TURN_URLS", &["turn", "turns"])?;
+        let enrollment = enrollment_key(
+            !turn.is_empty(),
+            env::var("NEXDESK_ENROLLMENT_KEY").ok().as_deref(),
+            env::var("NEXDESK_ALLOW_OPEN_ENROLLMENT").as_deref() == Ok("1"),
+        )?;
         let secret = env::var("NEXDESK_TURN_SECRET")
             .ok()
             .filter(|secret| !secret.is_empty());
@@ -183,14 +203,17 @@ impl IcePolicy {
                 "TURN URLs require a secret and relay-only mode requires TURN",
             ));
         }
-        Ok(Self {
-            stun,
-            turn,
-            relay_only,
-            secret: secret.map(|secret| {
-                hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, secret.as_bytes())
-            }),
-        })
+        Ok((
+            Self {
+                stun,
+                turn,
+                relay_only,
+                secret: secret.map(|secret| {
+                    hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, secret.as_bytes())
+                }),
+            },
+            enrollment,
+        ))
     }
 
     fn configuration(&self, authenticated: bool) -> Result<IceConfiguration, StatusCode> {
@@ -227,6 +250,21 @@ impl IcePolicy {
     }
 }
 
+fn enrollment_key(turn: bool, key: Option<&str>, allow_open: bool) -> io::Result<Option<[u8; 32]>> {
+    let key = key.filter(|value| !value.is_empty());
+    if turn
+        && match key {
+            Some(value) => value.trim().len() < 32,
+            None => !allow_open,
+        }
+    {
+        return Err(io::Error::other(
+            "NEXDESK_TURN_URLS requires NEXDESK_ENROLLMENT_KEY of at least 32 bytes. For open testing only, unset the key and set NEXDESK_ALLOW_OPEN_ENROLLMENT=1.",
+        ));
+    }
+    Ok(key.map(|value| sha256(value.as_bytes())))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args: Vec<_> = env::args().skip(1).collect();
@@ -253,12 +291,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         println!("Registry backup completed");
         return Ok(());
     }
+    if let [command, db, options @ ..] = args.as_slice()
+        && command == "prune-revoked"
+    {
+        let days = match options {
+            [] => 0,
+            [flag, days] if flag == "--older-than-days" => days.parse::<u32>()?,
+            _ => {
+                return Err(io::Error::other(
+                    "Usage: twinsill-signaling prune-revoked DATABASE [--older-than-days N]",
+                )
+                .into());
+            }
+        };
+        if !Path::new(db).is_file() {
+            return Err(io::Error::other("source registry does not exist").into());
+        }
+        let count = Registry::open(Path::new(db))?.prune_revoked(days)?;
+        println!("Pruned {count} revoked devices");
+        return Ok(());
+    }
     if !args.is_empty() {
         return Err(io::Error::other(
-            "Usage: twinsill-signaling [revoke DATABASE DEVICE_ID | backup DATABASE OUTPUT]",
+            "Usage: twinsill-signaling [revoke DATABASE DEVICE_ID | backup DATABASE OUTPUT | prune-revoked DATABASE [--older-than-days N]]",
         )
         .into());
     }
+    let (ice, enrollment) = IcePolicy::read()?;
     let listen: SocketAddr = env::var("NEXDESK_SIGNAL_LISTEN")
         .unwrap_or_else(|_| "127.0.0.1:54000".into())
         .parse()?;
@@ -278,10 +337,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 .filter(|path| path.is_dir())
                 .unwrap_or_else(|| PathBuf::from("apps/web/dist"))
         });
-    let enrollment = env::var("NEXDESK_ENROLLMENT_KEY")
-        .ok()
-        .filter(|key| !key.is_empty())
-        .map(|key| sha256(key.as_bytes()));
     let service = Arc::new(Service {
         origin,
         registry: Arc::new(Registry::open(&database)?),
@@ -292,7 +347,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .map(|value| value.parse::<IpAddr>().map(|ip| ip.to_canonical()))
             .transpose()?,
         web,
-        ice: IcePolicy::read()?,
+        ice,
         live: Mutex::new(Live::default()),
         serial: AtomicU64::new(1),
         pairing_slots: Arc::new(Semaphore::new(64)),
@@ -366,7 +421,11 @@ fn host_message(message: ToHost) -> Option<Message> {
     (json.len() <= SOCKET_LIMIT).then(|| Message::Text(json.into()))
 }
 
-async fn register(service: &Arc<Service>, socket: &mut WebSocket) -> Option<DeviceId> {
+async fn register(
+    service: &Arc<Service>,
+    socket: &mut WebSocket,
+    source: IpAddr,
+) -> Option<DeviceId> {
     let nonce = random::<32>().ok()?;
     send(
         socket,
@@ -375,7 +434,7 @@ async fn register(service: &Arc<Service>, socket: &mut WebSocket) -> Option<Devi
         },
     )
     .await?;
-    let Message::Text(message) = tokio::time::timeout(Duration::from_secs(10), socket.recv())
+    let Message::Text(message) = tokio::time::timeout(Duration::from_secs(5), socket.recv())
         .await
         .ok()??
         .ok()?
@@ -410,13 +469,14 @@ async fn register(service: &Arc<Service>, socket: &mut WebSocket) -> Option<Devi
     });
     let registry = service.registry.clone();
     match tokio::task::spawn_blocking(move || {
-        registry.register(&proof.key, &proof.identity, can_enroll)
+        registry.register(&proof.key, &proof.identity, can_enroll, source)
     })
     .await
     .ok()?
     .ok()?
     {
         Enrollment::Registered(device) => Some(device),
+        Enrollment::Limited => None,
         Enrollment::Denied => {
             send(socket, ToHost::Revoked).await;
             None
@@ -441,6 +501,7 @@ impl RegistrationSlot {
             .live
             .lock()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let source = rate_limit_key(source);
         let pending = live.registrations.entry(source).or_default();
         if *pending >= MAX_SOURCE_REGISTRATIONS {
             return Err(StatusCode::TOO_MANY_REQUESTS);
@@ -473,19 +534,21 @@ async fn host_socket(
     slot: RegistrationSlot,
     scoped: bool,
 ) {
-    let Some(device) = register(&service, &mut socket).await else {
+    let source = slot.source;
+    let Some(device) = register(&service, &mut socket, source).await else {
         return;
     };
     drop(slot);
     let lease = service.serial.fetch_add(1, Relaxed);
     let (send_queue, mut queue) = mpsc::channel::<Dispatch>(16);
     if let Ok(mut live) = service.live.lock() {
-        if live.devices.len() >= MAX_ONLINE && !live.devices.contains_key(&device) {
+        if !live.can_connect(&device, source) {
             return;
         }
         live.devices.insert(
             device.clone(),
             Device {
+                source,
                 lease,
                 send: send_queue,
                 scoped,
@@ -635,7 +698,11 @@ async fn open_route(
         return Err(StatusCode::UPGRADE_REQUIRED);
     }
     let target_routes = live.routes.values().filter(|route| route.device == device);
-    let source_routes = live.routes.values().filter(|route| route.source == source);
+    let key = rate_limit_key(source);
+    let source_routes = live
+        .routes
+        .values()
+        .filter(|route| rate_limit_key(route.source) == key);
     if target_routes.count() >= MAX_DEVICE_ROUTES
         || source_routes.clone().count() >= MAX_SOURCE_ROUTES
         || source_routes.filter(|route| route.device == device).count() >= MAX_SOURCE_DEVICE_ROUTES
@@ -699,6 +766,7 @@ fn admit_open_attempt(
     source: IpAddr,
     now: Instant,
 ) -> Result<(), StatusCode> {
+    let source = rate_limit_key(source);
     attempts.retain(|(_, at)| now.saturating_duration_since(*at) < WINDOW);
     if attempts.len() >= MAX_LOOKUPS
         || attempts.iter().filter(|(ip, _)| *ip == source).count() >= MAX_SOURCE_LOOKUPS
@@ -715,6 +783,7 @@ fn admit_target_open(
     device: &DeviceId,
     now: Instant,
 ) -> Result<(), StatusCode> {
+    let source = rate_limit_key(source);
     requests.retain(|(_, _, at)| now.saturating_duration_since(*at) < WINDOW);
     if requests
         .iter()
@@ -734,6 +803,7 @@ fn admit_lookup(
     device: &DeviceId,
     now: Instant,
 ) -> Result<(), StatusCode> {
+    let source = rate_limit_key(source);
     requests.retain(|(_, _, at)| now.saturating_duration_since(*at) < WINDOW);
     if requests.len() >= MAX_LOOKUPS
         || requests.iter().filter(|(ip, _, _)| *ip == source).count() >= MAX_SOURCE_LOOKUPS
@@ -1019,6 +1089,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn turn_requires_a_strong_key_or_explicit_open_testing() {
+        for key in [
+            None,
+            Some(""),
+            Some("short"),
+            Some("                                "),
+        ] {
+            assert!(enrollment_key(true, key, false).is_err());
+        }
+        assert!(enrollment_key(true, Some(&"a".repeat(31)), true).is_err());
+        assert!(
+            enrollment_key(true, Some(&"a".repeat(32)), false)
+                .unwrap()
+                .is_some()
+        );
+        assert!(enrollment_key(true, None, true).unwrap().is_none());
+        assert!(enrollment_key(false, None, false).unwrap().is_none());
+    }
+
+    #[test]
+    fn online_limit_groups_ipv6_and_allows_replacing_a_lease() {
+        let mut live = Live::default();
+        let source = "2001:db8::1".parse().unwrap();
+        for i in 0..MAX_SOURCE_ONLINE {
+            let id = format!("{:09}", i + 1).parse().unwrap();
+            assert!(live.can_connect(&id, source));
+            live.devices.insert(
+                id,
+                Device {
+                    source: rate_limit_key(source),
+                    lease: 1,
+                    send: mpsc::channel(1).0,
+                    scoped: true,
+                },
+            );
+        }
+        let other = "123456789".parse().unwrap();
+        assert!(!live.can_connect(&other, "2001:db8::2".parse().unwrap()));
+        assert!(live.can_connect(&other, "2001:db8:0:1::2".parse().unwrap()));
+        assert!(live.can_connect(&"000000001".parse().unwrap(), source));
+    }
+
     fn fixture() -> Arc<Service> {
         Arc::new(Service {
             origin: "http://127.0.0.1:54000".parse().unwrap(),
@@ -1072,12 +1185,56 @@ mod tests {
         service.live.lock().unwrap().devices.insert(
             "123456789".parse().unwrap(),
             Device {
+                source: "192.0.2.99".parse().unwrap(),
                 lease: 1,
                 send,
                 scoped: true,
             },
         );
         receive
+    }
+
+    #[tokio::test]
+    async fn ipv6_quotas_share_a_prefix_but_routes_require_the_original_address() {
+        let service = fixture();
+        let _host = install_fake_host(&service);
+        let original: SocketAddr = "[2001:db8::1]:54000".parse().unwrap();
+        let other: SocketAddr = "[2001:db8::2]:54001".parse().unwrap();
+        let slots: Vec<_> = (0..MAX_SOURCE_REGISTRATIONS)
+            .map(|_| RegistrationSlot::acquire(&service, original.ip()).unwrap())
+            .collect();
+        assert!(matches!(
+            RegistrationSlot::acquire(&service, other.ip()),
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        ));
+        drop(slots);
+        assert!(RegistrationSlot::acquire(&service, other.ip()).is_ok());
+
+        let route = open_test_route(service.clone(), original, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            forward(
+                &service,
+                route.id,
+                "start".into(),
+                other.ip(),
+                HeaderMap::new(),
+                json!({})
+            )
+            .await,
+            Err(StatusCode::GONE)
+        );
+        open_test_route(service.clone(), other, true).await.unwrap();
+        assert!(matches!(
+            open_test_route(service.clone(), original, true).await,
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        ));
+        assert!(
+            open_test_route(service, "[2001:db8:0:1::2]:54000".parse().unwrap(), true)
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]

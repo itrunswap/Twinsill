@@ -195,6 +195,7 @@ SessionFailure? sessionFailure(
       '请提醒对方查看邻窗里的连接请求。',
       FailureAction.requestAgain,
     ),
+    54 => const SessionFailure('已阻止局域网配对降级', '此设备曾使用新版配对协议。请核对设备地址、对方版本及网络环境。'),
     _ => const SessionFailure('暂时无法建立连接', '请检查两边的邻窗是否正常运行，再重新连接。', retry),
   };
 }
@@ -269,7 +270,7 @@ Map<String, Object> connectionDiagnostics({
         : '浏览文件',
     '方式': byId ? '设备 ID' : '局域网',
     '阶段': switch (status) {
-      4 || 5 || 14 || 20 || 21 => '验证身份',
+      4 || 5 || 14 || 20 || 21 || 54 => '验证身份',
       10 || 47 || 48 || 49 || 50 || 52 || 53 => '对方授权',
       17 || 18 => '寻找设备',
       27 || 28 || 29 || 30 || 32 || 33 || 19 => '连接线路',
