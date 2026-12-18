@@ -35,6 +35,8 @@ pub use display::{DisplayMode, Monitor};
 pub use remote_devices::{RemoteDevices, probe_devices};
 pub use system_info::{SystemInfo, host_name, system_info, system_name};
 
+#[cfg(windows)]
+pub use native::sync_input_desktop;
 pub use native::{
     NativeInput, initialize, lock_screen, request_permissions, restart_computer, screen_region,
     set_keep_display_awake, set_prevent_sleep, shutdown_computer,

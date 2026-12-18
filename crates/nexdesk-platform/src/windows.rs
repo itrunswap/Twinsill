@@ -13,7 +13,12 @@ use windows_sys::Win32::{
         Diagnostics::Debug::{GetErrorMode, SEM_NOGPFAULTERRORBOX, SetErrorMode},
         Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState},
         Shutdown::LockWorkStation,
+        StationsAndDesktops::{
+            CloseDesktop, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, GetThreadDesktop,
+            GetUserObjectInformationW, HDESK, OpenInputDesktop, SetThreadDesktop, UOI_NAME,
+        },
         SystemInformation::GetSystemDirectoryW,
+        Threading::GetCurrentThreadId,
     },
     UI::{
         HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
@@ -286,6 +291,129 @@ pub fn screen_region(id: u64, _platform_id: i64, _captured: Region) -> Option<Re
     })
 }
 
+struct InputDesktop(HDESK);
+
+impl Drop for InputDesktop {
+    fn drop(&mut self) {
+        // SAFETY: This wrapper uniquely owns a successful OpenInputDesktop result.
+        unsafe { CloseDesktop(self.0) };
+    }
+}
+
+fn thread_desktop() -> HDESK {
+    // SAFETY: Query only the calling thread. The returned handle is borrowed.
+    unsafe { GetThreadDesktop(GetCurrentThreadId()) }
+}
+
+fn desktop_name(desktop: HDESK, buffer: &mut [u16; 256]) -> Option<&[u16]> {
+    if desktop.is_null() {
+        return None;
+    }
+    let mut bytes = 0;
+    // SAFETY: The caller keeps the desktop open. The length is the exact byte
+    // capacity of the aligned UTF-16 array, and bytes is writable.
+    let ok = unsafe {
+        GetUserObjectInformationW(
+            desktop,
+            UOI_NAME,
+            buffer.as_mut_ptr().cast(),
+            size_of_val(buffer) as u32,
+            &mut bytes,
+        )
+    };
+    if ok == 0 || bytes % 2 != 0 {
+        return None;
+    }
+    let name = buffer.get(..bytes as usize / 2)?.strip_suffix(&[0])?;
+    (!name.is_empty() && !name.contains(&0)).then_some(name)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DesktopAction {
+    Current,
+    RestoreDefault,
+    Unavailable,
+}
+
+fn desktop_action(current: &[u16], input: &[u16]) -> DesktopAction {
+    let default = "Default".encode_utf16();
+    if current.is_empty() || input.is_empty() {
+        DesktopAction::Unavailable
+    } else if current == input {
+        DesktopAction::Current
+    } else if input.iter().copied().eq(default) {
+        // Never follow an input switch into a secure or unrelated desktop.
+        DesktopAction::RestoreDefault
+    } else {
+        DesktopAction::Unavailable
+    }
+}
+
+// Windows cannot close a handle still assigned to a thread. Keep a successful
+// binding for this worker only. Temporary probes are closed immediately.
+struct WorkerDesktop {
+    input: InputDesktop,
+    previous: HDESK,
+}
+
+impl Drop for WorkerDesktop {
+    fn drop(&mut self) {
+        if thread_desktop() == self.input.0 {
+            // SAFETY: This thread-local guard restores the same thread's borrowed
+            // prior association before its owned input handle is dropped.
+            unsafe { SetThreadDesktop(self.previous) };
+        }
+    }
+}
+
+/// Best-effort recovery on input and capture workers after a local unlock.
+/// No privilege changes, visible desktop switch, or interaction with Flutter.
+pub fn sync_input_desktop() -> bool {
+    thread_local! {
+        static BINDING: std::cell::RefCell<Option<WorkerDesktop>> = const { std::cell::RefCell::new(None) };
+    }
+    let current = thread_desktop();
+    if current.is_null() {
+        return false;
+    }
+    // SAFETY: Open a non-inheritable handle in the caller's window station.
+    // Switching the visible desktop is unnecessary and not requested.
+    let raw = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS) };
+    if raw.is_null() {
+        return false;
+    }
+    let input = InputDesktop(raw);
+    let mut first = [0; 256];
+    let mut second = [0; 256];
+    let (Some(current_name), Some(input_name)) = (
+        desktop_name(current, &mut first),
+        desktop_name(input.0, &mut second),
+    ) else {
+        return false;
+    };
+    match desktop_action(current_name, input_name) {
+        DesktopAction::Current => true,
+        DesktopAction::Unavailable => false,
+        DesktopAction::RestoreDefault => BINDING
+            .try_with(|binding| {
+                let Ok(mut slot) = binding.try_borrow_mut() else {
+                    return false;
+                };
+                // SAFETY: The live handle identifies the ordinary input desktop
+                // of this process's window station. A busy worker may reject it.
+                if unsafe { SetThreadDesktop(input.0) } == 0 {
+                    return false;
+                }
+                *slot = Some(WorkerDesktop {
+                    input,
+                    previous: current,
+                });
+                true
+            })
+            .unwrap_or(false),
+    }
+}
+
 pub struct NativeInput;
 
 impl NativeInput {
@@ -314,6 +442,7 @@ impl Injector for NativeInput {
         if events.is_empty() {
             return Ok(());
         }
+        let _ = sync_input_desktop();
         // SAFETY: All elements are initialized Win32 keyboard INPUT values.
         let accepted = unsafe {
             SendInput(
@@ -329,6 +458,7 @@ impl Injector for NativeInput {
     }
 
     fn send(&mut self, input: Input) -> Result<(), InputError> {
+        let _ = sync_input_desktop();
         match input {
             Input::Move { x, y } => {
                 // SAFETY: Read-only Win32 metrics, with checked nonzero extents.
@@ -496,4 +626,53 @@ pub fn move_file(
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod desktop_tests {
+    use super::*;
+
+    #[test]
+    fn compares_utf16_names_and_only_recovers_to_the_user_desktop() {
+        let name = |value: &str| value.encode_utf16().collect::<Vec<_>>();
+        let default = name("Default");
+        let other = name("测试桌面");
+        assert_eq!(desktop_action(&default, &default), DesktopAction::Current);
+        assert_eq!(desktop_action(&other, &other), DesktopAction::Current);
+        assert_eq!(
+            desktop_action(&other, &default),
+            DesktopAction::RestoreDefault
+        );
+        for unavailable in [name("Winlogon"), name("Default2"), other, Vec::new()] {
+            assert_eq!(
+                desktop_action(&default, &unavailable),
+                DesktopAction::Unavailable
+            );
+        }
+    }
+
+    #[test]
+    fn worker_probe_tolerates_inaccessible_or_changing_desktops() {
+        let before = thread_desktop();
+        // SAFETY: Read-only non-inheritable probe, with ownership transferred
+        // to InputDesktop on success. CI may not have an interactive desktop.
+        let raw = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS) };
+        if raw.is_null() {
+            let _ = sync_input_desktop();
+            return;
+        }
+        let input = InputDesktop(raw);
+        let mut first = [0; 256];
+        let mut second = [0; 256];
+        if let (Some(a), Some(b)) = (
+            desktop_name(before, &mut first),
+            desktop_name(input.0, &mut second),
+        ) && a == b
+        {
+            assert!(sync_input_desktop());
+            assert_eq!(before, thread_desktop());
+        } else {
+            let _ = sync_input_desktop();
+        }
+    }
 }

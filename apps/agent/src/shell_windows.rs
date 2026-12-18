@@ -30,6 +30,7 @@ use windows_sys::Win32::{
             SetInformationJobObject, TerminateJobObject,
         },
         SystemInformation::GetSystemDirectoryW,
+        SystemServices::{SE_GROUP_ENABLED, SE_GROUP_USE_FOR_DENY_ONLY},
         Threading::{
             CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
             DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
@@ -45,7 +46,7 @@ struct Account {
     session: u32,
     service: bool,
     elevated: bool,
-    administrator: bool,
+    enabled_admin: bool,
 }
 
 impl Account {
@@ -54,8 +55,17 @@ impl Account {
     }
 
     fn shell_allowed(&self) -> bool {
-        self.user_session() && !self.elevated && !self.administrator
+        self.user_session() && !self.elevated && !self.enabled_admin
     }
+}
+
+fn enabled_admin_group(attributes: u32) -> bool {
+    attributes & SE_GROUP_ENABLED as u32 != 0 && attributes & SE_GROUP_USE_FOR_DENY_ONLY as u32 == 0
+}
+
+fn group_table_fits(count: usize, len: usize) -> bool {
+    len.checked_sub(std::mem::offset_of!(TOKEN_GROUPS, Groups))
+        .is_some_and(|bytes| count <= bytes / size_of::<SID_AND_ATTRIBUTES>())
 }
 
 // These four local queries return structures aligned to at most pointer width.
@@ -64,7 +74,7 @@ fn token_data(
     token: &OwnedHandle,
     kind: TOKEN_INFORMATION_CLASS,
     min: usize,
-) -> Option<Vec<usize>> {
+) -> Option<(Vec<usize>, usize)> {
     let mut len = 0;
     // SAFETY: A null buffer with zero capacity requests only the required length.
     unsafe { GetTokenInformation(token.as_raw_handle(), kind, ptr::null_mut(), 0, &mut len) };
@@ -83,7 +93,7 @@ fn token_data(
             &mut written,
         )
     };
-    (ok != 0 && written == len).then_some(data)
+    (ok != 0 && written == len).then_some((data, written as usize))
 }
 
 fn current_account() -> Option<Account> {
@@ -94,10 +104,10 @@ fn current_account() -> Option<Account> {
     }
     // SAFETY: This is the single owner of the handle returned above.
     let token = unsafe { OwnedHandle::from_raw_handle(token) };
-    let session = token_data(&token, TokenSessionId, size_of::<u32>())?;
-    let elevation = token_data(&token, TokenElevation, size_of::<TOKEN_ELEVATION>())?;
-    let user = token_data(&token, TokenUser, size_of::<TOKEN_USER>())?;
-    let groups = token_data(&token, TokenGroups, size_of::<TOKEN_GROUPS>())?;
+    let (session, _) = token_data(&token, TokenSessionId, size_of::<u32>())?;
+    let (elevation, _) = token_data(&token, TokenElevation, size_of::<TOKEN_ELEVATION>())?;
+    let (user, _) = token_data(&token, TokenUser, size_of::<TOKEN_USER>())?;
+    let (groups, group_bytes) = token_data(&token, TokenGroups, size_of::<TOKEN_GROUPS>())?;
     // SAFETY: Each successful query returned the indicated Win32 structure.
     // SIDs are provided by Windows and remain valid in their original allocation.
     unsafe {
@@ -116,11 +126,11 @@ fn current_account() -> Option<Account> {
             ]
             .into_iter()
             .any(|kind| IsWellKnownSid(sid, kind) != 0),
-            administrator: false,
+            enabled_admin: false,
         };
         let count = (*groups.as_ptr().cast::<TOKEN_GROUPS>()).GroupCount as usize;
         let offset = std::mem::offset_of!(TOKEN_GROUPS, Groups);
-        if count > (size_of_val(groups.as_slice()) - offset) / size_of::<SID_AND_ATTRIBUTES>() {
+        if !group_table_fits(count, group_bytes) {
             return None;
         }
         let first = groups
@@ -131,8 +141,9 @@ fn current_account() -> Option<Account> {
             if group.Sid.is_null() || IsValidSid(group.Sid) == 0 {
                 return None;
             }
-            // A UAC-filtered administrator SID is deny-only, not absent.
-            account.administrator |= IsWellKnownSid(group.Sid, WinBuiltinAdministratorsSid) != 0;
+            // A filtered administrator SID can deny access but grants no privileges.
+            account.enabled_admin |= IsWellKnownSid(group.Sid, WinBuiltinAdministratorsSid) != 0
+                && enabled_admin_group(group.Attributes);
             account.service |= IsWellKnownSid(group.Sid, WinServiceSid) != 0;
         }
         Some(account)
@@ -413,12 +424,30 @@ mod tests {
     }
 
     #[test]
-    fn no_remote_terminal_for_service_elevated_or_filtered_admin_tokens() {
+    fn group_count_must_fit_the_returned_bytes_without_alignment_padding() {
+        let bytes = std::mem::offset_of!(TOKEN_GROUPS, Groups) + size_of::<SID_AND_ATTRIBUTES>();
+        assert!(group_table_fits(1, bytes));
+        assert!(!group_table_fits(1, bytes - 1));
+        assert!(!group_table_fits(usize::MAX, bytes));
+        assert!(!group_table_fits(0, 0));
+    }
+
+    #[test]
+    fn remote_terminal_uses_effective_admin_rights_and_user_session() {
         let regular = || Account {
             session: 1,
             ..Default::default()
         };
         assert!(regular().shell_allowed());
+        let deny_only = SE_GROUP_USE_FOR_DENY_ONLY as u32;
+        let enabled = SE_GROUP_ENABLED as u32;
+        for attributes in [deny_only, 0, enabled | deny_only] {
+            let filtered = Account {
+                enabled_admin: enabled_admin_group(attributes),
+                ..regular()
+            };
+            assert!(filtered.shell_allowed());
+        }
         for account in [
             Account {
                 service: true,
@@ -442,7 +471,7 @@ mod tests {
                 ..regular()
             },
             Account {
-                administrator: true,
+                enabled_admin: enabled_admin_group(enabled),
                 ..regular()
             },
         ] {

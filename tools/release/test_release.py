@@ -1,6 +1,8 @@
+import configparser
 import importlib.util
 import json
 import os
+import plistlib
 import sqlite3
 import subprocess
 import sys
@@ -81,6 +83,48 @@ class ReleaseTest(unittest.TestCase):
         text = inventory.read_text(encoding="utf-8")
         self.assertIn("twinsill-service.exe", text)
         self.assertIn("Apache License", text)
+
+    def test_mac_launch_agent_runs_the_gui_in_aqua_and_respects_clean_exit(self):
+        label = "dev.nexdesk.twinsill.agent"
+        path = notices.ROOT / "deploy/service" / f"{label}.plist"
+        job = plistlib.loads(path.read_bytes())
+        self.assertEqual(job["Label"], label)
+        self.assertEqual(job["LimitLoadToSessionType"], "Aqua")
+        self.assertEqual(job["ProcessType"], "Interactive")
+        self.assertIs(job["RunAtLoad"], True)
+        self.assertEqual(job["KeepAlive"], {"SuccessfulExit": False})
+        self.assertEqual(job["ProgramArguments"], ["/Applications/Twinsill.app/Contents/MacOS/Twinsill"])
+        for key in ("StandardOutPath", "StandardErrorPath"):
+            self.assertTrue(job[key].startswith("~/Library/Logs/Twinsill/"))
+
+    def test_mac_install_is_limited_to_the_logged_in_user(self):
+        script = (notices.ROOT / "deploy/service/install-macos-agent.sh").read_text(encoding="utf-8")
+        self.assertIn("set -euo pipefail", script)
+        self.assertIn('$(uname -s)', script)
+        self.assertIn('uid="$(id -u)"', script)
+        self.assertRegex(script, r'if \[\[ "\$uid" == 0 \]\]; then[^\n]*\n[^\n]+\n\s+exit 1')
+        self.assertIn('domain="gui/$uid"', script)
+        self.assertIn('launchctl bootstrap "$domain" "$installed"', script)
+        self.assertIn('launchctl bootout "$domain/$label"', script)
+        self.assertIn('launchctl print "$domain/$label"', script)
+        self.assertIn('$HOME/Library/LaunchAgents', script)
+        self.assertIn('$HOME/Library/Logs/Twinsill', script)
+        self.assertNotIn("/Library/LaunchDaemons", script)
+
+    def test_linux_user_service_is_bound_to_the_graphical_session(self):
+        path = notices.ROOT / "deploy/service/twinsill-agent.service"
+        unit = configparser.ConfigParser(interpolation=None)
+        unit.read_string(path.read_text(encoding="utf-8"))
+        self.assertEqual(unit["Unit"]["PartOf"], "graphical-session.target")
+        self.assertEqual(unit["Unit"]["After"].split(), ["graphical-session.target", "network-online.target"])
+        self.assertEqual(unit["Install"]["WantedBy"], "graphical-session.target")
+        service = unit["Service"]
+        self.assertEqual(service["Type"], "simple")
+        self.assertEqual(service["ExecStart"], "/opt/twinsill/twinsill_desktop")
+        self.assertEqual(service["Restart"], "on-failure")
+        self.assertEqual(service["RestartSec"], "3s")
+        self.assertTrue(service.getboolean("NoNewPrivileges"))
+        self.assertNotIn("User", service)
 
     def test_windows_installer_keeps_user_scope_as_default(self):
         setup = Path(__file__).with_name("windows-setup.iss").read_text(encoding="utf-8")

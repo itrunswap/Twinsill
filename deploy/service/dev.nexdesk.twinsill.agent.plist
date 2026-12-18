@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>dev.nexdesk.twinsill.agent</string>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <!-- Start the visible app, which loads the user's configuration.
+         A standalone twinsill-agent host needs both long options
+         screen <ID> and directory <ORIGIN>, each prefixed by two hyphens. -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Applications/Twinsill.app/Contents/MacOS/Twinsill</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <!-- install-macos-agent.sh writes absolute paths before bootstrap. -->
+    <key>StandardOutPath</key>
+    <string>~/Library/Logs/Twinsill/desktop.log</string>
+    <key>StandardErrorPath</key>
+    <string>~/Library/Logs/Twinsill/desktop-error.log</string>
+</dict>
+</plist>

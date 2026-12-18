@@ -1,0 +1,19 @@
+# User unit only. Install in ~/.config/systemd/user/ and run
+# systemctl --user enable --now twinsill-agent.service from the graphical session.
+# Do not install as a root system service. Turn off the app's XDG autostart first.
+# The desktop app loads the user's settings and manages its receiver.
+# Standalone twinsill-agent host needs explicit --screen <ID> and --directory <ORIGIN>.
+[Unit]
+Description=Twinsill desktop receiver (user graphical session)
+After=graphical-session.target network-online.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/opt/twinsill/twinsill_desktop
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=graphical-session.target
