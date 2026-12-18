@@ -63,7 +63,8 @@ done
 notices=$(mktemp -d "${TMPDIR:-/tmp}/nexdesk-notices.XXXXXX")
 trap 'rm -f "$notices/THIRD-PARTY-NOTICES.txt"; rmdir "$notices"' EXIT
 python3 "$root/tools/release/notices.py" "$notices/THIRD-PARTY-NOTICES.txt" \
-    --rust-target "$rust_target" --flutter
+    --rust-target "$rust_target" --flutter \
+    --extra "Twinsill bundled fonts" "$root/apps/desktop/assets/fonts/LICENSE.txt"
 install -m 644 "$notices/THIRD-PARTY-NOTICES.txt" "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt"
 
 if [[ -n ${NEXDESK_MACOS_SIGN_IDENTITY:-} ]]; then

@@ -4,9 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Version of the draft release (e.g. v1.0.3)
+        description: Version to package (e.g. v1.0.3), also required for an artifact-only preview
         required: true
         type: string
+      preview_only:
+        description: Build the selected branch as Actions artifacts only, allowing a temporary Android key
+        type: boolean
+        default: false
       draft_commit:
         description: Build the exact commit targeted by a draft before creating its public tag
         default: false
@@ -21,10 +25,10 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: package-release-${{ inputs.tag }}-${{ inputs.linux_only && 'linux' || 'all' }}
+  group: package-release-${{ inputs.tag }}
   cancel-in-progress: false
 
 env:
@@ -41,9 +45,34 @@ jobs:
       name: ${{ steps.version.outputs.name }}
       sha: ${{ steps.version.outputs.sha }}
     steps:
+      - name: Validate preview and Android signing configuration before starting builds
+        env:
+          PREVIEW_ONLY: ${{ inputs.preview_only }}
+          LINUX_ONLY: ${{ inputs.linux_only }}
+          DRAFT_COMMIT: ${{ inputs.draft_commit }}
+          HAS_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+          HAS_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
+          HAS_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS != '' }}
+          HAS_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD != '' }}
+        run: |
+          set -euo pipefail
+          if [[ $PREVIEW_ONLY == true ]]; then
+            if [[ $GITHUB_EVENT_NAME != workflow_dispatch || $GITHUB_REF != refs/heads/* || $DRAFT_COMMIT == true || $LINUX_ONLY == true ]]; then
+              echo "::error::preview_only requires a manual branch build without draft_commit or linux_only."
+              exit 1
+            fi
+          fi
+          if [[ $LINUX_ONLY == true ]]; then exit 0; fi
+          if [[ $PREVIEW_ONLY == true && $HAS_KEYSTORE == false && $HAS_STORE_PASSWORD == false &&
+                $HAS_ALIAS == false && $HAS_KEY_PASSWORD == false ]]; then
+            echo "::warning::Preview only. Android will use a temporary signing key."
+          elif [[ $HAS_KEYSTORE != true || $HAS_STORE_PASSWORD != true || $HAS_ALIAS != true || $HAS_KEY_PASSWORD != true ]]; then
+            echo "::error::Configure ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD before packaging a release."
+            exit 1
+          fi
       - uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.draft_commit && github.sha || format('refs/tags/{0}', inputs.tag) }}
+          ref: ${{ (inputs.preview_only || inputs.draft_commit) && github.sha || format('refs/tags/{0}', inputs.tag) }}
           persist-credentials: false
       - name: Check tag and unpublished release
         id: version
@@ -53,11 +82,13 @@ jobs:
           set -euo pipefail
           version=$(awk '$1 == "version:" { split($2, parts, "+"); print parts[1] }' apps/desktop/pubspec.yaml)
           [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $RELEASE_TAG == "v$version" ]]
-          release=$(gh release view "$RELEASE_TAG" --json isDraft,targetCommitish)
-          [[ $(jq -r .isDraft <<< "$release") == true ]]
           sha=$(git rev-parse HEAD)
-          if [[ '${{ inputs.draft_commit }}' == true ]]; then
-            [[ $(jq -r .targetCommitish <<< "$release") == "$sha" ]]
+          if [[ '${{ inputs.preview_only }}' != true ]]; then
+            release=$(gh release view "$RELEASE_TAG" --json isDraft,targetCommitish)
+            [[ $(jq -r .isDraft <<< "$release") == true ]]
+            if [[ '${{ inputs.draft_commit }}' == true ]]; then
+              [[ $(jq -r .targetCommitish <<< "$release") == "$sha" ]]
+            fi
           fi
           printf 'name=%s\n' "$version" >> "$GITHUB_OUTPUT"
           printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
@@ -65,7 +96,7 @@ jobs:
   macos:
     needs: version
     if: ${{ !inputs.linux_only }}
-    uses: ./.github/workflows/release-macos.yml
+    uses: ./.github/workflows/build-macos.yml
     with:
       tag: ${{ inputs.tag }}
       source_sha: ${{ needs.version.outputs.sha }}
@@ -112,10 +143,12 @@ jobs:
           name: browser
           path: apps/web/dist/
           if-no-files-found: error
-      - name: Attach Web and Pi packages
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$RELEASE_TAG" dist/Twinsill-* --clobber
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-web
+          path: dist/Twinsill-*
+          if-no-files-found: error
+          compression-level: 0
 
   linux:
     needs: [version, web]
@@ -177,10 +210,14 @@ jobs:
           if grep -q 'not found' "$RUNNER_TEMP/linkage"; then exit 1; fi
       - name: Build and verify Debian installer
         run: python3 tools/release/package-installer.py "$RUNNER_TEMP/check" "$VERSION"
-      - name: Attach Linux packages
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$RELEASE_TAG" "target/release-$VERSION/"*Linux-x64.tar.gz "target/release-$VERSION/"*Linux-x64.deb --clobber
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-linux
+          path: |
+            target/release-${{ env.VERSION }}/*Linux-x64.tar.gz
+            target/release-${{ env.VERSION }}/*Linux-x64.deb
+          if-no-files-found: error
+          compression-level: 0
 
   windows:
     needs: [version, web]
@@ -264,13 +301,12 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $uninstall = Start-Process -FilePath "$installed/unins000.exe" -ArgumentList $silent -WindowStyle Hidden -PassThru -Wait
           if ($uninstall.ExitCode -or (Test-Path "$installed/twinsill_desktop.exe")) { throw 'Uninstall failed' }
-      - name: Attach Windows packages
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $files = (Get-ChildItem -LiteralPath "target/release-$env:VERSION" -File -Filter '*Windows-x64*').FullName
-          gh release upload $env:RELEASE_TAG @files --clobber
-          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-windows
+          path: target/release-${{ env.VERSION }}/*Windows-x64*
+          if-no-files-found: error
+          compression-level: 0
 
   mobile:
     needs: version
@@ -292,6 +328,15 @@ jobs:
         with:
           ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
+      - name: Check out the signing helper from the workflow revision
+        if: matrix.platform == 'android'
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: packaging
+          sparse-checkout: tools/release/android_signing.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - uses: actions/setup-java@v5
         if: matrix.platform == 'android'
         with:
@@ -301,25 +346,37 @@ jobs:
         run: |
           git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
-      - name: Build Android ARM64 preview
+      - name: Prepare Android dependencies
         if: matrix.platform == 'android'
         working-directory: apps/desktop
         run: |
-          set -euo pipefail
           flutter --suppress-analytics --no-version-check precache --android
           flutter pub get --enforce-lockfile
-          password=$(openssl rand -hex 24)
-          keytool -genkeypair -keystore "$RUNNER_TEMP/twinsill-preview.jks" -storepass "$password" \
-            -keypass "$password" -alias preview -keyalg RSA -keysize 2048 -validity 3650 -dname 'CN=Twinsill Preview'
-          export NEXDESK_ANDROID_SIGNING_PROPERTIES="$RUNNER_TEMP/twinsill-signing.properties"
-          umask 077
-          printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=preview\nkeyPassword=%s\n' \
-            "$RUNNER_TEMP/twinsill-preview.jks" "$password" "$password" > "$NEXDESK_ANDROID_SIGNING_PROPERTIES"
-          unset password
+      - name: Prepare Android signing files
+        if: matrix.platform == 'android'
+        env:
+          PREVIEW_ONLY: ${{ inputs.preview_only }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          install -d -m 700 "$RUNNER_TEMP/android-signing"
+          python3 packaging/tools/release/android_signing.py "$RUNNER_TEMP/android-signing"
+      - name: Build and verify Android ARM64
+        if: matrix.platform == 'android'
+        working-directory: apps/desktop
+        env:
+          NEXDESK_ANDROID_SIGNING_PROPERTIES: ${{ runner.temp }}/android-signing/signing.properties
+        run: |
+          set -euo pipefail
           flutter build apk --release --no-pub --target-platform android-arm64
           signer=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -1)
           "$signer" verify build/app/outputs/flutter-apk/app-release.apk
           cp build/app/outputs/flutter-apk/app-release.apk "$RUNNER_TEMP/Twinsill-$VERSION-Android-ARM64-Preview.apk"
+      - name: Remove Android signing files
+        if: always() && matrix.platform == 'android'
+        run: rm -f "$RUNNER_TEMP/android-signing/"{twinsill.jks,signing.properties}
       - name: Build unsigned iOS device bundle
         if: matrix.platform == 'ios'
         working-directory: apps/desktop
@@ -329,7 +386,43 @@ jobs:
           app=build/ios/iphoneos/Runner.app
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")" = "$VERSION"
           ditto -c -k --keepParent "$app" "$RUNNER_TEMP/Twinsill-$VERSION-iOS-Unsigned.zip"
-      - name: Attach mobile package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.platform }}
+          path: ${{ runner.temp }}/Twinsill-${{ env.VERSION }}-*
+          if-no-files-found: error
+          compression-level: 0
+
+  collect:
+    needs: [version, macos, web, linux, windows, mobile]
+    if: >-
+      !cancelled() && needs.version.result == 'success' && needs.linux.result == 'success' &&
+      (inputs.linux_only || (needs.macos.result == 'success' && needs.web.result == 'success' &&
+      needs.mobile.result == 'success' && (!inputs.windows || needs.windows.result == 'success')))
+    uses: ./.github/workflows/collect-packages.yml
+    with:
+      tag: ${{ inputs.tag }}
+      preview_only: ${{ inputs.preview_only }}
+      platforms: ${{ inputs.linux_only && 'linux' || (inputs.windows && 'all' || 'no-windows') }}
+
+  publish:
+    needs: collect
+    if: ${{ !cancelled() && needs.collect.result == 'success' && !inputs.preview_only }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-packages
+          path: dist
+      - name: Attach verified packages and checksums to the draft
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$RELEASE_TAG" "$RUNNER_TEMP"/Twinsill-"$VERSION"-* --clobber
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ $(gh release view "$TAG" --json isDraft --jq .isDraft) == true ]]
+          gh release upload "$TAG" dist/Twinsill-* --clobber
+          gh release upload "$TAG" dist/SHA256SUMS.txt --clobber

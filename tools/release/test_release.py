@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 import subprocess
@@ -7,8 +8,15 @@ import unittest
 import zipfile
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
-import portable
+if __package__:
+    from . import android_signing, checksums, notices, portable
+else:
+    import android_signing
+    import checksums
+    import notices
+    import portable
 
 
 def cli(script, *args, success=True):
@@ -25,6 +33,95 @@ class ReleaseTest(unittest.TestCase):
         self.scratch = tempfile.TemporaryDirectory(prefix="nexdesk-release-test-")
         self.addCleanup(self.scratch.cleanup)
         self.root = Path(self.scratch.name)
+
+    def test_notices_include_vendored_crates_and_exclude_workspace_packages(self):
+        packages = [
+            {"name": name, "version": "1", "source": None, "license": "Apache-2.0",
+             "license_file": None, "manifest_path": str(notices.ROOT / "crates" / path / "Cargo.toml")}
+            for name, path in (("libwebrtc", "vendor/libwebrtc"), ("turn", "vendor/turn"),
+                               ("nexdesk-core", "nexdesk-core"))
+        ]
+        with patch.object(notices.subprocess, "check_output", return_value=json.dumps({"packages": packages})):
+            entries = {label: files for label, _, files in notices.cargo("aarch64-apple-darwin")}
+        self.assertEqual(set(entries), {"Rust libwebrtc 1", "Rust turn 1"})
+        for files in entries.values():
+            self.assertIn("LICENSE-APACHE", {path.name for path in files})
+
+    def test_android_signing_restores_configured_key_and_escapes_properties(self):
+        env = {
+            "ANDROID_KEYSTORE_BASE64": "dGVz\ndA==",
+            "ANDROID_KEYSTORE_PASSWORD": " store\\pass",
+            "ANDROID_KEY_ALIAS": "邻窗",
+            "ANDROID_KEY_PASSWORD": "key=pass",
+            "GITHUB_REF": "refs/tags/v1.0.3",
+        }
+        android_signing.prepare(self.root, env)
+        self.assertEqual((self.root / "twinsill.jks").read_bytes(), b"test")
+        config = (self.root / "signing.properties").read_text(encoding="ascii")
+        self.assertIn(r"storePassword=\ store\\pass", config)
+        self.assertIn(r"keyAlias=\u90bb\u7a97", config)
+        self.assertIn("keyPassword=key=pass", config)
+
+    def test_malformed_android_keystore_is_never_replaced_with_a_preview_key(self):
+        env = {
+            "PREVIEW_ONLY": "true", "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_REF": "refs/heads/test", "ANDROID_KEYSTORE_BASE64": "%%%",
+            "ANDROID_KEY_ALIAS": "test", "ANDROID_KEYSTORE_PASSWORD": "test",
+            "ANDROID_KEY_PASSWORD": "test",
+        }
+        with self.assertRaisesRegex(ValueError, "Invalid ANDROID_KEYSTORE_BASE64"):
+            android_signing.prepare(self.root, env)
+        self.assertFalse(any(self.root.iterdir()))
+
+    def test_only_explicit_branch_previews_can_fall_back_to_an_ephemeral_key(self):
+        preview = {"PREVIEW_ONLY": "true", "GITHUB_EVENT_NAME": "workflow_dispatch",
+                   "GITHUB_REF": "refs/heads/test"}
+        for change in ({"GITHUB_REF": "refs/tags/v1.0.3"}, {"GITHUB_EVENT_NAME": "push"},
+                       {"PREVIEW_ONLY": "false"}, {"ANDROID_KEY_ALIAS": "incomplete"},
+                       {"ANDROID_KEYSTORE_BASE64": "not a key"}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                android_signing.prepare(self.root, preview | change)
+        with patch.object(android_signing.subprocess, "run") as keytool, patch("builtins.print") as warn:
+            android_signing.prepare(self.root, preview)
+            keytool.assert_called_once()
+            self.assertIn("::warning::", warn.call_args.args[0])
+            self.assertIn("-storepass:env", keytool.call_args.args[0])
+
+    def test_release_checksums_cover_all_packages_and_partial_rebuilds(self):
+        incoming = self.root / "incoming"
+        previous = self.root / "previous"
+        dist = self.root / "dist"
+        incoming.mkdir()
+        prefix = "Twinsill-1.0.3-"
+        for name in checksums.ALL:
+            path = incoming / (prefix + name)
+            path.write_bytes(name.encode())
+            if "macOS" in name and name.endswith(".zip"):
+                (incoming / (path.name + ".sha256")).write_text(
+                    f"{checksums.digest(path)}  {path.name}\n", encoding="ascii")
+        checksums.collect("v1.0.3", "all", incoming, previous, dist)
+        manifest = (dist / "SHA256SUMS.txt").read_text(encoding="ascii").splitlines()
+        self.assertEqual(len(manifest), 14)
+        self.assertEqual(manifest, [
+            f"{checksums.digest(dist / (prefix + name))}  {prefix}{name}" for name in sorted(checksums.ALL)
+        ])
+        dist.rename(previous)
+        rebuild = self.root / "linux"
+        rebuild.mkdir()
+        for name in checksums.PACKAGES["linux"]:
+            (rebuild / (prefix + name)).write_bytes(b"updated")
+        checksums.collect("v1.0.3", "linux", rebuild, previous, dist)
+        updated = (dist / "SHA256SUMS.txt").read_text(encoding="ascii").splitlines()
+        self.assertEqual(len(updated), 14)
+        self.assertEqual(len(set(updated) - set(manifest)), 3)
+        self.assertEqual(len(list(dist.iterdir())), 4)
+        broken = incoming / (prefix + "Desktop-macOS-arm64.zip")
+        broken.write_bytes(b"tampered")
+        with self.assertRaisesRegex(ValueError, "Invalid macOS checksum"):
+            checksums.collect("v1.0.3", "all", incoming, previous, self.root / "bad")
+        broken.unlink()
+        with self.assertRaisesRegex(ValueError, "Missing release assets"):
+            checksums.collect("v1.0.3", "all", incoming, previous, self.root / "bad")
 
     def test_two_signed_releases_reject_tampering_and_roll_back(self):
         private = self.root / "private.pem"

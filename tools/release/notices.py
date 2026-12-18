@@ -29,7 +29,7 @@ def cargo(target):
     )
     for package in json.loads(output)["packages"]:
         directory = Path(package["manifest_path"]).parent.resolve()
-        if package["source"] is not None or directory == ROOT / "crates/vendor/turn":
+        if package["source"] is not None or directory.is_relative_to(ROOT / "crates/vendor"):
             yield (
                 f'Rust {package["name"]} {package["version"]}',
                 package["license"] or "",

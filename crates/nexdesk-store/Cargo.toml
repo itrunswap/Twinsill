@@ -4,6 +4,7 @@ description = "Local Twinsill LAN settings, history, identity and system credent
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

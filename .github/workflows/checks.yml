@@ -13,6 +13,20 @@ env:
   CMAKE_POLICY_VERSION_MINIMUM: "3.5"
 
 jobs:
+  source:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Check tracked text files for CRLF
+        run: |
+          set -o pipefail
+          git ls-files --eol -- apps crates tools deploy .github |
+            awk '$1 == "i/crlf" || $1 == "i/mixed" { print; bad=1 } END { exit bad }'
+      - name: Test release tools
+        run: python3 -m unittest tools/release/test_release.py
+
   native:
     runs-on: windows-2025
     timeout-minutes: 50
@@ -111,6 +125,15 @@ jobs:
         run: |
           rustup toolchain install 1.96.0 --profile minimal
           cargo build --release --locked -p nexdesk-agent -p nexdesk-ffi -p nexdesk-cli
+      - name: Test Linux workspace and vendored TURN
+        if: runner.os == 'Linux'
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          cargo test --workspace --locked
+          # TURN has no separate Cargo.lock. Run its adjacent UDP port tests serially.
+          RUST_TEST_THREADS=1 cargo test --manifest-path crates/vendor/turn/Cargo.toml
       - name: Test macOS workspace and standalone Native UDP
         if: runner.os == 'macOS'
         env:
@@ -171,11 +194,17 @@ jobs:
         run: |
           npm run lint
           npm run format
+      - name: Test Web client and touch controls
+        run: |
+          npm --prefix apps/web test
+          node --test tools/m6/touch.test.mjs
       - name: Check Pi extension
         working-directory: extensions/pi
         run: |
           npm ci --no-audit --no-fund
           npm run check
+      - name: Test Pi fingerprints
+        run: node --experimental-transform-types --test extensions/pi/fingerprint.test.mjs
 
   container:
     runs-on: ubuntu-24.04

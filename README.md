@@ -6,20 +6,22 @@
 
 ## 下载
 
-**跨平台预发布版 [v1.0.2](https://github.com/itrunswap/Twinsill/releases/tag/v1.0.2)** 修复了 Windows 连接被控 Mac 时的 Native UDP 选屏问题。两端请使用同一版本。详见 [测试步骤与发行说明](docs/releases/1.0.2.md)。
+当前源码版本为 **1.0.3+20**。请在 [GitHub 发行页](https://github.com/itrunswap/Twinsill/releases) 选择已公开的版本，主控端和被控端尽量使用同一版本。下载前可查看 [1.0.3 测试版说明](docs/releases/1.0.3.md)。
 
-下表为稳定版 **v1.0.0**。[发行页与 SHA-256 校验](https://github.com/itrunswap/Twinsill/releases/tag/v1.0.0)提供完整下载列表。变更、升级和平台签名说明见 [1.0.0 发行说明](docs/releases/1.0.0.md)。
+桌面端升级前请先从托盘或菜单栏退出旧版。安装包和便携包任选其一，便携包需要完整解压。下表列出 1.0.3 的文件类型，实际下载项以发行页为准。
 
-| 平台 | 发行资产 | 使用方式 |
+| 平台 | 安装包或发行文件 | 便携包与使用方式 |
 | --- | --- | --- |
-| Windows x64 | [桌面 ZIP](https://github.com/itrunswap/Twinsill/releases/download/v1.0.0/Twinsill-1.0.0-Desktop-Windows-x64.zip) | 完整解压后运行 `twinsill_desktop.exe` |
-| macOS | [Apple Silicon](https://github.com/itrunswap/Twinsill/releases/download/v1.0.0/Twinsill-1.0.0-Desktop-macOS-arm64.zip) · [Intel](https://github.com/itrunswap/Twinsill/releases/download/v1.0.0/Twinsill-1.0.0-Desktop-macOS-x64.zip) | 解压后打开 `Twinsill.app`。[签名和系统权限](docs/build.md#macos) |
-| Linux x64 | [桌面 tar.gz](https://github.com/itrunswap/Twinsill/releases/download/v1.0.0/Twinsill-1.0.0-Desktop-Linux-x64.tar.gz) | 完整解压后运行 `./twinsill_desktop` |
-| Android ARM64 | [预览 APK](https://github.com/itrunswap/Twinsill/releases/download/v1.0.0/Twinsill-1.0.0-Android-ARM64-Preview.apk) | 使用预览签名，覆盖安装需要相同签名 |
-| iOS / iPadOS | [未签名原生构建](https://github.com/itrunswap/Twinsill/releases/download/v1.0.0/Twinsill-1.0.0-iOS-Unsigned.zip) | 原生应用须使用 Apple 开发团队签名。可直接在 Safari 使用 HTTPS 服务 |
-| Web | [静态包](https://github.com/itrunswap/Twinsill/releases/download/v1.0.0/Twinsill-1.0.0-Web.zip) | 与目录接口经同一个 HTTPS 来源提供 |
-| 终端与 Pi | 桌面包自带 `twinsill-cli` · [Pi 扩展](https://github.com/itrunswap/Twinsill/releases/download/v1.0.0/Twinsill-1.0.0-Pi-Extension.tgz) | 用 `twinsill-cli view` 连接，或在 Pi 内运行 `/twinsill` |
-| 自托管 | [Linux x64](https://github.com/itrunswap/Twinsill/releases/download/v1.0.0/Twinsill-1.0.0-SelfHost-Linux-x64.tar.gz) · [Windows x64](https://github.com/itrunswap/Twinsill/releases/download/v1.0.0/Twinsill-1.0.0-SelfHost-Windows-x64.zip) | 目录和 Web 界面随包附带 |
+| Windows x64 | `Windows-x64-Setup.exe` | 解压 `Windows-x64.zip`，运行 `twinsill_desktop.exe` |
+| macOS Apple Silicon / Intel | 对应架构的 `.pkg` | M 系列选 `macOS-arm64.zip`，Intel 选 `macOS-x64.zip`，打开 `Twinsill.app`。参见[系统权限与签名](docs/build.md#macos) |
+| Linux x64 | `Linux-x64.deb` | 解压 `Linux-x64.tar.gz`，运行 `./twinsill_desktop` |
+| Android ARM64 | `Android-ARM64-Preview.apk` | 覆盖安装需要相同签名 |
+| iOS / iPadOS | `iOS-Unsigned.zip` | 原生应用须由 Apple 开发团队签名，也可使用 Safari 访问 HTTPS 服务 |
+| Web | `Web.zip` | 与目录接口部署在同一个 HTTPS 来源 |
+| 终端与 Pi | 桌面包附带 `twinsill-cli`，扩展为 `Pi-Extension.tgz` | 使用 `twinsill-cli view` 或在 Pi 内运行 `/twinsill` |
+| 自托管 | `SelfHost-Linux-x64.tar.gz` 或 `SelfHost-Windows-x64.zip` | 目录服务与 Web 界面随包附带 |
+
+下载后可在发行页获取 `SHA256SUMS.txt`，按完整文件名核对哈希。Windows 使用 `Get-FileHash -Algorithm SHA256 <文件>`，macOS 使用 `shasum -a 256 <文件>`，Linux 使用 `sha256sum <文件>`。
 
 ## 连接一台电脑
 
@@ -48,3 +50,7 @@
 | [功能清单](docs/features.md) · [桌面交互](docs/desktop-design.md) | 跨端能力、首页、会话操作及文件传输 |
 | [工程规范](docs/engineering-standards.md) · [开发路线](docs/roadmap.md) | 代码规范、模块边界及里程碑 |
 | [ID / 终端使用手册](docs/m4-m5.md) · [维护手册](docs/m6-m7.md) | 终端操作、移动端、设备授权和发布维护 |
+
+## 许可证
+
+邻窗 Twinsill 采用 [Apache License 2.0](LICENSE)。第三方代码和字体沿用各自的许可证，相关声明见发行包中的 `THIRD-PARTY-NOTICES.txt`。

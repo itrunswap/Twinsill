@@ -198,12 +198,23 @@ Pi 扩展用 `pi -e "$PWD/extensions/pi/index.ts"` 加载。扩展通过 PATH �
 
 新桌面入口为 `twinsill_desktop.exe`、`Twinsill.app` 或 `twinsill_desktop`。同目录升级时，Windows 与 Linux 会更新原先启用的自动启动入口。换到新的解压目录后，可从设置重新启用自动启动。旧的 Cargo 包名仍适用于源码构建，编译产物的代理、CLI 与目录程序名分别为 `twinsill-agent`、`twinsill-cli` 和 `twinsill-signaling`。
 
-macOS 预览包使用 ad hoc 签名。遇到辅助功能或录屏授权失效时，在 macOS 的隐私和安全设置中重新确认。Android 预览包使用预览证书，与已有版本签名不同时需要卸载旧预览再安装。iOS 未签名包可由自己的 Apple 团队签名，浏览器入口可直接使用。
+macOS 预览包使用 ad hoc 签名。遇到辅助功能或录屏授权失效时，在 macOS 的隐私和安全设置中重新确认。Android 更新需要相同的签名证书。使用临时密钥的预览包无法覆盖其他签名的版本。iOS 未签名包可由自己的 Apple 团队签名，浏览器入口可直接使用。
 
 ## GitHub 发行
 
 更新 Rust 工作区、Flutter、Web 和 Pi 的版本及锁文件。Flutter 构建号须递增。创建 GitHub 草稿发行后，运行 `Package Twinsill release` 并传入对应标签（如 `v1.0.3`）。默认构建已有标签的提交。若先验证草稿再创建公开标签，请用完整提交 SHA 作为草稿的 `--target`，从指向该提交的分支运行工作流并启用 `draft_commit`。工作流会核对草稿状态和提交，所有平台共用同一 SHA。
 
+构建包含 Android 的草稿发行前，请在 GitHub Actions 中配置以下四项 Secrets。固定使用同一把发布密钥，单独备份原始 keystore 和口令，不要把它们提交到仓库。
+
+| Secret | 内容 |
+| --- | --- |
+| `ANDROID_KEYSTORE_BASE64` | 发布 keystore 文件的 Base64 编码 |
+| `ANDROID_KEYSTORE_PASSWORD` | 密钥库口令 |
+| `ANDROID_KEY_ALIAS` | 发布密钥别名 |
+| `ANDROID_KEY_PASSWORD` | 对应私钥的口令 |
+
+正式标签构建和 `draft_commit` 都要求完整签名配置。只想验证分支时，手动运行工作流，选择分支，填写与源码一致的版本号并勾选 `preview_only`。此模式仅保存 Actions 产物，不需要草稿，也不上传到发行页。四项 Secrets 均为空时才会使用一次性测试密钥。部分配置缺失时工作流会报错。
+
 四种桌面目标各提供便携包和安装包。Windows 使用 Inno Setup 6 打包并在临时目录静默安装、逐文件校验和卸载。macOS 使用 `pkgbuild`，Linux 使用 `dpkg-deb`，两者都解开安装包与原始便携版比对并运行 CLI 检查。Windows 和 Linux 另有自托管包。
 
-发布前逐项核对[发行资产清单](releases/1.0.3.md#发行资产)和工作流结果，为十四个包附上 `SHA256SUMS.txt`。macOS 脚本另外生成两个 ZIP 的校验文件。Windows 用户可用 `Get-FileHash -Algorithm SHA256 -LiteralPath <下载文件>` 核对所下载的归档。发布后从公开发行页复查下载地址和校验文件。
+汇总任务会校验十四个包并生成 `SHA256SUMS.txt`。仅重建 Linux、单独更新 macOS 或跳过 Windows 时，清单会同时覆盖草稿中保留的平台包。只有最终上传任务可以更新草稿，公开发布前仍需核对[发行资产清单](releases/1.0.3.md#发行资产)和工作流结果。macOS 脚本另外生成两个 ZIP 的校验文件。Windows 用户可用 `Get-FileHash -Algorithm SHA256 -LiteralPath <下载文件>` 核对所下载的归档。发布后从公开发行页复查下载地址和校验文件。
