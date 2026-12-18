@@ -97,12 +97,23 @@ void main() {
       final palette = context.nd;
       final background = Theme.of(context).scaffoldBackgroundColor;
       expect(tester.widget<ColoredBox>(workspace).color, background);
-      final drop = tester.widget<Container>(
-        find.byKey(const ValueKey('file-center-drop-surface')),
+      final surface = find.byKey(const ValueKey('file-center-drop-surface'));
+      final drop = tester.widget<NdDropZone>(surface);
+      expect(drop.minHeight, 164);
+      expect(drop.label, '将文件或文件夹拖放到此处');
+      expect(drop.subtitle, '点击选择文件，或一次拖入多个项目');
+      expect(
+        tester.widget<Text>(find.text(drop.subtitle!)).style?.color,
+        palette.textSecondary,
       );
-      final decoration = drop.decoration! as BoxDecoration;
-      expect(decoration.color, palette.workspaceHighlight);
-      expect((decoration.border! as Border).top.color, palette.border);
+      final address = find.widgetWithText(NdCard, '发送给指定设备');
+      final left = tester.getRect(surface);
+      final right = tester.getRect(address);
+      expect(left.right, lessThan(right.left));
+      expect(left.top, right.top);
+      expect(left.height, right.height);
+      expect(left.width / right.width, closeTo(58 / 42, .001));
+      expect(find.byType(NdFilterPill), findsNWidgets(3));
 
       final all = find.widgetWithText(NdFilterPill, '全部');
       expect(tester.widget<NdFilterPill>(all).selected, isTrue);
@@ -121,7 +132,7 @@ void main() {
     });
   }
 
-  for (final size in [const Size(1000, 650), const Size(880, 580)]) {
+  for (final size in [const Size(1000, 650), const Size(952, 580)]) {
     testWidgets(
       'full-width device workbench keeps staging and send fixed at $size',
       (tester) async {
@@ -201,6 +212,8 @@ void main() {
             tester.widget<Semantics>(tile(index)).properties.enabled,
             isFalse,
           );
+          await tester.ensureVisible(tile(index));
+          await tester.pumpAndSettle();
           await tester.tap(tile(index));
           await tester.pumpAndSettle();
           expect(
@@ -211,6 +224,8 @@ void main() {
         final open = find.byKey(
           ValueKey(('file-center-open', devices.first.target)),
         );
+        await tester.drag(tile(3), const Offset(0, 300));
+        await tester.pumpAndSettle();
         await tester.tap(open);
         await tester.pumpAndSettle();
         expect(opened, [devices.first.device]);
@@ -237,7 +252,11 @@ void main() {
         expect(footer.bottom, lessThanOrEqualTo(size.height));
         expect(footer.top, greaterThan(size.height - 64));
         expect(find.text('8 项 → 1 台设备'), findsOneWidget);
-        expect(find.text('已准备 8 个待发项目'), findsOneWidget);
+        expect(find.text('待发送 · 8 项'), findsOneWidget);
+        expect(
+          tester.getSize(find.widgetWithText(NdCard, '发送给指定设备')).height,
+          band.height,
+        );
         await tester.drag(tile(0), const Offset(0, -450));
         await tester.pumpAndSettle();
         expect(tile(0).hitTestable(), findsNothing);
@@ -338,6 +357,38 @@ void main() {
     },
   );
 
+  testWidgets(
+    'cards stack below 680 content pixels and keep the footer visible',
+    (tester) async {
+      final center = TransferCenter(null);
+      final files = _files(null, center);
+      addTearDown(() {
+        files.dispose();
+        center.dispose();
+      });
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(_app(files, center));
+      for (final size in const [Size(727, 600), Size(360, 480)]) {
+        await tester.binding.setSurfaceSize(size);
+        await tester.pumpAndSettle();
+        final drop = tester.getRect(
+          find.byKey(const ValueKey('file-center-drop')),
+        );
+        final address = tester.getRect(find.widgetWithText(NdCard, '发送给指定设备'));
+        expect(drop.bottom, lessThan(address.top));
+        expect(drop.left, address.left);
+        expect(drop.width, address.width);
+        expect(drop.height, greaterThanOrEqualTo(164));
+        expect(find.text('可在上方直接输入 9 位设备代码或局域网 IP 发送。'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('file-center-confirm-send')).hitTestable(),
+          findsOneWidget,
+        );
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   testWidgets('larger type keeps three covers and their actions accessible', (
     tester,
   ) async {
@@ -355,6 +406,8 @@ void main() {
     await tester.pumpWidget(_app(files, center, shell: true, devices: devices));
     await tester.pumpAndSettle();
     expect(find.byType(NdDeviceCard), findsNWidgets(3));
+    await tester.ensureVisible(find.byType(NdDeviceCard).first);
+    await tester.pumpAndSettle();
     final first = tester.getTopLeft(find.byType(NdDeviceCard).first);
     for (final device in devices) {
       final tile = find.byKey(ValueKey(('file-center-select', device.target)));
@@ -431,6 +484,8 @@ void main() {
     bool? selected() => tester.widget<Semantics>(select).properties.selected;
     expect(find.text(device.label), findsOneWidget);
     expect(find.text('双栏'), findsOneWidget);
+    await tester.ensureVisible(select);
+    await tester.pumpAndSettle();
     await tester.tap(open);
     await tester.pumpAndSettle();
     expect(opened, device);
@@ -754,6 +809,205 @@ void main() {
     },
   );
 
+  group('file center address delivery', () {
+    final device = FileCenterDevice(
+      RecentDevice.fromDirectory({
+        'device': '884201936',
+        'label': 'Studio Mac',
+        'host_name': 'OfficeMac',
+        'origin': 'https://example.test',
+      }),
+      online: true,
+    );
+    final tile = find.byKey(ValueKey(('file-center-select', device.target)));
+    final input = find.byKey(const ValueKey('file-center-target'));
+    final send = find.byKey(const ValueKey('file-center-confirm-send'));
+    final staged = find.text('待发送 · 1 项');
+    const code = '123 456 789';
+    String address(WidgetTester tester) =>
+        tester.widget<TextField>(input).controller!.text;
+
+    Future<({List<String> calls, List<int> uploads})> stage(
+      WidgetTester tester, {
+      bool noDevices = false,
+      int? rejectOnce,
+    }) async {
+      final calls = <String>[];
+      final uploads = <int>[];
+      final desktop = MenuDesktopFixture();
+      desktop.collaboration.grant = CollaborationCapability.fileDrop.bit;
+      final center = TransferCenter.withTransport((viewer, request) async {
+        if (request['operation'] == 'upload_path') uploads.add(viewer);
+        return {
+          'ok': {'task': viewer},
+        };
+      }, (_) => const {});
+      final files = _files(desktop, center);
+      const channel = MethodChannel('dev.nexdesk/m1_texture');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      var picks = 0;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method != 'selectFiles') return null;
+        picks++;
+        return ['C:/report.txt'];
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      Future<FileSession?> connect(
+        int viewer,
+        String target,
+        FileCenterBatch? batch,
+      ) async {
+        calls.add(target);
+        expect(batch?.paths, {'C:/report.txt': false});
+        expect(batch?.conflict, 'keep_both');
+        if (rejectOnce == viewer) {
+          rejectOnce = null;
+          return null;
+        }
+        return files.add(
+          SessionWindowLaunch(
+            viewer: viewer,
+            address: target.replaceAll(' ', ''),
+            port: 0,
+            origin: device.device.origin,
+            settings: const DesktopSettings(),
+            saved: false,
+            videoEnabled: false,
+          ),
+          delivery: true,
+        );
+      }
+
+      await tester.pumpWidget(
+        _app(
+          files,
+          center,
+          devices: noDevices ? const [] : [device],
+          connectDevice: (item, {required openWindow, batch}) {
+            expect(openWindow, isFalse);
+            return connect(1, item.address, batch);
+          },
+          connectAddress: (target, batch) => connect(2, target, batch),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final surface = find.byKey(const ValueKey('file-center-drop-surface'));
+      await tester.tapAt(tester.getTopLeft(surface) + const Offset(18, 18));
+      await tester.pumpAndSettle();
+      expect(picks, 1);
+      expect(staged, findsOneWidget);
+      return (calls: calls, uploads: uploads);
+    }
+
+    Future<void> close(WidgetTester tester) async {
+      final page = tester.widget<TransferPage>(find.byType(TransferPage));
+      await tester.pumpWidget(const SizedBox.shrink());
+      page.files.dispose();
+      page.transfers.dispose();
+    }
+
+    testWidgets(
+      'click the empty drop area, paste, clear and submit a code without saved devices',
+      (tester) async {
+        final result = await stage(tester, noDevices: true);
+        final messenger = tester.binding.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(SystemChannels.platform, (
+          call,
+        ) async {
+          if (call.method == 'Clipboard.getData') return {'text': '  $code  '};
+          return null;
+        });
+        addTearDown(
+          () =>
+              messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+        );
+        await tester.tap(find.byTooltip('粘贴'));
+        await tester.pumpAndSettle();
+        expect(address(tester), code);
+        expect(find.text('1 项 → 1 台设备'), findsOneWidget);
+        await tester.tap(find.byTooltip('清空输入'));
+        await tester.pumpAndSettle();
+        expect(address(tester), isEmpty);
+        expect(tester.widget<NdButton>(send).onPressed, isNull);
+        await tester.enterText(input, '  $code  ');
+        await tester.pump();
+        await tester.testTextInput.receiveAction(TextInputAction.done);
+        await tester.pump();
+        expect(result.calls, [code]);
+        expect(result.uploads, [2]);
+        expect(address(tester), isEmpty);
+        expect(staged, findsNothing);
+        await close(tester);
+      },
+    );
+
+    testWidgets('matching name or spaced code shares one device delivery', (
+      tester,
+    ) async {
+      final result = await stage(tester);
+      await tester.tap(tile);
+      await tester.pumpAndSettle();
+      for (final text in [' studio MAC ', 'Office Mac', '884 201 936']) {
+        await tester.enterText(input, text);
+        await tester.pumpAndSettle();
+        expect(find.text('已匹配下方勾选设备，发送时自动去重'), findsOneWidget);
+        expect(find.text('1 项 → 1 台设备'), findsOneWidget);
+      }
+      await tester.tap(send);
+      await tester.pump();
+      expect(result.calls, [device.device.address]);
+      expect(result.uploads, [1]);
+      expect(address(tester), isEmpty);
+      expect(staged, findsNothing);
+      await close(tester);
+    });
+
+    for (final rejected in [null, 1, 2]) {
+      testWidgets('mixed batch only retries the failed recipient ($rejected)', (
+        tester,
+      ) async {
+        final result = await stage(tester, rejectOnce: rejected);
+        await tester.tap(tile);
+        await tester.enterText(input, code);
+        await tester.pumpAndSettle();
+        expect(find.text('1 项 → 2 台设备'), findsOneWidget);
+        expect(find.text('支持与下方勾选的设备同时发送'), findsOneWidget);
+        expect(tile, findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('file-center-device-search')),
+          findsOneWidget,
+        );
+        expect(find.byType(NdViewModeToggle), findsOneWidget);
+        await tester.tap(send);
+        await tester.pump();
+        expect(result.calls, [device.device.address, code]);
+        if (rejected != null) {
+          expect(result.uploads, [rejected == 1 ? 2 : 1]);
+          expect(staged, findsOneWidget);
+          expect(find.text('1 项 → 1 台设备'), findsOneWidget);
+          expect(
+            tester.widget<Semantics>(tile).properties.selected,
+            rejected == 1,
+          );
+          expect(address(tester), rejected == 2 ? code : '');
+          await tester.tap(send);
+          await tester.pump();
+          expect(result.calls, [
+            device.device.address,
+            code,
+            rejected == 1 ? device.device.address : code,
+          ]);
+        }
+        expect(result.uploads, unorderedEquals([1, 2]));
+        expect(tester.widget<Semantics>(tile).properties.selected, isFalse);
+        expect(address(tester), isEmpty);
+        expect(staged, findsNothing);
+        await close(tester);
+      });
+    }
+  });
+
   testWidgets(
     'offline recipients are unchecked and a rejected delivery retains the draft',
     (tester) async {
@@ -881,14 +1135,14 @@ void main() {
     await tester.pumpWidget(_app(files, center, brightness: Brightness.dark));
     await tester.pumpAndSettle();
     final zone = find.byKey(const ValueKey('file-center-drop'));
+    final surface = find.byKey(const ValueKey('file-center-drop-surface'));
     BorderSide outline() {
-      final surface = tester.widget<Container>(
-        find.byKey(const ValueKey('file-center-drop-surface')),
-      );
-      return ((surface.decoration as BoxDecoration).border! as Border).top;
+      final decoration =
+          tester.widget<Container>(surface).decoration as BoxDecoration;
+      return (decoration.border! as Border).top;
     }
 
-    expect(outline().width, 1);
+    expect(tester.widget<NdDropZone>(surface).highlighted, isFalse);
     final position = tester.getCenter(zone);
     Future<void> event(String method, Object? args) =>
         messenger.handlePlatformMessage(
@@ -901,7 +1155,7 @@ void main() {
     final point = [position.dx, position.dy];
     await event('fileDrag', point);
     await tester.pump();
-    expect(outline().width, 1.5);
+    expect(tester.widget<NdDropZone>(surface).highlighted, isTrue);
     await tester.runAsync(
       () => event('filesDropped', {
         'position': point,
@@ -910,7 +1164,7 @@ void main() {
     );
     // The platform reply precedes the real filesystem type checks. Pump
     // frames while allowing those checks to finish outside the fake clock.
-    final prepared = find.text('已准备 2 个待发项目');
+    final prepared = find.text('待发送 · 2 项');
     await tester.pump();
     for (
       var attempt = 0;
@@ -925,6 +1179,12 @@ void main() {
     await tester.pumpAndSettle();
     expect(outline().width, 1);
     expect(prepared, findsOneWidget);
+    await event('fileDrag', point);
+    await tester.pump();
+    expect(outline().width, 1.5);
+    await event('fileDrag', null);
+    await tester.pump();
+    expect(outline().width, 1);
     final stagedFolder = find.widgetWithText(NdButton, '送出目录');
     expect(tester.widget<NdButton>(stagedFolder).glyph, NdGlyph.folder);
     expect(find.text('送出文本.txt'), findsOneWidget);
@@ -934,7 +1194,7 @@ void main() {
     await tester.tap(find.text('清空'));
     await tester.pump();
     expect(find.text('送出文本.txt'), findsNothing);
-    expect(find.text('将文件或文件夹拖到这里'), findsOneWidget);
+    expect(find.text('将文件或文件夹拖放到此处'), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
@@ -964,6 +1224,7 @@ Widget _app(
   bool connecting = false,
   List<FileCenterDevice> devices = const [],
   FileCenterConnect? connectDevice,
+  Future<FileSession?> Function(String, FileCenterBatch?)? connectAddress,
 }) => MaterialApp(
   theme: nexdeskTheme(brightness),
   home: Scaffold(
@@ -978,7 +1239,7 @@ Widget _app(
         connecting: connecting,
         connectDevice:
             connectDevice ?? (_, {required openWindow, batch}) async => null,
-        connectAddress: (_, _) async => null,
+        connectAddress: connectAddress ?? (_, _) async => null,
       ),
     ),
   ),
