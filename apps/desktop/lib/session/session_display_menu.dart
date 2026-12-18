@@ -264,7 +264,10 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
         ? '当前画质已关闭'
         : '自动';
     final fps = preferred.fps;
-    final cap = preferred.confirmedLimit(confirmed);
+    // A Mac's automatic 60 FPS target leaves 120 FPS available for opt-in.
+    final mac = session.info.remoteOs == 'macOS';
+    final negotiated = preferred.confirmedLimit(confirmed);
+    final cap = mac ? (fps == 0 ? 120 : negotiated ?? 120) : negotiated;
     final rates = VideoQuality.frameRateOptions(fps, limit: cap);
     final decoded = session.ready ? session.info.decodeFps : null;
     final manual = preferred.manualBandwidth;
@@ -315,7 +318,10 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
                   ? () => _quality(preferred.withCaps(fps: item.key))
                   : null,
             ),
-          if (cap != null) NdMenuInfo('被控端当前上限 $cap FPS'),
+          if (mac && fps == 0 && negotiated != null)
+            NdMenuInfo('自动模式目标 $negotiated FPS')
+          else if (negotiated != null)
+            NdMenuInfo('被控端当前上限 $negotiated FPS'),
           if (decoded != null && decoded.isFinite && decoded >= 0)
             NdMenuInfo('当前解码约 ${decoded.round()} FPS'),
         ],

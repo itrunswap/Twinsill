@@ -274,6 +274,8 @@ fn run_visible(
     let mut clock = FrameClock::new(Instant::now());
     let mut revision = settings.revision.load(Relaxed);
     let mut startup = Instant::now();
+    #[cfg(target_os = "macos")]
+    let mut rate = macos_capture::StreamRate::new(startup);
     loop {
         // Cap active motion at the requested frame rate. After idle this wait is zero.
         let fixed_fps = settings.fixed_fps.load(Relaxed);
@@ -281,6 +283,9 @@ fn run_visible(
             return None;
         }
         let now = Instant::now();
+        let fps = settings.fps.load(Relaxed);
+        #[cfg(target_os = "macos")]
+        let fps = rate.update(capture.0, fps, now);
         let timeout_ms = if cached.is_some() && fixed_fps {
             // The pacing wait above already reached the next frame slot.
             // Check for a new native frame without waiting past that slot.
@@ -345,7 +350,7 @@ fn run_visible(
             deliver(Ok(frame));
         }
         revision = next_revision;
-        clock.submitted(now, changed, settings.fps.load(Relaxed), fixed_fps);
+        clock.submitted(now, changed, fps, fixed_fps);
     }
 }
 
@@ -390,7 +395,7 @@ mod tests {
     fn late_wakeups_do_not_reduce_fixed_rate_or_replay_missed_slots() {
         let start = Instant::now();
         let mut clock = FrameClock::new(start);
-        for fps in [60, 100] {
+        for fps in [60, 100, 120] {
             let start = clock.next;
             let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
             clock.submitted(start, true, fps, true);

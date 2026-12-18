@@ -66,7 +66,30 @@ impl SessionAlive {
     }
 }
 
+#[derive(Default)]
+struct WakeRelay {
+    enabled: bool,
+    sent: VecDeque<Instant>,
+}
+
+impl WakeRelay {
+    fn accept(&mut self, mac: &str, now: Instant) -> Result<nexdesk_core::MacAddress, Problem> {
+        if !self.enabled {
+            return Err(Problem::Denied);
+        }
+        let mac = mac.parse().map_err(|_| Problem::Invalid)?;
+        self.sent
+            .retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+        if self.sent.len() >= 5 {
+            return Err(Problem::Busy);
+        }
+        self.sent.push_back(now);
+        Ok(mac)
+    }
+}
+
 pub(crate) struct Collaboration {
+    wake: WakeRelay,
     pub quick: Option<Arc<crate::quick_files::QuickSession>>,
     pipe: Option<ControlPipe>,
     pending: VecDeque<(Vec<u8>, Instant)>,
@@ -123,6 +146,7 @@ impl Collaboration {
         Self {
             pipe,
             pending: VecDeque::new(),
+            wake: WakeRelay::default(),
             capabilities,
             clipboard_media,
             quick: None,
@@ -136,6 +160,11 @@ impl Collaboration {
             clipboard_queue: VecDeque::new(),
             alive,
         }
+    }
+
+    pub fn configure_wake(&mut self, video: bool, grant: nexdesk_session::control::Grant) -> bool {
+        self.wake.enabled = video && grant == nexdesk_session::control::Grant::Control;
+        self.wake.enabled
     }
 
     pub async fn next(&mut self) -> Event {
@@ -268,6 +297,20 @@ impl Collaboration {
             return Err(Problem::Busy);
         }
         match request {
+            Request::WakeLan { mac } => {
+                self.alive.check()?;
+                let mac = self.wake.accept(&mac, Instant::now())?;
+                let alive = self.alive.clone();
+                self.job(
+                    id,
+                    Update::None,
+                    blocking(move || {
+                        alive.check()?;
+                        nexdesk_platform::send_wol(mac, None).map_err(|_| Problem::Unavailable)?;
+                        Ok(Reply::Ok)
+                    }),
+                );
+            }
             Request::AskQuickFiles => {
                 self.quick.as_ref().ok_or(Problem::Denied)?.ask()?;
                 self.reply(id, Ok(Reply::Ok));
@@ -978,6 +1021,44 @@ mod tests {
         .unwrap();
         drop(session);
         assert!(result.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn wake_requires_control_and_limits_each_rolling_minute() {
+        use nexdesk_session::control::Grant;
+        let (_revoke, revoked) = watch::channel(0);
+        let (_stop, shutdown) = watch::channel(false);
+        let mut handler = Collaboration::new(
+            None,
+            Capabilities::default(),
+            false,
+            None,
+            SessionAlive::new(revoked, shutdown, None),
+        );
+        let now = Instant::now();
+        let mac = "02:11:22:33:44:55";
+        for (video, grant) in [(true, Grant::View), (false, Grant::Control)] {
+            assert!(!handler.configure_wake(video, grant));
+            assert_eq!(handler.wake.accept(mac, now), Err(Problem::Denied));
+        }
+        assert!(handler.configure_wake(true, Grant::Control));
+        assert_eq!(
+            handler.wake.accept("ff:ff:ff:ff:ff:ff", now),
+            Err(Problem::Invalid)
+        );
+        for _ in 0..5 {
+            assert!(handler.wake.accept(mac, now).is_ok());
+        }
+        assert_eq!(
+            handler.wake.accept(mac, now + Duration::from_secs(59)),
+            Err(Problem::Busy)
+        );
+        assert!(
+            handler
+                .wake
+                .accept(mac, now + Duration::from_secs(60))
+                .is_ok()
+        );
     }
 
     #[tokio::test]

@@ -4,7 +4,16 @@ import 'package:flutter/foundation.dart';
 
 import '../lan/native_desktop.dart';
 
-enum RecentAction { rename, group, presence, disconnect, forget, remove }
+enum RecentAction {
+  mac,
+  wake,
+  rename,
+  group,
+  presence,
+  disconnect,
+  forget,
+  remove,
+}
 
 typedef SessionTarget = (String? origin, String address, int port);
 
@@ -158,6 +167,12 @@ final class DeviceHistory extends ChangeNotifier {
         : {'origin': origin, 'device': device.address};
     final prefix = origin == null ? '' : 'directory_';
     final operation = switch (action) {
+      RecentAction.mac => {
+        'operation': 'set_device_mac',
+        'origin': origin,
+        'target': origin == null ? device.endpoint : device.address,
+        'mac': value == '' ? null : value,
+      },
       RecentAction.rename => {
         'operation': '${prefix}rename',
         ...target,

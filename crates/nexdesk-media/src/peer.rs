@@ -626,6 +626,8 @@ impl HostMedia {
     }
 
     pub fn new(cfg: MediaConfig) -> Result<Self, MediaError> {
+        // This is the pre-negotiation rate. High refresh requires an explicit
+        // viewer request and the refresh rate of the selected host display.
         if !(1..=60).contains(&cfg.fps) {
             return Err(MediaError::InvalidFrame);
         }
@@ -1247,7 +1249,14 @@ impl HostPeer {
         if !quality.valid() {
             return Err(MediaError::InvalidFrame);
         }
-        let quality = quality.at_capture_limit(refresh_rate.unwrap_or(60));
+        #[cfg(target_os = "macos")]
+        let limit = quality.macos_capture_limit(
+            refresh_rate,
+            crate::event_capture::macos_capture::low_power(),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let limit = refresh_rate.unwrap_or(60);
+        let quality = quality.at_capture_limit(limit);
         let mut applied = self
             .applied_quality
             .lock()
@@ -1511,7 +1520,7 @@ impl HostPeer {
                     stats.video_codec = Some(codec.mime().into());
                     stats.video_frames = frames;
                     stats.negotiated_codec = Some(codec);
-                    stats.power_efficient = Some(true);
+                    stats.power_efficient = Some(!capture.videotoolbox_software);
                     stats.encoded_format = Some(
                         match codec {
                             Codec::Hevc => "HEVC Main 4:2:0",
@@ -1519,7 +1528,14 @@ impl HostPeer {
                         }
                         .into(),
                     );
-                    stats.codec_implementation = Some("VideoToolbox".into());
+                    stats.codec_implementation = Some(
+                        if capture.videotoolbox_software {
+                            "VideoToolbox (software)"
+                        } else {
+                            "VideoToolbox"
+                        }
+                        .into(),
+                    );
                     stats.color_conversion = Some(
                         if link.bt709_full {
                             "NV12 · BT.709 Full (0–255)"

@@ -97,6 +97,9 @@ impl Capabilities {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     AskQuickFiles,
+    WakeLan {
+        mac: String,
+    },
     Quality {
         quality: Quality,
     },

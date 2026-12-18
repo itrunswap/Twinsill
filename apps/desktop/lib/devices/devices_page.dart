@@ -19,6 +19,7 @@ import 'device_identity.dart';
 import 'lan_discovery.dart';
 
 part 'devices_components.dart';
+part 'wake_dialogs.dart';
 part 'devices_workbench.dart';
 
 enum DeviceConnectionMode { control, view, wall, files }
@@ -660,6 +661,20 @@ class _DevicesPageState extends State<DevicesPage> {
               ],
             ),
           ),
+          if (entry.recorded &&
+              device.macAddress != null &&
+              session == null &&
+              (status == '离线' || (status == '未知' && device.origin == null)))
+            Align(
+              alignment: Alignment.centerLeft,
+              child: NdButton(
+                variant: NdButtonVariant.accent,
+                onPressed: idle
+                    ? () => widget.onAction(device, RecentAction.wake)
+                    : null,
+                child: const Text('唤醒'),
+              ),
+            ),
           _DeviceConnections(
             inDeck: session?.inDeck == true,
             onWall: onWall,
@@ -671,6 +686,13 @@ class _DevicesPageState extends State<DevicesPage> {
             if (entry.display.manualAlias != null &&
                 entry.display.hostName != null)
               _PropertyRow('主机名称', entry.display.hostName!),
+            _PropertyRow(
+              'MAC 地址',
+              device.macAddress ?? '未记录',
+              action: entry.recorded
+                  ? _manage(entry, RecentAction.mac, '编辑 MAC')
+                  : null,
+            ),
             _PropertyRow(
               '设备分组',
               device.group.isEmpty ? '未分组' : device.group,

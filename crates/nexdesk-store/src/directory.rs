@@ -15,6 +15,8 @@ pub struct RecentDirectory {
     pub host_name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub host_os: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mac_address: Option<String>,
     pub group: String,
     pub identity: String,
     pub remembered: bool,
@@ -24,7 +26,7 @@ pub struct RecentDirectory {
 impl Store {
     pub fn directory_recent(&self) -> Result<Vec<RecentDirectory>, StoreError> {
         let mut statement = self.db.prepare(
-            "SELECT r.origin, device, label, identity, remembered, connected_at, COALESCE(g.name,''), r.host_name, r.host_os
+            "SELECT r.origin, device, label, identity, remembered, connected_at, COALESCE(g.name,''), r.host_name, r.host_os, r.mac_address
              FROM id_recent r LEFT JOIN recent_group g ON g.origin=r.origin AND g.target=r.device
              ORDER BY connected_at DESC, r.origin, device LIMIT 32",
         )?;
@@ -39,6 +41,7 @@ impl Store {
                 group: row.get(6)?,
                 host_name: row.get(7)?,
                 host_os: row.get(8)?,
+                mac_address: row.get(9)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -194,6 +197,7 @@ impl Store {
             None,
             host_name,
             host_os,
+            None,
         )
     }
 

@@ -72,6 +72,7 @@ pub(crate) struct Link {
     remote: Rpc,
     identity: HostIdentity,
     session_security: Arc<AtomicBool>,
+    wol_relay: Arc<AtomicBool>,
     power_actions: Arc<AtomicBool>,
     virtual_display: Arc<AtomicBool>,
     privacy: Arc<AtomicU32>,
@@ -371,6 +372,7 @@ impl Context {
                 .parse()
                 .expect("valid test host identity"),
             session_security: Arc::new(AtomicBool::new(false)),
+            wol_relay: Arc::new(AtomicBool::new(false)),
             power_actions: Arc::new(AtomicBool::new(false)),
             virtual_display: Arc::default(),
             privacy: Arc::default(),
@@ -423,6 +425,8 @@ impl Context {
                     .unwrap_or_default(),
                 Relaxed,
             );
+            link.wol_relay
+                .store(security.and_then(|s| s.wol_relay) == Some(true), Relaxed);
             link.power_actions.store(
                 security.and_then(|value| value.power_actions) == Some(true),
                 Relaxed,
@@ -610,6 +614,7 @@ impl Context {
                         remote,
                         identity,
                         session_security: Arc::new(AtomicBool::new(false)),
+                        wol_relay: Arc::new(AtomicBool::new(false)),
                         power_actions: Arc::new(AtomicBool::new(false)),
                         virtual_display: Arc::default(),
                         privacy: Arc::default(),
@@ -755,6 +760,22 @@ impl Context {
         }
     }
 
+    pub async fn wake_lan(&self, mac: nexdesk_core::MacAddress) -> Value {
+        let Some(link) = self.link() else {
+            return json!({"error":Problem::Disconnected});
+        };
+        self.remote(
+            self.next(),
+            link,
+            Request::WakeLan {
+                mac: mac.to_string(),
+            },
+            false,
+            0,
+        )
+        .await
+    }
+
     async fn remote(
         &self,
         id: u64,
@@ -765,6 +786,9 @@ impl Context {
     ) -> Value {
         if let Request::Quality { quality } = request {
             return self.send_quality(&link.remote, id, epoch, quality).await;
+        }
+        if matches!(request, Request::WakeLan { .. }) && !link.wol_relay.load(Relaxed) {
+            return json!({"error":Problem::Unsupported});
         }
         if matches!(request, Request::AskQuickFiles) && !link.quick_requestable.load(Relaxed) {
             return json!({"error":Problem::Unsupported});
@@ -1312,6 +1336,34 @@ mod tests {
         assert!(second.take_control_request());
         assert!(!second.take_control_request());
         assert_eq!(request(context.next())["error"], "busy");
+    }
+
+    #[tokio::test]
+    async fn wake_only_uses_the_advertised_link_and_sends_no_destination() {
+        let (context, _commands) = Context::new(None);
+        let (rpc, mut peer) = crate::rpc::test_pipe::pair(1);
+        context.set_test_files(rpc, Capabilities::default());
+        let mac = "02-00-00-00-00-AA".parse().unwrap();
+        for wol_relay in [None, Some(false)] {
+            context.note_session_security(Some(SessionSecurity {
+                wol_relay,
+                ..Default::default()
+            }));
+            assert_eq!(context.wake_lan(mac).await, json!({"error":"unsupported"}));
+            assert!(peer.requests.try_recv().is_err());
+        }
+        context.note_session_security(Some(SessionSecurity {
+            wol_relay: Some(true),
+            ..Default::default()
+        }));
+        let (reply, ()) = tokio::join!(context.wake_lan(mac), async {
+            let (id, request, body) = peer.request::<Request>().await;
+            assert!(matches!(request, Request::WakeLan { mac } if mac=="02:00:00:00:00:AA"));
+            assert!(body.is_empty());
+            peer.respond(id, &Ok::<_, Problem>(Reply::Ok), Vec::new())
+                .await;
+        });
+        assert_eq!(reply["ok"]["kind"], "ok");
     }
 
     #[tokio::test]

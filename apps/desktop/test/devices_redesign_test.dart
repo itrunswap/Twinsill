@@ -746,6 +746,71 @@ void _workbenchTests() {
 }
 
 void main() {
+  testWidgets(
+    'MAC editor validates unicast and wake route requires an explicit selection',
+    (tester) async {
+      _window(tester);
+      await tester.pumpWidget(_page());
+      final context = tester.element(find.byType(DevicesPage));
+      final edited = editDeviceMac(context, null);
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byType(EditableText).last,
+        'FF:FF:FF:FF:FF:FF',
+      );
+      await _tap(tester, _button('保存'));
+      expect(find.text('请填写有效的单播 MAC 地址'), findsOneWidget);
+      await tester.enterText(
+        find.byType(EditableText).last,
+        '02-aa-bb-cc-dd-ee',
+      );
+      await _tap(tester, _button('保存'));
+      expect(await edited, '02:AA:BB:CC:DD:EE');
+      final route = showWakeDialog(
+        context,
+        const RecentDevice(
+          endpoint: '192.168.1.1:53980',
+          address: '192.168.1.1',
+          port: 53980,
+          label: '办公室',
+          remembered: false,
+          macAddress: '02:AA:BB:CC:DD:EE',
+        ),
+        const {42: '中继电脑'},
+      );
+      await tester.pumpAndSettle();
+      await _tap(tester, find.text('本机局域网直发'));
+      await _tap(tester, find.text('通过 中继电脑 转发').last);
+      await _tap(tester, _button('发送唤醒包'));
+      expect(await route, 42);
+    },
+  );
+
+  testWidgets('wake is shown for saved offline devices and hidden online', (
+    tester,
+  ) async {
+    _window(tester);
+    final device = RecentDevice.fromDirectory(const {
+      'device': '123456789',
+      'origin': 'https://example.test',
+      'label': '办公室',
+      'mac_address': '02:11:22:33:44:55',
+    });
+    RecentAction? action;
+    await tester.pumpWidget(
+      _page(devices: [device], onAction: (_, a) => action = a),
+    );
+    await _tap(tester, _inList('办公室'));
+    await _tap(tester, _button('唤醒'));
+    expect(action, RecentAction.wake);
+    expect(find.text(device.macAddress!), findsOneWidget);
+    await tester.pumpWidget(
+      _page(devices: [device], presence: (_) => '上次查询在线'),
+    );
+    await tester.pumpAndSettle();
+    expect(_button('唤醒'), findsNothing);
+  });
+
   group('full-width devices', _workbenchTests);
   testWidgets('devices plus and command palette share the address-only entry', (
     tester,

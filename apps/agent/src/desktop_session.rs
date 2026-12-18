@@ -1043,14 +1043,27 @@ async fn run(session: DesktopSession) {
         mut closed,
         mut slot,
     } = session;
-    let display_awake = if video_enabled {
-        KeepDisplayAwake::for_session().await
+    let (display_awake, mac_address) = if video_enabled && collaboration.is_some() {
+        let (awake, addresses) = tokio::join!(
+            KeepDisplayAwake::for_session(),
+            tokio::task::spawn_blocking(nexdesk_platform::primary_mac_addresses)
+        );
+        (
+            awake,
+            addresses
+                .ok()
+                .and_then(|v| v.first().map(ToString::to_string)),
+        )
+    } else if video_enabled {
+        (KeepDisplayAwake::for_session().await, None)
     } else {
-        None
+        (None, None)
     };
     let peer = Arc::new(peer);
     let clipboard = capabilities.includes(Capabilities::CLIPBOARD);
-    let security = collaboration.is_some().then_some(SessionSecurity {
+    let mut security = collaboration.is_some().then_some(SessionSecurity {
+        mac_address,
+        wol_relay: None,
         lock_on_disconnect: inherited_lock,
         virtual_display_supported: Some(false),
         virtual_display_active: None,
@@ -1070,6 +1083,9 @@ async fn run(session: DesktopSession) {
         file_root,
         SessionAlive::new(revoked.clone(), shutdown.clone(), closed.clone()),
     );
+    if let Some(s) = &mut security {
+        s.wol_relay = Some(collaboration.configure_wake(video_enabled, grant));
+    }
     collaboration.quick = quick.clone();
     let mut cursor = peer.cursor.as_deref().cloned();
     let mut desktop = RemoteDesktop::new(target, input, can_switch_displays, dimension_limit);
@@ -1077,7 +1093,7 @@ async fn run(session: DesktopSession) {
     {
         desktop.state.notice = notice.into();
     }
-    desktop.state.security = security;
+    desktop.state.security = security.map(Box::new);
     if desktop.state.security.is_some() && video_enabled {
         if grant == Grant::Control
             && can_switch_displays
@@ -1437,7 +1453,10 @@ impl RemoteDesktop {
         let status = peer.status();
         self.state.capture_zero_copy = status.zero_copy;
         self.state.h264_profile_idc = status.h264_profile_idc;
-        self.state.hardware_encoding = if status.mf_software_fallback || status.mf_native_software {
+        self.state.hardware_encoding = if status.mf_software_fallback
+            || status.mf_native_software
+            || status.videotoolbox_software
+        {
             Some(false)
         } else {
             (status.hardware_encoded > 0).then_some(true)
@@ -1589,7 +1608,7 @@ impl RemoteDesktop {
         self.privacy.refresh(
             self.state.can_input && !self.input_suspended && !self.changing_display,
             self.privacy_backend,
-            self.state.security.as_mut(),
+            self.state.security.as_deref_mut(),
         );
     }
 
@@ -1735,7 +1754,12 @@ impl RefreshSource {
     }
 
     pub(crate) fn refresh_rate(self) -> Option<u16> {
-        let millihertz = self.monitor()?.current().ok()?.refresh_millihz;
+        let monitor = self.monitor()?;
+        let millihertz = monitor.current().ok()?.refresh_millihz;
+        #[cfg(target_os = "macos")]
+        if millihertz == 0 {
+            return monitor.adaptive_refresh_rate();
+        }
         u16::try_from((millihertz + 500) / 1000)
             .ok()
             .filter(|fps| *fps >= 10)
@@ -2016,7 +2040,7 @@ mod recovery_tests {
     #[test]
     fn disconnect_lock_requires_input_and_preserves_an_explicit_opt_out() {
         let mut desktop = RemoteDesktop::new(CaptureTarget::Pattern, None, false, 4096);
-        desktop.state.security = Some(SessionSecurity::default());
+        desktop.state.security = Some(Box::default());
         assert!(matches!(
             desktop.set_lock_on_disconnect(true, false),
             Err(Problem::Denied)

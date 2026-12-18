@@ -32,6 +32,8 @@ API_AVAILABLE(macos(12.3))
 }
 @property(nonatomic, strong) NSCondition *condition;
 @property(nonatomic, strong) SCStream *stream;
+@property(nonatomic, strong) SCContentFilter *filter;
+@property(nonatomic) BOOL showsCursor;
 @property(nonatomic, strong) SCStreamConfiguration *config;
 @property(nonatomic, strong) dispatch_queue_t queue;
 - (BOOL)updateSize:(SCStream *)stream;
@@ -236,12 +238,14 @@ static void *openStream(uint32_t kind, uint64_t id, BOOL cursor, OSType format,
   SCStreamConfiguration *config = [SCStreamConfiguration new];
   config.width = w; config.height = h; config.pixelFormat = format;
   config.showsCursor = cursor; config.queueDepth = 3;
-  config.minimumFrameInterval = CMTimeMake(1, 120);
+  config.minimumFrameInterval = CMTimeMake(1, 60);
   config.colorSpaceName = kCGColorSpaceSRGB;
   if (output->nativePixels) {
     config.colorMatrix = format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         ? kCGDisplayStreamYCbCrMatrix_ITU_R_709_2 : kCGDisplayStreamYCbCrMatrix_ITU_R_601_4;
   }
+  output.filter = filter;
+  output.showsCursor = cursor;
   output.config = config;
   SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:output];
   if (![stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:output.queue error:NULL]) return NULL;
@@ -310,6 +314,104 @@ void *nexdesk_macos_capture_open(uint32_t kind, uint64_t id, uint32_t cursor,
     } @catch (NSException *exception) { return NULL; }
   }
   return NULL;
+}
+
+// The worker holds the only long-lived strong reference. Cancelling or timing
+// out drops it, so a late system callback cannot touch the stream or Rust.
+@interface NexDeskSnapshot : NSObject
+@property(atomic, strong) NSData *pixels;
+@end
+@implementation NexDeskSnapshot
+@end
+
+static NSData *snapshotBGRA(CGImageRef image, size_t w, size_t h) {
+  if (CGImageGetWidth(image) != w || CGImageGetHeight(image) != h) return nil;
+  NSMutableData *pixels = [NSMutableData dataWithLength:w*h*4];
+  if (!pixels) return nil;
+  CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+  if (!space) return nil;
+  CGContextRef context = CGBitmapContextCreate(pixels.mutableBytes, w, h, 8, w*4, space,
+      kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+  CGColorSpaceRelease(space);
+  if (!context) return nil;
+  CGContextSetBlendMode(context, kCGBlendModeCopy);
+  CGContextDrawImage(context, CGRectMake(0, 0, w, h), image);
+  CGContextRelease(context);
+  return pixels;
+}
+
+void *nexdesk_macos_snapshot_begin(void *handle, uint32_t w, uint32_t h) {
+  if (!handle || !validSize(w, h)) return NULL;
+  @autoreleasepool {
+    if (@available(macOS 14.0, *)) {
+      NexDeskStreamOutput *s = (__bridge NexDeskStreamOutput *)handle;
+      SCStreamConfiguration *config = [SCStreamConfiguration new];
+      config.width = w; config.height = h;
+      config.pixelFormat = kCVPixelFormatType_32BGRA;
+      config.colorSpaceName = kCGColorSpaceSRGB;
+      config.showsCursor = s.showsCursor;
+      NexDeskSnapshot *request = [NexDeskSnapshot new];
+      __weak NexDeskSnapshot *weak = request;
+      @try {
+        // Reuse the exact privacy exclusions and display/window selection.
+        [SCScreenshotManager captureImageWithFilter:s.filter configuration:config
+            completionHandler:^(CGImageRef image, NSError *error) {
+          if (!weak) return;
+          if (!image || error) { weak.pixels = [NSData data]; return; }
+          CGImageRef retained = CGImageRetain(image);
+          dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            @autoreleasepool {
+              @try {
+                if (weak) {
+                  NSData *result = snapshotBGRA(retained, w, h);
+                  weak.pixels = result ?: [NSData data];
+                }
+              } @catch (NSException *exception) {
+                weak.pixels = [NSData data];
+              } @finally {
+                CGImageRelease(retained);
+              }
+            }
+          });
+        }];
+      } @catch (NSException *exception) { return NULL; }
+      return (__bridge_retained void *)request;
+    }
+  }
+  return NULL;
+}
+
+// Published data is immutable and borrowed until the worker releases the ticket.
+int32_t nexdesk_macos_snapshot_poll(void *ticket, const uint8_t **bytes, size_t length) {
+  @autoreleasepool {
+    NexDeskSnapshot *request = (__bridge NexDeskSnapshot *)ticket;
+    NSData *pixels = request.pixels;
+    if (!pixels) return 0;
+    if (pixels.length != length) return -1;
+    *bytes = pixels.bytes;
+    return 1;
+  }
+}
+
+void nexdesk_macos_snapshot_close(void *ticket) {
+  if (ticket) CFRelease(ticket);
+}
+
+int32_t nexdesk_macos_low_power(void) {
+  @autoreleasepool {
+    if (@available(macOS 12.0, *)) return [NSProcessInfo.processInfo isLowPowerModeEnabled];
+    return 0;
+  }
+}
+
+void nexdesk_macos_capture_rate(void *handle, uint32_t fps) {
+  if (@available(macOS 12.3, *)) {
+    NexDeskStreamOutput *s = (__bridge NexDeskStreamOutput *)handle;
+    dispatch_async(s.queue, ^{
+      s.config.minimumFrameInterval = CMTimeMake(1, fps);
+      [s.stream updateConfiguration:s.config completionHandler:nil];
+    });
+  }
 }
 
 void nexdesk_macos_capture_limit(void *handle, uint32_t max_width, uint32_t max_height) {

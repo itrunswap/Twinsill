@@ -727,6 +727,7 @@ final class DesktopInfo {
     this.virtualDisplayStatus,
     this.privacyCapabilities,
     this.privacyActive = 0,
+    this.wolRelay = false,
     this.powerActionsSupported = false,
     this.clipboardSyncSupported = false,
     this.clipboardMediaSupported = false,
@@ -801,6 +802,7 @@ final class DesktopInfo {
           : null,
       privacyCapabilities: privacyMask('privacy_capabilities'),
       privacyActive: privacyMask('privacy_active') ?? 0,
+      wolRelay: security is Map && security['wol_relay'] == true,
       powerActionsSupported:
           security is Map && security['power_actions'] == true,
       clipboardSyncSupported:
@@ -917,6 +919,7 @@ final class DesktopInfo {
   final String? virtualDisplayActive, virtualDisplayStatus;
   final int? privacyCapabilities;
   final int privacyActive;
+  final bool wolRelay;
   final bool powerActionsSupported;
   final bool clipboardSyncSupported;
   final bool clipboardMediaSupported;
@@ -939,6 +942,7 @@ final class DesktopInfo {
       virtualDisplayStatus == other.virtualDisplayStatus &&
       privacyCapabilities == other.privacyCapabilities &&
       privacyActive == other.privacyActive &&
+      wolRelay == other.wolRelay &&
       powerActionsSupported == other.powerActionsSupported &&
       clipboardSyncSupported == other.clipboardSyncSupported &&
       clipboardMediaSupported == other.clipboardMediaSupported &&
@@ -1003,10 +1007,12 @@ final class RecentDevice {
     this.identity,
     this.hostName,
     this.hostOs,
+    this.macAddress,
   });
   factory RecentDevice.fromJson(Map json) => RecentDevice(
     hostName: _optionalText(json['host_name']),
     hostOs: _optionalText(json['host_os']),
+    macAddress: _optionalText(json['mac_address']),
     endpoint: json['endpoint'] as String,
     address: json['address'] as String,
     port: json['port'] as int,
@@ -1019,6 +1025,7 @@ final class RecentDevice {
   factory RecentDevice.fromDirectory(Map json) => RecentDevice(
     hostName: _optionalText(json['host_name']),
     hostOs: _optionalText(json['host_os']),
+    macAddress: _optionalText(json['mac_address']),
     endpoint: "${json['device']} · ${json['origin']}",
     address: json['device'] as String,
     port: 0,
@@ -1030,7 +1037,7 @@ final class RecentDevice {
     identity: json['identity'] as String?,
   );
   final String endpoint, address, label, group;
-  final String? origin, identity, hostName, hostOs;
+  final String? origin, identity, hostName, hostOs, macAddress;
   final int port;
   final int? connectedAt;
   final bool remembered;
@@ -1049,6 +1056,7 @@ final class RecentDevice {
       connectedAt: connectedAt,
       hostName: name,
       hostOs: os,
+      macAddress: macAddress,
     );
   }
 }

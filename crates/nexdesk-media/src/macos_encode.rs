@@ -1,7 +1,7 @@
 //! One capture worker owns the compression session. Only the compressed bytes
 //! cross to the Native UDP actor, and no input surface outlives the encode call.
 use crate::{
-    CaptureRegion, CaptureTarget, Codec, FrameSize, MediaError, Quality, VideoColorSpace,
+    CaptureRegion, CaptureTarget, Codec, FrameSize, MediaError, VideoColorSpace,
     annex_b::Format,
     capture::{CaptureFrame, CapturePacer, CaptureSettings, PROBE_HEIGHT, PROBE_WIDTH},
     event_capture::macos_capture,
@@ -29,6 +29,7 @@ struct AccessUnit {
 }
 
 unsafe extern "C" {
+    fn nexdesk_vt_encode_hardware(encoder: *mut c_void) -> bool;
     fn nexdesk_vt_encode_probe(codec: u32) -> bool;
     fn nexdesk_vt_encode_open(
         codec: u32,
@@ -58,7 +59,7 @@ unsafe extern "C" {
     ) -> *mut c_void;
 }
 
-fn hardware_supported(format: Format) -> bool {
+fn encoder_supported(format: Format) -> bool {
     // SAFETY: The bounded probe creates and releases its own session.
     unsafe { nexdesk_vt_encode_probe(format as u32) }
 }
@@ -67,10 +68,10 @@ pub(crate) fn native_encoder_codecs() -> &'static [Codec] {
     static CODECS: OnceLock<Vec<Codec>> = OnceLock::new();
     CODECS.get_or_init(|| {
         // H.264 is also the post-negotiation recovery codec.
-        if !hardware_supported(Format::H264) {
+        if !encoder_supported(Format::H264) {
             return Vec::new();
         }
-        if hardware_supported(Format::Hevc) {
+        if encoder_supported(Format::Hevc) {
             vec![Codec::Hevc, Codec::H264]
         } else {
             vec![Codec::H264]
@@ -118,6 +119,11 @@ impl Encoder {
             rate,
             last_update: Instant::now(),
         })
+    }
+
+    fn hardware(&self) -> bool {
+        // SAFETY: The worker owns this live session and its mode is immutable.
+        unsafe { nexdesk_vt_encode_hardware(self.handle.as_ptr()) }
     }
 
     fn set_rate(&mut self, rate: EncoderRate) -> bool {
@@ -207,7 +213,7 @@ impl<'a> Worker<'a> {
         if endpoint.is_closed() {
             return Err(MediaError::NativeTransport);
         }
-        let fps = self.settings.fps.load(Relaxed).clamp(1, Quality::MAX_FPS);
+        let fps = self.settings.fps.load(Relaxed).clamp(1, 120);
         let transport = endpoint.stats();
         self.awaiting_key |= transport.keyframe_requests_received != self.native_key_requests;
         self.native_key_requests = transport.keyframe_requests_received;
@@ -275,7 +281,9 @@ impl<'a> Worker<'a> {
         });
         if changed || rate_failed {
             self.encoder = None;
-            self.encoder = Some(Encoder::open(config, rate)?);
+            let encoder = Encoder::open(config, rate)?;
+            self.output.vt_software.store(!encoder.hardware(), Relaxed);
+            self.encoder = Some(encoder);
             self.awaiting_key = true;
         }
         let timestamp =
@@ -412,14 +420,12 @@ mod tests {
     };
 
     fn roundtrip(format: Format, codec: Codec, color: VideoColorSpace) {
-        if !hardware_supported(format) || !crate::macos_decode::native_codecs().contains(&codec) {
+        if !encoder_supported(format) || !crate::macos_decode::native_codecs().contains(&codec) {
             assert!(
                 std::env::var_os("NEXDESK_REQUIRE_VIDEOTOOLBOX").is_none(),
-                "VideoToolbox {format:?} hardware encode/decode unavailable"
+                "VideoToolbox {format:?} encode/decode unavailable"
             );
-            eprintln!(
-                "VideoToolbox {format:?} hardware encode/decode unavailable. Skipping loopback."
-            );
+            eprintln!("VideoToolbox {format:?} encode/decode unavailable. Skipping loopback.");
             return;
         }
         let size = FrameSize {

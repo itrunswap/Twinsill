@@ -266,6 +266,7 @@ pub struct CaptureStatus {
     pub hardware_encoded: u64,
     pub mf_software_fallback: bool,
     pub mf_native_software: bool,
+    pub videotoolbox_software: bool,
     pub h264_profile_idc: Option<u32>,
     pub zero_copy: Option<bool>,
     pub gpu_fallback: Option<GpuCaptureFallback>,
@@ -483,8 +484,15 @@ impl CaptureTask {
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         let (hardware_encoded, encoder_failed) = (0, false);
         #[cfg(target_os = "macos")]
+        let videotoolbox_software = self
+            .videotoolbox
+            .as_ref()
+            .is_some_and(|output| output.vt_software.load(Relaxed));
+        #[cfg(not(target_os = "macos"))]
+        let videotoolbox_software = false;
+        #[cfg(target_os = "macos")]
         let (hardware_encoded, encoder_failed) = (
-            if self.videotoolbox.is_some() {
+            if self.videotoolbox.is_some() && !videotoolbox_software {
                 self.counters.submitted.load(Relaxed)
             } else {
                 0
@@ -509,7 +517,7 @@ impl CaptureTask {
         let (gpu_path, gpu_fallback, h264_profile_idc) = (false, None, None);
         #[cfg(target_os = "macos")]
         let (gpu_path, gpu_fallback, h264_profile_idc) = (
-            self.videotoolbox.is_some(),
+            self.videotoolbox.is_some() && !videotoolbox_software,
             None,
             self.videotoolbox.as_ref().and_then(|output| {
                 let (_, codec, _, _) = output.published_frame()?;
@@ -530,6 +538,7 @@ impl CaptureTask {
             unavailable: self.worker.is_none() || self.counters.failed.load(Relaxed),
             mf_software_fallback: encoder_failed,
             mf_native_software: native_software,
+            videotoolbox_software,
             h264_profile_idc,
             zero_copy,
             gpu_fallback,

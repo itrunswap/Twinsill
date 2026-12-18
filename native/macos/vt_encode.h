@@ -18,7 +18,8 @@ enum {
 };
 
 // All calls on an encoder run on its owning worker. Codec 1 is H.264 High;
-// codec 2 is HEVC Main. No software encoder is used by this interface.
+// codec 2 is HEVC Main. A failed hardware session is retried in software.
+bool nexdesk_vt_encode_hardware(const NexDeskVTEncoder *encoder);
 bool nexdesk_vt_encode_probe(uint32_t codec);
 NexDeskVTEncoder *nexdesk_vt_encode_open(uint32_t codec, uint32_t width, uint32_t height,
                                         uint32_t fps, bool full_range, uint32_t mean_bps,

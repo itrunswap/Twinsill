@@ -1372,7 +1372,7 @@ void main() {
       final rates = tester.widget<NdSelect<int>>(
         find.widgetWithText(NdSelect<int>, '30 FPS'),
       );
-      expect(rates.options.keys, [0, 30, 60, 144, 160, 240]);
+      expect(rates.options.keys, [0, 30, 60, 120, 144, 160, 240]);
       expect(tester.widget<NdSwitch>(trueColor).value, isTrue);
       expect(find.text('兼容画质参数'), findsNothing);
       expect(find.text('被控端编码'), findsNothing);
