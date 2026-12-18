@@ -65,7 +65,6 @@ class _ScreenTileState extends State<ScreenTile> {
   Future<void> _openRemoteWindow() async {
     final session = widget.session;
     final wall = widget.wall;
-    if (session.handoff || session.inWindow) return;
     if (!await wall.popOut(session) && mounted) wall.focus(session);
   }
 
@@ -99,29 +98,46 @@ class _ScreenTileState extends State<ScreenTile> {
                   PositionedDirectional(
                     top: NdSpace.sm,
                     start: NdSpace.sm,
-                    end: 44,
-                    child: Align(
-                      alignment: AlignmentDirectional.centerStart,
-                      child: NdGlassChip(
-                        label: session.label,
-                        glyph: NdGlyph.desktop,
-                        frosted: false,
-                      ),
-                    ),
-                  ),
-                  PositionedDirectional(
-                    top: NdSpace.sm,
                     end: NdSpace.sm,
-                    child: NdGlassChip(
-                      iconOnly: true,
-                      frosted: false,
-                      glyph: session.volume == 0 ? NdGlyph.mute : NdGlyph.audio,
-                      label: session.volume == 0 ? '恢复声音' : '静音',
-                      onPressed:
-                          session.allows(CollaborationCapability.audio) &&
-                              !session.handoff
-                          ? () => unawaited(_mute())
-                          : null,
+                    child: LayoutBuilder(
+                      builder: (context, space) => Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        spacing: NdSpace.xs,
+                        children: [
+                          if (!session.inDeck || space.maxWidth >= 190)
+                            Expanded(
+                              child: Align(
+                                alignment: AlignmentDirectional.centerStart,
+                                child: NdGlassChip(
+                                  label: session.label,
+                                  glyph: NdGlyph.desktop,
+                                  frosted: false,
+                                ),
+                              ),
+                            ),
+                          if (session.inDeck)
+                            Flexible(
+                              child: NdGlassChip(
+                                label: '独立窗控制中',
+                                glyph: NdGlyph.mute,
+                                frosted: false,
+                              ),
+                            )
+                          else
+                            NdGlassChip(
+                              iconOnly: true,
+                              frosted: false,
+                              glyph: session.volume == 0
+                                  ? NdGlyph.mute
+                                  : NdGlyph.audio,
+                              label: session.volume == 0 ? '恢复声音' : '静音',
+                              onPressed:
+                                  session.allows(CollaborationCapability.audio)
+                                  ? () => unawaited(_mute())
+                                  : null,
+                            ),
+                        ],
+                      ),
                     ),
                   ),
                   PositionedDirectional(
@@ -168,10 +184,8 @@ class _ScreenTileState extends State<ScreenTile> {
                             iconOnly: true,
                             frosted: false,
                             glyph: NdGlyph.fullscreen,
-                            label: '墙内放大查看',
-                            onPressed: session.handoff
-                                ? null
-                                : () => widget.wall.focus(session),
+                            label: session.inDeck ? '聚焦独立窗' : '墙内放大查看',
+                            onPressed: () => widget.wall.focus(session),
                           ),
                         ],
                       ),
@@ -206,7 +220,11 @@ class _ScreenTileState extends State<ScreenTile> {
       return SessionClipboardBinding(
         session: session,
         focus: _focus,
-        active: current && widget.selected && !widget.wall.syncEnabled,
+        active:
+            current &&
+            !session.inDeck &&
+            widget.selected &&
+            !widget.wall.syncEnabled,
         child: RemoteSurface(
           send: widget.wall.sendInput,
           cursorChanges: session.native.cursorChanges,

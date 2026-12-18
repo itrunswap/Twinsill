@@ -34,6 +34,7 @@ import '../lan/connection_password.dart';
 import '../lan/host_controller.dart';
 import '../lan/native_collaboration.dart';
 import '../lan/native_desktop.dart';
+import '../lan/session_status.dart';
 import '../lan/session_window.dart';
 import '../session/session_file_overlay.dart';
 import '../session/session_display_controller.dart';
@@ -117,27 +118,13 @@ class _AppShellState extends State<AppShell> {
   late final _wall = WallController(
     widget.desktop,
     onEnded: _sessionEnded,
+    onDeckChanged: _publishDeck,
+    onConnectionLost: _endViewer,
     appearance: () => _appearance.value,
   );
-  final _externalWall =
-      ValueNotifier<
-        ({int count, Map<SessionTarget, SessionWindowLaunch> targets})
-      >((count: 0, targets: const {}));
-  Map<SessionTarget, SessionWindowLaunch> get _externalWallTargets =>
-      _externalWall.value.targets;
-  final _joiningWall = <SessionTarget, int>{};
-  int get _wallMonitorCount => _externalWall.value.count + _wall.wallCount;
-  bool get _desktopFull =>
-      _externalWall.value.count +
-          _wall.count +
-          _joiningWall.keys
-              .where(
-                (target) =>
-                    !_externalWallTargets.containsKey(target) &&
-                    !_wall.contains(target),
-              )
-              .length >=
-      WallController.maxSessions;
+  final _joiningWall = <int>{};
+  int get _wallMonitorCount => _wall.sessions.where((s) => s.inWall).length;
+  bool get _desktopFull => _wall.isFull;
   late final _transfers = TransferCenter(widget.desktop, workspace: true);
   late final _files = FileSessionManager(
     widget.desktop,
@@ -174,7 +161,6 @@ class _AppShellState extends State<AppShell> {
     _history,
     _discovery,
     _wall,
-    _externalWall,
     _files,
     _fileRecipient,
     _connecting,
@@ -201,11 +187,14 @@ class _AppShellState extends State<AppShell> {
       connectTargets: _connectWallTargets,
       requestConnect: () => _quickConnect(mode: DeviceConnectionMode.wall),
       popOutSession: _popOutFromWall,
+      focusDeckTab: (id) async =>
+          _wall.byViewer(id)?.inDeck == true && await SessionWindow.focus(id),
       requestFiles: _requestFiles,
       openSender: _openLocalSender,
       sessionEnded: _sessionEnded,
       closed: () {
         _wallGeneration++;
+        _joiningWall.clear();
         _updateExternalWall(0, const []);
         unawaited(_loadRecent());
       },
@@ -218,23 +207,12 @@ class _AppShellState extends State<AppShell> {
         openSender: _openSender,
       );
       SessionWindow.onClosed(
-        _wall.windowClosed,
-        acceptDock: _acceptDock,
-        onDocked: (window, viewer, controlPaused, syncClipboard) {
-          if (_joiningWall.containsValue(viewer) ||
-              _externalWallTargets.values.any(
-                (item) => item.viewer == viewer,
-              )) {
-            return;
-          }
-          _wall.windowClosed(
-            window,
-            returnedViewer: viewer,
-            controlPaused: controlPaused,
-            syncClipboard: syncClipboard,
-            onDocked: (launch) => unawaited(_joinWall(launch)),
-          );
+        (viewer) {
+          _wall.windowClosed(viewer);
+          _publishDeck();
         },
+        viewerEnded: _endViewer,
+        pinToWall: _pinToWall,
         displayPreferences: _sessionDisplayPreferences,
         onQuickConnect: _quickConnectFromDeck,
         onQuickConnectTarget: _connectDeckTarget,
@@ -249,7 +227,6 @@ class _AppShellState extends State<AppShell> {
       host.addListener(_hostChanged);
       _history.addListener(_syncPresenceTimer);
       _wall.addListener(_syncLiveIdentities);
-      _externalWall.addListener(_syncLiveIdentities);
       _files.addListener(_syncLiveIdentities);
       unawaited(_loadRecent(hostReady: host.initialize()));
       unawaited(_loadPreferences(desktop));
@@ -268,14 +245,12 @@ class _AppShellState extends State<AppShell> {
     _metadataReload?.cancel();
     _windowIdentityPoll?.cancel();
     _wall.removeListener(_syncLiveIdentities);
-    _externalWall.removeListener(_syncLiveIdentities);
     _files.removeListener(_syncLiveIdentities);
     _liveIdentities.dispose();
     _fileRecipient.dispose();
     _files.dispose();
     _transfers.dispose();
     WallWindow.onHomeEvents();
-    _externalWall.dispose();
     _wall.dispose();
     if (widget.desktop != null) {
       SessionWindow.onClosed(null);
@@ -323,18 +298,27 @@ class _AppShellState extends State<AppShell> {
     // snapshots here, without binding any additional textures.
     final windows = {
       for (final session in _wall.sessions)
-        if (session.inWindow) session.target: session.viewer,
-      for (final entry in _externalWallTargets.entries)
-        entry.key: entry.value.viewer,
+        if (session.inDeck || session.externalWall)
+          session.target: session.viewer,
     };
     if (windows.isEmpty) {
       _windowIdentityPoll?.cancel();
       _windowIdentityPoll = null;
     } else {
-      _windowIdentityPoll ??= Timer.periodic(
-        const Duration(seconds: 1),
-        (_) => _syncLiveIdentities(),
-      );
+      _windowIdentityPoll ??= Timer.periodic(const Duration(seconds: 1), (_) {
+        // Also cover an engine that missed a terminal viewer notification.
+        for (final session in _wall.sessions.toList()) {
+          if ((session.inDeck || session.externalWall) &&
+              WallController.sessionIssue(
+                    desktop.preview.inspect(session.viewer).status,
+                    session,
+                  ) !=
+                  null) {
+            _endViewer(session.viewer);
+          }
+        }
+        _syncLiveIdentities();
+      });
       windows.forEach(
         (target, viewer) => observe(target, desktop.inspect(viewer)),
       );
@@ -622,7 +606,7 @@ class _AppShellState extends State<AppShell> {
     final target = sessionTarget(origin, address, port);
     if (sending) {
       final remote = _wall.sessionFor(target);
-      final launch = remote?.launch ?? _externalWallTargets[target];
+      final launch = remote?.launch;
       if (launch != null) {
         final viewer = remote?.viewer ?? launch.viewer;
         final expected =
@@ -771,7 +755,8 @@ class _AppShellState extends State<AppShell> {
       if (!await _joinWall(launch, source: source)) return null;
     } else if (source != null) {
       await _openInDeck(launch, source);
-    } else if (_wall.add(launch, activate: false) case final session?) {
+    } else if (_wall.add(launch, activate: false, inWall: false)
+        case final session?) {
       final result = await _openDeviceSession(session, mode);
       if (!result.succeeded) return null;
     } else {
@@ -790,145 +775,130 @@ class _AppShellState extends State<AppShell> {
     return null;
   }
 
+  void _publishDeck() {
+    if (!mounted) return;
+    unawaited(WallWindow.updateDeck(_wall.deckSessions.map((s) => s.launch)));
+  }
+
   void _updateExternalWall(int count, List<SessionWindowLaunch> targets) {
-    _externalWall.value = (
-      count: count,
-      targets: {
-        for (final launch in targets)
-          sessionTarget(launch.origin, launch.address, launch.port): launch,
-      },
-    );
-  }
-
-  Future<bool> _acceptDock(
-    int tab,
-    int viewer,
-    bool paused,
-    bool syncClipboard,
-    RemoteImeMode? ime,
-  ) async {
-    if (!mounted) return false;
-    final tracked = _wall.windowSessions
-        .where((entry) => entry.viewer == tab)
-        .firstOrNull;
-    if (tracked == null) {
-      return _externalWallTargets.values.any((item) => item.viewer == viewer);
-    }
-    if (tracked.handoff ||
-        _joiningWall.containsKey(tracked.target) ||
-        _wall.sessions.any((s) => s != tracked && s.viewer == viewer) ||
-        WallController.sessionIssue(
-              tracked.native.preview.inspect(viewer).status,
-              tracked,
-            ) !=
-            null) {
-      return false;
-    }
-    // Keep the routing record until the destination owns the viewer. Neither
-    // rejection nor timeout may stop the source's live session.
-    tracked.imeModeOverride = ime;
-    tracked.clipboard.setEnabled(syncClipboard);
-    final launch = tracked.windowLaunch(
-      returnedViewer: viewer,
-      paused: paused,
-      workspace: _preferences,
-      theme: _appearance.value,
-    );
-    final accepted = await _sendToWall(launch, docking: true);
-    if (accepted == true) {
-      if (mounted) _wall.untrackWindow(tracked);
-      return true;
-    }
-    if (!mounted ||
-        accepted == false ||
-        _wall.sessionFor(tracked.target) != tracked) {
-      return false;
-    }
-    // A missing wall plugin uses the existing local slot, including at capacity.
-    if (!_wall.reclaimWindow(tracked, viewer, paused)) return false;
-    _selectPage(WorkspaceDestination.wall, keepFocus: true);
-    return true;
-  }
-
-  Future<bool?> _sendToWall(
-    SessionWindowLaunch launch, {
-    bool docking = false,
-  }) async {
-    final target = sessionTarget(launch.origin, launch.address, launch.port);
-    if (_joiningWall.containsKey(target)) return false;
-    _joiningWall[target] = launch.viewer;
-    final before = _externalWall.value;
-    final bool? added;
-    try {
-      added = await WallWindow.addSession(launch, docking: docking);
-    } finally {
-      if (_joiningWall[target] == launch.viewer) _joiningWall.remove(target);
-    }
-    if (added == true) {
-      // The first snapshot can arrive before the native acknowledgement.
-      if (mounted &&
-          _externalWall.value == before &&
-          !before.targets.containsKey(target)) {
-        _externalWall.value = (
-          count: before.count + 1,
-          targets: {...before.targets, target: launch},
-        );
+    if (!mounted) return;
+    final viewers = {for (final launch in targets) launch.viewer};
+    for (final session in _wall.sessions.toList()) {
+      if (session.externalWall &&
+          !viewers.contains(session.viewer) &&
+          (!_joiningWall.contains(session.viewer) ||
+              count >= WallController.maxSessions)) {
+        _wall.externalClosed(session);
       }
-      return true;
     }
-    if (mounted && _externalWallTargets[target]?.viewer == launch.viewer) {
-      return true;
+    for (final launch in targets) {
+      final key = sessionTarget(launch.origin, launch.address, launch.port);
+      final session = _wall.sessionFor(key);
+      if (session == null) {
+        // A queued snapshot must not recreate a viewer that was already ended.
+        final status = widget.desktop?.preview.inspect(launch.viewer).status;
+        if (status == null ||
+            sessionError(status, byId: launch.origin != null) != null) {
+          unawaited(WallWindow.removeSession(launch.viewer));
+          continue;
+        }
+        _wall.add(launch, activate: false, external: true);
+      } else if (session.viewer == launch.viewer && !session.inWall) {
+        _wall.setWall(session, external: true);
+      }
     }
-    return added;
+    _publishDeck();
+  }
+
+  void _endViewer(int viewer) {
+    final session = _wall.byViewer(viewer);
+    if (session == null) return;
+    _joiningWall.remove(viewer);
+    widget.desktop?.preview.forceDisconnect(viewer);
+    if (session.inDeck) unawaited(SessionWindow.removeTab(viewer));
+    if (session.externalWall) unawaited(WallWindow.removeSession(viewer));
+    _wall.forget(session);
+    _publishDeck();
+  }
+
+  Future<bool> _pinToWall(int viewer) async {
+    final session = _wall.byViewer(viewer);
+    if (session == null || !session.inDeck) return false;
+    return (await _openDeviceSession(
+      session,
+      DeviceConnectionMode.wall,
+    )).succeeded;
   }
 
   Future<bool> _joinWall(
     SessionWindowLaunch launch, {
     WindowConnection? source,
+    WallSession? existing,
   }) async {
-    final desktop = widget.desktop;
-    final target = sessionTarget(launch.origin, launch.address, launch.port);
-    if (_joiningWall[target] == launch.viewer) return false;
-    final added = await _sendToWall(launch);
-    if (added == true) return true;
-    if (!mounted || added == false || _desktopFull || source != null) {
-      if (mounted) {
+    final preview = widget.desktop!.preview;
+    if (_joiningWall.contains(launch.viewer)) return false;
+    final session =
+        existing ?? _wall.add(launch, activate: false, inWall: false);
+    if (session == null) {
+      preview.release(launch.viewer);
+      return false;
+    }
+    if (existing != null && !preview.retain(launch.viewer)) return false;
+    // Reserve the tile before starting the engine. The deck can close while
+    // addSession is pending without dropping the wall's independent reference.
+    _joiningWall.add(launch.viewer);
+    final generation = _wallGeneration;
+    _wall.setWall(session, external: true);
+    final bool? added;
+    try {
+      added = await WallWindow.addSession(launch, inDeck: session.inDeck);
+    } finally {
+      if (generation == _wallGeneration) _joiningWall.remove(launch.viewer);
+    }
+    // A later wall can already be watching the same viewer by the time an
+    // old window replies. Only roll back the old request's unused reference.
+    if (generation != _wallGeneration) {
+      if (added != true) preview.release(launch.viewer);
+      return false;
+    }
+    if (added == true) {
+      if (mounted && _wall.byViewer(launch.viewer) == session) {
+        _publishDeck();
+        return true;
+      }
+      if (mounted) unawaited(WallWindow.removeSession(launch.viewer));
+      return false;
+    }
+    if (mounted &&
+        added == null &&
+        source == null &&
+        _wall.byViewer(launch.viewer) == session) {
+      _wall.setWall(session, external: false);
+      _wall.back();
+      _selectPage(WorkspaceDestination.wall, keepFocus: true);
+      return true;
+    }
+    preview.release(launch.viewer);
+    if (mounted) {
+      _wall.externalClosed(session);
+      if (existing == null) {
         (source?.report ?? _notice)(
-          added == false || source != null
-              ? '屏幕墙未接收该会话。'
-              : '已打开 16 路会话，请先断开一项。',
+          _wall.isFull ? '已打开 16 路会话，请先断开一项。' : '屏幕墙未接收该会话。',
         );
       }
-      await desktop?.preview.stop(launch.viewer);
-      return false;
     }
-    final session = _wall.add(launch);
-    if (session == null) {
-      await desktop?.preview.stop(launch.viewer);
-      return false;
-    }
-    final result = await _openDeviceSession(session, DeviceConnectionMode.wall);
-    return result.succeeded;
+    return false;
   }
 
   Future<bool> _popOutFromWall(SessionWindowLaunch launch) async {
-    final target = sessionTarget(launch.origin, launch.address, launch.port);
-    if (_externalWallTargets[target]?.viewer != launch.viewer) return false;
-    final tracked = _wall.trackWindow(launch);
-    if (tracked == null) return false;
-    final opened = await SessionWindow.open(
-      launch,
-      '邻窗 Twinsill · ${launch.label}',
-      multiTab: _preferences.multiTabWindow,
-    );
-    if (!opened) {
-      _wall.untrackWindow(tracked);
-    } else if (mounted &&
-        _externalWallTargets[target]?.viewer == launch.viewer) {
-      final remaining = Map.of(_externalWallTargets)..remove(target);
-      _externalWall.value = (count: remaining.length, targets: remaining);
+    final session = _wall.byViewer(launch.viewer);
+    if (session == null ||
+        !session.externalWall ||
+        session.target !=
+            sessionTarget(launch.origin, launch.address, launch.port)) {
+      return false;
     }
-    return opened;
+    return _wall.popOut(session, launch: launch);
   }
 
   Future<CompanionConnectResult> _reuseFileSession(
@@ -938,7 +908,7 @@ class _AppShellState extends State<AppShell> {
     bool tryCompanion = true,
   }) async {
     final remote = _wall.sessionFor(target);
-    final launch = remote?.launch ?? _externalWallTargets[target];
+    final launch = remote?.launch;
     final viewer = remote?.viewer ?? launch?.viewer;
     final connected =
         viewer != null && widget.desktop?.preview.inspect(viewer).status == 2;
@@ -1028,7 +998,7 @@ class _AppShellState extends State<AppShell> {
       await _saveConnectionGroup(target, group, _notice);
     } else {
       _notice(
-        result == _SessionReuse.pending ? '会话正在移交，请稍后重试。' : '未能打开已有会话，请重试。',
+        result == _SessionReuse.pending ? '正在打开屏幕墙，请稍后重试。' : '未能打开已有会话，请重试。',
       );
     }
     // An existing session still owns its target when activation fails.
@@ -1039,16 +1009,6 @@ class _AppShellState extends State<AppShell> {
     SessionTarget target,
     DeviceConnectionMode mode,
   ) async {
-    if (_joiningWall.containsKey(target)) return _SessionReuse.pending;
-    if (_externalWallTargets[target] case final launch?) {
-      final selected = await WallWindow.selectSession(
-        launch.viewer,
-        viewOnly: mode == DeviceConnectionMode.wall
-            ? null
-            : mode == DeviceConnectionMode.view,
-      );
-      return selected ? _SessionReuse.focused : _SessionReuse.failed;
-    }
     final session = _wall.sessionFor(target);
     if (session == null) return _SessionReuse.absent;
     return _openDeviceSession(session, mode);
@@ -1103,51 +1063,61 @@ class _AppShellState extends State<AppShell> {
 
   Future<_SessionReuse> _openDeviceSession(
     WallSession session,
-    DeviceConnectionMode mode,
-  ) async {
-    if (session.handoff) return _SessionReuse.pending;
+    DeviceConnectionMode mode, {
+    int? tab,
+  }) async {
     if (mode == DeviceConnectionMode.files) return _SessionReuse.failed;
-    if (session.inWindow) {
-      if (mode == DeviceConnectionMode.wall) {
-        _notice('可在独立远控窗中选择「移入屏幕墙监看」。');
-      }
-      return await _focusSession(session.target)
-          ? _SessionReuse.focused
-          : _SessionReuse.failed;
-    }
     if (mode == DeviceConnectionMode.wall) {
+      if (_joiningWall.contains(session.viewer)) {
+        return _SessionReuse.pending;
+      }
+      if (!session.inWall) {
+        final joined = await _joinWall(
+          session.windowLaunch(
+            workspace: _preferences,
+            theme: _appearance.value,
+          ),
+          existing: session,
+        );
+        return joined ? _SessionReuse.opened : _SessionReuse.failed;
+      }
+      if (session.externalWall) {
+        return await WallWindow.selectSession(session.viewer)
+            ? _SessionReuse.focused
+            : _SessionReuse.failed;
+      }
       _wall.back();
-      _wall.select(session);
+      if (!session.inDeck) _wall.select(session);
       _selectPage(WorkspaceDestination.wall, keepFocus: true);
-      return _wall.sessionFor(session.target) == session
+      return _SessionReuse.focused;
+    }
+    if (session.inDeck) {
+      return await SessionWindow.focus(session.viewer)
           ? _SessionReuse.focused
           : _SessionReuse.failed;
     }
-    session.poll(inspectHidden: true);
-    // Returning to a viewer must not resume input or silently start a reconnect.
-    if (mode == DeviceConnectionMode.view && session.info.canInput) {
-      session.setControlPaused(true);
+    if (session.localTile) session.poll(inspectHidden: true);
+    final launch = session.windowLaunch(
+      workspace: _preferences,
+      theme: _appearance.value,
+      paused: mode == DeviceConnectionMode.view && session.inWall ? true : null,
+    );
+    if (await _wall.popOut(session, tab: tab, launch: launch)) {
+      return _SessionReuse.opened;
     }
     if (!mounted || _wall.sessionFor(session.target) != session) {
       return _SessionReuse.failed;
     }
-    final opened = await _wall.popOut(session);
-    if (opened) return _SessionReuse.opened;
-    if (mounted &&
-        _wall.sessionFor(session.target) == session &&
-        await _focusSession(session.target)) {
-      return _SessionReuse.focused;
+    if (session.externalWall) {
+      return await WallWindow.selectSession(session.viewer)
+          ? _SessionReuse.focused
+          : _SessionReuse.failed;
     }
-    return _SessionReuse.failed;
-  }
-
-  Future<bool> _focusSession(SessionTarget target) async {
-    final session = _wall.sessionFor(target);
-    if (session == null || session.handoff) return false;
-    if (session.inWindow) return SessionWindow.focus(session.viewer);
+    if (!session.localTile) return _SessionReuse.failed;
+    if (mode == DeviceConnectionMode.view) session.setControlPaused(true);
     _wall.focus(session);
     _selectPage(WorkspaceDestination.wall, keepFocus: true);
-    return true;
+    return _SessionReuse.focused;
   }
 
   Future<void> _quickConnectFromDeck(int tab) => _quickConnect(forDeck: tab);
@@ -1166,7 +1136,6 @@ class _AppShellState extends State<AppShell> {
     for (final launch in [
       ..._files.sessions.map((session) => session.launch),
       ..._wall.sessions.map((session) => session.launch),
-      ..._externalWallTargets.values,
     ]) {
       final key = sessionTarget(launch.origin, launch.address, launch.port);
       devices.putIfAbsent(
@@ -1296,7 +1265,8 @@ class _AppShellState extends State<AppShell> {
       device: _withMetadata(device),
       online:
           session?.ready == true ||
-              _externalWallTargets.containsKey(target) ||
+              session?.inWall == true ||
+              session?.inDeck == true ||
               _files.sessionFor(target) != null ||
               discovered
           ? true
@@ -1305,11 +1275,8 @@ class _AppShellState extends State<AppShell> {
               '上次查询离线' => false,
               _ => null,
             },
-      disabledReason: session?.inWindow == true
-          ? '独立窗运行中'
-          : _externalWallTargets.containsKey(target) || session != null
-          ? '已在屏幕墙'
-          : null,
+      inDeck: session?.inDeck == true,
+      disabledReason: session?.inWall == true ? '已在屏幕墙' : null,
     );
   }
 
@@ -1320,15 +1287,8 @@ class _AppShellState extends State<AppShell> {
         return;
       case RecentAction.disconnect:
         final target = recentTarget(device);
-        if (_externalWallTargets[target] case final launch?) {
-          await WallWindow.disconnect(launch.viewer);
-          return;
-        }
-        for (final session in _wall.sessions) {
-          if (session.target == target) {
-            await _wall.disconnect(session);
-            break;
-          }
+        if (_wall.sessionFor(target) case final session?) {
+          _endViewer(session.viewer);
         }
         return;
       case RecentAction.rename:
@@ -1710,10 +1670,7 @@ class _AppShellState extends State<AppShell> {
         return null;
       }
     }
-    return remote?.launch ??
-        _externalWallTargets.values
-            .where((item) => item.viewer == tab && tab == viewer)
-            .firstOrNull;
+    return remote?.launch;
   }
 
   Future<bool> _openLocalSender(int viewer) => _openSender(viewer, viewer);
@@ -1786,15 +1743,12 @@ class _AppShellState extends State<AppShell> {
     _selectPage(WorkspaceDestination.settings);
   }
 
-  bool _isOpen(RecentDevice device) =>
-      _wall.contains(recentTarget(device)) ||
-      _externalWallTargets.containsKey(recentTarget(device));
+  bool _isOpen(RecentDevice device) => _wall.contains(recentTarget(device));
   String? _devicePresence(RecentDevice device) => _history.presence(device);
   bool? _deviceOnline(RecentDevice device, {bool? discovered}) {
     final target = recentTarget(device);
     if (_files.sessionFor(target) != null ||
-        _externalWallTargets.containsKey(target) ||
-        _wall.sessionFor(target)?.ready == true ||
+        _wall.contains(target) ||
         (discovered ??
             _discovery.devices.any((item) => item.target == target))) {
       return true;
@@ -2078,7 +2032,8 @@ class _AppShellState extends State<AppShell> {
                 presence: _devicePresence,
                 sessionFor: (device) => _wall.sessionFor(recentTarget(device)),
                 onExternalWall: (device) =>
-                    _externalWallTargets.containsKey(recentTarget(device)),
+                    _wall.sessionFor(recentTarget(device))?.externalWall ==
+                    true,
                 fileConnected: (device) =>
                     _files.sessionFor(recentTarget(device)) != null,
                 canRequestFiles: _canRequestFiles,

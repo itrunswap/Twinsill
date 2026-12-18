@@ -30,7 +30,7 @@ class FloatingControlMenu extends StatefulWidget {
     required this.onKeys,
     required this.onImeChanged,
     required this.onEnd,
-    this.onDockToWall,
+    this.onPinToWall,
   });
   final SessionDisplayController session;
   final NdMenuController? controller;
@@ -41,7 +41,7 @@ class FloatingControlMenu extends StatefulWidget {
   final bool paused, fullscreen;
   final ValueChanged<bool> onOpenChanged;
   final VoidCallback onToggleControl, onFullscreen, onEnd;
-  final VoidCallback? onDockToWall;
+  final VoidCallback? onPinToWall;
   final ValueChanged<List<int>> onKeys;
   final ValueChanged<RemoteImeMode> onImeChanged;
   @override
@@ -204,8 +204,8 @@ class _FloatingControlMenuState extends State<FloatingControlMenu> {
         glyph: NdGlyph.copy,
         onPressed: session.ready ? tools.copyRemoteInfo : null,
       ),
-      if (widget.onDockToWall case final dock?)
-        NdMenuItem('移入屏幕墙监看', glyph: NdGlyph.wall, onPressed: dock),
+      if (widget.onPinToWall case final pin?)
+        NdMenuItem('在屏幕墙中显示', glyph: NdGlyph.wall, onPressed: pin),
       NdMenuItem(
         '结束远控',
         glyph: NdGlyph.power,

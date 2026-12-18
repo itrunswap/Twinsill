@@ -100,8 +100,8 @@ final class SessionWindowLaunch {
   String tabLabel(bool showDeviceCode) => showDeviceCode ? deviceCode : label;
   String get tabTooltip => label == deviceCode ? label : '$label · $deviceCode';
 
-  String encode({int? dockDeadlineMs}) => jsonEncode({
-    'dock_deadline_ms': ?dockDeadlineMs,
+  String encode({bool inDeck = false}) => jsonEncode({
+    if (inDeck) 'in_deck': true,
     'viewer': viewer,
     'address': address,
     'port': port,
@@ -162,19 +162,11 @@ abstract final class SessionWindow {
   static Future<bool> requestClose(int viewer) =>
       _operation('requestClose', viewer);
 
-  static Future<bool> close({
-    int? returnViewer,
-    bool controlPaused = false,
-    bool syncClipboard = true,
-    RemoteImeMode? imeModeOverride,
-  }) => returnViewer == null
-      ? _operation('close')
-      : _dock('dock', [
-          returnViewer,
-          controlPaused,
-          if (!syncClipboard || imeModeOverride != null) syncClipboard,
-          ?imeModeOverride?.name,
-        ]);
+  static Future<bool> close() => _operation('close');
+  static Future<bool> pinToWall(int viewer) => _operation('pinToWall', viewer);
+  static Future<bool> removeTab(int viewer) => _operation('removeTab', viewer);
+  static Future<bool> viewerEnded(int viewer) =>
+      _operation('viewerEnded', viewer);
   static Future<bool> minimize() => _operation('minimize');
 
   static Future<bool> deckReady() => _operation('deckReady');
@@ -185,29 +177,6 @@ abstract final class SessionWindow {
   static Future<bool> updateImeSettings(WorkspacePreferences preferences) =>
       _operation('imeSettings', preferences.imeSettings);
   static Future<bool> tabClosed(int tab) => _operation('tabClosed', tab);
-  static Future<bool> dockTab(
-    int tab,
-    int viewer,
-    bool controlPaused, {
-    bool syncClipboard = true,
-    RemoteImeMode? imeModeOverride,
-  }) => _dock('dockTab', [
-    tab,
-    viewer,
-    controlPaused,
-    if (!syncClipboard || imeModeOverride != null) syncClipboard,
-    ?imeModeOverride?.name,
-  ]);
-
-  // The wall's cold-start deadline is 15 seconds. A missing acknowledgement
-  // on the source channel must never be interpreted as a failed handoff:
-  // read the result of this transfer without offering the viewer a second time.
-  static Future<bool> _dock(String method, List<Object> offer) =>
-      _operation(method, offer).timeout(
-        const Duration(seconds: 18),
-        onTimeout: () => _operation('dockStatus', offer),
-      );
-
   static Future<String?> quickConnectTarget(
     int tab,
     Map<String, Object?> request,
@@ -242,24 +211,14 @@ abstract final class SessionWindow {
 
   static void onClosed(
     void Function(int)? callback, {
-    Future<bool> Function(int, int, bool, bool, RemoteImeMode?)? acceptDock,
-    void Function(
-      int window,
-      int viewer,
-      bool controlPaused,
-      bool syncClipboard,
-    )?
-    onDocked,
+    Future<bool> Function(int)? pinToWall,
+    void Function(int)? viewerEnded,
     Future<Map<String, Object?>?> Function(Map<Object?, Object?>)?
     displayPreferences,
     Future<void> Function(int)? onQuickConnect,
     Future<String?> Function(int, Map<String, Object?>)? onQuickConnectTarget,
   }) {
     _displayHandler = displayPreferences;
-    // Keep only recent handoff receipts, including the pending Future while
-    // the destination is starting up. Queries never initiate a new handoff.
-    final receipts = <int, (int, Future<bool>)>{};
-    final pending = <int>{};
     _channel.setMethodCallHandler(
       callback == null
           ? null
@@ -269,67 +228,20 @@ abstract final class SessionWindow {
                 return displayPreferences?.call(call.arguments as Map);
               }
               if (call.method == 'closed' && call.arguments is int) {
-                receipts.remove(call.arguments);
                 callback(call.arguments as int);
               }
-              if (call.method == 'acceptDock' || call.method == 'dockStatus') {
-                if (acceptDock == null) return false;
-                if (call.arguments case [
-                  final int tab,
-                  final int viewer,
-                  final bool paused,
-                  ...final options,
-                ]) {
-                  final ime = options.length == 2
-                      ? RemoteImeMode.tryParse(options.last)
-                      : null;
-                  if (tab <= 0 ||
-                      viewer <= 0 ||
-                      options.length > 2 ||
-                      options.isNotEmpty && options.first is! bool ||
-                      options.length == 2 && ime == null) {
-                    return false;
-                  }
-                  final prior = receipts[tab];
-                  if (call.method == 'dockStatus') {
-                    if (prior == null || prior.$1 != viewer) return false;
-                    return prior.$2;
-                  }
-                  if (!pending.add(tab)) return false;
-                  final result = acceptDock(
-                    tab,
-                    viewer,
-                    paused,
-                    options.firstOrNull != false,
-                    ime,
-                  ).whenComplete(() => pending.remove(tab));
-                  receipts.remove(tab);
-                  receipts[tab] = (viewer, result);
-                  if (receipts.length > 64) {
-                    final completed = receipts.keys.where(
-                      (id) => !pending.contains(id),
-                    );
-                    if (completed.isNotEmpty) receipts.remove(completed.first);
-                  }
-                  return result;
-                }
-                return false;
+              if ((call.method, call.arguments) case (
+                'pinToWall',
+                final int viewer,
+              )) {
+                return pinToWall?.call(viewer) ?? false;
               }
               if ((call.method, call.arguments) case (
-                'docked',
-                [
-                  final int window,
-                  final int viewer,
-                  final bool controlPaused,
-                  ...final options,
-                ],
+                'viewerEnded',
+                final int viewer,
               )) {
-                onDocked?.call(
-                  window,
-                  viewer,
-                  controlPaused,
-                  options.isEmpty || options.first == true,
-                );
+                viewerEnded?.call(viewer);
+                return true;
               }
               if ((call.method, call.arguments) case (
                 'quickConnect',
@@ -357,6 +269,7 @@ abstract final class SessionWindow {
     void Function(SessionWindowLaunch)? addTab,
     void Function(int)? selectTab,
     Future<void> Function(int)? requestCloseTab,
+    Future<void> Function(int)? removeTab,
     Future<void> Function()? requestCloseWindow,
     void Function(bool)? onFullscreenChanged,
     void Function(bool)? onTabLabelsChanged,
@@ -374,6 +287,8 @@ abstract final class SessionWindow {
                   addTab(SessionWindowLaunch.decode(launch));
                 case ('selectTab', final int id):
                   selectTab?.call(id);
+                case ('removeTab', final int id):
+                  await removeTab?.call(id);
                 case ('requestCloseTab', final int id):
                   await requestCloseTab?.call(id);
                 case ('requestCloseWindow', _):

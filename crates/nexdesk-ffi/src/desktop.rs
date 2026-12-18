@@ -108,6 +108,34 @@ pub(crate) struct DesktopContext {
 }
 
 impl DesktopContext {
+    #[cfg(test)]
+    pub(crate) fn for_visibility_test() -> (Self, watch::Receiver<bool>, watch::Receiver<u64>) {
+        let (video_visible, visibility) = watch::channel(true);
+        let (release, releases) = watch::channel(0);
+        let context = Self {
+            actions: mpsc::channel(1).0,
+            trusted: watch::channel(false).0,
+            release,
+            video_visible,
+            info: Arc::default(),
+            cursor: Mutex::default(),
+            collaboration: None,
+            file_companion: Mutex::default(),
+        };
+        (context, visibility, releases)
+    }
+
+    pub(crate) fn set_video_visible(&self, visible: bool) {
+        let changed = self.video_visible.send_if_modified(|current| {
+            let changed = *current != visible;
+            *current = visible;
+            changed
+        });
+        if changed && !visible {
+            self.release_input();
+        }
+    }
+
     fn release_input(&self) {
         self.release
             .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
@@ -697,21 +725,16 @@ pub extern "C" fn nexdesk_m2_trust(id: u64) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn nexdesk_m2_video_visible(id: u64, visible: bool) -> bool {
     crate::ffi_guard(false, || {
-        let Some(viewer) = preview::lookup(id) else {
-            return false;
-        };
-        let Some(desktop) = &viewer.desktop else {
-            return false;
-        };
-        let changed = desktop.video_visible.send_if_modified(|current| {
-            let changed = *current != visible;
-            *current = visible;
-            changed
-        });
-        if changed && !visible {
-            desktop.release_input();
-        }
-        true
+        preview::lookup(id).is_some_and(|viewer| viewer.update_visibility(0, Some(visible)))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nexdesk_m2_subscription_visible(id: u64, token: u64, visible: bool) -> bool {
+    crate::ffi_guard(false, || {
+        token != 0
+            && preview::lookup(id)
+                .is_some_and(|viewer| viewer.update_visibility(token, Some(visible)))
     })
 }
 

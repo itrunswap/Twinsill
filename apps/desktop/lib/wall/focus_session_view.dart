@@ -273,7 +273,7 @@ class _FocusSessionViewState extends State<FocusSessionView> {
                 syncEnabled: _syncEnabled,
                 onFullscreen: () => _fullScreen(!_fullscreen),
                 onBack: _back,
-                onEnd: session.handoff ? null : _disconnect,
+                onEnd: _disconnect,
                 sync: (compact) => SyncPopover(
                   wall: widget.wall,
                   onOpenChanged: _menuVisibilityChanged,

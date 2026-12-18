@@ -176,7 +176,7 @@ void main() {
         final launch = SessionWindowLaunch.decode(
           opened.arguments['launch'] as String,
         );
-        expect(launch.fromWall, isTrue);
+        expect(launch.fromWall, isFalse);
         expect(launch.controlPaused, isFalse);
         final sidebar = tester.widget<WorkspaceSidebar>(
           find.byType(WorkspaceSidebar),
@@ -193,7 +193,7 @@ void main() {
           await tester.pumpAndSettle();
           expect(find.text('已开 0'), findsOneWidget);
           expect(find.byType(ScreenTile), findsNothing);
-          expect(find.text('独立窗运行中 (1)'), findsOneWidget);
+          expect(find.text('从近期连接添加'), findsOneWidget);
         } else {
           expect(sidebar.destination, WorkspaceDestination.wall);
           expect(sidebar.sessions, 1);
@@ -212,7 +212,7 @@ void main() {
   }
 
   testWidgets(
-    'device viewing opens read-only and reuses the window until docked',
+    'a view-only deck tab can also be monitored on the embedded wall',
     (tester) async {
       final native = _ConnectionDesktop(saved: [_savedDevice(7, '观察工作站')])
         ..info = const DesktopInfo(canInput: false);
@@ -240,10 +240,10 @@ void main() {
       );
       // A view-only grant has no input permission to pause locally.
       expect(launch.controlPaused, isFalse);
-      expect(launch.fromWall, isTrue);
+      expect(launch.fromWall, isFalse);
       expect(find.text('会话中'), findsNWidgets(2));
       expect(find.text('仅观看'), findsNothing);
-      expect(find.widgetWithText(NdButton, '加入屏幕墙'), findsNothing);
+      expect(find.widgetWithText(NdButton, '加入屏幕墙'), findsOneWidget);
       await tester.tap(find.widgetWithText(NdButton, '返回会话'));
       await tester.pumpAndSettle();
       expect(
@@ -260,25 +260,14 @@ void main() {
         [launch.viewer],
       );
 
-      await _notifyWindow(tester, 'acceptDock', [
-        launch.viewer,
-        launch.viewer,
-        false,
-        false,
-        'remote',
-      ]);
+      await _notifyWindow(tester, 'pinToWall', launch.viewer);
       await tester.pumpAndSettle();
       final wall = tester.widget<WallPage>(find.byType(WallPage)).wall;
       expect(wall.wallCount, 1);
-      expect(wall.tiles.single.controlPaused, isFalse);
+      expect(wall.tiles.single.inDeck, isTrue);
       expect(wall.tiles.single.canControl, isFalse);
-      expect(wall.tiles.single.imeModeOverride, RemoteImeMode.remote);
-      expect(wall.tiles.single.clipboard.enabled, isFalse);
-      expect(
-        SessionWindowLaunch.decode(wall.tiles.single.windowLaunch().encode())
-            .imeModeOverride,
-        RemoteImeMode.remote,
-      );
+      expect(native.preview.refs[launch.viewer], 2);
+      expect(native.attempts, hasLength(1));
       expect(wall.focused, isNull);
       expect(native.preview.stopped, isEmpty);
       await tester.pumpWidget(const SizedBox.shrink());
@@ -312,7 +301,7 @@ void main() {
   });
 
   testWidgets(
-    'counts only wall tiles and closes a deck tab without reclaiming it',
+    'a shared tile focuses its tab and stays live after the tab closes',
     (tester) async {
       final native = _WallShellDesktop();
       final calls = _recordWindowCalls(tester);
@@ -328,33 +317,27 @@ void main() {
       await tester.pumpAndSettle();
 
       final sidebar = find.byType(WorkspaceSidebar);
-      final wallNav = find.byKey(const ValueKey('workspace-nav-wall'));
-      final toolbar = find.byKey(const ValueKey('wall-toolbar'));
-      expect(tester.widget<WorkspaceSidebar>(sidebar).sessions, 1);
-      expect(
-        find.descendant(of: wallNav, matching: find.text('1')),
-        findsOneWidget,
-      );
-      expect(find.text('已开 1'), findsOneWidget);
-      expect(
-        find.descendant(of: toolbar, matching: find.text('墙内设备')),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(of: toolbar, matching: find.text('独立设备')),
-        findsNothing,
-      );
-      final activeWindow = find.widgetWithText(NdButton, '独立窗运行中 (1)');
-      await tester.tap(activeWindow);
+      expect(tester.widget<WorkspaceSidebar>(sidebar).sessions, 2);
+      expect(find.text('已开 2'), findsOneWidget);
+      expect(find.text('独立窗控制中'), findsOneWidget);
+      expect(wall.tiles, [inside, outside]);
+      expect(outside.canControl, isFalse);
+      expect(outside.volume, 0);
+      expect(native.preview.refs[2], 2);
+      await tester.tap(find.byType(ScreenTile).last);
+      await tester.pump(kDoubleTapTimeout);
       await tester.pumpAndSettle();
       expect(calls.last.method, 'focus');
       expect(calls.last.arguments, 2);
 
+      expect(native.preview.release(2), isFalse);
       await _notifyWindow(tester, 'closed', 2);
       await tester.pumpAndSettle();
-      expect(wall.tiles, [inside]);
-      expect(wall.windowSessions, isEmpty);
-      expect(activeWindow, findsNothing);
+      expect(wall.tiles, [inside, outside]);
+      expect(wall.deckSessions, isEmpty);
+      expect(find.text('独立窗控制中'), findsNothing);
+      expect(native.preview.stopped, isEmpty);
+      await wall.disconnect(outside);
       expect(native.preview.stopped, [2]);
       await tester.pumpWidget(const SizedBox.shrink());
     },
@@ -469,151 +452,65 @@ void main() {
               .fromWall,
           isTrue,
         );
-        expect(session.inWindow, opensWindow);
+        expect(session.inDeck, opensWindow);
         expect(wall.focused, opensWindow ? isNull : session);
-        expect(wall.wallCount, opensWindow ? 1 : 2);
+        expect(wall.wallCount, 2);
         await tester.pumpWidget(const SizedBox.shrink());
       },
     );
   }
 
-  for (final returnedViewer in [7, 8]) {
+  for (final deckFirst in [true, false]) {
     testWidgets(
-      'wall reclaims live viewer $returnedViewer from its child window',
+      'shared views keep one viewer when deck closes first: $deckFirst',
       (tester) async {
         final native = MenuDesktopFixture(control: true);
         final wall = WallController(native, onEnded: (_) {});
-        const channel = MethodChannel('dev.nexdesk/session_window');
-        const codec = StandardMethodCodec();
-        final messenger = tester.binding.defaultBinaryMessenger;
-        SessionWindowLaunch? detached;
-        messenger.setMockMethodCallHandler(channel, (call) async {
-          if (call.method != 'open') return false;
-          expect(native.preview.detached, [7]);
-          expect((call.arguments as Map)['multiTab'], returnedViewer == 7);
-          detached = SessionWindowLaunch.decode(
-            (call.arguments as Map)['launch'] as String,
-          );
-          return true;
-        });
-        try {
-          wall.add(_launch(7));
-          wall.applyPreferences(
-            WorkspacePreferences({
-              WorkspacePreferences.multiTabWindowKey: returnedViewer == 7,
-              WorkspacePreferences.tabShowDeviceCodeKey: true,
-            }),
-          );
-          final session = wall.sessions.single;
-          wall.show(true);
-          wall.tileVisibility(session, Object(), true);
-          await tester.pump();
-          expect(session.texture, 7);
-          final connectedAt = session.connectedAt!;
-          expect(await wall.popOut(session), isTrue);
-          expect(
-            detached!.connectedAt?.millisecondsSinceEpoch,
-            connectedAt.millisecondsSinceEpoch,
-          );
-          expect(detached!.preferences.tabShowDeviceCode, isTrue);
-          expect(wall.tiles, isEmpty);
-          SessionWindow.onClosed(
-            wall.windowClosed,
-            onDocked: (window, viewer, paused, _) => expect(
-              wall.windowClosed(
-                window,
-                returnedViewer: viewer,
-                controlPaused: paused,
-              ),
-              isTrue,
-            ),
-          );
-          await messenger.handlePlatformMessage(
-            channel.name,
-            codec.encodeMethodCall(
-              MethodCall('docked', [7, returnedViewer, true]),
-            ),
-            (reply) => expect(codec.decodeEnvelope(reply!), isNull),
-          );
-          await tester.pump();
-          expect(wall.tiles, [session]);
-          expect(wall.selected, session);
-          expect(session.inWindow, isFalse);
-          expect(session.viewer, returnedViewer);
-          expect(session.texture, returnedViewer);
-          expect(session.ready, isTrue);
-          if (returnedViewer == 7) expect(session.connectedAt, connectedAt);
-          expect(session.controlPaused, isTrue);
+        addTearDown(wall.dispose);
+        final calls = _recordWindowCalls(tester);
+        final session = wall.add(_launch(7))!;
+        wall.show(true);
+        wall.tileVisibility(session, Object(), true);
+        await tester.pump();
+        final texture = session.texture;
+        expect(texture, isNotNull);
+        expect(session.canControl, isTrue);
+        expect(await wall.popOut(session), isTrue);
+        expect(wall.tiles.single, session);
+        expect(session.texture, texture);
+        expect(native.preview.detached, isEmpty);
+        expect(session.inDeck, isTrue);
+        expect(session.canControl, isFalse);
+        expect(session.volume, 0);
+        expect(
+          wall.sendInput(7, DesktopAction.key, code: 4, down: true),
+          isFalse,
+        );
+        expect(await wall.popOut(session), isTrue);
+        expect(calls.map((c) => c.method), ['open', 'focus']);
+        expect(native.preview.retained, [7]);
+        expect(native.preview.refs[7], 2);
+        if (deckFirst) {
+          expect(native.preview.release(7), isFalse);
+          wall.windowClosed(7);
+          expect(session.inDeck, isFalse);
+          expect(session.canControl, isTrue);
+          expect(session.texture, texture);
           expect(native.preview.stopped, isEmpty);
-        } finally {
-          SessionWindow.onClosed(null);
-          messenger.setMockMethodCallHandler(channel, null);
-          wall.dispose();
+          await wall.disconnect(session);
+        } else {
+          await wall.disconnect(session);
+          expect(wall.tiles, isEmpty);
+          expect(wall.deckSessions.single, session);
+          expect(native.preview.stopped, isEmpty);
+          expect(native.preview.release(7), isTrue);
+          wall.windowClosed(7);
         }
+        expect(native.preview.stopped, [7]);
+        expect(wall.sessions, isEmpty);
       },
     );
   }
-
-  testWidgets(
-    'the wall reclaims either deck tab without ending the other viewer',
-    (tester) async {
-      final native = MenuDesktopFixture(control: true);
-      final wall = WallController(native, onEnded: (_) {});
-      const channel = MethodChannel('dev.nexdesk/session_window');
-      const codec = StandardMethodCodec();
-      final messenger = tester.binding.defaultBinaryMessenger;
-      final opened = <int>[];
-      messenger.setMockMethodCallHandler(channel, (call) async {
-        if (call.method != 'open') return false;
-        opened.add((call.arguments as Map)['id'] as int);
-        return true;
-      });
-      SessionWindow.onClosed(
-        wall.windowClosed,
-        onDocked: (tab, viewer, paused, _) => wall.windowClosed(
-          tab,
-          returnedViewer: viewer,
-          controlPaused: paused,
-        ),
-      );
-      Future<void> returned(String method, Object args) =>
-          messenger.handlePlatformMessage(
-            channel.name,
-            codec.encodeMethodCall(MethodCall(method, args)),
-            (reply) => expect(codec.decodeEnvelope(reply!), isNull),
-          );
-      try {
-        wall.add(_launch(7));
-        wall.add(_launch(8));
-        wall.show(true);
-        final first = wall.sessions.first;
-        final second = wall.sessions.last;
-        for (final session in wall.sessions) {
-          wall.tileVisibility(session, Object(), true);
-        }
-        await tester.pump();
-        expect(await wall.popOut(first), isTrue);
-        expect(await wall.popOut(second), isTrue);
-        expect(opened, [7, 8]);
-        expect(wall.tiles, isEmpty);
-        await returned('docked', [7, 7, true]);
-        await returned('closed', 7);
-        await tester.pump();
-        expect(wall.tiles, [first]);
-        expect(second.inWindow, isTrue);
-        expect(first.controlPaused, isTrue);
-        await returned('docked', [8, 8, false]);
-        await tester.pump();
-        expect(wall.tiles, [first, second]);
-        expect(wall.selected, second);
-        expect(native.preview.stopped, isEmpty);
-      } finally {
-        SessionWindow.onClosed(null);
-        messenger.setMockMethodCallHandler(channel, null);
-        wall.dispose();
-      }
-    },
-  );
 
   testWidgets(
     'independent window retries transient defaults and releases control while video recovers',
@@ -2205,7 +2102,8 @@ void main() {
         for (final id in [1, 2, 3]) {
           wall.add(_launch(id));
         }
-        wall.sessions.last.inWindow = true;
+        wall.sessions.last.inDeck = true;
+        wall.native!.preview.retain(3);
         wall.disconnectAll();
         expect(wall.sessions.single.viewer, 3);
         expect(ended, [null]);

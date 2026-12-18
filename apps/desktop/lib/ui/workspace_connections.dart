@@ -37,7 +37,7 @@ extension _WorkspaceConnections on _AppShellState {
             DeviceConnectionMode.files => _files.sessions.any(
               (s) => s.viewer == tab && s.inWindow,
             ),
-            _ => _wall.sessions.any((s) => s.viewer == tab && s.inWindow),
+            _ => _wall.byViewer(tab)?.inDeck == true,
           },
     );
     if (!source.active()) return '发起连接的窗口已关闭。';
@@ -107,11 +107,14 @@ extension _WorkspaceConnections on _AppShellState {
     if (recent != null && _host?.isLocalDevice(recent) == true) {
       return '不能连接本机。';
     }
-    if (!source.files &&
-        (_externalWallTargets.containsKey(key) ||
-            _wall.sessionFor(key) != null ||
-            _joiningWall.containsKey(key))) {
-      return _wall.sessionFor(key)?.inWindow == true ? '独立窗运行中' : '已在屏幕墙';
+    if (!source.files) {
+      final session = _wall.sessionFor(key);
+      if (session != null) {
+        if (mode == DeviceConnectionMode.wall && session.inWall) return '已在屏幕墙';
+        final result = await _openDeviceSession(session, mode, tab: source.tab);
+        return result.succeeded ? null : '未能打开已有会话，请重试。';
+      }
+      if (request['reuseOnly'] == true) return '远控会话已结束，请重新选择设备。';
     }
     await _connectTarget(
       recent,
@@ -134,17 +137,9 @@ extension _WorkspaceConnections on _AppShellState {
     SessionWindowLaunch launch,
     WindowConnection source,
   ) async {
-    final tracked = _wall.trackWindow(launch);
-    if (tracked != null) {
-      final opened = await SessionWindow.open(
-        tracked.windowLaunch(workspace: _preferences),
-        '邻窗 Twinsill · ${launch.label}',
-        inDeck: source.tab,
-      );
-      if (opened) return;
-      _wall.untrackWindow(tracked);
-    }
-    await widget.desktop?.preview.stop(launch.viewer);
+    final session = _wall.add(launch, inWall: false, activate: false);
+    if (session != null && await _wall.popOut(session, tab: source.tab)) return;
+    widget.desktop?.preview.release(launch.viewer);
     source.report('未能在当前窗口打开远控标签。');
   }
 

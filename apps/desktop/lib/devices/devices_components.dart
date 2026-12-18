@@ -697,14 +697,14 @@ NdMenuItem _viewOnlyItem({
 
 class _DeviceConnections extends StatelessWidget {
   const _DeviceConnections({
-    required this.inWindow,
+    required this.inDeck,
     required this.onWall,
     required this.idle,
     required this.canRequestFiles,
     required this.onConnect,
   });
 
-  final bool inWindow, onWall, idle, canRequestFiles;
+  final bool inDeck, onWall, idle, canRequestFiles;
   final ValueChanged<DeviceConnectionMode> onConnect;
 
   @override
@@ -713,7 +713,7 @@ class _DeviceConnections extends StatelessWidget {
     spacing: NdSpace.sm,
     children: [
       Text(
-        inWindow || onWall ? '会话操作' : '发起连接',
+        inDeck || onWall ? '会话操作' : '发起连接',
         style: NdTextStyle.caption.copyWith(color: context.nd.textSecondary),
       ),
       LayoutBuilder(builder: _actions),
@@ -764,7 +764,7 @@ class _DeviceConnections extends StatelessWidget {
         14,
         button(
           NdGlyph.mouse,
-          inWindow || onWall ? '返回会话' : '远程控制',
+          inDeck ? '返回会话' : '远程控制',
           idle ? () => onConnect(DeviceConnectionMode.control) : null,
           primary: true,
         ),
@@ -777,7 +777,7 @@ class _DeviceConnections extends StatelessWidget {
           canRequestFiles ? () => onConnect(DeviceConnectionMode.files) : null,
         ),
       ),
-      if (!inWindow) ...[
+      ...[
         (
           10,
           button(
@@ -786,22 +786,23 @@ class _DeviceConnections extends StatelessWidget {
             idle ? () => onConnect(DeviceConnectionMode.wall) : null,
           ),
         ),
-        (
-          9,
-          NdMenu(
-            width: 190,
-            anchor: (menu) =>
-                button(NdGlyph.more, '更多', idle ? menu.toggle : null),
-            items: [
-              _viewOnlyItem(
-                onPressed: idle
-                    ? () => onConnect(DeviceConnectionMode.view)
-                    : null,
-                onWall: onWall,
-              ),
-            ],
+        if (!inDeck)
+          (
+            9,
+            NdMenu(
+              width: 190,
+              anchor: (menu) =>
+                  button(NdGlyph.more, '更多', idle ? menu.toggle : null),
+              items: [
+                _viewOnlyItem(
+                  onPressed: idle
+                      ? () => onConnect(DeviceConnectionMode.view)
+                      : null,
+                  onWall: onWall,
+                ),
+              ],
+            ),
           ),
-        ),
       ],
     ];
     if (width >= 360) {

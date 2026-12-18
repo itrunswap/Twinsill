@@ -476,7 +476,7 @@ void main() {
             },
           )
           .whereType<String>(),
-      ['安全', '控制', '显示', '文件传输', '远程终端', '复制被控信息', '移入屏幕墙监看', '结束远控'],
+      ['安全', '控制', '显示', '文件传输', '远程终端', '复制被控信息', '在屏幕墙中显示', '结束远控'],
     );
     for (final tooltip in ['切换显示器 · 1/2', '音量与静音', '最小化窗口', '切换全屏']) {
       expect(find.byTooltip(tooltip), findsOneWidget);
@@ -523,42 +523,43 @@ void main() {
   );
 
   for (final fullscreen in [false, true]) {
-    testWidgets(
-      'docking with fullscreen=$fullscreen closes without stopping the viewer',
-      (tester) async {
-        final native = MenuDesktopFixture(control: true);
-        final calls = <MethodCall>[];
-        final messenger = tester.binding.defaultBinaryMessenger;
-        messenger.setMockMethodCallHandler(_channel, (call) async {
-          calls.add(call);
-          if (call.method == 'dock') {
-            expect(native.preview.stopped, isEmpty);
-            expect(native.actions.last.action, DesktopAction.release);
-            if (fullscreen) {
-              expect(native.preview.fullscreen, [true, false]);
-            }
-            return true;
+    testWidgets('pinning preserves video and fullscreen=$fullscreen', (
+      tester,
+    ) async {
+      final native = MenuDesktopFixture(control: true);
+      final calls = <MethodCall>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(_channel, (call) async {
+        calls.add(call);
+        if (call.method == 'pinToWall') {
+          expect(native.preview.stopped, isEmpty);
+          expect(native.actions.last.action, DesktopAction.release);
+          if (fullscreen) {
+            expect(native.preview.fullscreen, [true]);
           }
-          return null;
-        });
-        addTearDown(() => messenger.setMockMethodCallHandler(_channel, null));
-        await _open(
-          tester,
-          native,
-          fromWall: true,
-          preferences: WorkspacePreferences({'fullscreen': fullscreen}),
-        );
-        await _tap(tester, _ball);
-        await _tap(tester, find.text('移入屏幕墙监看'));
-        expect(calls.singleWhere((call) => call.method == 'dock').arguments, [
-          7,
-          false,
-        ]);
-        expect(calls.where((call) => call.method == 'close'), isEmpty);
-        await tester.pumpWidget(const SizedBox.shrink());
-        expect(native.preview.stopped, isEmpty);
-      },
-    );
+          return true;
+        }
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(_channel, null));
+      await _open(
+        tester,
+        native,
+        fromWall: true,
+        preferences: WorkspacePreferences({'fullscreen': fullscreen}),
+      );
+      await _tap(tester, _ball);
+      await _tap(tester, find.text('在屏幕墙中显示'));
+      expect(
+        calls.singleWhere((call) => call.method == 'pinToWall').arguments,
+        7,
+      );
+      expect(calls.where((call) => call.method == 'close'), isEmpty);
+      expect(native.preview.detached, isEmpty);
+      expect(native.preview.stopped, isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(native.preview.released, [7]);
+    });
   }
 
   testWidgets(
@@ -702,37 +703,32 @@ void main() {
     },
   );
 
-  testWidgets(
-    'wall shortcut requests docking and a denied close keeps control',
-    (tester) async {
-      final native = MenuDesktopFixture(control: true);
-      final messenger = tester.binding.defaultBinaryMessenger;
-      final attempts = <Object?>[];
-      messenger.setMockMethodCallHandler(_channel, (call) async {
-        if (call.method == 'dock') attempts.add(call.arguments);
-        return false;
-      });
-      addTearDown(() => messenger.setMockMethodCallHandler(_channel, null));
-      await _open(tester, native, fromWall: true);
-      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
-      await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
-      await tester.sendKeyEvent(LogicalKeyboardKey.keyW);
-      await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
-      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
-      await tester.pumpAndSettle();
-      expect(attempts, [
-        [7, false],
-      ]);
-      expect(native.preview.stopped, isEmpty);
-      expect(
-        tester.widget<RemoteSurface>(find.byType(RemoteSurface)).canInput,
-        isTrue,
-      );
-      expect(find.text('无法移入屏幕墙，远程会话仍在此窗口中。'), findsOneWidget);
-      await tester.pumpWidget(const SizedBox.shrink());
-      expect(native.preview.stopped, [7]);
-    },
-  );
+  testWidgets('a rejected pin shortcut keeps keyboard control', (tester) async {
+    final native = MenuDesktopFixture(control: true);
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final attempts = <Object?>[];
+    messenger.setMockMethodCallHandler(_channel, (call) async {
+      if (call.method == 'pinToWall') attempts.add(call.arguments);
+      return false;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(_channel, null));
+    await _open(tester, native, fromWall: true);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyW);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pumpAndSettle();
+    expect(attempts, [7]);
+    expect(native.preview.stopped, isEmpty);
+    expect(
+      tester.widget<RemoteSurface>(find.byType(RemoteSurface)).canInput,
+      isTrue,
+    );
+    expect(find.text('未能在屏幕墙中显示，当前远控不受影响。'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(native.preview.stopped, [7]);
+  });
 
   testWidgets('floating controls keep system combinations and masked info', (
     tester,

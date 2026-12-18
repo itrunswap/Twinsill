@@ -53,7 +53,9 @@ class _WallWindowScreenState extends State<WallWindowScreen> {
     onEnded: _ended,
     appearance: () => widget.appearance?.value ?? _preferences.themeMode,
     onPopOut: WallWindow.popOutSession,
+    onFocusDeck: WallWindow.focusDeckTab,
   );
+  final _deck = ValueNotifier(<SessionTarget, int>{});
   List<int>? _reported;
   bool _confirming = false, _closing = false;
 
@@ -76,7 +78,13 @@ class _WallWindowScreenState extends State<WallWindowScreen> {
       addSession: _add,
       requestClose: _close,
       selectSession: _select,
-      disconnect: (viewer) async {
+      deckState: (active) {
+        _deck.value = active;
+        for (final tile in _wall.tiles) {
+          _wall.setDeck(tile, active[tile.target] == tile.viewer);
+        }
+      },
+      removeSession: (viewer) async {
         if (_session(viewer) case final session?) {
           await _wall.disconnect(session);
         }
@@ -143,11 +151,12 @@ class _WallWindowScreenState extends State<WallWindowScreen> {
         initial: entry,
         validator: _validator,
         passwordPolicy: _passwords,
-        changes: Listenable.merge([_history, _wall]),
+        changes: Listenable.merge([_history, _wall, _deck]),
         choices: () => recentDeviceChoices(
           _history,
           opened: {for (final tile in _wall.tiles) tile.target},
           disabledReason: '已在屏幕墙',
+          deck: _deck.value.keys.toSet(),
         ),
       );
       if (!mounted || selection == null || !active()) return;
@@ -159,6 +168,7 @@ class _WallWindowScreenState extends State<WallWindowScreen> {
       final requests = await prepareDeviceRequests(
         context,
         selection,
+        alreadyConnected: (target) => _deck.value.containsKey(target),
         attempt: attempt,
         passwordPolicy: _passwords,
       );
@@ -172,27 +182,30 @@ class _WallWindowScreenState extends State<WallWindowScreen> {
     }
   }
 
-  bool _add(SessionWindowLaunch launch) {
+  bool _add(SessionWindowLaunch launch, [bool inDeck = false]) {
     if (_closing || _confirming || launch.viewer <= 0) return false;
     final target = sessionTarget(launch.origin, launch.address, launch.port);
     if (_wall.sessionFor(target) case final existing?) {
       if (existing.viewer != launch.viewer) return false;
-      _wall.select(existing);
+      if (!existing.inDeck) _wall.select(existing);
       return true;
     }
-    // A rejected transfer of ownership must leave the caller's viewer alive.
     if (_wall.isFull || _session(launch.viewer) != null) return false;
-    return _wall.add(launch) != null;
+    return _wall.add(
+          launch,
+          inDeck: inDeck || _deck.value[target] == launch.viewer,
+        ) !=
+        null;
   }
 
   Future<bool> _select(int viewer, bool? viewOnly) async {
     final session = _session(viewer);
-    if (_closing || _confirming || session == null || session.handoff) {
+    if (_closing || _confirming || session == null) {
       return false;
     }
     if (viewOnly == null) {
       _wall.back();
-      _wall.select(session);
+      if (!session.inDeck) _wall.select(session);
       return true;
     }
     session.poll(inspectHidden: true);
@@ -220,10 +233,6 @@ class _WallWindowScreenState extends State<WallWindowScreen> {
 
   Future<bool> _close(bool exiting) async {
     if (_confirming || _closing) return false;
-    if (_wall.tiles.any((session) => session.handoff)) {
-      NdToastOverlay.show(context, '正在移交远控会话，请稍后再关闭。');
-      return false;
-    }
     _adding?.cancel();
     if (_wall.wallCount > 0) {
       _confirming = true;
@@ -246,7 +255,7 @@ class _WallWindowScreenState extends State<WallWindowScreen> {
           child: Text(
             exiting
                 ? '退出会断开所有监控和远控会话，并中止正在进行的文件传输。'
-                : '屏幕墙内的所有监控会话将断开。独立远控窗和文件传输不受影响。',
+                : '将移除所有监看格子。独立远控窗仍在使用的连接会保留。',
           ),
         ),
       );
@@ -271,6 +280,7 @@ class _WallWindowScreenState extends State<WallWindowScreen> {
     WallWindow.onEvents();
     _wall.removeListener(_report);
     _wall.dispose();
+    _deck.dispose();
     _history.dispose();
     _passwords.dispose();
     _transfers.dispose();

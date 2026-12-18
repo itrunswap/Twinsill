@@ -32,6 +32,11 @@ struct Backend {
 
   HMODULE module;
   decltype(&nexdesk_m1_set_frame_callback) set_callback = nullptr;
+  decltype(&nexdesk_m1_subscribe_frames) subscribe_frames = nullptr;
+  decltype(&nexdesk_m1_unsubscribe_frames) unsubscribe_frames = nullptr;
+  decltype(&nexdesk_m2_subscription_visible) subscription_visible = nullptr;
+  bool HasSubscriptions() const { return subscribe_frames && unsubscribe_frames; }
+  bool NeedsPolling() const { return !HasSubscriptions() && !set_callback; }
   decltype(&nexdesk_m1_frame_sequence) sequence = nullptr;
   decltype(&nexdesk_m1_acquire_frame) acquire = nullptr;
   decltype(&nexdesk_m1_release_frame) release = nullptr;
@@ -58,6 +63,12 @@ std::shared_ptr<Backend> LoadBackend(const std::string& path) {
   auto backend = std::make_shared<Backend>(module);
   backend->set_callback = reinterpret_cast<decltype(backend->set_callback)>(
       ::GetProcAddress(module, "nexdesk_m1_set_frame_callback"));
+  backend->subscribe_frames = reinterpret_cast<decltype(backend->subscribe_frames)>(
+      ::GetProcAddress(module, "nexdesk_m1_subscribe_frames"));
+  backend->unsubscribe_frames = reinterpret_cast<decltype(backend->unsubscribe_frames)>(
+      ::GetProcAddress(module, "nexdesk_m1_unsubscribe_frames"));
+  backend->subscription_visible = reinterpret_cast<decltype(backend->subscription_visible)>(
+      ::GetProcAddress(module, "nexdesk_m2_subscription_visible"));
   backend->sequence = reinterpret_cast<decltype(backend->sequence)>(
       ::GetProcAddress(module, "nexdesk_m1_frame_sequence"));
   backend->acquire = reinterpret_cast<decltype(backend->acquire)>(
@@ -185,6 +196,8 @@ struct PreviewTexture::Texture {
   flutter::TextureVariant variant;
   int64_t id = -1;
   uint64_t sequence = 0;
+  uint64_t subscription_id_ = 0;
+  std::optional<bool> visibility;
   std::unique_ptr<nexdesk::GpuPreview> gpu;
   PTP_WORK work = nullptr;
   std::mutex work_lock;
@@ -259,6 +272,31 @@ struct PreviewTexture::Texture {
       }
     }
     return raster_surface ? raster_surface->export_descriptor() : nullptr;
+  }
+
+  bool Subscribe() {
+    if (backend->HasSubscriptions()) {
+      subscription_id_ = backend->subscribe_frames(viewer, Wake, this);
+      return subscription_id_ != 0;
+    }
+    if (backend->set_callback) backend->set_callback(viewer, Wake, this);
+    return true;
+  }
+
+  bool SetSubscriptionVisible(bool visible) {
+    if (!subscription_id_ || !backend->subscription_visible ||
+        !backend->subscription_visible(viewer, subscription_id_, visible)) return false;
+    visibility = visible;
+    return true;
+  }
+
+  void Unsubscribe(bool replaced) {
+    if (subscription_id_) {
+      backend->unsubscribe_frames(viewer, std::exchange(subscription_id_, 0));
+    } else if (!replaced && backend->set_callback) {
+      // Replacing a legacy hook already drained it and installed its successor.
+      backend->set_callback(viewer, nullptr, nullptr);
+    }
   }
 
   void CloseScheduling() {
@@ -568,6 +606,24 @@ PreviewTexture::PreviewTexture(flutter::PluginRegistrarWindows* registrar,
       result->Success();
       return;
     }
+    if (call.method_name() == "setSubscriptionVisible") {
+      const auto* args = call.arguments() ? std::get_if<flutter::EncodableMap>(call.arguments()) : nullptr;
+      if (args) {
+        const auto id = Integer(*args, "textureId");
+        const auto flag = args->find(flutter::EncodableValue("visible"));
+        const auto* visible = flag == args->end() ? nullptr : std::get_if<bool>(&flag->second);
+        if (id && visible) {
+          for (const auto& item : textures_) {
+            if (item.second->id == *id) {
+              result->Success(flutter::EncodableValue(item.second->SetSubscriptionVisible(*visible)));
+              return;
+            }
+          }
+        }
+      }
+      result->Success(flutter::EncodableValue(false));
+      return;
+    }
     if (call.method_name() == "presentation") {
       const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
       if (!args) { result->Success(flutter::EncodableValue(false)); return; }
@@ -669,7 +725,7 @@ std::shared_ptr<nexdesk::PreviewDevice> PreviewTexture::Graphics() {
 }
 
 bool PreviewTexture::Register(std::shared_ptr<Texture> candidate) {
-  if (!candidate->backend->set_callback && !timer_) {
+  if (candidate->backend->NeedsPolling() && !timer_) {
     timer_ = ::SetTimer(window_, kPreviewTimerId, 16, nullptr);
     if (!timer_) return false;
   }
@@ -680,16 +736,22 @@ bool PreviewTexture::Register(std::shared_ptr<Texture> candidate) {
     if (inserted) textures_.erase(item);
     return false;
   }
-  auto old = std::exchange(item->second, candidate);
-  if (candidate->backend->set_callback) {
-    candidate->backend->set_callback(candidate->viewer, Texture::Wake, candidate.get());
+  if (!candidate->Subscribe()) {
+    if (inserted) textures_.erase(item);
+    const auto id = candidate->id;
+    registrar_->UnregisterTexture(id, [keep_alive = std::move(candidate)]() {});
+    return false;
   }
-  OnFrameReady(candidate->viewer);
+  auto old = std::exchange(item->second, candidate);
   if (old) {
+    // GPU recovery changes the texture ID, not the view's demand for video.
+    if (old->visibility) candidate->SetSubscriptionVisible(*old->visibility);
     old->CloseScheduling();
+    old->Unsubscribe(true);
     const auto id = old->id;
     registrar_->UnregisterTexture(id, [keep_alive = std::move(old)]() {});
   }
+  OnFrameReady(candidate->viewer);
   return true;
 }
 
@@ -821,7 +883,7 @@ bool PreviewTexture::OnTimer(WPARAM timer) {
     return false;
   }
   for (const auto& item : textures_) {
-    if (!item.second->backend->set_callback) OnFrameReady(item.first);
+    if (item.second->backend->NeedsPolling()) OnFrameReady(item.first);
   }
   return true;
 }
@@ -871,12 +933,10 @@ void PreviewTexture::Detach(uint64_t viewer) {
   if (item == textures_.end()) return;
   auto texture = std::move(item->second);
   texture->CloseScheduling();
-  if (texture->backend->set_callback && texture->id != -1) {
-    texture->backend->set_callback(viewer, nullptr, nullptr);
-  }
+  texture->Unsubscribe(false);
   textures_.erase(item);
   if (timer_ && std::none_of(textures_.begin(), textures_.end(),
-      [](const auto& entry) { return !entry.second->backend->set_callback; })) {
+      [](const auto& entry) { return entry.second->backend->NeedsPolling(); })) {
     ::KillTimer(window_, timer_);
     timer_ = 0;
   }

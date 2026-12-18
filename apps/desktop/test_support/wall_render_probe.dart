@@ -8,6 +8,7 @@ import 'package:twinsill_desktop/connection/video_quality.dart';
 import 'package:twinsill_desktop/lan/connect_dialog.dart';
 import 'package:twinsill_desktop/lan/connection_password.dart';
 import 'package:twinsill_desktop/lan/native_desktop.dart';
+import 'package:twinsill_desktop/lan/session_deck_screen.dart';
 import 'package:twinsill_desktop/lan/session_screen.dart';
 import 'package:twinsill_desktop/lan/session_window.dart';
 import 'package:twinsill_desktop/preview/native_preview.dart';
@@ -19,6 +20,19 @@ Future<void> main(List<String> arguments) async {
   WidgetsFlutterBinding.ensureInitialized();
   final native = NativeDesktop.tryLoad(NativePreview.tryLoad())!;
   final theme = nexdeskTheme(Brightness.light);
+  if (arguments.length == 2 &&
+      arguments.first == SessionWindowLaunch.deckArgument) {
+    runApp(
+      MaterialApp(
+        theme: theme,
+        home: SessionDeckScreen(
+          native: native,
+          initial: SessionWindowLaunch.decode(arguments.last),
+        ),
+      ),
+    );
+    return;
+  }
   if (arguments.length == 2 &&
       arguments.first == SessionWindowLaunch.argument) {
     runApp(
@@ -113,8 +127,8 @@ Future<void> main(List<String> arguments) async {
     }
     wall.focus(first);
     await _until(
-      () => second.texture == null && first.texture != null,
-      'focus hides the other tile',
+      () => second.texture != null && first.texture != null,
+      'hidden tiles keep a subscription for their visibility vote',
     );
     final changed = await first.changeQuality(
       const VideoQuality(profile: VideoProfile.clear, fps: 60),
@@ -133,20 +147,24 @@ Future<void> main(List<String> arguments) async {
     if (!await wall.popOut(first)) {
       throw StateError('Could not pop out the first viewer');
     }
-    await _until(() => first.texture == null, 'detach main window texture');
+    await _until(
+      () => first.inDeck && first.texture != null,
+      'keep both views',
+    );
     await _until(
       () => native.preview.inspect(first.viewer).presented > beforePop + 3,
       'independent window renders the existing viewer',
     );
-    await native.preview.stop(first.viewer);
-    if (!await SessionWindow.requestClose(first.viewer)) {
+    if (!await SessionWindow.removeTab(first.viewer)) {
       throw StateError('Could not close independent window');
     }
     await _until(
       () => closed.contains(first.viewer),
       'independent window close event',
     );
-    if (native.preview.inspect(second.viewer).status != 2 || wall.count != 1) {
+    if (native.preview.inspect(second.viewer).status != 2 ||
+        native.preview.inspect(first.viewer).status != 2 ||
+        wall.count != 2) {
       throw StateError('Closing a window affected another session');
     }
     wall.disconnectAll();
@@ -156,11 +174,11 @@ Future<void> main(List<String> arguments) async {
     report.writeAsStringSync(
       jsonEncode({
         'native_textures': 2,
-        'connection_dialog_handoff': true,
+        'connection_dialog': true,
         'columns': [0, 2, 3, 4],
         'focus_returns_live': true,
         'video_quality_confirmed': changed.toJson(),
-        'live_window_handoff': true,
+        'shared_window_viewer': true,
         'close_isolated': true,
       }),
     );

@@ -92,6 +92,9 @@ class _SessionDeckScreenState extends State<SessionDeckScreen> {
       addTab: _addTab,
       selectTab: _selectId,
       requestCloseTab: _requestCloseTab,
+      removeTab: (id) async {
+        if (_find(id) case final tab?) await _close(tab, confirmed: true);
+      },
       requestCloseWindow: _requestCloseWindow,
       onFullscreenChanged: _windowModeChanged,
       onImeSettings: (value) => setState(() => _imeSettings = value),
@@ -133,7 +136,6 @@ class _SessionDeckScreenState extends State<SessionDeckScreen> {
       popovers: _popovers,
       fullscreen: _fullscreen,
       setFullscreen: _setFullscreen,
-      requestClose: () => _requestCloseTab(launch.viewer),
       onRemoved: () => _removeTab(launch.viewer),
     ),
   );
@@ -189,7 +191,13 @@ class _SessionDeckScreenState extends State<SessionDeckScreen> {
   Future<void> _close(_Tab tab, {required bool confirmed}) async {
     if (tab.controller.session != null) {
       await tab.controller.close(confirmed: confirmed);
-    } else if (await SessionWindow.tabClosed(tab.id) && mounted) {
+    } else if (await SessionWindow.tabClosed(tab.id) &&
+        mounted &&
+        _find(tab.id) == tab) {
+      // A queued close can beat the first frame that mounts the session.
+      if (tab.controller.session == null) {
+        widget.native?.preview.release(tab.id);
+      }
       _removeTab(tab.id);
     }
   }
@@ -207,11 +215,13 @@ class _SessionDeckScreenState extends State<SessionDeckScreen> {
     }
   }
 
-  Future<void> _requestCloseWindow() => _confirmCloseTabs(
-    closing: List.of(_tabs),
-    title: '关闭远控窗口？',
-    action: '关闭全部标签',
-  );
+  Future<void> _requestCloseWindow() {
+    return _confirmCloseTabs(
+      closing: List.of(_tabs),
+      title: '关闭远控窗口？',
+      action: '关闭全部标签',
+    );
+  }
 
   Future<void> _requestCloseOthers(_Tab keep) => _confirmCloseTabs(
     closing: _tabs.where((tab) => tab != keep).toList(),
@@ -254,8 +264,8 @@ class _SessionDeckScreenState extends State<SessionDeckScreen> {
             ],
             child: Text(
               keep == null
-                  ? '将断开此窗口中的 ${scope.length} 路远程连接。'
-                  : '保留 ${keep.launch.label}，断开另外 ${scope.length} 路远程连接。',
+                  ? '将关闭此窗口中的 ${scope.length} 个标签。屏幕墙中的连接会保留。'
+                  : '保留 ${keep.launch.label}，关闭另外 ${scope.length} 个标签。屏幕墙中的连接会保留。',
             ),
           ),
         );
@@ -424,12 +434,11 @@ class _SessionDeckScreenState extends State<SessionDeckScreen> {
     if (tab == null || !_tabs.contains(tab)) return const [];
     final session = tab.controller.session;
     return [
-      if (tab.launch.fromWall)
-        NdMenuItem(
-          '移入屏幕墙监看',
-          glyph: NdGlyph.wall,
-          onPressed: tab.controller.dock,
-        ),
+      NdMenuItem(
+        '在屏幕墙中显示',
+        glyph: NdGlyph.wall,
+        onPressed: tab.controller.pinToWall,
+      ),
       NdMenuItem(
         '复制被控信息',
         glyph: NdGlyph.copy,
