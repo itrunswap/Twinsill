@@ -468,6 +468,9 @@ void main() {
     );
     final before = tester.getRect(connect);
     await tester.tap(find.byTooltip('显示识别码'));
+    expect(find.textContaining('修改权限'), findsNothing);
+    expect(find.textContaining('持有连接密码的人'), findsNothing);
+    expect(find.textContaining('临时密码不会自动到期'), findsNothing);
     await tester.tap(find.byTooltip('显示临时密码'));
     await tester.enterText(password, 'Ab12Cd');
     await tester.pumpAndSettle();

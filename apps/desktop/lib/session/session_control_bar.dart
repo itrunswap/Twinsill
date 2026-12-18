@@ -280,16 +280,13 @@ class SessionControlBar extends StatelessWidget {
             runSpacing: NdSpace.xs,
             children: [
               if (sync case final buildSync?) buildSync(compact),
-              NdMenu(
-                width: 200,
-                onOpenChanged: onMenuChanged,
-                anchor: (menu) => _action(
-                  compact: compact,
-                  glyph: NdGlyph.folder,
-                  label: '传文件',
-                  onPressed: tools.canOpenFileManager ? menu.toggle : null,
-                ),
-                items: tools.fileItems(onBrowse: onFiles),
+              _action(
+                compact: compact,
+                glyph: NdGlyph.folder,
+                label: '文件传输',
+                onPressed: tools.canOpenFileManager
+                    ? onFiles ?? tools.files
+                    : null,
               ),
               NdIconButton(
                 tooltip: fullscreen ? '退出全屏' : '全屏',

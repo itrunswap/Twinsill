@@ -759,6 +759,17 @@ impl Files {
             .link()
             .filter(|link| link.capabilities.includes(Capabilities::FILE_WRITE))
             .ok_or(FileError::Denied)?;
+        if !link.file_features.file_changes
+            && !matches!(
+                &request,
+                FileRequest::Directory {
+                    conflict: Conflict::KeepBoth | Conflict::Skip,
+                    ..
+                }
+            )
+        {
+            return Err(FileError::Denied);
+        }
         let pipe = link.files.ok_or(FileError::Disconnected)?;
         let (reply, _) = call(context, &pipe, &request, Vec::new())
             .await
@@ -1134,7 +1145,11 @@ impl Files {
             spec.source.child(item.clone())?;
         }
         let link = context.link().ok_or(FileError::Disconnected)?;
-        if !spec.direction.permitted_on(&link, drop_only) {
+        if (!spec.direction.is_download()
+            && spec.conflict == Conflict::Replace
+            && !link.file_features.file_changes)
+            || !spec.direction.permitted_on(&link, drop_only)
+        {
             return Err(FileError::Denied);
         }
         let quick_link = (link.quick_files.load(Relaxed) != 0).then(|| link.quick_files.clone());
@@ -2227,6 +2242,8 @@ impl Work {
                                 return Ok((
                                     files,
                                     FileFeatures {
+                                        file_changes: false,
+                                        manager: false,
                                         stat_and_suspend: true,
                                         cancel_reports_commit: true,
                                     },

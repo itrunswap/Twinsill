@@ -43,15 +43,18 @@ or system picker must be selected explicitly for live capture.
 The probe reads one six-character code from stdin.
 ";
 
-#[cfg(target_os = "macos")]
-fn main() -> ExitCode {
-    // Establish the helper's AppKit identity on the process main thread before
-    // Tokio, capture discovery or the first cursor request can touch AppKit.
-    // Pure CLI commands (including --version) don't need a graphics session.
-    let mut args = env::args_os().skip(1);
-    let command = args.next();
-    let needs_appkit = match command.as_deref().and_then(std::ffi::OsStr::to_str) {
-        Some("permissions" | "sources") => true,
+#[cfg(any(target_os = "macos", test))]
+fn needs_appkit(mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    use std::ffi::OsStr;
+
+    match args.next().as_deref().and_then(OsStr::to_str) {
+        // The desktop polls status with a fresh process. Creating an
+        // NSApplication here would briefly register each probe in the Dock.
+        Some("permissions") => matches!(
+            args.next().as_deref().and_then(OsStr::to_str),
+            None | Some("recording" | "accessibility")
+        ),
+        Some("sources") => true,
         Some("host" | "serve") => args.any(|arg| {
             matches!(
                 arg.to_str(),
@@ -59,10 +62,17 @@ fn main() -> ExitCode {
             )
         }),
         _ => false,
-    };
-    if needs_appkit {
-        nexdesk_platform::prepare_agent_app();
     }
+}
+
+#[cfg(target_os = "macos")]
+fn main() -> ExitCode {
+    if !needs_appkit(env::args_os().skip(1)) {
+        return run_cli();
+    }
+    // Establish the helper's AppKit identity on the main thread before Tokio
+    // or capture discovery can touch AppKit.
+    nexdesk_platform::prepare_agent_app();
     let worker = std::thread::spawn(|| {
         let result = std::panic::catch_unwind(run_cli).unwrap_or(ExitCode::FAILURE);
         nexdesk_platform::stop_agent_loop();
@@ -377,4 +387,30 @@ fn set_capture(config: &mut MediaConfig, capture: CaptureTarget) -> Result<(), i
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn macos_appkit_is_reserved_for_prompts_and_capture() {
+        for (command, expected) in [
+            ("permissions status", false),
+            ("--version", false),
+            ("--help", false),
+            ("probe 127.0.0.1 53980", false),
+            ("serve --tone", false),
+            ("permissions", true),
+            ("permissions recording", true),
+            ("permissions accessibility", true),
+            ("sources screen", true),
+            ("sources window", true),
+            ("host --managed", true),
+            ("host --screen 1", true),
+            ("serve --window 1", true),
+            ("host --picker", true),
+        ] {
+            let args = command.split_whitespace().map(std::ffi::OsString::from);
+            assert_eq!(super::needs_appkit(args), expected, "{command}");
+        }
+    }
 }

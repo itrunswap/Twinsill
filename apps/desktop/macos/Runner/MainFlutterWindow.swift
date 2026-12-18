@@ -1,4 +1,6 @@
+import ApplicationServices
 import Cocoa
+import CoreGraphics
 import CoreVideo
 import FlutterMacOS
 import ServiceManagement
@@ -53,6 +55,7 @@ private final class WindowPlacement {
 
 class MainFlutterWindow: NSWindow {
   private let placement = WindowPlacement(.main)
+  private var macPermissions: MacPermissionsChannel?
   private var fileOffers: SessionFileOfferChannel?
   private var remoteTexture: RemoteTextureChannel?
   private var background: NexDeskBackground?
@@ -67,6 +70,7 @@ class MainFlutterWindow: NSWindow {
     RegisterGeneratedPlugins(registry: flutterViewController)
     remoteTexture = RemoteTextureChannel(flutterViewController.registrar(forPlugin: "NexDeskTexture"), window: self)
     let messenger = flutterViewController.engine.binaryMessenger
+    macPermissions = MacPermissionsChannel(messenger: messenger)
     fileOffers = SessionFileOfferChannel(window: self, messenger: messenger)
     let sessions = SessionWindows(messenger: messenger, homeWindow: self)
     self.sessions = sessions
@@ -79,6 +83,12 @@ class MainFlutterWindow: NSWindow {
 
   func savePlacement() { placement.save(self) }
 
+  func windowWillClose() {
+    savePlacement()
+    macPermissions = nil
+    closeHostNotices()
+  }
+
   func confirmWallExit(_ reply: @escaping (Bool) -> Void) -> Bool {
     sessions?.confirmWallExit(reply) ?? false
   }
@@ -87,6 +97,75 @@ class MainFlutterWindow: NSWindow {
     let notices = hostNotices
     hostNotices = nil
     notices?.close()
+  }
+}
+
+// Only the home engine requests permission. Flutter's platform handler and
+// activation notifications both run on the main thread with the app's identity.
+private final class MacPermissionsChannel {
+  private enum Permission: String {
+    case recording, accessibility
+
+    func request() -> Bool {
+      switch self {
+      case .recording:
+        return CGRequestScreenCaptureAccess()
+      case .accessibility:
+        let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        return AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
+      }
+    }
+
+    func openSettings() -> Bool {
+      let pane = self == .recording ? "Privacy_ScreenCapture" : "Privacy_Accessibility"
+      guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)")
+      else { return false }
+      return NSWorkspace.shared.open(url)
+    }
+  }
+
+  private let channel: FlutterMethodChannel
+  private var activeObserver: NSObjectProtocol?
+
+  init(messenger: FlutterBinaryMessenger) {
+    channel = FlutterMethodChannel(name: "dev.nexdesk/mac_permissions", binaryMessenger: messenger)
+    channel.setMethodCallHandler { call, reply in
+      switch call.method {
+      case "status":
+        reply(Self.status())
+      case "request", "openSettings":
+        guard let args = call.arguments as? [String: Any],
+              let name = args["permission"] as? String,
+              let permission = Permission(rawValue: name) else {
+          reply(FlutterError(code: "argument", message: nil, details: nil))
+          return
+        }
+        if call.method == "openSettings" {
+          reply(permission.openSettings())
+          return
+        }
+        if !permission.request(), args["openSettings"] as? Bool == true {
+          _ = permission.openSettings()
+        }
+        reply(Self.status())
+      default:
+        reply(FlutterMethodNotImplemented)
+      }
+    }
+    activeObserver = NotificationCenter.default.addObserver(
+      forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+    ) { [weak self] _ in
+      self?.channel.invokeMethod("becameActive", arguments: nil)
+    }
+  }
+
+  private static func status() -> [String: Bool] {
+    ["recording": CGPreflightScreenCaptureAccess(), "accessibility": AXIsProcessTrusted()]
+  }
+
+  deinit {
+    if let activeObserver { NotificationCenter.default.removeObserver(activeObserver) }
+    channel.setMethodCallHandler(nil)
   }
 }
 
@@ -1008,8 +1087,7 @@ private final class NexDeskBackground: NSObject, NSWindowDelegate, NSDraggingDes
   }
 
   func windowWillClose(_ notification: Notification) {
-    (notification.object as? MainFlutterWindow)?.savePlacement()
-    (notification.object as? MainFlutterWindow)?.closeHostNotices()
+    (notification.object as? MainFlutterWindow)?.windowWillClose()
   }
 
   @objc private func showWindow() {

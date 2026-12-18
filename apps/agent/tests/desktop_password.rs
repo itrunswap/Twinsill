@@ -16,6 +16,7 @@ use serde_json::json;
 
 fn file_request() -> DesktopRequest<'static> {
     DesktopRequest {
+        file_parent: None,
         input: false,
         resume: None,
         capabilities: Some(Capabilities::FILE_READ),

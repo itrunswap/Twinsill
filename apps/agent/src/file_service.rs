@@ -190,6 +190,7 @@ pub(crate) struct FileService {
     pub quick: Option<Arc<crate::quick_files::QuickSession>>,
     pub scope: Option<(Arc<Root>, Arc<Mutex<TransferStore>>)>,
     pub capabilities: Capabilities,
+    pub allow_file_changes: bool,
     pub revoked: watch::Receiver<u64>,
     pub shutdown: watch::Receiver<bool>,
     pub session_id: u64,
@@ -709,7 +710,21 @@ impl FileService {
             FileRequest::ReadOpen { .. }
             | FileRequest::ReadBlock { .. }
             | FileRequest::Suspend { id: 0 } => self.capabilities.includes(Capabilities::FILE_READ),
-            _ => self.capabilities.includes(Capabilities::FILE_WRITE),
+            FileRequest::Rename { .. }
+            | FileRequest::Delete { .. }
+            | FileRequest::Directory {
+                conflict: nexdesk_files::Conflict::Replace,
+                ..
+            }
+            | FileRequest::WriteOpen {
+                conflict: nexdesk_files::Conflict::Replace,
+                ..
+            } => self.allow_file_changes && self.capabilities.includes(Capabilities::FILE_WRITE),
+            FileRequest::Directory { .. }
+            | FileRequest::WriteOpen { .. }
+            | FileRequest::WriteBlock { .. }
+            | FileRequest::Commit { .. }
+            | FileRequest::Suspend { .. } => self.capabilities.includes(Capabilities::FILE_WRITE),
         }
     }
 }
@@ -868,6 +883,7 @@ mod tests {
         let mut service = FileService {
             quick: None,
             scope: None,
+            allow_file_changes: true,
             capabilities: Capabilities::FILE_READ,
             revoked,
             shutdown,
@@ -895,6 +911,17 @@ mod tests {
         assert!(service.allows(&FileRequest::Suspend { id: 1 }));
         assert!(service.allows(&rename));
         assert!(service.allows(&delete));
+        service.allow_file_changes = false;
+        assert!(!service.allows(&delete));
+        assert!(!service.allows(&rename));
+        let create = |conflict| FileRequest::Directory {
+            id: 1,
+            path: RelativePath(vec!["name".into()]),
+            conflict,
+        };
+        assert!(!service.allows(&create(nexdesk_files::Conflict::Replace)));
+        assert!(service.allows(&create(nexdesk_files::Conflict::KeepBoth)));
+        assert!(service.allows(&create(nexdesk_files::Conflict::Skip)));
         service.capabilities = Capabilities::default();
         assert!(!service.allows(&stat));
     }
@@ -1020,6 +1047,7 @@ mod tests {
         let service = FileService {
             quick: Some(quick.clone()),
             scope: None,
+            allow_file_changes: true,
             capabilities: Capabilities::CLIPBOARD,
             revoked,
             shutdown,
@@ -1120,6 +1148,7 @@ mod tests {
         let service = FileService {
             quick: None,
             scope: Some((root, Arc::new(Mutex::new(store)))),
+            allow_file_changes: true,
             capabilities: Capabilities::FILE_WRITE,
             revoked,
             shutdown,

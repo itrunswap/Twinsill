@@ -344,7 +344,7 @@ class _BrowserTest {
             transfers: center,
             target: (viewer: viewer, label: target.label),
             visible: visible,
-            capabilities: capabilities ?? (_read | _write),
+            capabilities: capabilities ?? (_read | _write | 0x100),
           ),
         ),
       ),

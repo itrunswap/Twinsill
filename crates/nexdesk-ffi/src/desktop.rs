@@ -208,6 +208,7 @@ struct DesktopSnapshot<'a> {
 }
 
 struct ConnectOptions {
+    file_parent: Option<u64>,
     delivery: Vec<(String, Option<u64>)>,
     credential_token: u64,
     target: Target,
@@ -226,6 +227,7 @@ struct ConnectOptions {
 
 #[derive(Clone)]
 struct FileCompanion {
+    file_parent: Option<u64>,
     target: Target,
     identity: HostIdentity,
     code: ConnectionSecret,
@@ -284,6 +286,7 @@ fn connect_companion_files(source: u64, request_access: bool) -> u64 {
         spawn_viewer(ConnectOptions {
             delivery: Vec::new(),
             credential_token: credential_write_token(),
+            file_parent: companion.file_parent,
             target: companion.target,
             code: Some(companion.code),
             remember: false,
@@ -609,6 +612,7 @@ fn start_viewer(
         force_relay,
         transport_engine,
         video_enabled: flags & FILES_ONLY == 0,
+        file_parent: None,
         approved_host: None,
     })
 }
@@ -1164,6 +1168,7 @@ async fn run_session(
         let trusted = &mut commands.trusted;
         let connection = async {
             let request = DesktopRequest {
+                file_parent: options.file_parent,
                 input: control,
                 resume: resume
                     .as_ref()
@@ -1294,7 +1299,10 @@ async fn run_session(
                         identity,
                         code: code.clone(),
                         controller: controller.clone(),
-                        desktop_grant,
+                        file_parent: session.manager.map(|(parent, _)| parent),
+                        // A hint for opening a separate authenticated manager.
+                        // Never install these file bits on the desktop link.
+                        desktop_grant: session.manager.map_or(desktop_grant, |(_, caps)| caps),
                         force_relay: options.force_relay,
                         transport: transport_engine,
                     });
@@ -1604,6 +1612,8 @@ async fn drive(
             session.capabilities,
             session.connection.identity,
             FileFeatures {
+                file_changes: session.file_changes,
+                manager: session.manager.is_some(),
                 stat_and_suspend: session.file_ops_v2,
                 cancel_reports_commit: session.cancel_reports_commit,
             },
@@ -1926,6 +1936,7 @@ enum LocalOperation {
         settings: HostPreferences,
     },
     DesktopPreferences,
+    ClaimMacPermissionSetup,
     SaveDesktopPreferences {
         settings: DesktopPreferences,
     },
@@ -2174,6 +2185,7 @@ fn local_operation(operation: LocalOperation) -> Result<Value, StoreError> {
             Ok(Value::Null)
         }
         LocalOperation::HostPreferences => Ok(json!(store.host_preferences()?)),
+        LocalOperation::ClaimMacPermissionSetup => Ok(json!(store.claim_mac_permission_setup()?)),
         LocalOperation::DesktopPreferences => Ok(json!(store.desktop_preferences()?)),
         LocalOperation::SaveDesktopPreferences { settings } => {
             let saved = store.save_desktop_preferences(settings)?;
@@ -2320,6 +2332,7 @@ mod tests {
             force_relay: false,
             transport_engine: Some(TransportPreference::WebRtc),
             video_enabled: true,
+            file_parent: None,
             approved_host: None,
         };
         let profile = |enabled| -> Result<Store, StoreError> {

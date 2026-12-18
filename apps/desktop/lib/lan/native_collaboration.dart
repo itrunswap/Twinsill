@@ -12,7 +12,7 @@ enum CollaborationCapability {
   audio(1, '系统声音'),
   clipboard(2, '剪贴板文本及按需传输图片'),
   fileRead(4, '浏览并下载文件'),
-  fileWrite(8, '浏览、上传、修改和删除文件'),
+  fileWrite(8, '浏览和上传文件'),
   display(16, '修改分辨率'),
   text(32, '输入已提交文本'),
   fileDrop(128, '仅接收本批文件');
@@ -26,6 +26,11 @@ bool canReadFiles(int capabilities) =>
     capabilities & CollaborationCapability.fileRead.bit != 0;
 bool canWriteFiles(int capabilities) =>
     capabilities & CollaborationCapability.fileWrite.bit != 0;
+// Hints from the authenticated response, kept out of the wire capability mask.
+bool canChangeFiles(int capabilities) =>
+    canWriteFiles(capabilities) && capabilities & 0x100 != 0;
+bool hasManagerLink(int capabilities) => capabilities & 0x200 != 0;
+
 bool isFileDelivery(int capabilities) =>
     capabilities == CollaborationCapability.fileDrop.bit;
 

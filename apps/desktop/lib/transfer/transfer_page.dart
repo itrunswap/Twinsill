@@ -54,10 +54,14 @@ final class FileCenterDevice {
   }
 }
 
+// Desktop quick transfers only support keep-both. Freeze the choice with the
+// paths so an explicit skip always uses a dedicated manifest-bound delivery.
+typedef FileCenterBatch = ({Map<String, bool> paths, String conflict});
+
 typedef FileCenterConnect = Future<FileSession?> Function(
   RecentDevice device, {
   required bool openWindow,
-  Map<String, bool>? batch,
+  FileCenterBatch? batch,
 });
 
 enum _SendMode { devices, address }
@@ -96,8 +100,7 @@ class TransferPage extends StatefulWidget {
   final List<FileCenterDevice> devices;
   final FileCenterConnect connectDevice;
   final FileRecipientRequest? recipient;
-  final Future<FileSession?> Function(String, Map<String, bool>?)
-  connectAddress;
+  final Future<FileSession?> Function(String, FileCenterBatch?) connectAddress;
   final bool active, connecting;
 
   @override
@@ -250,7 +253,10 @@ class _TransferPageState extends State<TransferPage> {
     final deviceMode = _mode == _SendMode.devices;
     final recipients = _recipients.where((item) => item.canSelect).toList();
     final expected = deviceMode ? recipients.length : 1;
-    final batch = Map<String, bool>.unmodifiable(_paths);
+    final batch = (
+      paths: Map<String, bool>.unmodifiable(_paths),
+      conflict: _conflict,
+    );
     final sessions = <FileSession>[];
     final manager = widget.files;
     setState(() => _sending = true);
@@ -279,18 +285,23 @@ class _TransferPageState extends State<TransferPage> {
             (session) =>
                 manager.owns(session) &&
                 widget.transfers.tracks(session.viewer) &&
-                isFileDelivery(session.capabilities),
+                (session.quickAuthorization?.call() ??
+                    isFileDelivery(session.capabilities)),
           )
           .toList();
       if (ready.isEmpty) {
-        if (sessions.isNotEmpty) _notice('接收设备未批准本次收件，未发送文件。');
+        if (sessions.isNotEmpty) _notice('文件连接或接收权限已变化，未发送文件。');
         return;
       }
 
       widget.transfers.uploadPaths(
-        batch.keys,
+        batch.paths.keys,
         ready.map((session) => session.transferTarget),
-        conflict: _conflict,
+        conflict: batch.conflict,
+        quickGuards: {
+          for (final session in ready)
+            session.viewer: ?session.quickAuthorization,
+        },
       );
       setState(() {
         if (deviceMode) {

@@ -5,7 +5,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../assist/connection_mode_menu.dart';
-import '../assist/mac_permission_panel.dart';
 import '../connection/desktop_maintenance.dart' show TrustedDevicesDialog;
 import '../connection/desktop_settings.dart';
 import '../connection/directory_origin.dart';
@@ -297,6 +296,12 @@ class SettingsPage extends StatelessWidget {
               ],
             ),
           ),
+          _toggle(
+            '保存历史连接密码',
+            '保存连接成功输入过的密码，下次连接无需再次输入。',
+            'save_passwords',
+            fallback: true,
+          ),
         ]),
         _group('常规设置', '传输画质、分辨率和声音', [
           _select<int>(
@@ -423,6 +428,34 @@ class SettingsPage extends StatelessWidget {
                       ),
               ),
             ),
+            _row(
+              '初始共享显示器',
+              host?.sourceIssue ?? '新来访会话首先看到的画面。',
+              _receiverSelection(
+                value: config.source,
+                options: {
+                  '': '自动选择显示器',
+                  for (final source in host?.sources ?? const <HostSource>[])
+                    if (!config.usesNativeUdp || source.id != 'picker')
+                      source.id: source.label,
+                  if (config.usesNativeUdp && config.source == 'picker')
+                    'picker': '系统选屏（仅 WebRTC）'
+                  else if (config.source.isNotEmpty &&
+                      host?.sources.any(
+                            (source) => source.id == config.source,
+                          ) !=
+                          true)
+                    config.source: '之前的显示器暂不可用',
+                },
+                onChanged: canApply
+                    ? (value) => onReceiverChanged(
+                        config.withLanListener(source: value),
+                      )
+                    : null,
+                refreshLabel: '刷新显示器列表',
+                onRefresh: canApply ? host.refreshDevices : null,
+              ),
+            ),
           ],
           _toggle(
             '硬解优先',
@@ -539,63 +572,117 @@ class SettingsPage extends StatelessWidget {
   ) {
     final permissions = config.permissions;
     final incoming = permissions.incoming;
-    final clipboard = CollaborationCapability.clipboard.bit;
-    final receive = CollaborationCapability.fileDrop.bit;
-    final trustedOnly = config.approvalPolicy == ApprovalPolicy.trustedOnly;
+    final caps = incoming.capabilities;
+    final admission = config.approvalPolicy.desktopAdmission;
+    final legacy = config.approvalPolicy != admission;
+    final trustedOnly = admission == ApprovalPolicy.trustedOnly;
+    final files = caps & HostRequest.transferMask;
+    final restrictedFolder =
+        config.fileAccessScope == FileAccessScope.shareRoot &&
+        config.shareRoot.trim().isNotEmpty;
 
-    Future<void> setIncoming(bool control, int capabilities) =>
-        onReceiverChanged(
-          config.withLanListener(
-            permissions: DesktopPermissions(
-              outgoing: permissions.outgoing,
-              deviceAuthorization: permissions.deviceAuthorization,
-              incoming: SessionPermissions(
-                control: control,
-                capabilities: capabilities,
-              ),
-            ),
-          ),
-        );
+    // Only migrate legacy approval modes and device identity on a change to access
+    // settings. Loading, network refreshes and workspace resets keep the wire value.
+    Future<void> save(DesktopSettings next) => onReceiverChanged(
+      next.withLanListener(
+        approvalPolicy: next.approvalPolicy.desktopAdmission,
+        permissions: DesktopPermissions(
+          outgoing: next.permissions.outgoing,
+          incoming: next.permissions.incoming,
+          deviceAuthorization: true,
+          allowFileChanges: next.permissions.allowFileChanges,
+        ),
+      ),
+    );
 
-    Future<void> setCapability(int bits, bool allow) => setIncoming(
-      incoming.control,
-      allow ? incoming.capabilities | bits : incoming.capabilities & ~bits,
+    Future<void> applyAdmission(ApprovalPolicy value) => save(
+      config.withLanListener(
+        approvalPolicy: value,
+        permissions: legacy && value == admission
+            ? permissions.withIncoming(incoming, changes: true)
+            : permissions,
+      ),
+    );
+
+    Future<void> setIncoming(
+      bool control,
+      int capabilities, {
+      bool? filesEnabled,
+    }) => save(
+      config.withLanListener(
+        fileAccessScope: filesEnabled == true && !restrictedFolder
+            ? FileAccessScope.fullSystem
+            : null,
+        permissions: permissions.withIncoming(
+          SessionPermissions(control: control, capabilities: capabilities),
+          changes: filesEnabled,
+        ),
+      ),
+    );
+
+    Widget capability(
+      String label,
+      String description,
+      CollaborationCapability item,
+    ) => _receiverToggle(
+      label,
+      description,
+      value: caps & item.bit != 0,
+      onChanged: enabled
+          ? (allow) => setIncoming(
+              incoming.control,
+              allow ? caps | item.bit : caps & ~item.bit,
+            )
+          : null,
     );
 
     return [
-      _group('验证与接入审批', '验证方式与远程协助页联动。', [
+      _group('接入验证', '设备 ID 和局域网可分别设置连接密码。', [
         _VerificationModes(host),
         _row(
           '临时密码',
-          '分别管理设备 ID 和局域网的六位访问码。',
+          '刷新后，旧的临时密码立即失效。',
           NdButton(
             onPressed: enabled ? onTemporaryPassword : null,
             child: const Text('设置临时密码'),
           ),
         ),
         _row(
-          '被控接入审批策略',
-          config.approvalPolicy.description,
-          NdSelect<ApprovalPolicy>(
-            width: 216,
-            value: config.approvalPolicy,
-            options: {
-              for (final item in ApprovalPolicy.values) item: item.label,
-            },
-            onChanged: enabled
-                ? (value) {
-                    if (value != null && value != config.approvalPolicy) {
-                      onReceiverChanged(
-                        config.withLanListener(approvalPolicy: value),
-                      );
-                    }
-                  }
-                : null,
+          '连接确认方式',
+          config.accessNotice,
+          Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.end,
+            spacing: NdSpace.xs,
+            children: [
+              NdSelect<ApprovalPolicy>(
+                width: 216,
+                value: admission,
+                options: {
+                  for (final item in ApprovalPolicy.values)
+                    if (item == item.desktopAdmission) item: item.label,
+                },
+                onChanged: enabled
+                    ? (value) {
+                        if (value != null && value != config.approvalPolicy) {
+                          applyAdmission(value);
+                        }
+                      }
+                    : null,
+              ),
+              if (legacy)
+                NdButton(
+                  variant: NdButtonVariant.ghost,
+                  size: NdButtonSize.sm,
+                  onPressed: enabled ? () => applyAdmission(admission) : null,
+                  child: const Text('应用新策略'),
+                ),
+            ],
           ),
         ),
         _row(
           '可信设备',
-          '可查看和撤销远控、文件管理授权。文件管理设为「每次询问」时无法免确认。',
+          '查看或撤销已免确认的设备。',
           NdButton(
             onPressed: enabled && host != null
                 ? () => NdModal.show<void>(
@@ -606,131 +693,76 @@ class SettingsPage extends StatelessWidget {
             child: const Text('管理可信设备'),
           ),
         ),
-        _receiverToggle(
-          '连接时提供本机设备身份',
-          '本机作为主控时，向对方提供可识别本机的设备公钥，便于对方单独记住远控或文件权限。下次连接生效。',
-          value: permissions.deviceAuthorization,
-          onChanged: enabled
-              ? (value) => onReceiverChanged(
-                  config.withLanListener(
-                    permissions: DesktopPermissions(
-                      deviceAuthorization: value,
-                      incoming: incoming,
-                      outgoing: permissions.outgoing,
-                    ),
-                  ),
-                )
-              : null,
-        ),
-        _toggle(
-          '保存历史连接密码',
-          '保存连接成功输入过的密码，下次连接无需再次输入。',
-          'save_passwords',
-          fallback: true,
-        ),
       ]),
-      _group('本机被控权限', '接入审批可在下列权限范围内授权。', [
+      _group('来访权限', '选择对方连接后可以执行的操作。', [
         _receiverToggle(
           '允许远程键鼠控制',
-          '关闭后，来访者仅可观看屏幕，无法操作本机键鼠。',
+          '关闭后，对方只能查看画面，无法操作键盘和鼠标。',
           value: incoming.control,
           onChanged: enabled
               ? (allow) => setIncoming(
                   allow,
-                  allow
-                      ? incoming.capabilities
-                      : incoming.capabilities &
-                            ~CollaborationCapability.text.bit,
+                  allow ? caps : caps & ~CollaborationCapability.text.bit,
                 )
               : null,
         ),
         _receiverToggle(
-          '允许同步剪贴板',
-          '同步文字和图片。文件粘贴还需要远控传文件授权，关闭同步后仍能拖入文件。',
-          value: incoming.capabilities & clipboard != 0,
+          '允许文件传输',
+          files == 0
+              ? '开启后可收发文件，并可修改和删除${restrictedFolder ? '指定文件夹' : '全部可访问目录'}中的文件。'
+              : files != HostRequest.transferMask ||
+                    !permissions.allowFileChanges
+              ? '保留旧版文件权限。关闭后再开启将允许双向传输、覆盖、改名和删除。'
+              : trustedOnly
+              ? '仅限已授权的文件操作，暂停独立收件。'
+              : '允许收发文件，也允许在所选范围内覆盖、改名和删除。',
+          value: files != 0,
           onChanged: enabled
-              ? (allow) => setCapability(clipboard, allow)
+              ? (on) => setIncoming(
+                  incoming.control,
+                  on
+                      ? caps | HostRequest.transferMask
+                      : caps & ~HostRequest.transferMask,
+                  filesEnabled: on,
+                )
               : null,
         ),
-        _receiverToggle(
-          '允许接收文件',
-          trustedOnly
-              ? '仅可信设备模式下暂停独立收件。已信任设备的远控传文件权限可在「可信设备」中撤销。'
-              : '远控中可按次授权传文件，获准后直接保存到「基本设置」的接收位置，不开放目录浏览或删除。文件中心单独发送仍逐批确认。',
-          value: !trustedOnly && incoming.capabilities & receive != 0,
-          onChanged: enabled && !trustedOnly
-              ? (allow) => setCapability(receive, allow)
-              : null,
-        ),
+        if (files != 0)
+          _FileAccessSetting(
+            host: host,
+            config: config,
+            enabled: enabled,
+            onChanged: save,
+          ),
+        capability('允许同步剪贴板', '同步文字和图片。', CollaborationCapability.clipboard),
+        capability('允许共享系统声音', '让对方听到本机播放的声音。', CollaborationCapability.audio),
         _receiverToggle(
           '允许远程终端（PTY）',
-          trustedOnly ? '仅可信设备模式下，远程终端不可用。' : '仅适用于设备 ID 会话，每次终端接入均需单独授权。',
+          trustedOnly ? '仅允许可信设备连接时，远程终端不可用。' : '仅限设备 ID 连接，每次都需本机同意。',
           value: config.allowShell,
           onChanged: enabled && !trustedOnly
-              ? (allow) =>
-                    onReceiverChanged(config.withLanListener(allowShell: allow))
+              ? (allow) => save(config.withLanListener(allowShell: allow))
               : null,
         ),
       ]),
-      _group('隐私与锁屏', '控制远控期间及结束时的屏幕状态。', [
+      _group('隐私与防护', '管理屏幕状态和文件传输通知。', [
         _toggle(
-          '远控结束后自动锁定被控屏幕',
-          '新会话获得控制权限后默认开启，断开远控时自动锁定被控端屏幕。',
+          '远控结束后自动锁定屏幕',
+          '断开远控时，锁定被控电脑的屏幕。',
           WorkspacePreferences.lockRemoteOnDisconnectKey,
         ),
         if (NativeDesktop.supportsPreventSleep)
           _toggle(
-            '本机被控时屏幕常亮',
-            '被控制期间保持本机屏幕常亮，避免因息屏导致黑屏或连接中断。',
+            '本机被控时保持屏幕常亮',
+            '远程控制期间避免本机自动息屏。',
             WorkspacePreferences.keepScreenAwakeKey,
+            fallback: true,
           ),
-      ]),
-      if (host != null &&
-          defaultTargetPlatform == TargetPlatform.macOS &&
-          host.supportsMacPermissions)
-        Padding(
-          padding: const EdgeInsets.only(bottom: NdSpace.lg),
-          child: NdCard(child: MacPermissionPanel(host: host, settings: true)),
-        ),
-      _group('屏幕共享', '选择被控时共享的画面。', [
-        _row(
-          '初始共享显示器',
-          host?.sourceIssue ?? '新来访会话首先看到的画面。',
-          _receiverSelection(
-            value: config.source,
-            options: {
-              '': '自动选择显示器',
-              for (final source in host?.sources ?? const <HostSource>[])
-                if (!config.usesNativeUdp || source.id != 'picker')
-                  source.id: source.label,
-              if (config.usesNativeUdp && config.source == 'picker')
-                'picker': '系统选屏（仅 WebRTC）'
-              else if (config.source.isNotEmpty &&
-                  host?.sources.any((source) => source.id == config.source) !=
-                      true)
-                config.source: '之前的显示器暂不可用',
-            },
-            onChanged: enabled
-                ? (value) =>
-                      onReceiverChanged(config.withLanListener(source: value))
-                : null,
-            refreshLabel: '刷新显示器列表',
-            onRefresh: enabled ? host?.refreshDevices : null,
-          ),
-        ),
-      ]),
-      _group('文件传输', '仅接收文件无需共享目录。远程文件管理需要单独授权。', [
         _toggle(
-          '文件传入/传出时显示桌面提示',
-          '本机接收或被下载文件时在右下角显示进度与完成通知，支持一键中止。',
+          '传输文件时显示桌面通知',
+          '在本机查看传输进度，必要时可中止传输。',
           WorkspacePreferences.hostFileTransferNoticeKey,
           fallback: true,
-        ),
-        _AdvancedFileManagement(
-          host: host,
-          config: config,
-          enabled: enabled,
-          onChanged: onReceiverChanged,
         ),
       ]),
     ];
@@ -1178,10 +1210,14 @@ class SettingsPage extends StatelessWidget {
             child: const Text('恢复默认'),
           ),
         ],
-        child: const Text('恢复工作台偏好。设备记录、密码和本机接入配置会保留。'),
+        child: const Text('恢复工作台偏好。保留设备记录、密码、网络代理和本机接入配置。'),
       ),
     );
-    if (choice == true) await onSave(const WorkspacePreferences());
+    if (choice != true || !context.mounted) return;
+    // Clearing the proxy account would also remove its saved password.
+    await onSave(
+      WorkspacePreferences({'proxy': ?preferences.get<Map>('proxy')}),
+    );
   }
 
   Future<void> _record(BuildContext context, SessionShortcut? action) async {

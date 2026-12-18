@@ -348,51 +348,6 @@ class SessionToolActions {
     }
   }
 
-  List<Widget> fileItems({VoidCallback? onBrowse}) => [
-    if (session.info.canRequestQuickFiles && session.canControl)
-      NdMenuItem(
-        '申请本次传文件',
-        glyph: NdGlyph.upload,
-        hint: '请对方在连接状态栏中选择是否允许，获准后可直接拖入文件',
-        onPressed: () => _run((backend, viewer) async {
-          final generation = session.info.generation;
-          final response = await backend.remote(viewer, 'ask_quick_files');
-          if (session.viewer == viewer &&
-              session.info.generation == generation &&
-              !session.canSendQuickFiles) {
-            _notice(
-              response['ok'] != null
-                  ? '已申请，请对方在邻窗连接状态栏中选择是否允许。'
-                  : '未能提交申请，请联系对方。',
-            );
-          }
-        }),
-      ),
-    NdMenuItem(
-      '发送文件',
-      glyph: NdGlyph.upload,
-      hint: session.canSendQuickFiles
-          ? '选好即发送到对方收件目录，同名保留两份'
-          : '前往文件中心选择要发送的文件或文件夹',
-      onPressed: canOpenFileManager
-          ? () => openSessionSender(context, session)
-          : null,
-    ),
-    if (session.canSendQuickFiles)
-      NdMenuItem(
-        '发送文件夹',
-        glyph: NdGlyph.folder,
-        hint: '选择后直接发送，保留目录结构',
-        onPressed: () => openSessionSender(context, session, folder: true),
-      ),
-    NdMenuItem(
-      '浏览对方文件',
-      glyph: NdGlyph.folder,
-      hint: '在双栏窗口中浏览对方允许访问的目录',
-      onPressed: canOpenFileManager ? onBrowse ?? files : null,
-    ),
-  ];
-
   Future<void> copyRemoteInfo() async {
     final id = session.launch.address;
     final masked =

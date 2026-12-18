@@ -1852,7 +1852,7 @@ void main() {
         expect(tester.getSize(toolbar).width, 836);
         expect(tester.getSize(find.text(label)).width, lessThanOrEqualTo(104));
 
-        for (final name in ['返回', '传文件', '群控同步', '弹出独立窗口', '断开连接']) {
+        for (final name in ['返回', '文件传输', '群控同步', '弹出独立窗口', '断开连接']) {
           final control = find.descendant(
             of: toolbar,
             matching: find.byTooltip(name),

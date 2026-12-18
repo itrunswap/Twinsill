@@ -182,11 +182,15 @@ class _VerificationModes extends StatelessWidget {
     children: [
       for (final directory in [true, false])
         _SettingRow(
-          title: directory ? '设备 ID' : '局域网直连',
+          title: directory ? '设备 ID 验证方式' : '局域网验证方式',
           description: host?.hasSecurityPassword(directory) == true
               ? '已设置安全密码'
               : '尚未设置安全密码',
-          control: ConnectionModeMenu(host: host, directory: directory),
+          control: ConnectionModeMenu(
+            host: host,
+            directory: directory,
+            compactLabels: true,
+          ),
         ),
     ],
   );

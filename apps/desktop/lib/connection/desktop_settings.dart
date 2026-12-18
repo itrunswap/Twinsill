@@ -1,20 +1,25 @@
+import '../lan/native_collaboration.dart' show canWriteFiles;
 import 'directory_origin.dart';
 import 'session_permissions.dart';
 import 'transport_engine.dart';
 import 'video_quality.dart';
 
 enum ApprovalPolicy {
+  passwordAccess('password_access', '输入密码直接连接', '密码正确即可按下方权限远控和传文件。'),
   manual('manual', '手动同意', '每次连接由本机批准。'),
-  trustedDevices(
-    'trusted_devices',
-    '已信任设备免确认',
-    '可信设备可在 30 天内按已批准的权限接入，其他设备仍可申请批准。',
-  ),
-  password('password', '仅凭密码', '通过连接密码验证后可接入桌面。文件管理、收件和终端仍需单独确认。'),
-  trustedOnly('trusted_only', '仅可信设备', '只接受密码和设备身份均通过验证的可信设备，连接权限限于此前批准的范围。');
+  trustedDevices('trusted_devices', '每次连接需本机同意', '同意时可记住设备，30 天内已授权的操作免确认。'),
+  password('password', '密码直连，仅限桌面', '当前沿用旧版设置，仅远控免确认，传文件仍需本机同意。'),
+  trustedOnly('trusted_only', '仅允许可信设备连接', '仅已信任的设备可凭密码连接，权限限于此前批准的范围。');
 
   const ApprovalPolicy(this.value, this.label, this.description);
   final String value, label, description;
+
+  // Keep all five protocol values. Only project legacy modes for the settings UI.
+  ApprovalPolicy get desktopAdmission => switch (this) {
+    password => passwordAccess,
+    manual => trustedDevices,
+    _ => this,
+  };
 
   static ApprovalPolicy fromValue(Object? value) => values.firstWhere(
     (policy) => policy.value == value,
@@ -53,7 +58,7 @@ final class DesktopSettings {
     String shareRoot = '',
     FileAccessScope? fileAccessScope,
     bool allowShell = false,
-    this.approvalPolicy = ApprovalPolicy.manual,
+    this.approvalPolicy = ApprovalPolicy.passwordAccess,
     this.downloadRoot = '',
     this.quality = 'auto',
     this.fps = 30,
@@ -68,7 +73,7 @@ final class DesktopSettings {
        fileAccessScope =
            fileAccessScope ??
            (shareRoot == ''
-               ? FileAccessScope.askEachTime
+               ? FileAccessScope.fullSystem
                : FileAccessScope.shareRoot),
        allowShell = allowShell && approvalPolicy != ApprovalPolicy.trustedOnly;
 
@@ -155,6 +160,29 @@ final class DesktopSettings {
 
   String? activeDirectory(String defaultDirectory) =>
       normalizeDirectoryOrigin(useSelfHosted ? directory : defaultDirectory);
+
+  String get accessNotice {
+    final notice = switch (approvalPolicy) {
+      ApprovalPolicy.password =>
+        '${approvalPolicy.description}点击「应用新策略」或修改来访权限后，传文件也可凭密码直连。',
+      ApprovalPolicy.manual =>
+        '当前沿用旧版设置，每次连接都需本机同意。点击「应用新策略」或修改来访权限后，可信设备在已授权范围内免确认。',
+      _ => null,
+    };
+    if (notice == null) return approvalPolicy.description;
+    final ask =
+        fileAccessScope == FileAccessScope.askEachTime ||
+        fileAccessScope == FileAccessScope.shareRoot &&
+            shareRoot.trim().isEmpty;
+    final enableChanges =
+        canWriteFiles(permissions.incoming.capabilities) &&
+        !permissions.allowFileChanges;
+    return [
+      notice,
+      if (ask) '文件管理仍需逐次确认。',
+      if (enableChanges) '应用或重选当前策略还将允许覆盖、改名和删除文件。',
+    ].join();
+  }
 
   DesktopSettings withLanListener({
     bool? useSelfHosted,

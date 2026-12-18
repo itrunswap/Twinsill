@@ -361,7 +361,7 @@ void main() {
     await tester.pumpAndSettle();
     await prompt;
     expect(find.text('本机测试 (262 065 167)'), findsOneWidget);
-    expect(find.text('共享目录 · 读写'), findsOneWidget);
+    expect(find.text('共享目录 · 下载与新建'), findsOneWidget);
     expect(
       tester.getSize(find.byKey(const ValueKey('file-deck-header'))).height,
       38,
@@ -638,6 +638,71 @@ void main() {
     backend.grant = 0;
     expect(matching('verified'), isNull);
     expect(await manager.show(session), isFalse);
+  });
+
+  test('linked manager merges opens, survives closing the tab and expires with its parent', () async {
+    final backend = _Files()..grant |= 0x200;
+    final preview = _ViewerPreview()..statuses[7] = 9;
+    final desktop = _Desktop(backend, preview: preview);
+    final center = TransferCenter.withTransport(
+      backend.request,
+      backend.inspect,
+    );
+    final manager = FileSessionManager(
+      desktop,
+      center,
+      onEnded: (_) {},
+      localIdentity: () => (name: null, code: null),
+    );
+    addTearDown(center.dispose);
+    addTearDown(manager.dispose);
+    final source = _launch(77, video: true);
+    final first = manager.companion(source, 77);
+    final second = manager.companion(source, 77);
+    preview.statuses[7] = 2;
+    final linked = (await first)!;
+    expect(await second, same(linked));
+    linked.inWindow = true;
+    manager.windowClosed(7);
+    expect(await manager.companion(source, 77), same(linked));
+    expect(desktop.companionRequests, [77]);
+    expect(preview.stopped, isEmpty);
+    desktop.identities[77] = 'another-peer';
+    expect(
+      manager.reusableSessionFor(linked.target, identity: 'verified'),
+      isNull,
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 450));
+    expect(preview.stopped, [7]);
+    expect(manager.sessionFor(linked.target), isNull);
+  });
+
+  test('file center borrows only a live authenticated desktop generation and never stops it', () async {
+    final backend = _Files();
+    final preview = _ViewerPreview();
+    final desktop = _Desktop(backend, preview: preview)..quick = 1;
+    final center = TransferCenter.withTransport(
+      backend.request,
+      backend.inspect,
+    );
+    final manager = FileSessionManager(
+      desktop,
+      center,
+      onEnded: (_) {},
+      localIdentity: () => (name: null, code: null),
+    );
+    addTearDown(center.dispose);
+    final source = _launch(77, video: true);
+    expect(manager.quickDelivery(source, 77, 'different'), isNull);
+    final borrowed = manager.quickDelivery(source, 77, 'verified')!;
+    expect(manager.quickDelivery(source, 77, 'verified'), same(borrowed));
+    expect(borrowed.quickAuthorization!(), isTrue);
+    desktop.generation++;
+    expect(borrowed.quickAuthorization!(), isFalse);
+    desktop.quick = 0;
+    expect(manager.quickDelivery(source, 77, 'verified'), isNull);
+    manager.dispose();
+    expect(preview.stopped, isEmpty);
   });
 
   test('pending file approval cannot be joined by a different peer using the same address', () async {
@@ -978,10 +1043,14 @@ void main() {
 class _Desktop extends MenuDesktopFixture {
   _Desktop(_Files backend, {super.preview}) : super(collaboration: backend);
 
+  int generation = 0, quick = 0;
   final identities = <int, String>{};
   @override
-  DesktopInfo inspect(int viewer) =>
-      DesktopInfo(identity: identities[viewer] ?? 'verified');
+  DesktopInfo inspect(int viewer) => DesktopInfo(
+    identity: identities[viewer] ?? 'verified',
+    generation: generation,
+    quickFiles: quick,
+  );
 
   final companionRequests = <int>[];
   final explicitRequests = <int>[];

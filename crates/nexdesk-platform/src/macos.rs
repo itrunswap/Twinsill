@@ -33,7 +33,6 @@ unsafe extern "C" {
     fn CGGetActiveDisplayList(max_displays: u32, displays: *mut u32, count: *mut u32) -> i32;
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGRequestScreenCaptureAccess() -> bool;
-    fn CGRequestPostEventAccess() -> bool;
     fn CGEventCreate(source: *const c_void) -> *mut c_void;
     fn CGEventGetLocation(event: *const c_void) -> Point;
     fn CGEventSetLocation(event: *mut c_void, point: Point);
@@ -59,11 +58,24 @@ unsafe extern "C" {
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
+    static kAXTrustedCheckOptionPrompt: *const c_void;
     fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
+    static kCFBooleanTrue: *const c_void;
+    static kCFTypeDictionaryKeyCallBacks: c_void;
+    static kCFTypeDictionaryValueCallBacks: c_void;
+    fn CFDictionaryCreate(
+        allocator: *const c_void,
+        keys: *const *const c_void,
+        values: *const *const c_void,
+        count: isize,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> *const c_void;
     fn CFRelease(object: *const c_void);
 }
 
@@ -173,12 +185,28 @@ pub fn request_screen_recording() -> bool {
 }
 
 pub fn request_accessibility() -> bool {
-    if !accessibility_allowed() {
-        // SAFETY: Only called when the operator explicitly requests input.
-        // This may merely open a prompt. Verify trust independently below.
-        unsafe { CGRequestPostEventAccess() };
+    if accessibility_allowed() {
+        return true;
     }
-    accessibility_allowed()
+    // SAFETY: The key and value are CF objects. CoreFoundation's standard
+    // callbacks retain them until the dictionary is released below.
+    // AX borrows the dictionary for this call, even when the prompt is asynchronous.
+    unsafe {
+        let options = CFDictionaryCreate(
+            null(),
+            &raw const kAXTrustedCheckOptionPrompt,
+            &raw const kCFBooleanTrue,
+            1,
+            &raw const kCFTypeDictionaryKeyCallBacks,
+            &raw const kCFTypeDictionaryValueCallBacks,
+        );
+        if options.is_null() {
+            return false;
+        }
+        let trusted = AXIsProcessTrustedWithOptions(options);
+        CFRelease(options);
+        trusted
+    }
 }
 
 pub fn capture_display_ids() -> Option<Vec<u32>> {

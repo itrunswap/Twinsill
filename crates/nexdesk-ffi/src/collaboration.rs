@@ -54,6 +54,8 @@ pub(crate) struct Context {
 
 #[derive(Clone, Copy)]
 pub(crate) struct FileFeatures {
+    pub file_changes: bool,
+    pub manager: bool,
     pub stat_and_suspend: bool,
     pub cancel_reports_commit: bool,
 }
@@ -120,6 +122,8 @@ struct Info {
     control_upgrade: ControlUpgrade,
     #[serde(skip)]
     restore_quality: Option<Quality>,
+    #[serde(skip)]
+    file_hints: u64,
     capabilities: Option<Capabilities>,
     quality: Option<Quality>,
     media: Option<MediaStats>,
@@ -346,6 +350,8 @@ impl Context {
         self.install_link(Link {
             capabilities,
             file_features: FileFeatures {
+                file_changes: true,
+                manager: false,
                 stat_and_suspend: file_ops_v2,
                 cancel_reports_commit: file_ops_v2,
             },
@@ -586,6 +592,10 @@ impl Context {
                     });
                     if let Ok(mut info) = self.info.lock() {
                         info.capabilities = Some(capabilities);
+                        // Local toolbar hints above the 8-bit wire mask. Never
+                        // sent back as capabilities or used to authorize requests.
+                        info.file_hints = (u64::from(file_features.file_changes) << 8)
+                            | (u64::from(file_features.manager) << 9);
                     }
                     Attachment {
                         context: self.clone(),
@@ -1164,9 +1174,9 @@ pub extern "C" fn nexdesk_m3_toolbar_state(id: u64) -> u64 {
         let Ok(info) = context.info.lock() else {
             return 0;
         };
-        let grant = info
-            .capabilities
-            .map_or(0, |capabilities| u64::from(capabilities.bits()) + 1);
+        let grant = info.capabilities.map_or(0, |capabilities| {
+            (u64::from(capabilities.bits()) | info.file_hints) + 1
+        });
         (grant << 8) | u64::from(context.volume.load(Relaxed))
     })
 }

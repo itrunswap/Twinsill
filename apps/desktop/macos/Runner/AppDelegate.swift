@@ -78,8 +78,7 @@ class AppDelegate: FlutterAppDelegate {
   }
 
   override func applicationWillTerminate(_ notification: Notification) {
-    (mainFlutterWindow as? MainFlutterWindow)?.savePlacement()
-    (mainFlutterWindow as? MainFlutterWindow)?.closeHostNotices()
+    (mainFlutterWindow as? MainFlutterWindow)?.windowWillClose()
     DistributedNotificationCenter.default().removeObserver(
       self, name: Self.activateNotification, object: activationTarget)
   }

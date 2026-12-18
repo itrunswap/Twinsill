@@ -81,7 +81,9 @@ export PATH="$PWD/target/flutter-macos-release/bin:$PATH"
 bash tools/release/package-macos.sh
 ```
 
-输出在 `target/release-<版本号>/`，包括 `Twinsill.app` 的 ZIP 和独立 SHA-256 文件。首次作为被控端使用时，在「系统设置 → 隐私与安全性」授予屏幕录制和辅助功能权限。GitHub 预览包使用 ad hoc 签名，Gatekeeper 可能要求到「隐私与安全性」确认打开。用于正式分发时设置 `NEXDESK_MACOS_SIGN_IDENTITY` 和 `NEXDESK_NOTARY_PROFILE` 再执行同一脚本，完成 Developer ID 签名、公证和 stapling。[Apple 的应用打开说明](https://support.apple.com/102445)
+输出在 `target/release-<版本号>/`，包括 `Twinsill.app` 的 ZIP 和独立 SHA-256 文件。首次允许被控时，邻窗会引导开启屏幕录制。允许远程键鼠控制时还需开启辅助功能。选择「稍后设置」后，可点击远程协助页的「待授权」继续。授权后会自动检测并更新显示器列表。如果接收程序需要重启，邻窗会等来访请求和会话结束后自动处理。
+
+GitHub 预览包使用 ad hoc 签名，Gatekeeper 可能要求到「隐私与安全性」确认打开。用于正式分发时设置 `NEXDESK_MACOS_SIGN_IDENTITY` 和 `NEXDESK_NOTARY_PROFILE` 再执行同一脚本，完成 Developer ID 签名、公证和 stapling。[Apple 的应用打开说明](https://support.apple.com/102445)
 
 GitHub Actions 使用发行标签中的应用源码和本次工作流所在提交的打包脚本。发布前在签名后的包内启动接收程序，验证原生媒体初始化、凭据持久化和重启后的设备身份恢复。
 两种 macOS 架构由发行工作流同时打包。也可以单独运行 `Package macOS`，选择 `archive_only` 先验收，或选择 `verify_download` 检查已发布的包。

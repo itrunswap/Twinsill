@@ -99,6 +99,7 @@ impl Target {
             code,
             pin,
             DesktopRequest {
+                file_parent: None,
                 input: self.input,
                 resume: None,
                 capabilities: Some(self.capabilities),

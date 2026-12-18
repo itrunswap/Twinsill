@@ -141,6 +141,39 @@ impl DesktopOffer {
         }
     }
 
+    const CHANGES: &str = "a=x-nexdesk-file-changes:1";
+    const PARENT: &str = "a=x-nexdesk-file-parent:";
+
+    // Advertise only inside the authenticated offer. Old controllers cannot
+    // distinguish create-only from destructive writes, so grant them the former.
+    fn advertise_file_policy(&mut self, parent: Option<u64>) {
+        if let Some(at) = self.sdp.find("\nm=") {
+            let mut attributes = format!("{}\r\n", Self::CHANGES);
+            if let Some(parent) = parent {
+                attributes.push_str(&format!("{}{parent:016x}\r\n", Self::PARENT));
+            }
+            self.sdp.insert_str(at + 1, &attributes);
+        }
+    }
+
+    pub fn supports_file_changes(&self) -> bool {
+        session_lines(&self.sdp).any(|line| line == Self::CHANGES)
+    }
+
+    pub fn file_parent(&self) -> Result<Option<u64>, &'static str> {
+        let mut values =
+            session_lines(&self.sdp).filter_map(|line| line.strip_prefix(Self::PARENT));
+        let Some(value) = values.next() else {
+            return Ok(None);
+        };
+        if self.video_enabled || value.len() != 16 || values.next().is_some() {
+            return Err("invalid file parent");
+        }
+        u64::from_str_radix(value, 16)
+            .map(Some)
+            .map_err(|_| "invalid file parent")
+    }
+
     const FILE_ERRORS: &str = "a=x-nexdesk-file-errors:1";
     const APPROVAL_ERRORS: &str = "a=x-nexdesk-approval-errors:1";
 
@@ -198,7 +231,55 @@ pub struct DesktopAnswer {
     pub video_enabled: bool,
 }
 
+fn session_lines(sdp: &str) -> impl Iterator<Item = &str> {
+    sdp.lines().take_while(|line| !line.starts_with("m="))
+}
+
 impl DesktopAnswer {
+    const MANAGER: &str = "a=x-nexdesk-manager:";
+
+    pub fn advertise_file_policy(&mut self, changes: bool, manager: Option<(u64, Capabilities)>) {
+        if let Some(at) = self.sdp.find("\nm=") {
+            if !self.video_enabled
+                && changes
+                && self
+                    .capabilities
+                    .is_some_and(|c| c.includes(Capabilities::FILE_WRITE))
+            {
+                self.sdp
+                    .insert_str(at + 1, &format!("{}\r\n", DesktopOffer::CHANGES));
+            } else if self.video_enabled
+                && self.grant == Grant::Control
+                && let Some((id, caps)) = manager
+            {
+                self.sdp.insert_str(
+                    at + 1,
+                    &format!("{}{id:016x}:{}\r\n", Self::MANAGER, caps.bits()),
+                );
+            }
+        }
+    }
+
+    fn manager(&self) -> Option<(u64, Capabilities)> {
+        if !self.video_enabled || self.grant != Grant::Control {
+            return None;
+        }
+        let mut entries =
+            session_lines(&self.sdp).filter_map(|line| line.strip_prefix(Self::MANAGER));
+        let (key, bits) = entries.next()?.split_once(':')?;
+        let caps = Capabilities::from_bits(bits.parse().ok()?)?;
+        if entries.next().is_some()
+            || key.len() != 16
+            || !caps.any_files()
+            || !Capabilities::FILE_READ
+                .with(Capabilities::FILE_WRITE)
+                .includes(caps)
+        {
+            return None;
+        }
+        Some((u64::from_str_radix(key, 16).ok()?, caps))
+    }
+
     // A rejection must not simultaneously contain a grant or a proposed
     // transport. In particular an ambiguous reply cannot start a new offer.
     fn rejection_only(&self, ext: &TransportCapabilities) -> bool {
@@ -340,6 +421,41 @@ mod file_profile_tests {
     }
 
     #[test]
+    fn desktop_manager_requires_unambiguous_session_attributes() {
+        let mut offer: DesktopOffer = serde_json::from_str(
+            r#"{"sdp":"v=0\r\nm=application\r\n","request_input":false,"resume":null}"#,
+        )
+        .unwrap();
+        offer.video_enabled = false;
+        assert_eq!(offer.file_parent(), Ok(None));
+        assert!(!offer.supports_file_changes());
+        offer.advertise_file_policy(Some(123));
+        assert!(offer.supports_file_changes());
+        assert_eq!(offer.file_parent(), Ok(Some(123)));
+        offer.video_enabled = true;
+        assert!(offer.file_parent().is_err());
+        offer.video_enabled = false;
+        offer.advertise_file_policy(Some(123));
+        assert!(offer.file_parent().is_err());
+        let mut answer = DesktopAnswer {
+            sdp: "v=0\r\nm=application\r\n".into(),
+            grant: Grant::Control,
+            video_enabled: true,
+            resume: String::new(),
+            capabilities: None,
+            remote: None,
+        };
+        let hint = Some((123, Capabilities::FILE_READ));
+        answer.advertise_file_policy(false, hint);
+        assert_eq!(answer.manager(), hint);
+        answer.grant = Grant::View;
+        assert_eq!(answer.manager(), None);
+        answer.grant = Grant::Control;
+        answer.advertise_file_policy(false, hint);
+        assert_eq!(answer.manager(), None);
+    }
+
+    #[test]
     fn quick_files_is_scoped_to_a_control_offer() {
         let mut offer:DesktopOffer=serde_json::from_str(
             r#"{"sdp":"v=0\r\nm=application\r\n","request_input":true,"resume":null,"capabilities":51}"#
@@ -434,6 +550,8 @@ pub struct ConnectedDesktop {
     pub resume: Zeroizing<String>,
     pub capabilities: Option<Capabilities>,
     pub file_ops_v2: bool,
+    pub file_changes: bool,
+    pub manager: Option<(u64, Capabilities)>,
     pub cancel_reports_commit: bool,
 }
 
@@ -447,6 +565,7 @@ pub struct DesktopConnection {
 
 #[derive(Clone, Copy)]
 pub struct DesktopRequest<'a> {
+    pub file_parent: Option<u64>,
     pub delivery: &'a [(String, Option<u64>)],
     pub input: bool,
     pub resume: Option<&'a str>,
@@ -884,6 +1003,7 @@ fn protect_desktop(
         video_enabled: options.video_enabled,
     };
     offer.advertise_quick_files();
+    offer.advertise_file_policy(options.file_parent);
     offer.advertise_file_errors();
     offer.advertise_approval_errors();
     if (options.capabilities.is_some_and(Capabilities::any_files) || offer.requests_quick_files())
@@ -983,6 +1103,12 @@ async fn finish_desktop(
     };
     Ok(ConnectedDesktop {
         credential,
+        file_changes: !answer.video_enabled
+            && answer
+                .capabilities
+                .is_some_and(|c| c.includes(Capabilities::FILE_WRITE))
+            && answer.advertises(DesktopOffer::CHANGES),
+        manager: answer.manager(),
         file_ops_v2: answer.advertises(DesktopAnswer::FILE_OPS_V2),
         cancel_reports_commit: answer.advertises(DesktopAnswer::CANCEL_RESULT),
         connection: DesktopConnection {
@@ -1201,6 +1327,7 @@ mod tests {
         let host = HostPairing::enroll(&AccessCode::parse(code)?)?;
         let controller = ControllerKey::from_pkcs8(&ControllerKey::generate()?)?;
         let options = DesktopRequest {
+            file_parent: None,
             input: true,
             resume: None,
             capabilities: Some(Capabilities::default()),

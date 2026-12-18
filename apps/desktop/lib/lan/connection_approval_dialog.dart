@@ -16,10 +16,13 @@ class ConnectionApprovalDialog extends StatefulWidget {
     required this.request,
     required this.onDecision,
     this.onSaveTo,
+    this.simple = false,
+    this.allowFileChanges = false,
     this.onQuickFiles,
   });
 
   final HostRequest request;
+  final bool simple, allowFileChanges;
   final ValueChanged<QuickFiles>? onQuickFiles;
   final ValueChanged<String>? onSaveTo;
   final void Function(String decision, int capabilities, bool remember)
@@ -190,7 +193,11 @@ class _ConnectionApprovalDialogState extends State<ConnectionApprovalDialog> {
               if (read) const Text('只读可查看目录和下载文件。'),
               if (write)
                 Text(
-                  read
+                  !widget.allowFileChanges
+                      ? (read
+                            ? '允许创建文件夹和上传新文件，不能覆盖、重命名或删除已有文件。'
+                            : '只能浏览和上传新文件、新建文件夹，不能下载、覆盖、重命名或删除。')
+                      : read
                       ? '读写还可新建、上传、覆盖、重命名和永久删除文件。'
                       : '写入可查看目录、新建、上传、覆盖、重命名和永久删除文件，不能下载。',
                   style: TextStyle(color: context.nd.dangerText),
@@ -251,7 +258,15 @@ class _ConnectionApprovalDialogState extends State<ConnectionApprovalDialog> {
         spacing: NdSpace.md,
         children: [
           Text('${request.peer} 请求连接$scope。'),
-          if (request.canControl)
+          if (widget.simple && request.canControl)
+            Text(
+              quick == QuickFiles.off
+                  ? '允许后可操作本机键鼠。'
+                  : quick == QuickFiles.both
+                  ? '允许后可控制本机、发送文件并取回本次复制的文件。'
+                  : '允许后可控制本机并向本机发送文件。',
+            )
+          else if (request.canControl)
             Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               spacing: NdSpace.xs,
@@ -260,7 +275,8 @@ class _ConnectionApprovalDialogState extends State<ConnectionApprovalDialog> {
                 Text(permissions.summary),
               ],
             ),
-          if (request.canControl &&
+          if (!widget.simple &&
+              request.canControl &&
               request.quickLimit != QuickFiles.off &&
               widget.onQuickFiles != null) ...[
             NdSelect<QuickFiles>(

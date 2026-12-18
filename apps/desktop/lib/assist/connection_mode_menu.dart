@@ -161,10 +161,18 @@ class _SecurityPasswordDialogState extends State<SecurityPasswordDialog> {
 }
 
 class ConnectionModeMenu extends StatelessWidget {
-  const ConnectionModeMenu({super.key, this.host, required this.directory});
+  const ConnectionModeMenu({
+    super.key,
+    this.host,
+    required this.directory,
+    this.compactLabels = false,
+  });
 
   final HostController? host;
-  final bool directory;
+  final bool directory, compactLabels;
+
+  String _label(ConnectionPasswordMode mode) =>
+      mode == ConnectionPasswordMode.both ? '两者均可' : mode.shortLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -182,14 +190,14 @@ class ConnectionModeMenu extends StatelessWidget {
             controller.isOpen ? controller.close() : controller.open(),
         trailing: const NdIcon(NdGlyph.chevronDown, size: 16),
         child: Text(
-          '连接模式-${current.shortLabel}',
+          compactLabels ? _label(current) : '连接模式-${current.shortLabel}',
           overflow: TextOverflow.ellipsis,
         ),
       ),
       items: [
         for (final mode in ConnectionPasswordMode.values)
           NdMenuItem(
-            mode.label,
+            compactLabels ? _label(mode) : mode.label,
             selected: current == mode,
             onPressed: () => _changeMode(context, host, directory, mode),
           ),
