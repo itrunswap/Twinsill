@@ -203,12 +203,12 @@ void main() {
 
       await tester.tap(find.text('添加文件'));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('file-center-mode-address')));
-      await tester.pumpAndSettle();
       final input = find.byKey(const ValueKey('file-center-target'));
       final send = find.byKey(const ValueKey('file-center-confirm-send'));
       await tester.enterText(input, '192.168.0.7:53980');
       await tester.pumpAndSettle();
+      expect(find.byType(NdDeviceCollection), findsOneWidget);
+      expect(find.byType(NdViewModeToggle), findsOneWidget);
 
       Future<void> connect() async {
         await tester.ensureVisible(send);
@@ -714,7 +714,7 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.text('添加文件'));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('添加文件夹'));
+        await tester.tap(find.widgetWithText(NdButton, '文件夹'));
         await tester.pumpAndSettle();
         expect(find.text('sample.txt'), findsOneWidget);
         expect(find.text('Other'), findsOneWidget);
@@ -725,7 +725,7 @@ void main() {
         await tester.tap(remove);
         await tester.pumpAndSettle();
         expect(find.text('sample.txt'), findsNothing);
-        await tester.tap(find.text('添加文件'));
+        await tester.tap(find.widgetWithText(NdButton, '文件'));
         await tester.pumpAndSettle();
         final recipients = [
           for (final device

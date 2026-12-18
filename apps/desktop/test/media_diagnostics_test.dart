@@ -336,7 +336,7 @@ void main() {
     await _tap(tester, '已静音');
     expect(session.volume, 45);
     expect(find.text('真彩 4:4:4'), findsNothing);
-    expect(find.text('移入屏幕墙监看'), findsNothing);
+    expect(find.text('在屏幕墙中显示'), findsNothing);
     expect(find.byTooltip('被控端版本不支持会话锁屏。'), findsOneWidget);
     expect(session.collaboration.diagnosticCalls, 0);
     expect(tester.takeException(), isNull);
@@ -353,7 +353,7 @@ void main() {
     await _showPopovers(tester, session);
     await _tap(tester, '打开安全状态');
     expect(find.text('DTLS / SRTP 已加密'), findsOneWidget);
-    expect(find.text('移入屏幕墙监看'), findsNothing);
+    expect(find.text('在屏幕墙中显示'), findsNothing);
     expect(find.byTooltip('需要被控端授予键鼠控制权限。'), findsOneWidget);
     final lock = tester.widget<NdSwitch>(
       find.byKey(const ValueKey('session-lock-on-disconnect')),

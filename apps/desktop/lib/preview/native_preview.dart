@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi' as ffi;
 
@@ -40,6 +41,12 @@ interface class NativePreview {
             'nexdesk_m1_status',
           ),
       _visibility = _videoVisibility(library),
+      _retain = _viewerOperation(library, 'nexdesk_m2_retain_viewer'),
+      _release = _viewerOperation(library, 'nexdesk_m2_release_viewer'),
+      _subscriptions =
+          library.providesSymbol('nexdesk_m1_subscribe_frames') &&
+          library.providesSymbol('nexdesk_m1_unsubscribe_frames') &&
+          library.providesSymbol('nexdesk_m2_subscription_visible'),
       _sharpness = library.providesSymbol('nexdesk_m1_set_sharpness')
           ? library.lookupFunction<
               ffi.Bool Function(ffi.Uint64, ffi.Uint16),
@@ -61,7 +68,32 @@ interface class NativePreview {
   final void Function(int) _disconnect;
   final int Function(int) _status, _size, _presented, _textureWait;
   final bool Function(int, bool)? _visibility;
+  final bool Function(int)? _retain, _release;
+  final bool _subscriptions;
   final bool Function(int, int)? _sharpness;
+  late final _votes = TextureVisibility(_textureChannel, fallback: _visibility);
+
+  static bool Function(int)? _viewerOperation(
+    ffi.DynamicLibrary library,
+    String name,
+  ) => library.providesSymbol(name)
+      ? library
+            .lookupFunction<ffi.Bool Function(ffi.Uint64), bool Function(int)>(
+              name,
+            )
+      : null;
+
+  // Old libraries have one callback slot. Never overwrite another engine's view.
+  bool retain(int viewer) =>
+      _subscriptions && _release != null && (_retain?.call(viewer) ?? false);
+
+  bool release(int viewer) {
+    if (_release case final release?) return release(viewer);
+    _disconnect(viewer);
+    return true;
+  }
+
+  void forceDisconnect(int viewer) => _disconnect(viewer);
 
   bool setSharpness(int viewer, int percent) =>
       percent >= 0 &&
@@ -116,7 +148,10 @@ interface class NativePreview {
     void Function(int)? onFallback,
   }) async {
     if (onFallback != null) {
-      _textureChanges[viewer] = onFallback;
+      _textureChanges[viewer] = (id) {
+        if (_subscriptions) _votes.attach(viewer, id);
+        onFallback(id);
+      };
       _installTextureHandler();
     }
     try {
@@ -125,7 +160,11 @@ interface class NativePreview {
         'library': _libraryPath,
         'accelerated': accelerated,
       });
-      if (texture == null) _textureChanges.remove(viewer);
+      if (texture == null) {
+        _textureChanges.remove(viewer);
+      } else {
+        if (_subscriptions) _votes.attach(viewer, texture);
+      }
       return texture;
     } catch (_) {
       _textureChanges.remove(viewer);
@@ -135,10 +174,14 @@ interface class NativePreview {
 
   Future<int?> setRenderingAcceleration(int viewer, bool enabled) async {
     try {
-      return await _textureChannel.invokeMethod<int>('renderAcceleration', {
-        'viewer': viewer,
-        'accelerated': enabled,
-      });
+      final texture = await _textureChannel.invokeMethod<int>(
+        'renderAcceleration',
+        {'viewer': viewer, 'accelerated': enabled},
+      );
+      if (texture != null && _subscriptions && _votes.attached(viewer)) {
+        _votes.attach(viewer, texture);
+      }
+      return texture;
     } on PlatformException {
       return null;
     } on MissingPluginException {
@@ -149,8 +192,13 @@ interface class NativePreview {
   Future<void> setFullscreen(bool enabled) =>
       _textureChannel.invokeMethod<void>('fullscreen', enabled);
 
-  void setVideoVisible(int viewer, bool visible) =>
+  void setVideoVisible(int viewer, bool visible) {
+    if (_subscriptions) {
+      _votes.setVisible(viewer, visible);
+    } else {
       _visibility?.call(viewer, visible);
+    }
+  }
 
   static Future<String?> selectDirectory() =>
       _textureChannel.invokeMethod<String>('selectDirectory');
@@ -205,11 +253,12 @@ interface class NativePreview {
   }
 
   Future<void> stop(int viewer) async {
-    _disconnect(viewer);
+    forceDisconnect(viewer);
     await detachTexture(viewer);
   }
 
   Future<void> detachTexture(int viewer) async {
+    if (_subscriptions) _votes.detach(viewer);
     _textureChanges.remove(viewer);
     try {
       await _textureChannel.invokeMethod<void>('detach', viewer);
@@ -253,6 +302,51 @@ interface class NativePreview {
     final buffer = arena<ffi.Uint8>(bytes.length);
     buffer.asTypedList(bytes.length).setAll(0, bytes);
     return buffer;
+  }
+}
+
+/// Engine-local visibility votes. The same viewer can have unrelated texture
+/// IDs in the deck and wall. A vote may arrive before attachment completes.
+final class TextureVisibility {
+  TextureVisibility(this._channel, {this.fallback});
+
+  final MethodChannel _channel;
+  final bool Function(int, bool)? fallback;
+  final _textures = <int, int>{};
+  final _visible = <int, bool>{};
+
+  bool attached(int viewer) => _textures.containsKey(viewer);
+
+  void attach(int viewer, int texture) {
+    _textures[viewer] = texture;
+    setVisible(viewer, _visible[viewer] ?? true);
+  }
+
+  void detach(int viewer) {
+    _textures.remove(viewer);
+    _visible.remove(viewer);
+  }
+
+  void setVisible(int viewer, bool visible) {
+    _visible[viewer] = visible;
+    if (_textures[viewer] case final texture?) {
+      unawaited(_vote(viewer, texture, visible));
+    }
+  }
+
+  Future<void> _vote(int viewer, int texture, bool visible) async {
+    try {
+      await _channel.invokeMethod<bool>('setSubscriptionVisible', {
+        'textureId': texture,
+        'visible': visible,
+      });
+    } on MissingPluginException {
+      if (_textures[viewer] == texture && _visible[viewer] == visible) {
+        fallback?.call(viewer, visible);
+      }
+    } on PlatformException {
+      // A detached texture must not change another engine's video demand.
+    }
   }
 }
 

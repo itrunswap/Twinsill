@@ -160,7 +160,7 @@ class _DevicesPageState extends State<DevicesPage> {
       widget.onExternalWall?.call(entry.device) == true;
 
   NdBadge? _sessionBadge(_DeviceEntry entry, WallSession? session) =>
-      switch (session?.inWindow) {
+      switch (session?.inDeck) {
         true => const NdBadge('会话中', tone: NdBadgeTone.green),
         false => const NdBadge('屏幕墙', tone: NdBadgeTone.blue),
         null when _external(entry) => const NdBadge(
@@ -173,6 +173,7 @@ class _DevicesPageState extends State<DevicesPage> {
   String _status(_DeviceEntry entry, WallSession? session) {
     if (entry.nearby != null ||
         _external(entry) ||
+        session?.inDeck == true ||
         session?.ready == true ||
         _fileConnected(entry)) {
       return '在线';
@@ -463,7 +464,7 @@ class _DevicesPageState extends State<DevicesPage> {
         online: _status(entry, session) == '在线',
         selected: active?.target == entry.target,
         onSelect: () => _select(entry.target),
-        onQuickConnect: widget.connecting || session?.handoff == true
+        onQuickConnect: widget.connecting
             ? null
             : () =>
                   widget.onConnect(entry.device, DeviceConnectionMode.control),
@@ -483,7 +484,7 @@ class _DevicesPageState extends State<DevicesPage> {
     final status = _status(entry, session);
     final sessionBadge = _sessionBadge(entry, session);
     final device = entry.device;
-    final idle = !widget.connecting && session?.handoff != true;
+    final idle = !widget.connecting;
     return _WorkbenchDevice(
       key: ValueKey(('devices-item', entry.target)),
       entry: entry,
@@ -496,7 +497,7 @@ class _DevicesPageState extends State<DevicesPage> {
       control: idle
           ? () => widget.onConnect(device, DeviceConnectionMode.control)
           : null,
-      view: idle && session?.inWindow != true
+      view: idle && session?.inDeck != true
           ? () => widget.onConnect(device, DeviceConnectionMode.view)
           : null,
       files: widget.connecting || !widget.canRequestFiles
@@ -619,8 +620,8 @@ class _DevicesPageState extends State<DevicesPage> {
         final terminal = session == null
             ? null
             : SessionToolActions(context, session);
-        final idle = !widget.connecting && session?.handoff != true;
-        final onWall = _external(entry) || session != null && !session.inWindow;
+        final idle = !widget.connecting;
+        final onWall = _external(entry) || session?.inWall == true;
         return _details([
           _DeviceHero(
             name: entry.name,
@@ -660,7 +661,7 @@ class _DevicesPageState extends State<DevicesPage> {
             ),
           ),
           _DeviceConnections(
-            inWindow: session?.inWindow == true,
+            inDeck: session?.inDeck == true,
             onWall: onWall,
             idle: idle,
             canRequestFiles: !widget.connecting && widget.canRequestFiles,

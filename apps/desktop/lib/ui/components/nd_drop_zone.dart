@@ -10,6 +10,8 @@ class NdDropZone extends StatelessWidget {
   const NdDropZone.inline({
     super.key,
     required this.label,
+    this.subtitle,
+    this.minHeight,
     this.onPressed,
     this.highlighted = false,
     this.actions = const [],
@@ -17,11 +19,15 @@ class NdDropZone extends StatelessWidget {
 
   const NdDropZone.overlay({super.key, required this.label})
     : _overlay = true,
+      subtitle = null,
+      minHeight = null,
       highlighted = true,
       onPressed = null,
       actions = const [];
 
   final String label;
+  final String? subtitle;
+  final double? minHeight;
   final VoidCallback? onPressed;
   final List<Widget> actions;
   final bool highlighted, _overlay;
@@ -41,15 +47,51 @@ class NdDropZone extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             spacing: NdSpace.sm,
             children: [
-              NdIcon(
-                NdGlyph.uploadCloud,
-                size: NdSpace.xxl,
-                color: palette.accentText,
-              ),
-              Text(
-                label,
-                style: NdTextStyle.label.copyWith(color: palette.text),
-                textAlign: TextAlign.center,
+              if (_overlay)
+                NdIcon(
+                  NdGlyph.uploadCloud,
+                  size: NdSpace.xxl,
+                  color: palette.accentText,
+                )
+              else
+                AnimatedScale(
+                  scale: active ? 1.05 : 1,
+                  duration: NdMotion.feedback,
+                  curve: NdMotion.ease,
+                  child: Container(
+                    width: 44,
+                    height: 44,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: palette.accentSoft,
+                      borderRadius: BorderRadius.circular(NdRadius.lg),
+                    ),
+                    child: NdIcon(
+                      NdGlyph.uploadCloud,
+                      size: 22,
+                      color: palette.accentText,
+                    ),
+                  ),
+                ),
+              Column(
+                mainAxisSize: MainAxisSize.min,
+                spacing: NdSpace.xs,
+                children: [
+                  Text(
+                    label,
+                    style: (_overlay ? NdTextStyle.label : NdTextStyle.heading)
+                        .copyWith(color: palette.text),
+                    textAlign: TextAlign.center,
+                  ),
+                  if (subtitle case final text?)
+                    Text(
+                      text,
+                      style: NdTextStyle.caption.copyWith(
+                        color: palette.textSecondary,
+                      ),
+                      textAlign: TextAlign.center,
+                    ),
+                ],
               ),
               if (actions.isNotEmpty)
                 Wrap(
@@ -67,10 +109,13 @@ class NdDropZone extends StatelessWidget {
         ? IgnorePointer(child: surface(true))
         : NdTappable(
             onPressed: onPressed,
-            builder: (context, states) => surface(
-              highlighted ||
-                  states.contains(WidgetState.hovered) ||
-                  states.contains(WidgetState.focused),
+            builder: (context, states) => ConstrainedBox(
+              constraints: BoxConstraints(minHeight: minHeight ?? 0),
+              child: surface(
+                highlighted ||
+                    states.contains(WidgetState.hovered) ||
+                    states.contains(WidgetState.focused),
+              ),
             ),
           );
   }

@@ -64,8 +64,6 @@ typedef FileCenterConnect = Future<FileSession?> Function(
   FileCenterBatch? batch,
 });
 
-enum _SendMode { devices, address }
-
 /// A fresh user action, including a second request for the same device.
 final class FileRecipientRequest {
   FileRecipientRequest(this.target);
@@ -113,7 +111,6 @@ class _TransferPageState extends State<TransferPage> {
   final _paths = <String, bool>{};
   final _selected = <SessionTarget>{};
   late final _history = TransferHistory(widget.files.native);
-  _SendMode _mode = _SendMode.devices;
   _DeviceFilter _filter = _DeviceFilter.all;
   bool _listView = false;
   bool _queueOpen = false;
@@ -135,9 +132,7 @@ class _TransferPageState extends State<TransferPage> {
     if (target == null) return;
     final hasOtherDraft =
         _paths.isNotEmpty &&
-        (_mode == _SendMode.address
-            ? _address.text.trim().isNotEmpty
-            : _selected.any((item) => item != target));
+        (_trimmedAddress.isNotEmpty || _selected.any((item) => item != target));
     if (_busy || hasOtherDraft) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _notice(
@@ -148,7 +143,7 @@ class _TransferPageState extends State<TransferPage> {
       });
       return;
     }
-    _mode = _SendMode.devices;
+    _address.clear();
     _filter = _DeviceFilter.all;
     _queueOpen = false;
     _showHistory = false;
@@ -237,45 +232,96 @@ class _TransferPageState extends State<TransferPage> {
     }
   }
 
-  Iterable<FileCenterDevice> get _recipients =>
-      widget.devices.where((item) => _selected.contains(item.target));
+  Future<void> _pasteAddress() async {
+    final recipient = widget.recipient;
+    try {
+      final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text
+          ?.trim();
+      if (!mounted ||
+          _busy ||
+          widget.recipient != recipient ||
+          _address.text.isNotEmpty ||
+          text == null ||
+          text.isEmpty) {
+        return;
+      }
+      setState(() {
+        _address.value = TextEditingValue(
+          text: text,
+          selection: TextSelection.collapsed(offset: text.length),
+        );
+      });
+    } on PlatformException {
+      _notice('无法读取剪贴板。');
+    }
+  }
+
+  Iterable<FileCenterDevice> get _recipients => widget.devices.where(
+    (item) => item.canSelect && _selected.contains(item.target),
+  );
+
+  String get _trimmedAddress => _address.text.trim();
+
+  FileCenterDevice? get _matchingRecipient {
+    final input = _trimmedAddress.toLowerCase();
+    if (input.isEmpty || _selected.isEmpty) return null;
+    final whitespace = RegExp(r'\s+');
+    String compact(String value) =>
+        value.replaceAll(whitespace, '').toLowerCase();
+    final address = compact(input);
+    final names = {input, address};
+    for (final item in _recipients) {
+      final display = item.display;
+      if (compact(item.device.address) == address ||
+          compact(display.code) == address ||
+          names.contains(display.title.toLowerCase()) ||
+          names.contains(display.hostName?.toLowerCase())) {
+        return item;
+      }
+    }
+    return null;
+  }
+
+  bool get _addressDuplicate => _matchingRecipient != null;
+  bool get _hasUniqueAddress =>
+      _trimmedAddress.isNotEmpty && !_addressDuplicate;
+  int get _targetCount => _selected.length + (_hasUniqueAddress ? 1 : 0);
 
   bool get _canSend =>
       !_busy &&
       widget.transfers.available &&
       _paths.isNotEmpty &&
-      (_mode == _SendMode.address
-          ? _address.text.trim().isNotEmpty
-          : _recipients.any((item) => item.canSelect));
+      _targetCount > 0;
 
   Future<void> _send() async {
     if (!_canSend) return;
-    final deviceMode = _mode == _SendMode.devices;
-    final recipients = _recipients.where((item) => item.canSelect).toList();
-    final expected = deviceMode ? recipients.length : 1;
+    final recipients = _recipients.toList();
+    final address = _hasUniqueAddress ? _trimmedAddress : null;
+    final matched = address == null ? _matchingRecipient : null;
+    final expected = recipients.length + (address == null ? 0 : 1);
     final batch = (
       paths: Map<String, bool>.unmodifiable(_paths),
       conflict: _conflict,
     );
     final sessions = <FileSession>[];
+    FileSession? addressSession;
     final manager = widget.files;
     setState(() => _sending = true);
     try {
-      if (deviceMode) {
-        for (final item in recipients) {
-          final session = await widget.connectDevice(
-            item.device,
-            openWindow: false,
-            batch: batch,
-          );
-          if (session != null) sessions.add(session);
-          if (!mounted) return;
-        }
-      } else {
-        final session = await widget.connectAddress(
-          _address.text.trim(),
-          batch,
+      for (final item in recipients) {
+        final session = await widget.connectDevice(
+          item.device,
+          openWindow: false,
+          batch: batch,
         );
+        if (session != null) sessions.add(session);
+        // A matching input shares the selected device's result on retry.
+        if (item == matched) addressSession = session;
+        if (!mounted) return;
+      }
+      if (address != null) {
+        final session = await widget.connectAddress(address, batch);
+        addressSession = session;
         if (session != null) sessions.add(session);
         if (!mounted) return;
       }
@@ -304,12 +350,14 @@ class _TransferPageState extends State<TransferPage> {
         },
       );
       setState(() {
-        if (deviceMode) {
-          _selected.removeAll(ready.map((session) => session.target));
-        } else {
+        _selected.removeAll(ready.map((session) => session.target));
+        if (addressSession != null && ready.contains(addressSession)) {
           _address.clear();
         }
-        if (!deviceMode || _selected.isEmpty) _paths.clear();
+        if (_selected.isEmpty &&
+            (address == null || _trimmedAddress != address)) {
+          _paths.clear();
+        }
       });
       final remaining = expected - ready.length;
       _notice(
@@ -469,11 +517,7 @@ class _TransferPageState extends State<TransferPage> {
       final width = size.maxWidth;
       final inset = fileCenterInset(width);
       final contentWidth = width - 2 * inset;
-      final targetCount = _mode == _SendMode.devices
-          ? _selected.length
-          : _address.text.trim().isEmpty
-          ? 0
-          : 1;
+      final targetCount = _targetCount;
       return ListenableBuilder(
         listenable: widget.transfers,
         child: Padding(
@@ -484,7 +528,7 @@ class _TransferPageState extends State<TransferPage> {
           final tasks = widget.transfers.tasks;
           final split = tasks.isNotEmpty
               ? contentWidth < 580
-              : contentWidth < 390 && targetCount > 0;
+              : contentWidth < 440 && targetCount > 0;
           final footerHeight = split ? TransferPage.maxFooterHeight : 64.0;
           final queueVisible = _queueOpen && tasks.isNotEmpty;
           return Stack(
@@ -542,53 +586,57 @@ class _TransferPageState extends State<TransferPage> {
         devices.insert(0, devices.removeAt(index));
       }
     }
-    final controls = [
-      WindowFileDrop(
-        key: const ValueKey('file-center-drop'),
-        enabled: widget.active && !_busy,
-        onDrop: (paths) => unawaited(_drop(paths)),
-        builder: (_, hovering) => _StagingBand(
-          hovering: hovering,
-          busy: _busy,
-          paths: _paths,
-          pick: _pick,
-          remove: (path) => setState(() => _paths.remove(path)),
-          clear: () => setState(_paths.clear),
-        ),
-      ),
-      _toolbar(),
-    ];
     final gap = width >= 580 ? NdSpace.lg : NdSpace.md;
-    // Keep the search field mounted across empty/non-empty results. Very
-    // small windows use one scrollable instead of nesting two viewports.
-    final compact = height < (width < 560 ? 420 : 340) || width < 340;
-    final Widget content;
-    if (_mode == _SendMode.address) {
-      content = Align(
-        alignment: Alignment.topCenter,
-        child: NdCard(
-          child: NdInput(
-            controller: _address,
-            fieldKey: const ValueKey('file-center-target'),
-            label: '接收设备',
-            hint: '9 位设备代码、电脑名、别名或局域网地址',
-            enabled: !_busy,
-            autocorrect: false,
-            onChanged: (_) => setState(() {}),
-            onSubmitted: (_) => unawaited(_send()),
-          ),
-        ),
-      );
-    } else {
-      content = _recipientsView(devices, nested: compact);
-    }
+    final drop = WindowFileDrop(
+      key: const ValueKey('file-center-drop'),
+      enabled: widget.active && !_busy,
+      onDrop: (paths) => unawaited(_drop(paths)),
+      builder: (_, hovering) => _StagingBand(
+        hovering: hovering,
+        busy: _busy,
+        paths: _paths,
+        pick: _pick,
+        remove: (path) => setState(() => _paths.remove(path)),
+        clear: () => setState(_paths.clear),
+      ),
+    );
+    final address = _QuickAddressCard(
+      controller: _address,
+      busy: _busy,
+      duplicate: _addressDuplicate,
+      onChanged: () => setState(() {}),
+      onSubmitted: _send,
+      onPaste: _pasteAddress,
+    );
+    final wide = width >= 680;
+    final hero = wide
+        ? IntrinsicHeight(
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: gap,
+              children: [
+                Expanded(flex: 58, child: drop),
+                Expanded(flex: 42, child: address),
+              ],
+            ),
+          )
+        : Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: gap,
+            children: [drop, address],
+          );
+    // Let the whole workbench scroll when the cards leave little room for devices.
+    final scale = MediaQuery.textScalerOf(context).scale(1);
+    final compact = !wide || height < 440 + 180 * (scale - 1).clamp(0, 1);
+    final content = _recipientsView(devices, nested: compact);
     final body = Padding(
       padding: EdgeInsets.symmetric(vertical: gap),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         spacing: gap,
         children: [
-          ...controls,
+          hero,
+          _toolbar(),
           if (compact) content else Expanded(child: content),
         ],
       ),
@@ -596,48 +644,28 @@ class _TransferPageState extends State<TransferPage> {
     return compact ? SingleChildScrollView(child: body) : body;
   }
 
-  Widget _toolbar() {
-    final devices = _mode == _SendMode.devices;
-    return NdDeviceCollectionToolbar(
-      filters: [
-        for (final filter in _DeviceFilter.values)
-          NdFilterPill(
-            label: filter.label,
-            count: filter == _DeviceFilter.all ? widget.devices.length : null,
-            selected: devices && _filter == filter,
-            onPressed: _busy
-                ? null
-                : () => setState(() {
-                    _mode = _SendMode.devices;
-                    _filter = filter;
-                  }),
-          ),
+  Widget _toolbar() => NdDeviceCollectionToolbar(
+    filters: [
+      for (final filter in _DeviceFilter.values)
         NdFilterPill(
-          key: const ValueKey('file-center-mode-address'),
-          label: '按代码 / IP',
-          selected: !devices,
-          onPressed: _busy
-              ? null
-              : () => setState(() => _mode = _SendMode.address),
+          label: filter.label,
+          count: filter == _DeviceFilter.all ? widget.devices.length : null,
+          selected: _filter == filter,
+          onPressed: _busy ? null : () => setState(() => _filter = filter),
         ),
-      ],
-      search: devices
-          ? NdSearchInput(
-              controller: _search,
-              fieldKey: const ValueKey('file-center-device-search'),
-              hint: '搜索设备或代码',
-              onChanged: (_) => setState(() {}),
-            )
-          : null,
-      viewMode: devices
-          ? NdViewModeToggle(
-              keyPrefix: 'file-center-view',
-              listView: _listView,
-              onChanged: (list) => setState(() => _listView = list),
-            )
-          : null,
-    );
-  }
+    ],
+    search: NdSearchInput(
+      controller: _search,
+      fieldKey: const ValueKey('file-center-device-search'),
+      hint: '搜索设备或代码',
+      onChanged: (_) => setState(() {}),
+    ),
+    viewMode: NdViewModeToggle(
+      keyPrefix: 'file-center-view',
+      listView: _listView,
+      onChanged: (list) => setState(() => _listView = list),
+    ),
+  );
 
   Widget _recipientsView(
     List<FileCenterDevice> devices, {
@@ -647,7 +675,9 @@ class _TransferPageState extends State<TransferPage> {
     final empty = NdEmptyState(
       glyph: noDevices ? NdGlyph.desktop : NdGlyph.search,
       title: noDevices ? '暂无设备' : '没有匹配的设备',
-      description: noDevices ? '选择「按代码 / IP」可直接发送给其他设备。' : '试试其他设备名称、代码或筛选条件。',
+      description: noDevices
+          ? '可在上方直接输入 9 位设备代码或局域网 IP 发送。'
+          : '试试其他设备名称、代码或筛选条件。',
     );
     return NdDeviceCollection(
       itemCount: devices.length,
@@ -705,10 +735,7 @@ class _TransferPageState extends State<TransferPage> {
       message: '仅发送所选项目，不覆盖对方现有文件',
       child: NdSelect<String>(
         value: _conflict,
-        width: (width - 126).clamp(
-          86.0,
-          !split && chip != null && width < 680 ? 144.0 : 210.0,
-        ),
+        width: !split && !showPolicyLabel ? 144 : 210,
         options: const {'keep_both': '保留两份', 'skip': '跳过'},
         onChanged: _busy
             ? null
@@ -784,7 +811,11 @@ class _TransferPageState extends State<TransferPage> {
                         ),
                         Row(
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [policy, send],
+                          spacing: NdSpace.sm,
+                          children: [
+                            Flexible(child: policy),
+                            send,
+                          ],
                         ),
                       ],
                     )

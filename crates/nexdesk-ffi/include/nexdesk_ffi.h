@@ -69,7 +69,7 @@ uint64_t nexdesk_m1_connect(const uint8_t *address, size_t address_len,
                            const uint8_t *identity, size_t identity_len);
 uint32_t nexdesk_m1_status(uint64_t id);
 void nexdesk_m1_disconnect(uint64_t id);
-/* Alias of disconnect. Both wait for in-flight frame notifications. */
+/* Alias of disconnect. Both force all references closed and drain all callbacks. */
 void nexdesk_m1_stop(uint64_t id);
 typedef void (*NexDeskFrameCallback)(uint64_t viewer, void *user_data);
 /* Optional since Phase 1. Called on a producer thread, without a frame lock.
@@ -78,6 +78,13 @@ typedef void (*NexDeskFrameCallback)(uint64_t viewer, void *user_data);
  * returns, the previous context can be freed. Queued UI work must independently
  * validate its attachment. Check the current sequence once after registration. */
 void nexdesk_m1_set_frame_callback(uint64_t viewer, NexDeskFrameCallback callback, void *user_data);
+/* Independent of the legacy slot. Returns a nonzero viewer-local token, or 0
+ * on failure. Same threading rules as above. Never synchronously release this
+ * viewer or drain any of its subscriptions from a frame callback. */
+uint64_t nexdesk_m1_subscribe_frames(uint64_t viewer, NexDeskFrameCallback callback, void *user_data);
+/* Drains only this token before returning. Zero and unknown tokens are ignored.
+ * The caller may then free its context. A subscription does not retain a viewer. */
+void nexdesk_m1_unsubscribe_frames(uint64_t viewer, uint64_t token);
 uint64_t nexdesk_m1_frame_sequence(uint64_t id);
 bool nexdesk_m1_set_sharpness(uint64_t id, uint16_t percent);
 uint64_t nexdesk_m1_frame_size(uint64_t id);
@@ -135,6 +142,8 @@ const void *nexdesk_m1_acquire_cv_render_frame_v2(uint64_t id, const void **imag
 #if defined(_WIN32) || defined(__APPLE__)
 void nexdesk_m1_report_gpu_render(uint64_t id, const void *frame, uint64_t sequence, uint32_t render_us);
 #endif
+/* Each acquisition pins an independent immutable frame lease, even when two
+ * handles compare equal. Release each once, after any GPU reads have finished. */
 void nexdesk_m1_release_frame(const void *frame);
 #if defined(__APPLE__) && TARGET_OS_OSX
 /* Write the newest frame into a caller-locked BGRA texture. No pointer is
@@ -164,8 +173,16 @@ uint64_t nexdesk_m2_connect(const uint8_t *address, size_t address_len,
                             uint16_t port, const uint8_t *code, size_t code_len,
                             uint32_t flags);
 bool nexdesk_m2_trust(uint64_t id);
+bool nexdesk_m2_viewers_full(void);
+/* A new viewer has one owner. Retain fails after the last release or disconnect.
+ * Release returns true only for the last owner, which also drains all callbacks. */
+bool nexdesk_m2_retain_viewer(uint64_t id);
+bool nexdesk_m2_release_viewer(uint64_t id);
 /* Pause/resume video demand for this desktop session without disconnecting. */
 bool nexdesk_m2_video_visible(uint64_t id, bool visible);
+/* OR of explicit subscription votes and the legacy viewer vote. No votes means
+ * visible. Unsubscribe removes the vote. Invalid or retired tokens return false. */
+bool nexdesk_m2_subscription_visible(uint64_t id, uint64_t token, bool visible);
 bool nexdesk_m2_action(uint64_t id, int32_t kind, uint64_t generation,
                        int32_t x, int32_t y, uint32_t code, bool down,
                        const uint8_t *display, size_t length);

@@ -234,11 +234,13 @@ class _RecentRow extends StatelessWidget {
     ].join(' · ');
     final status =
         choice.disabledReason ??
-        switch (choice.online) {
-          true => '在线',
-          false => '离线',
-          null => '状态未知',
-        };
+        (choice.inDeck
+            ? '远控中'
+            : switch (choice.online) {
+                true => '在线',
+                false => '离线',
+                null => '状态未知',
+              });
     return NdTappable(
       button: false,
       checked: selected,
@@ -345,7 +347,7 @@ class _RecentRow extends StatelessWidget {
               ),
               NdBadge(
                 status,
-                tone: choice.disabledReason != null
+                tone: choice.disabledReason != null || choice.inDeck
                     ? NdBadgeTone.blue
                     : choice.online == true
                     ? NdBadgeTone.green

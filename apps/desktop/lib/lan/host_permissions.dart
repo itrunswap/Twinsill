@@ -317,6 +317,7 @@ extension MacHostPermissions on HostController {
       if (!current()) return;
       if (previous != null && previous.recording != status.recording ||
           status.recording &&
+              !_discoveringSources &&
               (_recordingDenied ||
                   _discoveryFailed ||
                   _resolvedSource == null ||

@@ -859,6 +859,133 @@ void main() {
     },
   );
 
+  testWidgets('a slow screen probe does not block the device ID or LAN', (
+    tester,
+  ) async {
+    final screens = Completer<HostSourceProbe?>();
+    final receiver = _Receiver(permissions: both);
+    const selected = HostSource('screen:7', 'chosen');
+    final desktop = _Desktop()
+      ..settings = const DesktopSettings(source: 'screen:7').toJson();
+    var probes = 0;
+    final host = HostController.withReceiver(
+      desktop,
+      platform: 'macos',
+      defaultDirectory: 'https://example.com',
+      startReceiver: () async => receiver,
+      permissions: (_) async => both,
+      interfaces: () async => ['192.168.1.10'],
+      listSources: () {
+        probes++;
+        return screens.future;
+      },
+    );
+    final initialized = host.initialize();
+    await tester.pump();
+    expect(host.loading, isFalse);
+    await initialized;
+    receiver.emit({
+      'event': 'directory',
+      'status': 'online',
+      'device': '123456789',
+    });
+    await tester.pump();
+    expect(host.directoryDevice, '123456789');
+    expect(host.directoryStatus, 'online');
+    expect(receiver.applied.single['lan_address'], '192.168.1.10');
+    expect(receiver.applied.single['source'], isEmpty);
+    expect(host.sourceIssue, isNull);
+    expect(probes, 1);
+    screens.complete((
+      sources: const [HostSource('screen:1', 'other'), selected],
+      recordingDenied: false,
+    ));
+    await tester.pump();
+    expect(receiver.refreshed, [selected.id]);
+    expect(receiver.applied, hasLength(1));
+    expect(host.sourceIssue, isNull);
+    host.dispose();
+    await tester.pump();
+  });
+
+  for (final overlap in [false, true]) {
+    testWidgets(
+      'a late interface binds before the network timer (overlaps source sync: $overlap)',
+      (tester) async {
+        final addresses = Completer<List<String>>();
+        final screens = Completer<HostSourceProbe?>();
+        final receiver = _Receiver();
+        final desktop = _Desktop()
+          ..settings = const DesktopSettings(address: '192.168.1.24').toJson();
+        final host = HostController.withReceiver(
+          desktop,
+          platform: 'windows',
+          startReceiver: () async => receiver,
+          interfaces: () => addresses.future,
+          listSources: overlap ? () => screens.future : null,
+        );
+        final initialized = host.initialize();
+        await tester.pump();
+        expect(host.loading, isFalse);
+        await initialized;
+        expect(receiver.applied.single['lan_address'], isNull);
+        if (overlap) {
+          screens.complete((
+            sources: const [HostSource('screen:1', 'one')],
+            recordingDenied: false,
+          ));
+        }
+        addresses.complete(['192.168.1.23', '192.168.1.24']);
+        await tester.pump();
+        expect(receiver.applied, hasLength(2));
+        expect(receiver.applied.last['lan_address'], '192.168.1.24');
+        expect(receiver.applied.last['source'], 'screen:1');
+        expect(receiver.applied.last['save'], isFalse);
+        expect(receiver.stopped, isFalse);
+        host.dispose();
+        await tester.pump();
+      },
+    );
+  }
+
+  for (final disposed in [false, true]) {
+    testWidgets(
+      'ignore late startup discovery after ${disposed ? 'dispose' : 'refresh'}',
+      (tester) async {
+        final startup = Completer<HostSourceProbe?>();
+        final receiver = _Receiver();
+        const current = HostSource('screen:2', 'new');
+        var probes = 0;
+        final host = HostController.withReceiver(
+          _Desktop(),
+          platform: 'windows',
+          startReceiver: () async => receiver,
+          listSources: () async => probes++ == 0
+              ? startup.future
+              : (sources: const [current], recordingDenied: false),
+        );
+        final initialized = host.initialize();
+        await tester.pump();
+        expect(host.loading, isFalse);
+        await initialized;
+        if (disposed) {
+          host.dispose();
+        } else {
+          await host.refreshDevices();
+        }
+        startup.complete((
+          sources: const [HostSource('screen:1', 'stale')],
+          recordingDenied: false,
+        ));
+        await tester.pump();
+        expect(host.sources, disposed ? isEmpty : [current]);
+        expect(receiver.refreshed, disposed ? isEmpty : [current.id]);
+        if (!disposed) host.dispose();
+        await tester.pump();
+      },
+    );
+  }
+
   testWidgets(
     'failed discovery preserves a pinned screen until removal is confirmed',
     (tester) async {

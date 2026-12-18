@@ -127,6 +127,34 @@ class MenuPreviewFixture extends Fake implements NativePreview {
   final attached = <int>[];
   final detached = <int>[];
   final stopped = <int>[];
+  final retained = <int>[], released = <int>[], forced = <int>[];
+  final refs = <int, int>{};
+
+  @override
+  bool retain(int viewer) {
+    retained.add(viewer);
+    refs[viewer] = (refs[viewer] ?? 1) + 1;
+    return true;
+  }
+
+  @override
+  bool release(int viewer) {
+    released.add(viewer);
+    final count = refs[viewer] ?? 1;
+    if (count == 0) return false;
+    refs[viewer] = count - 1;
+    if (count == 1) stopped.add(viewer);
+    return count == 1;
+  }
+
+  @override
+  void forceDisconnect(int viewer) {
+    if (refs[viewer] == 0) return;
+    forced.add(viewer);
+    refs[viewer] = 0;
+    stopped.add(viewer);
+  }
+
   void Function(int)? textureFallback;
   @override
   bool setSharpness(int viewer, int percent) {

@@ -152,7 +152,7 @@ Future<void> _expectForwardedChord(
   native.actions.clear();
   await _chord(tester, modifiers, key);
   expect(_visibleViewer(tester), viewer);
-  expect(find.text('断开远程连接？'), findsNothing);
+  expect(find.text('关闭远控标签？'), findsNothing);
   expect(native.preview.stopped, isEmpty);
   expect(
     native.actions
@@ -272,7 +272,7 @@ void main() {
     await _poll(tester);
     await _tap(tester, find.text('关闭全部标签'));
     expect(native.preview.stopped, isEmpty);
-    expect(find.text('将断开此窗口中的 2 路远程连接。'), findsOneWidget);
+    expect(find.text('将关闭此窗口中的 2 个标签。屏幕墙中的连接会保留。'), findsOneWidget);
     await _tap(tester, find.text('关闭全部标签'));
     await closing;
     expect(native.preview.stopped, [7, 8]);
@@ -310,7 +310,7 @@ void main() {
     expect(canSubmit(), isFalse);
     final closing = _command(tester, 'requestCloseTab', 10);
     await tester.pumpAndSettle();
-    await _tap(tester, find.text('断开连接'));
+    await _tap(tester, find.text('关闭标签'));
     await closing;
     await tester.pumpAndSettle();
     expect(find.text('标签已开'), findsOneWidget);
@@ -844,7 +844,7 @@ void main() {
         await _chord(tester, _tabModifiers.last, LogicalKeyboardKey.tab);
         expect(_visibleViewer(tester), 9);
         await _chord(tester, [_commandKey], LogicalKeyboardKey.keyW);
-        expect(find.text('断开远程连接？'), findsOneWidget);
+        expect(find.text('关闭远控标签？'), findsOneWidget);
         expect(native.preview.stopped, isEmpty);
         await _chord(tester, _tabModifiers.first, LogicalKeyboardKey.tab);
         expect(_visibleViewer(tester), 9);
@@ -854,7 +854,7 @@ void main() {
         await _chord(tester, [_commandKey], LogicalKeyboardKey.digit2);
         expect(_visibleViewer(tester), 8);
         await _chord(tester, [_commandKey], LogicalKeyboardKey.keyW);
-        await _tap(tester, find.text('断开连接'));
+        await _tap(tester, find.text('关闭标签'));
         expect(native.preview.stopped, [8]);
         expect(_visibleViewer(tester), 9);
       },
@@ -911,7 +911,7 @@ void main() {
       expect(_visibleViewer(tester), 7);
       await _tap(tester, _tabLabel(7));
       await _chord(tester, [_commandKey], LogicalKeyboardKey.keyW);
-      expect(find.text('断开远程连接？'), findsOneWidget);
+      expect(find.text('关闭远控标签？'), findsOneWidget);
       expect(native.preview.stopped, isEmpty);
       await _tap(tester, find.text('继续会话'));
     },
@@ -975,7 +975,7 @@ void main() {
   );
 
   testWidgets(
-    'the context menu acts on the clicked tab and keeps the last dock alive',
+    'pinning from a tab menu keeps both the active and pinned tabs alive',
     (tester) async {
       final native = _DeckDesktop();
       final calls = <MethodCall>[];
@@ -996,20 +996,20 @@ void main() {
       await _poll(tester);
 
       await _rightClick(tester, 9);
-      expect(find.text('移入屏幕墙监看'), findsNothing);
+      expect(find.text('在屏幕墙中显示'), findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();
       await _rightClick(tester, 8);
-      expect(find.text('移入屏幕墙监看'), findsOneWidget);
+      expect(find.text('在屏幕墙中显示'), findsOneWidget);
       await _tap(tester, find.text('复制被控信息'));
       expect(copied, contains('123 *** 788'));
       expect(_visibleViewer(tester), 9);
 
       await _rightClick(tester, 8);
-      await _tap(tester, find.text('移入屏幕墙监看'));
-      expect(calls.last.method, 'dockTab');
-      expect(calls.last.arguments, [8, 8, false]);
-      expect(native.preview.detached, [8]);
+      await _tap(tester, find.text('在屏幕墙中显示'));
+      expect(calls.last.method, 'pinToWall');
+      expect(calls.last.arguments, 8);
+      expect(native.preview.detached, isEmpty);
       expect(native.preview.stopped, isEmpty);
       expect(_visibleViewer(tester), 9);
 
@@ -1017,7 +1017,7 @@ void main() {
       await _tap(tester, find.text('关闭其他标签'));
       expect(find.text('关闭其他标签？'), findsOneWidget);
       await _tap(tester, find.text('关闭其他标签'));
-      expect(native.preview.stopped, [9]);
+      expect(native.preview.stopped, [8, 9]);
       expect(_visibleViewer(tester), 7);
       await _rightClick(tester, 7);
       expect(
@@ -1026,13 +1026,12 @@ void main() {
             .onPressed,
         isNull,
       );
-      await _tap(tester, find.text('移入屏幕墙监看'));
-      expect(calls.last.method, 'dockTab');
-      expect(calls.last.arguments, [7, 7, false]);
-      expect(_tab(7), findsNothing);
-      expect(find.byType(RemoteSurface), findsNothing);
-      expect(native.preview.detached, containsAll([7, 8]));
-      expect(native.preview.stopped, [9]);
+      await _tap(tester, find.text('在屏幕墙中显示'));
+      expect(calls.last.method, 'pinToWall');
+      expect(calls.last.arguments, 7);
+      expect(_visibleViewer(tester), 7);
+      expect(native.preview.detached, [8, 9]);
+      expect(native.preview.stopped, [8, 9]);
     },
   );
 
@@ -1163,89 +1162,135 @@ void main() {
     },
   );
 
-  testWidgets('docking detaches one texture before handing it back', (
+  testWidgets('minimizing a tab only withdraws its own texture vote', (
+    tester,
+  ) async {
+    const channel = MethodChannel('dev.nexdesk/m1_texture');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final visible = <int, bool>{};
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method != 'setSubscriptionVisible') return null;
+      visible[call.arguments['textureId']] = call.arguments['visible'];
+      return true;
+    });
+    final native = _DeckDesktop();
+    final deck = native.preview.votes = TextureVisibility(channel);
+    final wall = TextureVisibility(channel);
+    wall.attach(7, 502);
+    await _open(tester, native, []);
+    deck.attach(7, 301);
+    await _poll(tester);
+    expect(visible, {502: true, 301: true});
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    await tester.pump();
+    expect(visible, {502: true, 301: false});
+    // A rendering fallback must keep the replacement hidden.
+    deck.attach(7, 303);
+    await tester.pump();
+    expect(visible[303], isFalse);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    wall.setVisible(7, false);
+    await tester.pump();
+    expect(visible[303], isTrue);
+    expect(visible[502], isFalse);
+    deck.detach(7);
+    deck.setVisible(7, false);
+    await tester.pump();
+    expect(visible[303], isTrue);
+  });
+
+  for (final outcome in ['accepted', 'rejected', 'pending']) {
+    testWidgets('pin to wall keeps the tab usable and closable when $outcome', (
+      tester,
+    ) async {
+      final native = _DeckDesktop();
+      final calls = <MethodCall>[];
+      final reply = Completer<bool>();
+      await _open(
+        tester,
+        native,
+        calls,
+        reply: (call) {
+          if (call.method != 'pinToWall') return true;
+          if (outcome == 'pending') return reply.future;
+          if (outcome == 'accepted') native.preview.retain(7);
+          return outcome == 'accepted';
+        },
+      );
+      await _poll(tester);
+      await _tap(tester, find.byTooltip('独立窗口悬浮控制菜单'));
+      await _tap(tester, find.text('在屏幕墙中显示'));
+      expect(calls.singleWhere((c) => c.method == 'pinToWall').arguments, 7);
+      expect(native.preview.detached, isEmpty);
+      expect(native.preview.attached, [7]);
+      expect(_visibleViewer(tester), 7);
+      final close = _command(tester, 'requestCloseTab', 7);
+      await tester.pumpAndSettle();
+      await _tap(tester, find.text('关闭标签'));
+      await close;
+      expect(native.preview.detached, [7]);
+      expect(native.preview.released, [7]);
+      expect(native.preview.stopped, outcome == 'accepted' ? <int>[] : [7]);
+      expect(calls.last.method, 'tabClosed');
+      expect(_tab(7), findsNothing);
+      reply.complete(false);
+      await tester.pump();
+    });
+  }
+
+  testWidgets('ending remote control explicitly disconnects a shared viewer', (
     tester,
   ) async {
     final native = _DeckDesktop();
     final calls = <MethodCall>[];
-    await _open(
-      tester,
-      native,
-      calls,
-      reply: (call) {
-        if (call.method == 'dockTab') expect(native.preview.detached, [8]);
-        return true;
-      },
-    );
-    await _command(
-      tester,
-      'addTab',
-      _launch(8, imeModeOverride: RemoteImeMode.local).encode(),
-    );
+    await _open(tester, native, calls);
     await _poll(tester);
+    native.preview.retain(7);
     await _tap(tester, find.byTooltip('独立窗口悬浮控制菜单'));
-    await _tap(tester, find.text('移入屏幕墙监看'));
-    expect(calls.last.method, 'dockTab');
-    expect(calls.last.arguments, [8, 8, false, true, 'local']);
-    expect(native.preview.stopped, isEmpty);
-    expect(find.byKey(const ValueKey('session-deck-tab-8')), findsNothing);
-    expect(find.byKey(const ValueKey('session-deck-tab-7')), findsOneWidget);
-    expect(_visibleViewer(tester), 7);
+    await _tap(tester, find.text('结束远控'));
+    await _tap(tester, find.text('断开连接'));
+    expect(native.preview.forced, [7]);
+    expect(native.preview.released, isEmpty);
+    expect(native.preview.refs[7], 0);
+    expect(native.preview.detached, [7]);
+    expect(calls.singleWhere((c) => c.method == 'viewerEnded').arguments, 7);
+    expect(calls.last.method, 'tabClosed');
+    expect(_tab(7), findsNothing);
   });
 
-  for (final accepted in [true, false]) {
-    testWidgets(
-      'lost dock reply checks ownership before recovery ($accepted)',
-      (tester) async {
-        final native = _DeckDesktop();
-        final calls = <MethodCall>[];
-        final lateReply = Completer<bool>();
-        await _open(
-          tester,
-          native,
-          calls,
-          reply: (call) => switch (call.method) {
-            'dockTab' => lateReply.future,
-            'dockStatus' => accepted,
-            _ => true,
-          },
-        );
-        await _command(tester, 'addTab', _launch(8).encode());
-        await _poll(tester);
-        await _tap(tester, find.byTooltip('独立窗口悬浮控制菜单'));
-        await _tap(tester, find.text('移入屏幕墙监看'));
-        expect(native.preview.detached, [8]);
-        expect(_tab(8), findsOneWidget);
-        await tester.pump(const Duration(seconds: 19));
-        await tester.pumpAndSettle();
-        final offer = calls.singleWhere((call) => call.method == 'dockTab');
-        final query = calls.singleWhere((call) => call.method == 'dockStatus');
-        expect(query.arguments, offer.arguments);
-        lateReply.complete(!accepted);
-        await tester.pumpAndSettle();
-        expect(_tab(8), accepted ? findsNothing : findsOneWidget);
-        expect(
-          native.preview.attached.where((id) => id == 8),
-          hasLength(accepted ? 1 : 2),
-        );
-        expect(_visibleViewer(tester), accepted ? 7 : 8);
-        expect(native.preview.stopped, isEmpty);
-      },
-    );
-  }
-
-  testWidgets('a rejected dock reattaches that viewer inside the same tab', (
+  testWidgets('closing a queued tab before its first frame releases its view', (
     tester,
   ) async {
     final native = _DeckDesktop();
-    await _open(tester, native, [], reply: (call) => call.method != 'dockTab');
-    await _tap(tester, find.byTooltip('独立窗口悬浮控制菜单'));
-    await _tap(tester, find.text('移入屏幕墙监看'));
-    expect(native.preview.detached, [7]);
-    expect(native.preview.attached, [7, 7]);
-    expect(native.preview.stopped, isEmpty);
+    final calls = <MethodCall>[];
+    await _open(tester, native, calls);
+    native.preview.retain(8);
+    await _command(tester, 'addTab', _launch(8).encode());
+    await _command(tester, 'requestCloseTab', 8);
+    await tester.pumpAndSettle();
+    expect(native.preview.released, [8]);
+    expect(native.preview.refs[8], 1);
+    expect(native.preview.attached, [7]);
     expect(_visibleViewer(tester), 7);
   });
+
+  testWidgets(
+    'a forced removal only closes its own tab without another prompt',
+    (tester) async {
+      final native = _DeckDesktop();
+      final calls = <MethodCall>[];
+      await _open(tester, native, calls);
+      await _command(tester, 'addTab', _launch(8).encode());
+      await _poll(tester);
+      native.preview.forceDisconnect(7);
+      await _command(tester, 'removeTab', 7);
+      await tester.pumpAndSettle();
+      expect(_tab(7), findsNothing);
+      expect(_visibleViewer(tester), 8);
+      expect(native.preview.stopped, [7]);
+      expect(native.preview.detached, [7]);
+    },
+  );
 
   testWidgets(
     'close tab leaves other viewers alive and close window confirms all',
@@ -1257,8 +1302,8 @@ void main() {
       await _poll(tester);
       final closeOne = _command(tester, 'requestCloseTab', 7);
       await tester.pumpAndSettle();
-      expect(find.text('将结束与 设备 7 的当前会话。'), findsOneWidget);
-      await _tap(tester, find.text('断开连接'));
+      expect(find.text('关闭 设备 7 的远控标签。若屏幕墙仍在监看，连接会保留。'), findsOneWidget);
+      await _tap(tester, find.text('关闭标签'));
       await closeOne;
       expect(native.preview.stopped, [7]);
       expect(_visibleViewer(tester), 8);
@@ -1280,7 +1325,7 @@ void main() {
       expect(find.byKey(const ValueKey('session-deck-tab-8')), findsOneWidget);
       final closeWindow = _command(tester, 'requestCloseWindow');
       await tester.pumpAndSettle();
-      expect(find.text('将断开此窗口中的 2 路远程连接。'), findsOneWidget);
+      expect(find.text('将关闭此窗口中的 2 个标签。屏幕墙中的连接会保留。'), findsOneWidget);
       await _tap(tester, find.text('关闭全部标签'));
       await closeWindow;
       expect(native.preview.stopped, [7, 8, 9]);
@@ -1451,10 +1496,12 @@ class _DeckDesktop extends MenuDesktopFixture {
 
 class _DeckPreview extends MenuPreviewFixture {
   final visibility = <(int, bool)>[];
-
+  TextureVisibility? votes;
   @override
-  void setVideoVisible(int viewer, bool visible) =>
-      visibility.add((viewer, visible));
+  void setVideoVisible(int viewer, bool visible) {
+    visibility.add((viewer, visible));
+    votes?.setVisible(viewer, visible);
+  }
 }
 
 class _DeckCollaboration extends MenuCollaborationFixture {

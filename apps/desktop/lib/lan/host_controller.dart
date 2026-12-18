@@ -289,6 +289,7 @@ final class HostController extends ChangeNotifier {
   String? _resolvedSource;
   String? _sourceError;
   bool _discoveryFailed = false;
+  bool _discoveringSources = false;
   bool _recordingDenied = false;
   int _refreshRevision = 0;
   bool _sourcePending = false;
@@ -319,6 +320,7 @@ final class HostController extends ChangeNotifier {
       return _settingsError('recording_denied');
     }
     if (_sourceError != null) return _sourceError;
+    if (_discoveringSources && sources.isEmpty) return null;
     if (config.source.isNotEmpty && _sourceFor(config).isEmpty) {
       return '指定的显示器不可用。请重新连接显示器或选择其他共享来源。';
     }
@@ -417,8 +419,9 @@ final class HostController extends ChangeNotifier {
         (saved as Map).cast<String, Object?>(),
       );
       _settingsLoaded = true;
-      await refreshDevices();
-      if (!_disposed) await _apply(settings, save: false);
+      // A slow screen probe must not delay the managed receiver or its ID.
+      unawaited(refreshDevices());
+      await _apply(settings, save: false);
     } on StateError catch (error) {
       issue = error.message.toString();
     } on TimeoutException {
@@ -430,6 +433,7 @@ final class HostController extends ChangeNotifier {
       _notify();
       if (!_disposed) {
         if (supportsMacPermissions) _observeMacPermissions();
+        _syncStartupAddress();
         unawaited(_syncSource());
         _networkTimer = Timer.periodic(
           const Duration(seconds: 15),
@@ -441,12 +445,56 @@ final class HostController extends ChangeNotifier {
 
   Future<void> refreshDevices() async {
     final revision = ++_refreshRevision;
-    final (addresses, displays) = await (_interfaces(), _sources()).wait;
-    if (_disposed || revision != _refreshRevision) return;
-    interfaces = addresses;
-    _recordSources(displays);
-    _notify();
-    await _syncSource();
+    final startup = loading;
+    Future<void>? sourceUpdate;
+    bool current() => !_disposed && revision == _refreshRevision;
+
+    Future<void> refreshInterfaces() async {
+      final List<String> addresses;
+      try {
+        addresses = await _interfaces();
+      } on Exception {
+        // Keep the last known interfaces until the next network check.
+        return;
+      }
+      if (!current()) return;
+      interfaces = addresses;
+      _notify();
+      if (startup && !loading) {
+        // A network update would be skipped while refresh_source is in flight.
+        // Wait only for an already submitted update, never for enumeration.
+        if (sourceUpdate != null) await sourceUpdate;
+        if (current()) _syncStartupAddress();
+      }
+    }
+
+    Future<void> refreshSources() async {
+      _discoveringSources = true;
+      HostSourceProbe? displays;
+      try {
+        displays = await _sources();
+      } on Exception {
+        // A failed probe is not evidence that the selected screen disappeared.
+        displays = null;
+      }
+      if (!current()) return;
+      _discoveringSources = false;
+      _recordSources(displays);
+      _notify();
+      sourceUpdate = _syncSource();
+      await sourceUpdate;
+    }
+
+    await Future.wait([refreshInterfaces(), refreshSources()]);
+  }
+
+  void _syncStartupAddress() {
+    // Discovery can finish on either side of the first apply_settings reply.
+    if (_current != null &&
+        issue == null &&
+        _addressFor(settings) != _resolvedAddress) {
+      unawaited(_refreshNetwork(knownAddresses: interfaces));
+    }
   }
 
   void _recordSources(HostSourceProbe? displays) {
@@ -529,7 +577,7 @@ final class HostController extends ChangeNotifier {
       _retryTimer != null ||
       _receiverCrashes >= _receiverCrashLimit;
 
-  Future<void> _refreshNetwork() async {
+  Future<void> _refreshNetwork({List<String>? knownAddresses}) async {
     if (_disposed) return;
     if (_unconfirmed != null) {
       _requestSettingsStatus();
@@ -558,10 +606,12 @@ final class HostController extends ChangeNotifier {
         _reloadAfterExit = false;
         if (!_receiving(settings)) return;
       }
-      final addresses = await _interfaces();
+      final addresses = knownAddresses ?? await _interfaces();
       if (applying || _disposed || !identical(receiver, _current)) return;
       interfaces = addresses;
-      if (_discoveryFailed || _current == null && sources.isEmpty) {
+      if (knownAddresses == null &&
+          !_discoveringSources &&
+          (_discoveryFailed || _current == null && sources.isEmpty)) {
         final revision = _refreshRevision;
         final displays = await _sources();
         if (_disposed || !identical(receiver, _current)) return;
@@ -803,11 +853,7 @@ final class HostController extends ChangeNotifier {
         _receiverStopped = false;
       }
     }
-    final source =
-        _sourcePending && config.source == settings.source && _current != null
-        ? _resolvedSource ?? _sourceFor(config)
-        : _sourceFor(config);
-    final address = _addressFor(config);
+    final reuseSource = _current != null && config.source == settings.source;
     final _HostProcess receiver;
     try {
       if (save && _current == null && _platform != 'macos') {
@@ -821,6 +867,11 @@ final class HostController extends ChangeNotifier {
       return;
     }
     if (_disposed || !identical(receiver, _current)) return;
+    // Use fast discovery results that arrived while the receiver launched.
+    final source = _sourcePending && reuseSource
+        ? _resolvedSource ?? _sourceFor(config)
+        : _sourceFor(config);
+    final address = _addressFor(config);
     final id = ++_nextRequest;
     final Map<String, Object?> response;
     try {

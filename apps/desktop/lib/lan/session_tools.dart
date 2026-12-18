@@ -498,26 +498,33 @@ class SessionToolActions {
   });
 }
 
-Future<bool?> confirmSessionEnd(BuildContext context, String label) =>
-    NdModal.show<bool>(
-      context,
-      builder: (context) => NdModal(
-        title: '断开远程连接？',
-        actions: [
-          NdButton(
-            variant: NdButtonVariant.ghost,
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('继续会话'),
-          ),
-          NdButton(
-            variant: NdButtonVariant.danger,
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('断开连接'),
-          ),
-        ],
-        child: Text('将结束与 $label 的当前会话。'),
+Future<bool?> confirmSessionEnd(
+  BuildContext context,
+  String label, {
+  bool closingView = false,
+}) => NdModal.show<bool>(
+  context,
+  builder: (context) => NdModal(
+    title: closingView ? '关闭远控标签？' : '断开远程连接？',
+    actions: [
+      NdButton(
+        variant: NdButtonVariant.ghost,
+        onPressed: () => Navigator.pop(context, false),
+        child: const Text('继续会话'),
       ),
-    );
+      NdButton(
+        variant: NdButtonVariant.danger,
+        onPressed: () => Navigator.pop(context, true),
+        child: Text(closingView ? '关闭标签' : '断开连接'),
+      ),
+    ],
+    child: Text(
+      closingView
+          ? '关闭 $label 的远控标签。若屏幕墙仍在监看，连接会保留。'
+          : '将结束与 $label 的连接，并关闭此设备的所有远控和监看视图。',
+    ),
+  ),
+);
 
 class _CommittedText extends StatefulWidget {
   const _CommittedText();

@@ -665,7 +665,8 @@ void _workbenchTests() {
             )
             ..frames = native.preview.inspect(1)
             ..info = native.info
-            ..inWindow = true;
+            ..inDeck = true
+            ..inWall = false;
       addTearDown(session.dispose);
       final actions = <RecentAction>[];
       final requests = <(RecentDevice, DeviceConnectionMode)>[];
@@ -694,7 +695,7 @@ void _workbenchTests() {
       expect(_within(_rows.at(1), find.text('屏幕墙')), findsOneWidget);
       await _tap(tester, find.text(_saved.label));
       expect(_within(_drawer, _button('查看屏幕墙')), findsOneWidget);
-      await _tap(tester, _within(_drawer, _button('返回会话')));
+      await _tap(tester, _within(_drawer, _button('远程控制')));
       await _tap(tester, _within(_drawer, _button('更多')));
       await _tap(tester, find.text('仅观看'));
       expect(requests, [
