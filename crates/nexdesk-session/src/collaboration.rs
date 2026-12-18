@@ -104,6 +104,10 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         include_devices: bool,
     },
+    SetPrivacyControl {
+        feature: PrivacyFeature,
+        enabled: bool,
+    },
     SetLockOnDisconnect {
         enabled: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -186,6 +190,15 @@ impl Request {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[repr(u32)]
+pub enum PrivacyFeature {
+    PrivacyScreen = 1,
+    BlockLocalInput = 2,
+    LocalMute = 4,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PowerAction {
     Lock,
     Restart,
@@ -204,6 +217,9 @@ pub enum Reply {
         // Extend the MediaStats object so they can still read the old fields.
         media: Box<MediaStats>,
         audio: AudioStatus,
+    },
+    PrivacyControl {
+        active: u32,
     },
     LockOnDisconnect {
         enabled: bool,

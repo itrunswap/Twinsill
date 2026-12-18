@@ -5,6 +5,7 @@ mod desktop_host;
 mod desktop_session;
 mod directory_host;
 mod file_service;
+mod privacy;
 mod quick_files;
 mod receivers;
 mod resolution;
@@ -91,6 +92,13 @@ fn main() -> ExitCode {
 async fn run_cli() -> ExitCode {
     nexdesk_session::NativeIceLog::install_if_unset();
     let args = env::args().skip(1).collect::<Vec<_>>();
+    if args.as_slice() == ["privacy-audio"] {
+        return if nexdesk_platform::run_mute_helper() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     if args.as_slice() == ["--version"] {
         println!("Twinsill agent {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;

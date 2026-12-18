@@ -35,6 +35,7 @@ class _SessionSecurityPopoverState extends State<SessionSecurityPopover> {
   (SessionDisplayController, int?, bool)? _source;
   Map<String, Object?>? _devices;
   bool _readingDevices = false;
+  bool _settingPrivacy = false;
 
   SessionDisplayController get _session => widget.session;
 
@@ -56,6 +57,7 @@ class _SessionSecurityPopoverState extends State<SessionSecurityPopover> {
     final source = (_session, viewer, supported);
     if (_source == source) return;
     _source = source;
+    _settingPrivacy = false;
     final epoch = ++_requestEpoch;
     final backend = _session.collaboration;
     _devices = null;
@@ -155,7 +157,7 @@ class _SessionSecurityPopoverState extends State<SessionSecurityPopover> {
               ? SessionVolumeMenu.inline(session: session)
               : const NdBadge('未授权'),
         ),
-        _planned(PlannedFeature.privacyScreen),
+        for (final feature in PrivacyFeature.values) _privacy(tools, feature),
         _planned(PlannedFeature.displayOff),
         _planned(PlannedFeature.virtualDisplay),
         _row(
@@ -207,6 +209,38 @@ class _SessionSecurityPopoverState extends State<SessionSecurityPopover> {
       Expanded(child: Text(label, style: NdTextStyle.label)),
     ],
   );
+
+  Widget _privacy(SessionToolActions tools, PrivacyFeature feature) {
+    final hint = tools.privacyHint(feature);
+    return _row(
+      feature.label,
+      Row(
+        spacing: NdSpace.sm,
+        children: [
+          NdSwitch(
+            key: ValueKey('session-${feature.key}'),
+            label: feature.label,
+            // The host can revoke this locally, even while an RPC is pending.
+            value: _session.info.privacyActive & feature.bit != 0,
+            onChanged: hint != null || _settingPrivacy
+                ? null
+                : (enabled) async {
+                    final epoch = _requestEpoch;
+                    setState(() => _settingPrivacy = true);
+                    try {
+                      await tools.setPrivacyControl(feature, enabled);
+                    } finally {
+                      if (mounted && epoch == _requestEpoch) {
+                        setState(() => _settingPrivacy = false);
+                      }
+                    }
+                  },
+          ),
+          if (hint != null) _hint(hint),
+        ],
+      ),
+    );
+  }
 
   Widget _planned(PlannedFeature feature) => _row(
     feature.label,

@@ -226,6 +226,7 @@ impl Collaboration {
                 }
             }
             Event::Closed => {
+                desktop.privacy.stop();
                 self.pipe = None;
                 self.pending.clear();
                 self.clipboard_queue.clear();
@@ -324,6 +325,11 @@ impl Collaboration {
                         audio: peer.sound(),
                     })
                 });
+            }
+            Request::SetPrivacyControl { feature, enabled } => {
+                desktop
+                    .privacy
+                    .request(id, feature, enabled, desktop.can_input())?;
             }
             Request::SetLockOnDisconnect {
                 enabled,
@@ -507,7 +513,7 @@ impl Collaboration {
         }
     }
 
-    fn reply(&mut self, id: u64, reply: Result<Reply, Problem>) {
+    pub(crate) fn reply(&mut self, id: u64, reply: Result<Reply, Problem>) {
         let Some(pipe) = &self.pipe else { return };
         let Some(packet) = encode(id, &reply, Vec::new()).or_else(|| {
             encode(

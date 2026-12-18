@@ -426,6 +426,36 @@ class SessionToolActions {
     }
   });
 
+  String? privacyHint(PrivacyFeature feature) {
+    final info = session.info;
+    final bits = info.privacyCapabilities;
+    if (bits == null) return '被控端未声明隐私控制能力，请检查版本。';
+    if (!info.canInput || !session.canControl) return '需要已启用的键鼠控制权限。';
+    if (!session.displayAvailable || session.collaboration == null) {
+      return '当前会话不可用。';
+    }
+    if (bits & feature.bit != 0) return null;
+    if (info.remoteOs == 'Linux') return 'Linux 被控端暂不支持隐私控制。';
+    return switch (feature) {
+      PrivacyFeature.blockLocalInput => '无法保证本机退出热键可用，暂不支持禁用键鼠。',
+      PrivacyFeature.privacyScreen => '被控端未允许，或当前采集方式无法排除遮罩。',
+      PrivacyFeature.localMute => '被控端未允许，或系统不支持本地静音。',
+    };
+  }
+
+  Future<void> setPrivacyControl(PrivacyFeature feature, bool enabled) =>
+      _run((backend, viewer) async {
+        if (privacyHint(feature) != null) return;
+        try {
+          await backend.setPrivacyControl(viewer, feature, enabled);
+        } on CollaborationIssue catch (error) {
+          if (error.code == 'unavailable') {
+            throw const CollaborationIssue('privacy_unavailable');
+          }
+          rethrow;
+        }
+      });
+
   String? get lockOnDisconnectHint => !session.info.sessionSecuritySupported
       ? '被控端版本不支持会话锁屏。'
       : !session.info.canInput

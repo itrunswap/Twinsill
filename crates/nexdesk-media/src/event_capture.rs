@@ -37,6 +37,17 @@ struct RawFrame {
     backend: u32,
 }
 
+pub fn prefer_private_capture(enabled: bool) {
+    // SAFETY: This only sets a process-local atomic flag for future streams.
+    unsafe { nexdesk_prefer_private_capture(enabled.into()) }
+}
+
+#[cfg(target_os = "macos")]
+pub fn private_capture_ready() -> bool {
+    // SAFETY: Read-only query of the active stream counters.
+    unsafe { nexdesk_private_capture_ready() == 1 }
+}
+
 #[cfg(any(target_os = "windows", feature = "webrtc"))]
 impl RawFrame {
     fn capture_backend(self) -> Option<&'static str> {
@@ -50,6 +61,9 @@ impl RawFrame {
     }
 }
 unsafe extern "C" {
+    fn nexdesk_prefer_private_capture(enabled: i32);
+    #[cfg(target_os = "macos")]
+    fn nexdesk_private_capture_ready() -> i32;
     #[cfg(any(target_os = "windows", feature = "webrtc"))]
     fn nexdesk_capture_open(kind: u32, id: u64, cursor: u32) -> *mut c_void;
     #[cfg(any(target_os = "windows", feature = "webrtc"))]

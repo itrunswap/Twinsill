@@ -77,6 +77,7 @@ pub(crate) struct DesktopHost {
     file_changes: watch::Sender<bool>,
     inbox: watch::Sender<String>,
     permissions: watch::Sender<(bool, Capabilities)>,
+    pub(crate) privacy: watch::Sender<u32>,
     persistent: bool,
     approval_policy: watch::Sender<ApprovalPolicy>,
     trust_changes: Arc<Mutex<()>>,
@@ -421,6 +422,7 @@ impl DesktopHost {
             share: watch::channel(share).0,
             file_policy: watch::channel(None).0,
             inbox: watch::channel(String::new()).0,
+            privacy: watch::channel(0).0,
             permissions: watch::channel((
                 permissions.allow_control,
                 permissions.allowed_capabilities,

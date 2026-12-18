@@ -8,6 +8,9 @@
 mod native;
 
 mod audio;
+#[allow(unsafe_code)]
+mod privacy;
+pub use privacy::{PrivacyCapabilities, PrivacyError, PrivacyGuard, run_mute_helper};
 mod clipboard;
 #[cfg_attr(target_os = "windows", path = "cursor_windows.rs")]
 #[cfg_attr(target_os = "macos", path = "cursor_macos.rs")]

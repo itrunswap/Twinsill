@@ -229,6 +229,27 @@ class SettingsPage extends StatelessWidget {
         !host.loading &&
         !host.applying &&
         config != null;
+    Widget privacy(PrivacyFeature feature, String title, String description) {
+      final supported =
+          (Platform.isWindows || Platform.isMacOS) &&
+          feature != PrivacyFeature.blockLocalInput;
+      final bits = config?.privacyAllowed ?? 0;
+      return _receiverToggle(
+        title,
+        Platform.isLinux ? 'Linux 暂不支持本机隐私控制。' : description,
+        value: supported && bits & feature.bit != 0,
+        onChanged: canApply && supported
+            ? (value) => onReceiverChanged(
+                config.withLanListener(
+                  privacyAllowed: value
+                      ? bits | feature.bit
+                      : bits & ~feature.bit,
+                ),
+              )
+            : null,
+      );
+    }
+
     return switch (section) {
       SettingsCategory.general => [
         _BackgroundSettings(
@@ -336,7 +357,11 @@ class SettingsPage extends StatelessWidget {
             selector: const ['跟随被控', '自适应本机'],
           ),
           _toggle('极速刷新模式', '优先传输实时画面以降低延迟，开启后暂停静帧无损。', 'low_latency'),
-          _upcoming(PlannedFeature.localMute),
+          privacy(
+            PrivacyFeature.localMute,
+            '允许远控端静音本机扬声器',
+            '仅限已授予键鼠控制的会话。结束时恢复原静音状态，部分设备可能同时影响远端收听。',
+          ),
           _toggle(
             '本机播放被控声音',
             '获得音频授权后，被控端的声音将传输至本机播放。',
@@ -352,7 +377,16 @@ class SettingsPage extends StatelessWidget {
           _upcoming(PlannedFeature.virtualDisplay),
         ]),
         _group('安全与交互', '远控期间的本地操作偏好', [
-          _upcoming(PlannedFeature.privacyScreen),
+          privacy(
+            PrivacyFeature.privacyScreen,
+            '允许远控端开启隐私屏',
+            '重新连接后可由对方开启。本机按 ${Platform.isMacOS ? "Cmd+Option+Ctrl+Esc" : "Ctrl+Alt+Shift+P"} 退出。',
+          ),
+          privacy(
+            PrivacyFeature.blockLocalInput,
+            '允许远控端禁用本地键鼠',
+            '为保证本机始终能通过热键退出，当前系统暂不支持。',
+          ),
           _toggle(
             '同步剪贴板',
             '聚焦时自动同步新文本（最多 1 MiB）。在 Windows 和 macOS 间可按需复制粘贴图片（最多 8 MiB）。',

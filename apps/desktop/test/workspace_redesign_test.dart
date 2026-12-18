@@ -1209,18 +1209,20 @@ void main() {
       await tester.pumpAndSettle();
       expect(prefs.get<bool>('chroma_444'), isFalse);
       expect(find.text('阶段 2'), findsNothing);
-      expect(find.text('计划支持'), findsNWidgets(3));
-      for (final title in ['虚拟屏幕', '被控静音运行', '隐私屏']) {
-        expect(find.text(title), findsOneWidget);
-        expect(setting(title), findsNothing);
-        expect(
-          find.byWidgetPredicate(
-            (w) =>
-                w is Tooltip && w.message?.startsWith('$title · 计划支持') == true,
-          ),
-          findsOneWidget,
-        );
+      expect(find.text('计划支持'), findsOneWidget);
+      for (final title in ['允许远控端开启隐私屏', '允许远控端静音本机扬声器', '允许远控端禁用本地键鼠']) {
+        final control = tester.widget<NdSwitch>(setting(title));
+        expect(control.value, isFalse);
+        expect(control.onChanged, isNull);
       }
+      expect(find.text('虚拟屏幕'), findsOneWidget);
+      expect(setting('虚拟屏幕'), findsNothing);
+      expect(
+        find.byWidgetPredicate(
+          (w) => w is Tooltip && w.message?.startsWith('虚拟屏幕 · 计划支持') == true,
+        ),
+        findsOneWidget,
+      );
       expect(prefs.scaleCursor && prefs.hardwareDecode, isTrue);
       for (final label in ['缩放鼠标', '硬解优先']) {
         final control = setting(label);

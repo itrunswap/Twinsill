@@ -58,6 +58,7 @@ final class DesktopSettings {
     String shareRoot = '',
     FileAccessScope? fileAccessScope,
     bool allowShell = false,
+    this.privacyAllowed = 0,
     this.approvalPolicy = ApprovalPolicy.passwordAccess,
     this.downloadRoot = '',
     this.quality = 'auto',
@@ -102,6 +103,10 @@ final class DesktopSettings {
       shareRoot: json['share_root'] as String,
       fileAccessScope: FileAccessScope.fromValue(json['file_access_scope']),
       allowShell: json['allow_shell'] == true,
+      privacyAllowed: switch (json['privacy_allowed']) {
+        final int bits when bits >= 0 => bits & 7,
+        _ => 0,
+      },
       approvalPolicy: ApprovalPolicy.fromValue(
         json['approval_policy'] ??
             (json['unattended'] == true
@@ -129,7 +134,7 @@ final class DesktopSettings {
   final ApprovalPolicy approvalPolicy;
   final FileAccessScope fileAccessScope;
   final String directory, address, source, shareRoot, downloadRoot, quality;
-  final int port, fps;
+  final int port, fps, privacyAllowed;
   final StreamResolution streamResolution;
   final DesktopVideoCodec videoCodec;
   final int? maxVideoMbps;
@@ -195,6 +200,7 @@ final class DesktopSettings {
     bool? lanDiscoveryDisabled,
     bool? idReceiveDisabled,
     bool? allowShell,
+    int? privacyAllowed,
     ApprovalPolicy? approvalPolicy,
     DesktopPermissions? permissions,
     bool? softwareEncoding,
@@ -217,6 +223,7 @@ final class DesktopSettings {
     shareRoot: shareRoot ?? this.shareRoot,
     fileAccessScope: fileAccessScope ?? this.fileAccessScope,
     allowShell: allowShell ?? this.allowShell,
+    privacyAllowed: privacyAllowed ?? this.privacyAllowed,
     approvalPolicy: approvalPolicy ?? this.approvalPolicy,
     downloadRoot: downloadRoot ?? this.downloadRoot,
     quality: quality,
@@ -243,6 +250,7 @@ final class DesktopSettings {
     if (fileAccessScope != FileAccessScope.shareRoot)
       'file_access_scope': fileAccessScope.value,
     'allow_shell': allowShell,
+    'privacy_allowed': privacyAllowed,
     'approval_policy': approvalPolicy.value,
     'download_root': downloadRoot,
     'quality': quality,

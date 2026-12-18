@@ -3,7 +3,7 @@ use std::{
     ptr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
@@ -73,6 +73,7 @@ pub(crate) struct Link {
     identity: HostIdentity,
     session_security: Arc<AtomicBool>,
     power_actions: Arc<AtomicBool>,
+    privacy: Arc<AtomicU32>,
     clipboard_sync: Arc<AtomicBool>,
     clipboard_media: Arc<AtomicBool>,
     clipboard_text_variant: Arc<AtomicBool>,
@@ -370,6 +371,7 @@ impl Context {
                 .expect("valid test host identity"),
             session_security: Arc::new(AtomicBool::new(false)),
             power_actions: Arc::new(AtomicBool::new(false)),
+            privacy: Arc::default(),
             clipboard_sync: Arc::new(AtomicBool::new(false)),
             quick_files: Arc::default(),
             quick_requestable: Arc::default(),
@@ -408,6 +410,12 @@ impl Context {
                 self.files.retire_revoked_quick(&link);
             }
             link.session_security.store(security.is_some(), Relaxed);
+            link.privacy.store(
+                security
+                    .and_then(|s| s.privacy_capabilities)
+                    .unwrap_or_default(),
+                Relaxed,
+            );
             link.power_actions.store(
                 security.and_then(|value| value.power_actions) == Some(true),
                 Relaxed,
@@ -596,6 +604,7 @@ impl Context {
                         identity,
                         session_security: Arc::new(AtomicBool::new(false)),
                         power_actions: Arc::new(AtomicBool::new(false)),
+                        privacy: Arc::default(),
                         clipboard_sync: Arc::new(AtomicBool::new(false)),
                         quick_files: Arc::default(),
                         quick_requestable: Arc::default(),
@@ -750,6 +759,11 @@ impl Context {
             return self.send_quality(&link.remote, id, epoch, quality).await;
         }
         if matches!(request, Request::AskQuickFiles) && !link.quick_requestable.load(Relaxed) {
+            return json!({"error":Problem::Unsupported});
+        }
+        if let Request::SetPrivacyControl { feature, .. } = request
+            && link.privacy.load(Relaxed) & feature as u32 == 0
+        {
             return json!({"error":Problem::Unsupported});
         }
         if matches!(request, Request::PowerAction { .. }) && !link.power_actions.load(Relaxed) {
@@ -1377,6 +1391,54 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn privacy_requires_the_specific_advertised_bit() {
+        use nexdesk_session::collaboration::PrivacyFeature;
+        let (context, _commands) = Context::new(None);
+        let (rpc, mut peer) = crate::rpc::test_pipe::pair(1);
+        context.set_test_files(rpc, Capabilities::default());
+        let mute = || {
+            context.remote(
+                context.next(),
+                context.link().unwrap(),
+                Request::SetPrivacyControl {
+                    feature: PrivacyFeature::LocalMute,
+                    enabled: true,
+                },
+                false,
+                0,
+            )
+        };
+        for bits in [None, Some(0), Some(3), Some(128)] {
+            context.note_session_security(Some(SessionSecurity {
+                privacy_capabilities: bits,
+                ..Default::default()
+            }));
+            assert_eq!(mute().await, json!({"error":"unsupported"}));
+            assert!(peer.requests.try_recv().is_err());
+        }
+        context.note_session_security(Some(SessionSecurity {
+            privacy_capabilities: Some(4),
+            ..Default::default()
+        }));
+        let (reply, ()) = tokio::join!(mute(), async {
+            let (id, req, _) = peer.request::<Request>().await;
+            assert!(matches!(
+                req,
+                Request::SetPrivacyControl {
+                    feature: PrivacyFeature::LocalMute,
+                    enabled: true
+                }
+            ));
+            let reply = Ok::<_, Problem>(Reply::PrivacyControl { active: 4 });
+            peer.respond(id, &reply, Vec::new()).await;
+        });
+        assert_eq!(reply["ok"]["active"], 4);
+        context.note_session_security(None);
+        assert_eq!(mute().await, json!({"error":"unsupported"}));
+        assert!(peer.requests.try_recv().is_err());
     }
 
     #[tokio::test]

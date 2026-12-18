@@ -46,7 +46,7 @@ use zeroize::Zeroizing;
 const HOST_ACCOUNT: &str = "local-host-v2";
 const DIRECTORY_HOST_ACCOUNT: &str = "local-id-host-v1";
 const PROFILE_VERSION: u8 = 1;
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 // Keep successive connections to a profile ordered even when no Store is open
 // between callbacks. In-memory databases each get their own order book.
@@ -918,6 +918,9 @@ impl Store {
              );
              CREATE TABLE IF NOT EXISTS desktop_first_run (
                 id INTEGER PRIMARY KEY CHECK(id=1)
+             );
+             CREATE TABLE IF NOT EXISTS desktop_privacy (
+                id INTEGER PRIMARY KEY CHECK(id=1), allowed INTEGER NOT NULL CHECK(allowed BETWEEN 0 AND 7)
              );
              CREATE TABLE IF NOT EXISTS desktop_file_changes (
                 id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL CHECK(enabled IN (0,1))

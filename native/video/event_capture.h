@@ -4,6 +4,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+// This process-local preference affects only new capture streams.
+void nexdesk_prefer_private_capture(int32_t enabled);
 enum NexDeskCaptureBackend {
   NEXDESK_CAPTURE_DXGI = 1,
   NEXDESK_CAPTURE_WGC = 2,
@@ -24,6 +26,7 @@ void *nexdesk_capture_open(uint32_t kind, uint64_t id, uint32_t cursor);
 int32_t nexdesk_capture_wait(void *capture, uint32_t timeout_ms, NexDeskDesktopFrame *frame);
 void nexdesk_capture_close(void *capture);
 #ifdef __APPLE__
+int32_t nexdesk_private_capture_ready(void);
 typedef struct {
   void *pixel_buffer;  // Owned CVPixelBufferRef, released by the caller.
   uint32_t width, height;

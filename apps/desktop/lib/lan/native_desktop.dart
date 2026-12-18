@@ -722,6 +722,8 @@ final class DesktopInfo {
     this.canRequestControl,
     this.sessionSecuritySupported = false,
     this.lockOnDisconnect,
+    this.privacyCapabilities,
+    this.privacyActive = 0,
     this.powerActionsSupported = false,
     this.clipboardSyncSupported = false,
     this.clipboardMediaSupported = false,
@@ -765,6 +767,11 @@ final class DesktopInfo {
     final data = json['desktop'] as Map? ?? const {};
     final displays = data['displays'] as List? ?? const [];
     final security = data['security'];
+    int? privacyMask(String key) {
+      final bits = security is Map ? security[key] : null;
+      return bits is int && bits >= 0 ? bits & 7 : null;
+    }
+
     return DesktopInfo(
       identity: json['identity'] as String?,
       generation: data['generation'] as int? ?? 0,
@@ -775,6 +782,8 @@ final class DesktopInfo {
           security is Map && security['lock_on_disconnect'] is bool
           ? security['lock_on_disconnect'] as bool
           : null,
+      privacyCapabilities: privacyMask('privacy_capabilities'),
+      privacyActive: privacyMask('privacy_active') ?? 0,
       powerActionsSupported:
           security is Map && security['power_actions'] == true,
       clipboardSyncSupported:
@@ -887,6 +896,8 @@ final class DesktopInfo {
   };
   final bool sessionSecuritySupported;
   final bool? lockOnDisconnect;
+  final int? privacyCapabilities;
+  final int privacyActive;
   final bool powerActionsSupported;
   final bool clipboardSyncSupported;
   final bool clipboardMediaSupported;
@@ -904,6 +915,8 @@ final class DesktopInfo {
       canRequestControl == other.canRequestControl &&
       sessionSecuritySupported == other.sessionSecuritySupported &&
       lockOnDisconnect == other.lockOnDisconnect &&
+      privacyCapabilities == other.privacyCapabilities &&
+      privacyActive == other.privacyActive &&
       powerActionsSupported == other.powerActionsSupported &&
       clipboardSyncSupported == other.clipboardSyncSupported &&
       clipboardMediaSupported == other.clipboardMediaSupported &&

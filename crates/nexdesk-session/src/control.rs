@@ -171,6 +171,13 @@ pub struct SessionSecurity {
     #[prost(uint32, optional, tag = "6")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quick_files: Option<u32>,
+    /// An absent bit forbids sending the RPC, including to legacy peers.
+    #[prost(uint32, optional, tag = "7")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub privacy_capabilities: Option<u32>,
+    #[prost(uint32, optional, tag = "8")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub privacy_active: Option<u32>,
 }
 
 #[derive(Clone, PartialEq, Message, Serialize)]
@@ -292,6 +299,8 @@ mod tests {
         for lock_on_disconnect in [None, Some(false), Some(true)] {
             state.security = Some(SessionSecurity {
                 lock_on_disconnect,
+                privacy_capabilities: Some(7),
+                privacy_active: Some(5),
                 clipboard_sync: Some(true),
                 clipboard_media: Some(true),
                 clipboard_text_variant: Some(true),
@@ -328,6 +337,37 @@ mod tests {
             assert_eq!(ControlMessage::unpack(&packet.clone().pack()), Some(packet));
         }
         assert_eq!(CursorKind::from_wire(u32::MAX), CursorKind::Arrow);
+    }
+
+    #[test]
+    fn privacy_masks_are_optional_and_use_independent_wire_tags() {
+        // A tag 6-only payload is a valid pre-privacy SessionSecurity.
+        let legacy = SessionSecurity::decode(&[0x30, 0x03][..]).unwrap();
+        assert_eq!(legacy.quick_files, Some(3));
+        assert_eq!(
+            (legacy.privacy_capabilities, legacy.privacy_active),
+            (None, None)
+        );
+        let current = SessionSecurity {
+            privacy_capabilities: Some(5),
+            privacy_active: Some(0),
+            ..legacy
+        };
+        // An explicit zero means inactive. Absence means unknown.
+        assert_eq!(current.encode_to_vec(), [0x30, 3, 0x38, 5, 0x40, 0]);
+        assert_eq!(
+            SessionSecurity::decode(current.encode_to_vec().as_slice()).unwrap(),
+            current
+        );
+        let json = serde_json::to_value(current).unwrap();
+        assert_eq!(json["privacy_capabilities"], 5);
+        assert_eq!(json["privacy_active"], 0);
+        assert!(
+            serde_json::to_value(legacy)
+                .unwrap()
+                .get("privacy_active")
+                .is_none()
+        );
     }
 
     #[test]

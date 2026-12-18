@@ -639,6 +639,7 @@ pub(crate) async fn finish_session(
             });
         run(DesktopSession {
             owner: desktop,
+            grant,
             trace,
             id,
             peer,
@@ -914,6 +915,7 @@ async fn start_transport(
 }
 
 struct DesktopSession {
+    grant: Grant,
     owner: Arc<DesktopHost>,
     trace: SessionTrace,
     id: u64,
@@ -1012,6 +1014,7 @@ impl Drop for KeepDisplayAwake {
 
 async fn run(session: DesktopSession) {
     let DesktopSession {
+        grant,
         owner,
         trace,
         id,
@@ -1049,6 +1052,8 @@ async fn run(session: DesktopSession) {
     let clipboard = capabilities.includes(Capabilities::CLIPBOARD);
     let security = collaboration.is_some().then_some(SessionSecurity {
         lock_on_disconnect: inherited_lock,
+        privacy_capabilities: Some(0),
+        privacy_active: Some(0),
         power_actions: video_enabled.then_some(true),
         quick_files: quick.as_ref().and_then(|q| q.advertised()),
         clipboard_sync: clipboard.then_some(true),
@@ -1070,6 +1075,9 @@ async fn run(session: DesktopSession) {
         desktop.state.notice = notice.into();
     }
     desktop.state.security = security;
+    if security.is_some() && video_enabled {
+        desktop.privacy.configure(grant, owner.privacy.subscribe());
+    }
     desktop.state.cursor_kind = cursor
         .as_ref()
         .map(|c| *c.borrow())
@@ -1096,6 +1104,16 @@ async fn run(session: DesktopSession) {
             _ = revoked.changed() => break (EndReason::Revoked, false, "permission revoked"),
             _ = capture.changed(), if video_enabled => break (EndReason::Revoked, false, "capture revoked"),
             _ = receiver_closed(&mut closed), if closed.is_some() => break (EndReason::Revoked, false, "host listener closed"),
+            Some(change) = desktop.privacy.changes.recv() => {
+                if let Some((id, result)) = desktop.privacy.observe(change) {
+                    collaboration.reply(id, result);
+                }
+                desktop.refresh_privacy();
+                if channel.is_open() && last_sent.as_ref() != Some(&desktop.state)
+                    && channel.send(&ControlMessage::State(desktop.state.clone()).pack()) {
+                    last_sent = Some(desktop.state.clone());
+                }
+            }
             _ = &mut fixture => break (EndReason::Closed, true, "test interruption"),
             _ = tick.tick() => {
                 let now = Instant::now();
@@ -1221,6 +1239,7 @@ async fn run(session: DesktopSession) {
             }
         }
     };
+    desktop.privacy.stop();
     owner.control_ready(id, false);
     if reason == EndReason::Revoked && !slot.connected() {
         slot.revoke_startup();
@@ -1333,6 +1352,8 @@ impl Choice {
 }
 
 pub(crate) struct RemoteDesktop {
+    pub(crate) privacy: crate::privacy::PrivacySession,
+    privacy_backend: Option<&'static str>,
     target: CaptureTarget,
     can_switch_displays: bool,
     dimension_limit: u32,
@@ -1361,6 +1382,8 @@ impl RemoteDesktop {
             dimension_limit,
             choices: Vec::new(),
             enumeration: tokio::task::JoinSet::new(),
+            privacy: Default::default(),
+            privacy_backend: None,
             selected_since: now,
             next_refresh: now,
             state: DesktopState {
@@ -1417,6 +1440,8 @@ impl RemoteDesktop {
         if let Some(capture) = status.region {
             self.apply_region(capture);
         }
+        self.privacy_backend = status.capture_backend.filter(|_| is_screen(self.target));
+        self.refresh_privacy();
         Ok(None)
     }
 
@@ -1526,6 +1551,7 @@ impl RemoteDesktop {
 
     pub(crate) fn begin_mode_change(&mut self) {
         self.changing_display = true;
+        self.refresh_privacy();
         self.release();
         self.state.generation += 1;
         self.state.can_input = false;
@@ -1541,6 +1567,14 @@ impl RemoteDesktop {
 
     pub(crate) fn has_picture(&self) -> bool {
         self.state.width > 0
+    }
+
+    fn refresh_privacy(&mut self) {
+        self.privacy.refresh(
+            self.state.can_input && !self.input_suspended && !self.changing_display,
+            self.privacy_backend,
+            self.state.security.as_mut(),
+        );
     }
 
     pub(crate) fn can_input(&self) -> bool {
@@ -1606,6 +1640,7 @@ impl RemoteDesktop {
             self.state.generation += 1;
             self.state.can_input = false;
             self.input_suspended = true;
+            self.refresh_privacy();
         }
     }
 

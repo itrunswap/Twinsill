@@ -86,6 +86,8 @@ pub struct DesktopPreferences {
     #[serde(default, skip_serializing_if = "FileAccessScope::is_share_root")]
     pub file_access_scope: FileAccessScope,
     pub allow_shell: bool,
+    /// Local opt-in only. Active controls never survive a session.
+    pub privacy_allowed: u32,
     #[serde(
         default,
         alias = "unattended",
@@ -123,6 +125,7 @@ impl Default for DesktopPreferences {
             share_root: String::new(),
             file_access_scope: FileAccessScope::FullSystem,
             allow_shell: false,
+            privacy_allowed: 0,
             approval_policy: ApprovalPolicy::PasswordAccess,
             download_root: String::new(),
             quality: "auto".into(),
@@ -149,6 +152,7 @@ impl DesktopPreferences {
         if self.approval_policy == ApprovalPolicy::TrustedOnly {
             self.allow_shell = false;
         }
+        self.privacy_allowed &= 7;
         if !self.directory.trim().is_empty() {
             self.directory = self
                 .directory
@@ -310,6 +314,7 @@ impl Store {
                         share_root: row.get(6)?,
                         file_access_scope: FileAccessScope::ShareRoot,
                         allow_shell: row.get(7)?,
+                        privacy_allowed: 0,
                         download_root: row.get(8)?,
                         quality: row.get(9)?,
                         fps: row.get(10)?,
@@ -329,6 +334,15 @@ impl Store {
                 (0, 1) if settings.share_root.is_empty() => FileAccessScope::AskEachTime,
                 _ => FileAccessScope::ShareRoot,
             };
+            settings.privacy_allowed = self
+                .db
+                .query_row(
+                    "SELECT allowed FROM desktop_privacy WHERE id=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or_default();
             settings.approval_policy = self.approval_policy()?;
             settings.permissions = self.desktop_permissions()?;
             // The legacy table is constrained to 0..63. Keep it backward-readable.
@@ -483,6 +497,10 @@ impl Store {
     ) -> Result<DesktopPreferences, StoreError> {
         let mut settings = settings.validated()?;
         let transaction = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "INSERT INTO desktop_privacy VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET allowed=excluded.allowed",
+            [settings.privacy_allowed],
+        )?;
         let changes = settings.permissions.allow_file_changes;
         // A trust record created for new uploads cannot silently turn into
         // permission to delete existing files when the ceiling is raised.
@@ -1193,6 +1211,32 @@ mod tests {
             .db
             .execute("UPDATE desktop_preferences SET allow_shell=1", [])?;
         assert!(!store.desktop_preferences()?.allow_shell);
+        Ok(())
+    }
+
+    #[test]
+    fn privacy_permissions_are_local_opt_in_and_survive_reopen()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open_in(dir.path())?;
+        store
+            .db
+            .execute_batch("DROP TABLE desktop_privacy; PRAGMA user_version=1;")?;
+        drop(store);
+        let store = Store::open_in(dir.path())?;
+        let settings = store.desktop_preferences()?;
+        assert_eq!(settings.privacy_allowed, 0);
+        store.save_desktop_preferences(DesktopPreferences {
+            privacy_allowed: 0x85,
+            ..settings
+        })?;
+        drop(store);
+        assert_eq!(
+            Store::open_in(dir.path())?
+                .desktop_preferences()?
+                .privacy_allowed,
+            5
+        );
         Ok(())
     }
 
