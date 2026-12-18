@@ -14,6 +14,7 @@ import 'package:flutter/services.dart';
 
 import '../assist/assist_page.dart';
 import '../assist/mac_permission_panel.dart';
+import '../assist/enrollment_dialog.dart';
 import '../assist/temporary_password_dialog.dart';
 import '../connection/add_device_dialogs.dart';
 import '../connection/desktop_settings.dart';
@@ -381,11 +382,22 @@ class _AppShellState extends State<AppShell> {
       _consentRequest = null;
       if (current.isActive) navigator.removeRoute(current);
     }
-    if (host != null && request == null && host.shouldShowPermissionGuide) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && host.request == null && host.shouldShowPermissionGuide) {
-          unawaited(showMacPermissionGuide(context, host));
+    if (host != null &&
+        request == null &&
+        !host.enrollmentDialogVisible &&
+        (host.shouldShowPermissionGuide || host.shouldPromptEnrollment)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        if (!mounted || host.request != null || host.enrollmentDialogVisible) {
+          return;
         }
+        if (host.shouldShowPermissionGuide) {
+          await showMacPermissionGuide(context, host);
+        } else if (host.shouldPromptEnrollment) {
+          await showEnrollmentDialog(context, host);
+        } else {
+          return;
+        }
+        if (mounted) _hostChanged();
       });
       WidgetsBinding.instance.ensureVisualUpdate();
     }
@@ -1777,6 +1789,8 @@ class _AppShellState extends State<AppShell> {
     HostController host when host.peer != null => '本机正在共享',
     HostController host when host.directoryStatus == 'online' =>
       '本机可被控 · ID 在线',
+    HostController host when host.needsEnrollment => '本机 ID 需要注册密钥',
+    HostController host when host.directoryStatus == 'revoked' => '设备已被撤销',
     HostController host when host.endpoint != null =>
       '本机可被控 · ${LanTarget.fromInput(host.endpoint!, host.settings.port).port}',
     HostController host when host.loading => '正在准备本机接收',

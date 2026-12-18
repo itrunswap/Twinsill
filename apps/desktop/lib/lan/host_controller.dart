@@ -18,6 +18,7 @@ import 'native_collaboration.dart'
 import 'native_desktop.dart';
 import 'receiver_diagnostics.dart';
 
+part 'host_enrollment.dart';
 part 'host_permissions.dart';
 
 enum QuickFiles {
@@ -281,6 +282,8 @@ final class HostController extends ChangeNotifier {
   bool _incomingStarting = false;
   final _approvals = <int, ({bool directory, Timer timer})>{};
   int? _directoryGeneration;
+  bool _enrolling = false, _enrollmentDialog = false;
+  String? _dismissedEnrollment;
   bool? _activeDirectory;
   Timer? _networkTimer;
   _HostProcess? _starting;
@@ -1260,6 +1263,7 @@ final class HostController extends ChangeNotifier {
   void _setPresence(Map<String, Object?> event) {
     if (event['generation'] == _directoryGeneration) {
       directoryStatus = event['status'] as String?;
+      if (directoryStatus == 'online') _dismissedEnrollment = null;
       directoryDevice = event['device'] as String? ?? directoryDevice;
     }
   }

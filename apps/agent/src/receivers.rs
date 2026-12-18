@@ -64,9 +64,24 @@ struct DirectoryReceiver {
     origin: ServerOrigin,
     allow_shell: bool,
     generation: u64,
+    enrollment: Arc<directory_host::Enrollment>,
 }
 
 impl ManagedReceivers {
+    pub(crate) fn enroll(
+        &self,
+        generation: u64,
+        origin: &str,
+        key: zeroize::Zeroizing<String>,
+    ) -> bool {
+        self.directory.as_ref().is_some_and(|receiver| {
+            let link = &receiver.value;
+            link.generation == generation
+                && link.origin.as_str() == origin
+                && link.enrollment.submit(key)
+        })
+    }
+
     pub(crate) async fn refresh_source(
         &mut self,
         desktop: &DesktopHost,
@@ -320,17 +335,19 @@ impl ManagedReceivers {
             if let Some(origin) = origin {
                 let (close, closed) = watch::channel(false);
                 let generation = request.request;
+                let enrollment = Arc::new(directory_host::Enrollment::default());
                 tokio::spawn(directory_host::run(
                     host.clone(),
                     origin.clone(),
                     closed,
-                    Some(generation),
+                    Some((generation, enrollment.clone())),
                 ));
                 self.directory = Some(Receiver {
                     value: DirectoryReceiver {
                         origin,
                         allow_shell,
                         generation,
+                        enrollment,
                     },
                     close,
                 });
@@ -412,5 +429,34 @@ mod tests {
         assert!(state["endpoint"].is_null());
         assert_eq!(state["lan_issue"], "listen");
         assert_eq!(state["generation"], 3);
+    }
+}
+
+#[cfg(test)]
+mod enrollment_tests {
+    use super::*;
+
+    #[test]
+    fn enrollment_is_one_shot_and_bound_to_active_directory() {
+        let prompt = Arc::new(directory_host::Enrollment::default());
+        let origin: ServerOrigin = "https://example.test".parse().unwrap();
+        let mut state = ManagedReceivers::default();
+        state.directory.replace(Receiver {
+            value: DirectoryReceiver {
+                origin: origin.clone(),
+                generation: 7,
+                allow_shell: false,
+                enrollment: prompt.clone(),
+            },
+            close: watch::channel(false).0,
+        });
+        let input = || zeroize::Zeroizing::new("temporary".to_string());
+        assert!(!state.enroll(7, origin.as_str(), input()));
+        let mut response = prompt.prompt();
+        assert!(!state.enroll(6, origin.as_str(), input()));
+        assert!(!state.enroll(7, "https://other.test", input()));
+        assert!(state.enroll(7, origin.as_str(), input()));
+        assert!(!state.enroll(7, origin.as_str(), input()));
+        assert_eq!(response.try_recv().unwrap().as_str(), "temporary");
     }
 }

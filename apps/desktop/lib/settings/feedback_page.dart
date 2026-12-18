@@ -70,7 +70,12 @@ Map<String, Object?> sanitizedDesktopDiagnostics({
     if (receiverStages.isNotEmpty)
       'receiver_stages': [for (final stage in receiverStages) stage.toJson()],
     'directory': switch (directoryStatus) {
-      'online' || 'offline' || 'connecting' || 'revoked' => directoryStatus,
+      'online' ||
+      'offline' ||
+      'connecting' ||
+      'revoked' ||
+      'enrollment_required' ||
+      'enrollment_invalid' => directoryStatus,
       _ => 'unconfigured',
     },
     'session_events': [
@@ -209,6 +214,8 @@ class _FeedbackPageState extends State<FeedbackPage> {
       'offline' => '目录离线',
       'connecting' => '正在连接目录',
       'revoked' => '目录授权已撤销',
+      'enrollment_required' => '需要注册密钥',
+      'enrollment_invalid' => '注册密钥错误',
       _ => '目录未配置',
     };
     return WorkspacePage(

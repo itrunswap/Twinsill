@@ -316,6 +316,8 @@ pub enum ToHost {
     Challenge { nonce: String },
     Registered { device: String },
     Request(RoutedRequest),
+    EnrollmentRequired,
+    EnrollmentInvalid,
     Revoked,
 }
 

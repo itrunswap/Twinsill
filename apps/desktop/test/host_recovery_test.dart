@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:twinsill_desktop/assist/assist_page.dart';
+import 'package:twinsill_desktop/assist/enrollment_dialog.dart';
 import 'package:twinsill_desktop/assist/mac_permission_panel.dart';
 import 'package:twinsill_desktop/connection/desktop_maintenance.dart';
 import 'package:twinsill_desktop/connection/desktop_settings.dart';
@@ -87,6 +88,8 @@ class _Receiver extends Fake implements Process {
   final applied = <Map<String, Object?>>[];
   final statusQueries = <int>[];
   final refreshed = <String>[];
+  int? directoryGeneration;
+  final enrollments = <Map<String, Object?>>[];
   bool delaySave = false;
   Completer<MacPermissionStatus>? nextPermissionCheck;
 
@@ -141,6 +144,19 @@ class _Receiver extends Fake implements Process {
         'recording': permissions?.recording,
         'accessibility': permissions?.accessibility,
       });
+    } else if (command['command'] == 'enroll_directory') {
+      expect(command['request'], isA<int>());
+      enrollments.add(command);
+      emit({
+        'event': 'settings_result',
+        'request': command['request'],
+        'ok': true,
+      });
+      emit({
+        'event': 'directory',
+        'generation': directoryGeneration,
+        'status': 'connecting',
+      });
     } else if (command['command'] == 'settings_status') {
       statusQueries.add(command['request'] as int);
     } else if (command['command'] == 'refresh_source') {
@@ -158,6 +174,7 @@ class _Receiver extends Fake implements Process {
         'event': 'settings_result',
         'request': config['request'],
         'settings': config['settings'],
+        'generation': directoryGeneration,
         'endpoint': '127.0.0.1:53980',
       });
     }
@@ -181,6 +198,88 @@ void main() {
       );
     }
   });
+
+  for (final platform in ['windows', 'macos']) {
+    testWidgets(
+      '$platform registration prompts once, retries invalid key and never stores it',
+      (tester) async {
+        const origin = 'https://directory.example.test';
+        final receiver = _Receiver()..directoryGeneration = 7;
+        final host = HostController.withReceiver(
+          _Desktop(),
+          platform: platform,
+          defaultDirectory: origin,
+          startReceiver: () async => receiver,
+        );
+        await host.initialize();
+        final nav = GlobalKey<NavigatorState>();
+        await tester.pumpWidget(
+          MaterialApp(
+            navigatorKey: nav,
+            theme: buildNexDeskTheme(Brightness.light),
+            home: const Scaffold(),
+          ),
+        );
+        Future<void> status(String value, {int generation = 7}) async {
+          receiver.emit({
+            'event': 'directory',
+            'status': value,
+            'generation': generation,
+            'origin': origin,
+            if (value == 'online') 'device': '012345678',
+          });
+          await tester.pumpAndSettle();
+        }
+
+        await status('enrollment_required', generation: 6);
+        expect(host.shouldPromptEnrollment, isFalse);
+        await status('enrollment_required');
+        expect(host.shouldPromptEnrollment, isTrue);
+        void open() =>
+            unawaited(showEnrollmentDialog(nav.currentContext!, host));
+        open();
+        open();
+        await tester.pumpAndSettle();
+        expect(find.text('注册这台设备'), findsOneWidget);
+        await tester.tap(find.text('稍后设置'));
+        await tester.pumpAndSettle();
+        await status('enrollment_required');
+        expect(host.shouldPromptEnrollment, isFalse);
+        expect(host.needsEnrollment, isTrue);
+        open();
+        await tester.pumpAndSettle();
+        final input = find.byKey(const ValueKey('directory-enrollment-key'));
+        expect(tester.widget<TextField>(input).obscureText, isTrue);
+        for (final key in ['wrong', 'correct']) {
+          await tester.enterText(input, key);
+          await tester.tap(find.text('注册设备'));
+          await tester.pumpAndSettle();
+          expect(tester.widget<TextField>(input).controller!.text, isEmpty);
+          expect(receiver.enrollments.last, containsPair('generation', 7));
+          expect(receiver.enrollments.last, containsPair('origin', origin));
+          expect(receiver.enrollments.last, containsPair('key', key));
+          if (key == 'wrong') {
+            await status('enrollment_invalid');
+            expect(find.text('注册密钥错误，请重新输入。'), findsOneWidget);
+          }
+        }
+        await status('online');
+        expect(find.text('注册这台设备'), findsNothing);
+        expect(host.directoryDevice, '012345678');
+        expect(host.shouldPromptEnrollment, isFalse);
+        expect(jsonEncode(host.settings.toJson()), isNot(contains('correct')));
+        expect(jsonEncode(receiver.applied), isNot(contains('correct')));
+        await host.enrollDirectory(origin, 'unused');
+        await status('revoked');
+        expect(host.shouldPromptEnrollment, isFalse);
+        expect(await host.enrollDirectory(origin, 'unused'), contains('撤销'));
+        expect(receiver.enrollments, hasLength(2));
+        host.dispose();
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
 
   const neither = (recording: false, accessibility: false);
   const screenOnly = (recording: true, accessibility: false);

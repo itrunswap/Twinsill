@@ -478,6 +478,8 @@ void main() {
       await _tap(tester, confirm);
       expect(find.text('请输入有效的服务器地址和端口。'), findsOneWidget);
       expect(changes, isEmpty);
+      final key = find.byKey(const ValueKey('directory-enrollment-key'));
+      expect(tester.widget<TextField>(key).obscureText, isTrue);
       await tester.enterText(port, '8443');
       await _tap(tester, confirm);
       expect(changes, hasLength(1));
@@ -499,6 +501,7 @@ void main() {
         tester.widget<TextField>(server).controller!.text,
         'http://127.0.0.1',
       );
+      expect(tester.widget<TextField>(key).controller!.text, isEmpty);
       expect(tester.widget<TextField>(port).controller!.text, '8443');
       await tester.enterText(port, '9443');
       await _tap(tester, confirm);

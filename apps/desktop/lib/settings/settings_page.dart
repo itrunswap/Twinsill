@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../assist/connection_mode_menu.dart';
+import '../assist/enrollment_dialog.dart';
 import '../connection/desktop_maintenance.dart' show TrustedDevicesDialog;
 import '../connection/desktop_settings.dart';
 import '../connection/directory_origin.dart';

@@ -1,4 +1,9 @@
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    io,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use zeroize::{Zeroize, Zeroizing};
 
 use axum::http::StatusCode;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -13,7 +18,7 @@ use nexdesk_store::Store;
 use ring::signature::KeyPair;
 use serde_json::{Value, json};
 use tokio::{
-    sync::watch,
+    sync::{oneshot, watch},
     task::JoinSet,
     time::{Instant, sleep, timeout},
 };
@@ -36,12 +41,41 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 const LINK_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
+// Only a pending registration challenge can consume a key. Replacing the
+// directory receiver also drops its challenge, including on an origin change.
+#[derive(Default)]
+pub(crate) struct Enrollment(Mutex<Option<oneshot::Sender<Zeroizing<String>>>>);
+
+impl Enrollment {
+    pub(crate) fn prompt(&self) -> oneshot::Receiver<Zeroizing<String>> {
+        let (tx, rx) = oneshot::channel();
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        rx
+    }
+
+    pub(crate) fn submit(&self, key: Zeroizing<String>) -> bool {
+        !key.is_empty()
+            && key.len() <= 4096
+            && self
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .is_some_and(|tx| tx.send(key).is_ok())
+    }
+}
+
 pub(crate) async fn run(
     host: Arc<Host>,
     origin: ServerOrigin,
     mut shutdown: watch::Receiver<bool>,
-    generation: Option<u64>,
+    managed: Option<(u64, Arc<Enrollment>)>,
 ) {
+    let generation = managed.as_ref().map(|(id, _)| *id);
+    let mut enrollment = std::env::var("NEXDESK_ENROLLMENT_KEY")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(Zeroizing::new);
     if generation.is_some() {
         status(&origin, generation, "connecting", None);
     }
@@ -59,10 +93,26 @@ pub(crate) async fn run(
             },
             result = async {
                 crate::desktop_host::events::ready().await;
-                connect(&host, &origin, generation).await
+                connect(&host, &origin, generation, &mut enrollment).await
             } => result,
         };
         match outcome {
+            Ok(LinkExit::Enroll(reason)) => {
+                host.clear_challenges(true);
+                let Some((_, prompt)) = &managed else {
+                    status(&origin, generation, reason, None);
+                    return;
+                };
+                let response = prompt.prompt();
+                status(&origin, generation, reason, None);
+                enrollment = tokio::select! {
+                    _ = shutdown.wait_for(|value| *value) => return,
+                    result = response => result.ok(),
+                };
+                status(&origin, generation, "connecting", None);
+                delay = Duration::from_secs(1);
+                continue;
+            }
             Ok(LinkExit::Revoked) => {
                 host.clear_challenges(true);
                 if let Some(desktop) = &host.desktop {
@@ -99,6 +149,7 @@ fn status(origin: &ServerOrigin, generation: Option<u64>, value: &str, device: O
 }
 
 enum LinkExit {
+    Enroll(&'static str),
     Disconnected,
     Revoked,
 }
@@ -107,6 +158,7 @@ async fn connect(
     host: &Arc<Host>,
     origin: &ServerOrigin,
     generation: Option<u64>,
+    enrollment: &mut Option<Zeroizing<String>>,
 ) -> Result<LinkExit> {
     let config = WebSocketConfig::default()
         .max_message_size(Some(SOCKET_LIMIT))
@@ -146,14 +198,14 @@ async fn connect(
             identity,
             key: public,
             signature: URL_SAFE_NO_PAD.encode(signature.as_ref()),
-            enrollment: std::env::var("NEXDESK_ENROLLMENT_KEY")
-                .ok()
-                .filter(|key| !key.is_empty()),
+            enrollment: enrollment.take().map(|mut key| std::mem::take(&mut *key)),
         }),
     )
     .await?;
     let device = match read_registration(&mut socket).await? {
         ToHost::Registered { device } => device.parse()?,
+        ToHost::EnrollmentRequired => return Ok(LinkExit::Enroll("enrollment_required")),
+        ToHost::EnrollmentInvalid => return Ok(LinkExit::Enroll("enrollment_invalid")),
         ToHost::Revoked => return Ok(LinkExit::Revoked),
         _ => return Err(io::Error::other("invalid directory registration").into()),
     };
@@ -170,8 +222,12 @@ async fn read_registration(socket: &mut Socket) -> Result<ToHost> {
     Ok(serde_json::from_str(&text)?)
 }
 
-async fn write(socket: &mut Socket, message: FromHost) -> Result<()> {
-    let json = serde_json::to_string(&message)?;
+async fn write(socket: &mut Socket, mut message: FromHost) -> Result<()> {
+    let json = serde_json::to_string(&message);
+    if let FromHost::Register(proof) = &mut message {
+        proof.enrollment.zeroize();
+    }
+    let json = json?;
     if json.len() > SOCKET_LIMIT {
         return Err(io::Error::other("directory message exceeds limit").into());
     }

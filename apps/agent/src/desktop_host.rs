@@ -373,6 +373,12 @@ enum LocalCommand {
         password: Option<String>,
         request: u64,
     },
+    EnrollDirectory {
+        request: u64,
+        generation: u64,
+        origin: String,
+        key: String,
+    },
     ReloadDirectoryProxy,
     SetSource {
         source: String,
@@ -1692,6 +1698,18 @@ impl DesktopHost {
                         if let Some(receivers) = &mut receivers {
                             receivers.apply(&owner, &host, *config).await;
                         }
+                    }
+                    LocalCommand::EnrollDirectory {
+                        request,
+                        generation,
+                        origin,
+                        key,
+                    } => {
+                        let key = zeroize::Zeroizing::new(key);
+                        let ok = receivers
+                            .as_ref()
+                            .is_some_and(|state| state.enroll(generation, &origin, key));
+                        report(json!({"event":"settings_result","request":request,"ok":ok}));
                     }
                     LocalCommand::SettingsStatus { request } => {
                         if let Some(status) = receivers

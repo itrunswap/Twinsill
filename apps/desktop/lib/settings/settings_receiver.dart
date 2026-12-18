@@ -162,18 +162,28 @@ class _SelfHostedSettingsState extends State<_SelfHostedSettings> {
   }
 
   Future<void> _editDirectory({bool enable = false}) async {
-    final initial = widget.host?.settingsDraft.directory ?? '';
-    final value = await NdModal.show<String>(
+    final host = widget.host!;
+    final initial = host.settingsDraft.directory;
+    final value = await NdModal.show<({String origin, String key})>(
       context,
       builder: (_) => _SelfHostedDialog(origin: initial),
     );
     if (!mounted || value == null) return;
     await _save(
       (settings) => settings.withLanListener(
-        directory: value,
+        directory: value.origin,
         useSelfHosted: enable ? true : null,
       ),
     );
+    if (!mounted || value.key.isEmpty) return;
+    if (host.directoryOrigin != value.origin || host.hasDeferredSettings) {
+      NdToastOverlay.show(context, '此地址尚未生效。启用后可在「注册密钥」中填写。');
+      return;
+    }
+    final issue = await host.enrollDirectory(value.origin, value.key);
+    if (mounted && issue != null) {
+      NdToastOverlay.show(context, issue, tone: NdBadgeTone.danger);
+    }
   }
 
   Future<void> _applySuggested(String origin) => _save((settings) {
@@ -244,6 +254,25 @@ class _SelfHostedSettingsState extends State<_SelfHostedSettings> {
             ],
           ),
         ),
+        if (widget.host case final host? when origin != null) ...[
+          Divider(height: 1, color: context.nd.border),
+          _SettingRow(
+            title: '注册密钥',
+            description: switch (host.directoryStatus) {
+              'online' => '本机已注册，无需再次填写。',
+              'enrollment_invalid' => '注册密钥错误，请重新输入。',
+              'enrollment_required' => '首次注册需要密钥，仅用于本次注册。',
+              'revoked' => '设备已被撤销，请联系管理员。',
+              _ => '首次注册时按 ID 服务要求填写。',
+            },
+            control: NdButton(
+              onPressed: _enabled && host.needsEnrollment && !host.enrolling
+                  ? () => showEnrollmentDialog(context, host)
+                  : null,
+              child: const Text('填写密钥'),
+            ),
+          ),
+        ],
         if (_testResult case (final tested, final status, final ok)
             when tested == origin)
           Semantics(
@@ -583,6 +612,7 @@ class _SelfHostedDialog extends StatefulWidget {
 }
 
 class _SelfHostedDialogState extends State<_SelfHostedDialog> {
+  final _key = TextEditingController();
   late final _uri = Uri.tryParse(widget.origin);
   late final _server = TextEditingController(text: _editableAddress(_uri));
   late final _port = TextEditingController(
@@ -602,7 +632,9 @@ class _SelfHostedDialogState extends State<_SelfHostedDialog> {
       setState(() => _error = '请输入有效的服务器地址和端口。');
       return;
     }
-    Navigator.pop(context, origin);
+    final key = _key.text.trim();
+    _key.clear();
+    Navigator.pop(context, (origin: origin, key: key));
   }
 
   void _clearError(String _) {
@@ -611,6 +643,7 @@ class _SelfHostedDialogState extends State<_SelfHostedDialog> {
 
   @override
   void dispose() {
+    _key.dispose();
     _server.dispose();
     _port.dispose();
     super.dispose();
@@ -657,6 +690,14 @@ class _SelfHostedDialogState extends State<_SelfHostedDialog> {
             onChanged: _clearError,
             onSubmitted: (_) => _confirm(),
           ),
+          const SizedBox(height: NdSpace.md),
+          EnrollmentKeyField(
+            controller: _key,
+            optional: true,
+            onSubmit: _confirm,
+          ),
+          const SizedBox(height: NdSpace.xs),
+          const Text('仅在此地址生效且首次注册时使用，不会保存。', style: NdTextStyle.caption),
           if (_error case final error?) ...[
             const SizedBox(height: NdSpace.sm),
             Semantics(
