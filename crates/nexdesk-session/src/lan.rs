@@ -29,6 +29,10 @@ use crate::{
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
+    #[error("refused LAN pairing downgrade: this host previously authenticated with v2")]
+    PairingDowngrade,
+    #[error("cannot verify or persist the LAN pairing version")]
+    PairingStorage,
     #[error("pairing rejected")]
     Rejected,
     #[error("the host declined the desktop request")]
@@ -83,7 +87,34 @@ pub enum SessionError {
     Media(#[from] MediaError),
 }
 
+/// A legacy caller without history can still negotiate with a first-time host.
+#[derive(Clone, Copy)]
+pub struct LanTrust {
+    pub identity: Option<HostIdentity>,
+    pub min_pairing_version: u8,
+}
+
+impl From<Option<HostIdentity>> for LanTrust {
+    fn from(identity: Option<HostIdentity>) -> Self {
+        Self {
+            identity,
+            min_pairing_version: 1,
+        }
+    }
+}
+
+impl LanTrust {
+    fn check_version(self, version: Option<u8>) -> Result<u8, SessionError> {
+        let version = version.unwrap_or(1);
+        if version < self.min_pairing_version {
+            return Err(SessionError::PairingDowngrade);
+        }
+        Ok(version)
+    }
+}
+
 pub struct ConnectedViewer {
+    pub pairing_version: u8,
     pub identity: HostIdentity,
     pub view: DesktopView,
 }
@@ -231,6 +262,26 @@ pub struct DesktopAnswer {
     pub video_enabled: bool,
 }
 
+// SDP extensions are covered by the pairing proof and ignored by legacy peers.
+// V1 couples the 64 KiB record with streaming SHA-256 (Commit payload / FinalBlock).
+const FILE_STREAM: &str = "a=x-nexdesk-file-stream:1 block_size=65536 sha256=commit";
+
+fn advertise_stream(sdp: &mut String) {
+    if let Some(at) = sdp.find("\nm=") {
+        sdp.insert_str(at + 1, &format!("{FILE_STREAM}\r\n"));
+    }
+}
+
+fn file_block_size(sdp: &str, engine: TransportPreference) -> usize {
+    if engine == TransportPreference::NativeUdp
+        && session_lines(sdp).any(|line| line == FILE_STREAM)
+    {
+        nexdesk_core::NATIVE_FILE_BLOCK
+    } else {
+        12 * 1024
+    }
+}
+
 fn session_lines(sdp: &str) -> impl Iterator<Item = &str> {
     sdp.lines().take_while(|line| !line.starts_with("m="))
 }
@@ -299,6 +350,18 @@ impl DesktopAnswer {
     const FILE_OPS_V2: &str = "a=x-nexdesk-file-ops:2";
     // Early V2 hosts also acknowledged cancellation of already published files.
     const CANCEL_RESULT: &str = "a=x-nexdesk-cancel-result:1";
+
+    pub fn negotiate_file_stream(
+        &mut self,
+        offer: &DesktopOffer,
+        engine: TransportPreference,
+    ) -> usize {
+        let size = file_block_size(&offer.sdp, engine);
+        if size == nexdesk_core::NATIVE_FILE_BLOCK {
+            advertise_stream(&mut self.sdp);
+        }
+        file_block_size(&self.sdp, engine)
+    }
 
     pub fn advertise_file_ops(&mut self) {
         if self.capabilities.is_some_and(|caps| caps.any_files())
@@ -544,12 +607,14 @@ fn video_enabled(value: &bool) -> bool {
 }
 
 pub struct ConnectedDesktop {
+    pub pairing_version: u8,
     pub credential: CredentialKind,
     pub connection: DesktopConnection,
     pub grant: Grant,
     pub resume: Zeroizing<String>,
     pub capabilities: Option<Capabilities>,
     pub file_ops_v2: bool,
+    pub file_block_size: usize,
     pub file_changes: bool,
     pub manager: Option<(u64, Capabilities)>,
     pub cancel_reports_commit: bool,
@@ -747,6 +812,7 @@ fn desktop_sdp(
     match transport {
         PreparedTransport::Native(pending) => {
             let mut sdp = Zeroizing::new(NATIVE_DESCRIPTION.to_owned());
+            advertise_stream(&mut sdp);
             nexdesk_media::advertise_native_media(
                 &mut sdp,
                 options.video_enabled && options.system_cursor,
@@ -767,13 +833,14 @@ fn desktop_sdp(
 pub async fn connect_desktop<F: Future<Output = bool>>(
     address: SocketAddr,
     code: impl Into<ConnectionSecret>,
-    trusted_host: Option<HostIdentity>,
+    trusted_host: impl Into<LanTrust>,
     options: DesktopRequest<'_>,
     confirm_identity: impl FnOnce(HostIdentity) -> F,
     waiting_for_consent: impl FnOnce(),
 ) -> Result<ConnectedDesktop, SessionError> {
     check_transport(options.transport_engine)?;
     let http = client()?;
+    let trust = trusted_host.into();
     let base = format!("http://{address}");
     let capabilities = options.capabilities;
     let (path, scope) = if capabilities.is_some() {
@@ -785,28 +852,32 @@ pub async fn connect_desktop<F: Future<Output = bool>>(
     let pair = async {
         let url = format!("{base}/{path}/pair/start");
         let (client, request) = ClientPairing::start_automatic(code.clone(), scope)?;
-        let (client, challenge) = match post(&http, &url, &request, None).await {
+        let (client, challenge): (_, LoginChallenge) = match post(&http, &url, &request, None).await
+        {
             // Old axum hosts reject unknown JSON fields before admission.
             // Never try a second credential after receiving a challenge or a 401.
             Err(SessionError::ProtocolUpgrade) => {
+                // Check before constructing a request that reveals the credential kind.
+                trust.check_version(None)?;
                 let (legacy, request) = ClientPairing::start_in(code, scope)?;
                 (legacy, post(&http, &url, &request, None).await?)
             }
             result => (client, result?),
         };
-        let pairing = confirm_peer(client, challenge, trusted_host).await?;
+        let version = trust.check_version(challenge.proof_version)?;
+        let pairing = confirm_peer(client, challenge, trust.identity).await?;
         if !confirm_identity(pairing.identity).await {
             return Err(SessionError::Unconfirmed);
         }
-        Ok(pairing)
+        Ok((pairing, version))
     };
     // LAN preparation only binds local sockets and probes local codecs. The
     // media offer leaves this process after the host identity is confirmed.
-    let (pairing, transport) = tokio::try_join!(
+    let ((pairing, version), transport) = tokio::try_join!(
         pair,
         prepare_transport(options, None, address.ip().is_loopback()),
     )?;
-    let peer = (pairing.identity, pairing.credential);
+    let peer = (pairing.identity, pairing.credential, version);
     let native_key = transport.native_key(&pairing)?;
     let (proof, answer_key) =
         protect_desktop(&desktop_sdp(&transport, options)?, pairing, options, None)?;
@@ -856,6 +927,29 @@ pub async fn connect_via_directory<F: Future<Output = bool>>(
     confirm_identity: impl FnOnce(HostIdentity) -> F,
     waiting_for_consent: impl FnOnce(),
 ) -> Result<ConnectedDesktop, SessionError> {
+    connect_via_directory_with_fallback(
+        (directory, device),
+        code,
+        trusted_host,
+        options,
+        confirm_identity,
+        waiting_for_consent,
+        || false,
+    )
+    .await
+}
+
+/// Before Finish a local TURN failure can reuse the verified route and ICE
+/// credentials. Only the caller knows whether the user allows a second engine.
+pub async fn connect_via_directory_with_fallback<F: Future<Output = bool>>(
+    (directory, device): (DirectoryClient, DeviceId),
+    code: impl Into<ConnectionSecret>,
+    trusted_host: Option<HostIdentity>,
+    mut options: DesktopRequest<'_>,
+    confirm_identity: impl FnOnce(HostIdentity) -> F,
+    waiting_for_consent: impl FnOnce(),
+    switch_to_webrtc: impl FnOnce() -> bool,
+) -> Result<ConnectedDesktop, SessionError> {
     check_transport(options.transport_engine)?;
     let remote = RemoteIdentity::new(directory.origin(), &device);
     let mut route = directory.open(&device).await.map_err(directory_error)?;
@@ -890,7 +984,11 @@ pub async fn connect_via_directory<F: Future<Output = bool>>(
         return Err(SessionError::InvalidResponse);
     }
     let pairing = confirm_peer(client, challenge, trusted_host).await?;
-    let peer = (pairing.identity, pairing.credential);
+    let peer = (
+        pairing.identity,
+        pairing.credential,
+        route.pairing.unwrap_or(1),
+    );
     if !confirm_identity(peer.0).await {
         return Err(SessionError::Unconfirmed);
     }
@@ -903,7 +1001,7 @@ pub async fn connect_via_directory<F: Future<Output = bool>>(
         route.ice.clone()
     };
     ice.relay_only |= options.force_relay;
-    if !ice.valid() {
+    if !ice.valid_for(directory.origin()) {
         return Err(SessionError::RelayUnavailable);
     }
     let shell = options
@@ -912,7 +1010,15 @@ pub async fn connect_via_directory<F: Future<Output = bool>>(
     let ice = ice_options(ice);
     // ServerOrigin only accepts cleartext HTTP for local development.
     let loopback = directory.origin().as_str().starts_with("http://");
-    let transport = prepare_transport(options, Some((ice, shell)), loopback).await?;
+    let transport = match prepare_transport(options, Some((ice.clone(), shell)), loopback).await {
+        Err(SessionError::Native(NativeFallbackReason::UnsupportedTurnTransport))
+            if cfg!(feature = "webrtc") && switch_to_webrtc() =>
+        {
+            options.transport_engine = TransportPreference::WebRtc;
+            prepare_transport(options, Some((ice, shell)), loopback).await?
+        }
+        result => result?,
+    };
     let native_key = transport.native_key(&pairing)?;
     let options = DesktopRequest {
         capabilities: Some(options.capabilities.unwrap_or_default()),
@@ -1028,7 +1134,7 @@ async fn finish_desktop(
     native_key: Option<NativeSessionKey>,
     answer_key: SignalKey,
     response: ProtectedAnswer,
-    (identity, credential): (HostIdentity, CredentialKind),
+    (identity, credential, pairing_version): (HostIdentity, CredentialKind, u8),
     options: DesktopRequest<'_>,
     remote: Option<&RemoteIdentity>,
 ) -> Result<ConnectedDesktop, SessionError> {
@@ -1040,12 +1146,19 @@ async fn finish_desktop(
     }
     let advertised = TransportCapabilities::from_sdp(&answer.sdp);
     if let Some(ext) = advertised.as_ref()
-        && let Some(rejection) = ext.rejection_reason()
+        && let Some(mut rejection) = ext.rejection_reason()
     {
         // A protected mismatch can start one new connection immediately.
         // Drain the previous allocation before handing that decision to FFI.
         match transport {
-            PreparedTransport::Native(pending) => pending.close().await,
+            PreparedTransport::Native(pending) => {
+                // Older hosts report a generic remote gather failure. Use our
+                // authenticated directory configuration to classify that path.
+                if let TransportRejection::Native(reason) = &mut rejection {
+                    *reason = pending.path_failure(*reason);
+                }
+                pending.close().await;
+            }
             #[cfg(feature = "webrtc")]
             PreparedTransport::WebRtc(_) => {}
         }
@@ -1083,7 +1196,9 @@ async fn finish_desktop(
     let view = match transport {
         PreparedTransport::Native(pending) => {
             let key = native_key.ok_or(NativeFallbackReason::NegotiationFailed)?;
-            let candidates = answer_native_candidates(advertised.as_ref())?.clone();
+            let candidates = answer_native_candidates(advertised.as_ref())
+                .map_err(|reason| pending.path_failure(reason))?
+                .clone();
             finish_native(
                 pending,
                 key,
@@ -1102,6 +1217,7 @@ async fn finish_desktop(
         }
     };
     Ok(ConnectedDesktop {
+        pairing_version,
         credential,
         file_changes: !answer.video_enabled
             && answer
@@ -1110,6 +1226,7 @@ async fn finish_desktop(
             && answer.advertises(DesktopOffer::CHANGES),
         manager: answer.manager(),
         file_ops_v2: answer.advertises(DesktopAnswer::FILE_OPS_V2),
+        file_block_size: file_block_size(&answer.sdp, options.transport_engine),
         cancel_reports_commit: answer.advertises(DesktopAnswer::CANCEL_RESULT),
         connection: DesktopConnection {
             identity,
@@ -1202,31 +1319,37 @@ fn answer_native_candidates(
 pub async fn connect(
     address: SocketAddr,
     code: AccessCode,
-    trusted_host: Option<HostIdentity>,
+    trusted_host: impl Into<LanTrust>,
 ) -> Result<ConnectedViewer, SessionError> {
+    let trust = trusted_host.into();
     let http = client()?;
     let (client, request) = ClientPairing::start_in(code, PairingScope::Preview)?;
     let base = format!("http://{address}");
     let challenge: LoginChallenge =
         post(&http, &format!("{base}/m1/pair/start"), &request, None).await?;
+    let pairing_version = trust.check_version(challenge.proof_version)?;
     let offer = ControllerOffer::new().await?;
     let sdp = offer.sdp().to_owned();
     let (proof, answer_key, identity) =
-        tokio::task::spawn_blocking(move || client.confirm(challenge, trusted_host, &sdp))
+        tokio::task::spawn_blocking(move || client.confirm(challenge, trust.identity, &sdp))
             .await
             .map_err(|_| SessionError::Rejected)??;
     let response: ProtectedAnswer =
         post(&http, &format!("{base}/m1/pair/finish"), &proof, None).await?;
     let answer = answer_key.open(&response.answer)?;
     let view = DesktopView::WebRtc(Box::new(offer.apply_answer(&answer).await?));
-    Ok(ConnectedViewer { identity, view })
+    Ok(ConnectedViewer {
+        identity,
+        view,
+        pairing_version,
+    })
 }
 
 #[cfg(not(feature = "webrtc"))]
 pub async fn connect(
     _address: SocketAddr,
     _code: AccessCode,
-    _trusted_host: Option<HostIdentity>,
+    _trusted_host: impl Into<LanTrust>,
 ) -> Result<ConnectedViewer, SessionError> {
     Err(SessionError::Unsupported)
 }
@@ -1305,6 +1428,29 @@ mod tests {
         .await;
         assert!(matches!(result, Err(NativeFallbackReason::NoCommonCodec)));
         assert_eq!(diagnostics.latest().unwrap().code, "no_common_codec");
+    }
+
+    #[test]
+    fn file_stream_requires_native_and_an_exact_capability() {
+        let mut sdp = NATIVE_DESCRIPTION.to_owned();
+        assert_eq!(file_block_size(&sdp, TransportPreference::NativeUdp), 12288);
+        advertise_stream(&mut sdp);
+        assert_eq!(file_block_size(&sdp, TransportPreference::NativeUdp), 65536);
+        assert_eq!(file_block_size(&sdp, TransportPreference::WebRtc), 12288);
+        assert_eq!(
+            file_block_size(
+                &sdp.replace("65536", "131072"),
+                TransportPreference::NativeUdp
+            ),
+            12288
+        );
+        assert_eq!(
+            file_block_size(
+                &format!("{NATIVE_DESCRIPTION}{FILE_STREAM}"),
+                TransportPreference::NativeUdp
+            ),
+            12288
+        );
     }
 
     #[test]

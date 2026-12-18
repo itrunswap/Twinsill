@@ -1,0 +1,60 @@
+name: Collect verified packages
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+      platforms:
+        type: string
+        required: true
+      preview_only:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  checksums:
+    # Partial rebuilds need draft assets to compute the complete SHA256SUMS.txt.
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ inputs.tag }}
+      PLATFORMS: ${{ inputs.platforms }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: tools/release
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '{packages-*,macOS-*-preview}'
+          path: incoming
+      - name: Preserve checksums of unchanged packages on partial rebuilds
+        if: ${{ !inputs.preview_only && inputs.platforms != 'all' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-preview\.[0-9]+)?$ ]]
+          [[ $(gh release view "$TAG" --json isDraft --jq .isDraft) == true ]]
+          version=${TAG#v}
+          pattern="Twinsill-${version%%-*}-*"
+          assets=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+          if grep -q '^Twinsill-' <<< "$assets"; then
+            gh release download "$TAG" --pattern "$pattern" --dir previous
+          fi
+      - name: Verify the package set and generate SHA256SUMS.txt
+        run: python3 tools/release/checksums.py "$TAG" "$PLATFORMS" incoming previous dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-packages
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3

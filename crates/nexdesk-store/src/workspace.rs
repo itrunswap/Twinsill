@@ -3,7 +3,7 @@ use std::net::IpAddr;
 use nexdesk_core::TransportPreference;
 use nexdesk_directory::DirectoryProxy;
 use nexdesk_session::{collaboration::Quality, pairing::HostIdentity};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use zeroize::Zeroizing;
 
@@ -368,7 +368,7 @@ fn write_workspace(
 
 // Early test builds wrote the extended JSON inline. Only migrate valid rows,
 // and recheck after taking the write lock to avoid overwriting another save.
-pub(super) fn split_inline_keyboard_preferences(db: &Connection) -> Result<(), StoreError> {
+pub(super) fn split_inline_keyboard_preferences(db: &Transaction<'_>) -> Result<(), StoreError> {
     let saved: Option<String> = db
         .query_row(
             r#"SELECT json FROM workspace_preferences WHERE id=1 AND
@@ -393,16 +393,7 @@ pub(super) fn split_inline_keyboard_preferences(db: &Connection) -> Result<(), S
     if !settings.valid() {
         return Ok(());
     }
-    let write = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
-    let unchanged: bool = write.query_row(
-        "SELECT EXISTS(SELECT 1 FROM workspace_preferences WHERE id=1 AND json=?1)",
-        [saved],
-        |row| row.get(0),
-    )?;
-    if unchanged {
-        write_workspace(&write, &settings)?;
-    }
-    write.commit()?;
+    write_workspace(db, &settings)?;
     Ok(())
 }
 
@@ -938,7 +929,8 @@ mod tests {
         let path = scratch.path().join("workspace.sqlite3");
         let store = Store::open_at(&path)?;
         store.db.execute_batch(
-            r#"DROP TABLE workspace_keyboard_preferences;
+            r#"PRAGMA user_version=0;
+               DROP TABLE workspace_keyboard_preferences;
                INSERT INTO workspace_preferences VALUES (1,
                '{"map_modifiers":false,"windows_command_key":"win","ignored_shortcuts":[{"key":86,"modifiers":8}]}');"#,
         )?;

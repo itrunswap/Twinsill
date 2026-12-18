@@ -7,7 +7,7 @@
 #include <array>
 #include <chrono>
 #include <cstring>
-#include <optional>
+#include <deque>
 #include <utility>
 
 namespace {
@@ -94,8 +94,8 @@ class Decoder444 {
   }
 
   bool Start(UINT width, UINT height, ID3D11Device* device) {
-    if (!api_.available || width < 2 || height < 2 || width > 4096 || height > 4096 ||
-        ((width | height) & 1) || width * height > 4096 * 2304 ||
+    if (!api_.available || width < 2 || height < 2 || width > 8192 || height > 8192 ||
+        ((width | height) & 1) || width * height > 8192 * 4320 ||
         api_.init(0) != CUDA_SUCCESS) return false;
     width_ = width;
     height_ = height;
@@ -147,7 +147,6 @@ class Decoder444 {
     const CurrentContext current(api_, context_);
     if (!current) return NEXDESK_DECODE_FAILED;
     const auto start = Clock::now();
-    pending_.reset();
     CUVIDSOURCEDATAPACKET packet{};
     packet.flags = CUVID_PKT_TIMESTAMP | CUVID_PKT_ENDOFPICTURE;
     packet.payload = data;
@@ -155,26 +154,27 @@ class Decoder444 {
     packet.timestamp = timestamp;
     if (api_.parse(parser_, &packet) != CUDA_SUCCESS || callback_failed_) return NEXDESK_DECODE_FAILED;
     started_ = true;
-    const auto picture = std::exchange(pending_, std::nullopt);
-    if (!picture) return NEXDESK_DECODE_MORE_INPUT;
-    for (auto& slot : pool_) {
-      if (slot.planes && slot.planes->leased.load(std::memory_order_acquire)) continue;
-      if (!slot.planes && !CreateSlot(slot)) return NEXDESK_DECODE_FAILED;
-      if (!CopyPicture(slot, *picture)) return NEXDESK_DECODE_FAILED;
-      auto lease = std::make_unique<PlaneLease>(nexdesk::LeaseSurface(slot.planes));
-      output = {lease.release(), {slot.planes->textures[0].Get(), slot.planes->textures[1].Get(),
-                 slot.planes->textures[2].Get()}, width_, height_,
-                uint32_t(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count()),
-                picture->timestamp};
-      return NEXDESK_DECODE_FRAME;
+    if (pending_.empty()) return NEXDESK_DECODE_MORE_INPUT;
+    auto picture = std::move(pending_.front());
+    pending_.pop_front();
+    if (!picture.planes) {
+      output.timestamp_us = picture.timestamp;
+      return NEXDESK_DECODE_SURFACE_BUSY;
     }
-    // Decode already advanced the reference chain. Retire only this output;
-    // the caller must neither retry the input nor wait for it to be displayed.
-    output.timestamp_us = picture->timestamp;
-    return NEXDESK_DECODE_SURFACE_BUSY;
+    auto lease = std::make_unique<PlaneLease>(std::move(picture.planes));
+    const auto& planes = (*lease)->textures;
+    output = {lease.release(), {planes[0].Get(), planes[1].Get(), planes[2].Get()}, width_, height_,
+              uint32_t(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count()),
+              picture.timestamp};
+    return NEXDESK_DECODE_FRAME;
   }
 
  private:
+  struct Picture {
+    PlaneLease planes;
+    int64_t timestamp;
+  };
+
   struct Slot {
     PlaneLease planes;
     std::array<CUgraphicsResource, 3> resources{};
@@ -216,7 +216,8 @@ class Decoder444 {
     if (format->codec != cudaVideoCodec_HEVC || format->chroma_format != cudaVideoChromaFormat_444 ||
         format->bit_depth_luma_minus8 || format->bit_depth_chroma_minus8 || !format->progressive_sequence ||
         area.left < 0 || area.top < 0 || area.right <= area.left || area.bottom <= area.top ||
-        format->coded_width > 4096 || format->coded_height > 4096 ||
+        format->coded_width > 8192 || format->coded_height > 8192 ||
+        format->coded_width * format->coded_height > 8192 * 4320 ||
         unsigned(area.right) > format->coded_width || unsigned(area.bottom) > format->coded_height ||
         unsigned(area.right - area.left) != self.width_ || unsigned(area.bottom - area.top) != self.height_ ||
         !surfaces || surfaces > 24 || !color.video_full_range_flag ||
@@ -252,15 +253,34 @@ class Decoder444 {
 
   static int CUDAAPI Decode(void* user, CUVIDPICPARAMS* picture) {
     auto& self = *static_cast<Decoder444*>(user);
-    self.callback_failed_ = !self.decoder_ || self.api_.decode(self.decoder_, picture) != CUDA_SUCCESS;
+    self.callback_failed_ = self.callback_failed_ || !self.decoder_ || self.api_.decode(self.decoder_, picture) != CUDA_SUCCESS;
     return !self.callback_failed_;
   }
 
   static int CUDAAPI Display(void* user, CUVIDPARSERDISPINFO* picture) {
     auto& self = *static_cast<Decoder444*>(user);
     if (!picture) return 0;
-    self.pending_ = *picture;
-    return 1;
+    // CUVID can reuse a picture index before the next Push. Copy the
+    // planes while the display callback owns the surface, then queue leases.
+    if (!self.callback_failed_ && self.pending_.size() < self.pool_.size()) {
+      try {
+        for (auto& slot : self.pool_) {
+          if (slot.planes && slot.planes->leased.load(std::memory_order_acquire)) continue;
+          if ((!slot.planes && !self.CreateSlot(slot)) || !self.CopyPicture(slot, *picture)) {
+            self.callback_failed_ = true;
+            return 0;
+          }
+          self.pending_.push_back({nexdesk::LeaseSurface(slot.planes), picture->timestamp});
+          return 1;
+        }
+        self.pending_.push_back({{}, picture->timestamp});
+        return 1;
+      } catch (...) {
+        // Never propagate an allocation error through the CUDA callback ABI.
+      }
+    }
+    self.callback_failed_ = true;
+    return 0;
   }
 
   bool CopyPicture(Slot& slot, const CUVIDPARSERDISPINFO& picture) {
@@ -304,7 +324,7 @@ class Decoder444 {
   CUvideoparser parser_ = nullptr;
   CUvideodecoder decoder_ = nullptr;
   std::array<Slot, 6> pool_{};
-  std::optional<CUVIDPARSERDISPINFO> pending_;
+  std::deque<Picture> pending_;
   UINT width_ = 0, height_ = 0;
   UINT coded_width_ = 0, coded_height_ = 0, decode_surfaces_ = 0;
   bool started_ = false, callback_failed_ = false;

@@ -1,7 +1,8 @@
 use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 
+use nexdesk_files::TransferMode;
 use nexdesk_media::ControlPipe;
-use nexdesk_session::envelope::{encode, unpack};
+use nexdesk_session::envelope::{encode, encode_native_file, unpack, unpack_native_file};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
     sync::{Notify, mpsc, oneshot},
@@ -52,6 +53,8 @@ impl Pipe for ControlPipe {
 
 #[derive(Clone)]
 pub(crate) struct Rpc {
+    pub mode: TransferMode,
+    pub peer: Option<String>,
     send: mpsc::Sender<Call>,
     canceled: Arc<Notify>,
 }
@@ -105,7 +108,30 @@ impl Rpc {
         Self::worker(pipe, window)
     }
 
-    fn worker(mut pipe: impl Pipe, window: usize) -> (Self, JoinHandle<()>) {
+    pub fn files(
+        pipe: ControlPipe,
+        window: usize,
+        mode: TransferMode,
+        peer: String,
+    ) -> (Self, JoinHandle<()>) {
+        let (mut client, task) = if mode == TransferMode::NativeV3 {
+            Self::bounded(pipe, window, mode)
+        } else {
+            Self::pipelined(pipe, window)
+        };
+        client.peer = Some(peer);
+        (client, task)
+    }
+
+    fn worker(pipe: impl Pipe, window: usize) -> (Self, JoinHandle<()>) {
+        Self::bounded(pipe, window, TransferMode::Legacy)
+    }
+    fn bounded(mut pipe: impl Pipe, window: usize, mode: TransferMode) -> (Self, JoinHandle<()>) {
+        let unpack = if mode == TransferMode::NativeV3 {
+            unpack_native_file
+        } else {
+            unpack
+        };
         let (send, mut calls) = mpsc::channel::<Call>(window.max(12));
         let canceled = Arc::new(Notify::new());
         let abandoned = canceled.clone();
@@ -126,11 +152,13 @@ impl Rpc {
                 // Each caller owns its deadline, so an expired reply can be
                 // discarded without stalling the other request IDs.
                 pending.retain(|_, call| call.deadline > now && !call.response.is_closed());
-                if let Some(call) = outbound.take()
+                if let Some(mut call) = outbound.take()
                     && call.deadline > now
                     && !call.response.is_closed()
                 {
                     if pipe.send(&call.packet) {
+                        // The bounded media pipe owns its copy after send.
+                        call.packet = Vec::new();
                         pending.insert(call.id, call);
                     } else {
                         outbound = Some(call);
@@ -165,7 +193,15 @@ impl Rpc {
                 }
             }
         });
-        (Self { send, canceled }, worker)
+        (
+            Self {
+                send,
+                canceled,
+                mode,
+                peer: None,
+            },
+            worker,
+        )
     }
 
     pub async fn call<In: Serialize, Out: DeserializeOwned>(
@@ -191,7 +227,12 @@ impl Rpc {
         deadline: Duration,
     ) -> Result<PendingReply<'_>, CallError> {
         let (send, receive) = oneshot::channel();
-        let packet = encode(id, request, data).ok_or(CallError::Invalid)?;
+        let packet = if self.mode == TransferMode::NativeV3 {
+            encode_native_file(id, request, data)
+        } else {
+            encode(id, request, data)
+        }
+        .ok_or(CallError::Invalid)?;
         let deadline = Instant::now() + deadline;
         timeout_at(
             deadline,
@@ -249,6 +290,7 @@ pub(crate) mod test_pipe {
     }
 
     pub(crate) struct TestPeer {
+        mode: TransferMode,
         pub requests: mpsc::Receiver<Vec<u8>>,
         pub replies: mpsc::Sender<Vec<u8>>,
     }
@@ -259,22 +301,46 @@ pub(crate) mod test_pipe {
                 .await
                 .expect("request arrived within the window")
                 .expect("connection is open");
-            decode(&packet).expect("valid request packet")
+            if self.mode == TransferMode::NativeV3 {
+                nexdesk_session::envelope::decode_native_file(&packet)
+            } else {
+                decode(&packet)
+            }
+            .expect("valid request packet")
         }
 
         pub async fn respond<T: Serialize>(&self, id: u64, reply: &T, data: Vec<u8>) {
             self.replies
-                .send(encode(id, reply, data).unwrap())
+                .send(
+                    if self.mode == TransferMode::NativeV3 {
+                        encode_native_file(id, reply, data)
+                    } else {
+                        encode(id, reply, data)
+                    }
+                    .unwrap(),
+                )
                 .await
                 .unwrap();
         }
     }
 
     pub(crate) fn pair(window: usize) -> (Rpc, TestPeer) {
+        pair_mode(window, TransferMode::Legacy)
+    }
+
+    pub(crate) fn pair_mode(window: usize, mode: TransferMode) -> (Rpc, TestPeer) {
         let (outgoing, requests) = mpsc::channel(32);
         let (replies, incoming) = mpsc::channel(32);
-        let (rpc, _) = Rpc::worker(MemoryPipe { outgoing, incoming }, window);
-        (rpc, TestPeer { requests, replies })
+        let (mut rpc, _) = Rpc::bounded(MemoryPipe { outgoing, incoming }, window, mode);
+        rpc.peer = Some("authenticated-fixture".into());
+        (
+            rpc,
+            TestPeer {
+                requests,
+                replies,
+                mode,
+            },
+        )
     }
 
     #[tokio::test]

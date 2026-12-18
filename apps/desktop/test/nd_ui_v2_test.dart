@@ -98,13 +98,6 @@ void main() {
   test(
     'desktop typography provides platform fallbacks and tabular metrics',
     () {
-      const textFallback = [
-        'HarmonyOS Sans SC',
-        'Microsoft YaHei UI',
-        'Segoe UI',
-        'PingFang SC',
-        'Noto Sans CJK SC',
-      ];
       for (final style in const [
         NdTextStyle.title,
         NdTextStyle.identifier,
@@ -122,24 +115,24 @@ void main() {
       for (final (platform, fallback, mono) in const [
         (
           TargetPlatform.windows,
-          ['Noto Sans SC', 'Microsoft YaHei UI', 'Segoe UI'],
+          ['Microsoft YaHei UI', 'Segoe UI'],
           ['Cascadia Mono', 'JetBrains Mono', 'Consolas'],
         ),
         (
           TargetPlatform.macOS,
-          ['.AppleSystemUIFont', 'PingFang SC'],
+          ['PingFang SC', '.AppleSystemUIFont'],
           ['SF Mono', 'Menlo'],
         ),
         (
           TargetPlatform.linux,
-          ['Noto Sans CJK SC', 'Ubuntu', 'Cantarell'],
+          ['Noto Sans CJK SC', 'WenQuanYi Micro Hei', 'Ubuntu', 'Cantarell'],
           ['JetBrains Mono', 'DejaVu Sans Mono'],
         ),
       ]) {
         final theme = buildNexDeskTheme(Brightness.light, platform: platform);
         final body = theme.textTheme.bodyMedium!;
         expect(body.fontFamily, 'Inter');
-        expect(body.fontFamilyFallback, ['HarmonyOS Sans SC', ...fallback]);
+        expect(body.fontFamilyFallback, fallback);
         expect(body.fontWeight, FontWeight.w400);
         expect(body.fontSize, 13.5);
         expect(theme.textTheme.titleLarge!.fontFamily, 'Inter');
@@ -154,7 +147,7 @@ void main() {
         );
         final numbers = NdTextStyle.monospace(platform);
         expect(numbers.fontFamily, mono.first);
-        expect(numbers.fontFamilyFallback, [...mono.skip(1), ...textFallback]);
+        expect(numbers.fontFamilyFallback, [...mono.skip(1), ...fallback]);
         expect(numbers.fontFeatures, NdTextStyle.tnum.fontFeatures);
       }
     },
@@ -165,7 +158,6 @@ void main() {
     () async {
       final manifest = _FontManifestBundle('''
       [
-        {"family":"HarmonyOS_Sans_SC","fonts":[{"asset":"assets/fonts/HarmonyOS_Sans_SC_Regular.ttf"}]},
         {"family":"MiSans","fonts":[{"asset":"assets/fonts/MiSans-Regular.ttf","weight":400}]}
       ]
       ''');
@@ -179,7 +171,6 @@ void main() {
       expect(dark.textTheme.bodyMedium!.fontFamily, 'Inter');
       expect(dark.textTheme.bodyMedium!.fontFamilyFallback, [
         'MiSans',
-        'Noto Sans SC',
         'Microsoft YaHei UI',
         'Segoe UI',
       ]);
@@ -198,10 +189,10 @@ void main() {
       expect(
         await NdFonts.bundledFamily(
           bundle: _FontManifestBundle('''
-      [{"family":"HarmonyOS Sans SC","fonts":[{"asset":"assets/fonts/HarmonyOS_Sans_SC_Regular.ttf"}]}]
+      [{"family":"Inter","fonts":[{"asset":"assets/fonts/Inter-Regular.ttf"}]}]
       '''),
         ),
-        'HarmonyOS Sans SC',
+        isNull,
       );
     },
   );
@@ -543,16 +534,17 @@ void main() {
     },
   );
 
-  testWidgets('bundles three static weights for each desktop font', (
-    tester,
-  ) async {
+  testWidgets('only bundles the three static Inter weights', (tester) async {
     await tester.runAsync(() async {
       final manifest =
           jsonDecode(await rootBundle.loadString('FontManifest.json')) as List;
-      for (final family in [NdFonts.latin, NdFonts.chinese]) {
-        final entry = manifest.whereType<Map>().singleWhere(
-          (entry) => entry['family'] == family,
-        );
+      final bundled = manifest.whereType<Map>().where(
+        (entry) => (entry['fonts'] as List).whereType<Map>().any(
+          (face) => (face['asset'] as String).startsWith('assets/fonts/'),
+        ),
+      );
+      expect(bundled.map((entry) => entry['family']), [NdFonts.latin]);
+      for (final entry in bundled) {
         final fonts = (entry['fonts'] as List).whereType<Map>();
         expect(fonts.map((face) => face['weight']), [400, 500, 600]);
         for (final face in fonts) {
@@ -570,7 +562,7 @@ void main() {
       }
       expect(
         await rootBundle.loadString('assets/fonts/LICENSE.txt'),
-        contains('Huawei Device'),
+        contains('Inter Project Authors'),
       );
     });
   });

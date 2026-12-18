@@ -165,6 +165,23 @@ class _Receiver extends Fake implements Process {
 }
 
 void main() {
+  test('overlay addresses are eligible for manual LAN binding', () {
+    for (final ip in [
+      '100.64.0.1',
+      '100.127.255.254',
+      '192.168.1.1',
+      'fd00::1',
+    ]) {
+      expect(HostController.isLanInterfaceAddress(InternetAddress(ip)), isTrue);
+    }
+    for (final ip in ['100.63.255.255', '100.128.0.0', '8.8.8.8', '::']) {
+      expect(
+        HostController.isLanInterfaceAddress(InternetAddress(ip)),
+        isFalse,
+      );
+    }
+  });
+
   const neither = (recording: false, accessibility: false);
   const screenOnly = (recording: true, accessibility: false);
   const both = (recording: true, accessibility: true);

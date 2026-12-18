@@ -36,6 +36,7 @@ const STREAM_QUEUE: usize = 16;
 const VIDEO_QUEUE: usize = 3;
 const AUDIO_QUEUE: usize = 4;
 const PING_INTERVAL: Duration = Duration::from_millis(250);
+const IDLE_MAINTENANCE: Duration = Duration::from_millis(50);
 const MAINTENANCE: Duration = Duration::from_millis(4);
 const RESEND_TTL: Duration = Duration::from_millis(80);
 const FRAME_SPREAD: Duration = Duration::from_millis(6);
@@ -740,7 +741,7 @@ impl Actor {
                 let reason = if self.last_packet.elapsed() >= ACK_TIMEOUT {
                     "no authenticated peer packets"
                 } else {
-                    "control stream ACKs stopped progressing"
+                    "reliable stream ACKs stopped progressing"
                 };
                 diagnostics.fail(
                     "actor_reliable_timeout",
@@ -791,13 +792,10 @@ impl Actor {
                 }
             }
             let now = Instant::now();
-            // Noncritical streams keep their bounded retransmit windows even
-            // when bulk is paused. Only peer silence or a stalled control
-            // stream exhausts the connection's time budget.
             if now - self.last_packet >= ACK_TIMEOUT
-                || self.streams[StreamId::ControlInput as usize]
-                    .tx
-                    .ack_timed_out(now)
+                || StreamId::ALL
+                    .into_iter()
+                    .any(|id| self.streams[id as usize].tx.ack_timed_out(now, id))
             {
                 return Err(Error::ReliableTimeout);
             }
@@ -856,9 +854,22 @@ impl Actor {
             }
             burst = 0;
             let blocked = self.pending_datagram.is_some();
+            // New input, queued media and socket traffic wake the actor directly.
+            // Keep the fast cadence while pacing, retransmitting or assembling FEC.
+            let maintenance = if !blocked
+                && self.mux.is_empty()
+                && !self.reassembler.has_pending()
+                && !self.streams.iter().any(|stream| stream.tx.has_pending())
+            {
+                (now + IDLE_MAINTENANCE)
+                    .min(self.next_ping)
+                    .min(self.last_report + REPORT_INTERVAL)
+            } else {
+                now + MAINTENANCE
+            };
             let deadline = video_at
                 .filter(|_| !blocked)
-                .map_or(now + MAINTENANCE, |at| at.min(now + MAINTENANCE));
+                .map_or(maintenance, |at| at.min(maintenance));
             tokio::select! {
                 biased;
                 _ = &mut stop => return Ok(()),

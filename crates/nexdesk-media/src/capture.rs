@@ -23,8 +23,8 @@ use crate::{FrameSize, MediaError, Preset, Quality, ResolutionLimit};
 
 pub(crate) const PROBE_WIDTH: u32 = 960;
 pub(crate) const PROBE_HEIGHT: u32 = 540;
-pub(crate) const MAX_WIDTH: u32 = 4096;
-pub(crate) const MAX_HEIGHT: u32 = 4096;
+pub(crate) const MAX_WIDTH: u32 = 8192;
+pub(crate) const MAX_HEIGHT: u32 = 8192;
 const STILL_INTERACTION_PAUSE: Duration = Duration::from_millis(350);
 
 pub(crate) struct CaptureSettings {
@@ -157,8 +157,8 @@ impl CaptureSettings {
             Some(limit) => source.fit(limit.size()),
             None if valid_size(source.width, source.height) => source,
             None => source.fit(FrameSize {
-                width: 4096,
-                height: 2304,
+                width: 8192,
+                height: 4320,
             }),
         }
     }
@@ -274,7 +274,7 @@ pub struct CaptureStatus {
     pub text_detail: Option<bool>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, serde::Deserialize)]
+#[derive(PartialEq, Clone, Copy, Debug, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GpuCaptureFallback {
     CaptureUnavailable = 1,
@@ -755,7 +755,7 @@ fn record_frame(counters: &Counters, accepted: bool, frame: CaptureFrame) {
 pub(crate) fn valid_size(width: u32, height: u32) -> bool {
     (2..=MAX_WIDTH).contains(&width)
         && (2..=MAX_HEIGHT).contains(&height)
-        && width * height <= 4096 * 2304
+        && width * height <= 8192 * 4320
 }
 
 #[cfg(feature = "webrtc")]
@@ -801,5 +801,31 @@ fn pattern(sequence: u32, size: FrameSize) -> crate::desktop_capture::CpuFrame {
         size,
         nv12,
         frame_metadata: None,
+    }
+}
+
+#[cfg(test)]
+mod dimension_tests {
+    use super::*;
+
+    #[test]
+    fn original_size_keeps_5k_ultrawide_and_8k_within_the_pixel_budget() {
+        for (width, height) in [
+            (5120, 2880),
+            (5120, 1440),
+            (7680, 4320),
+            (8192, 4320),
+            (4320, 8192),
+        ] {
+            assert!(valid_size(width, height));
+        }
+        for (width, height) in [
+            (8193, 1000),
+            (8192, 4321),
+            (8192, 8192),
+            (u32::MAX, u32::MAX),
+        ] {
+            assert!(!valid_size(width, height));
+        }
     }
 }

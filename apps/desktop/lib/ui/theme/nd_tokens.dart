@@ -40,9 +40,7 @@ typedef NdFontStack = ({
 
 abstract final class NdFonts {
   static const latin = 'Inter';
-  static const chinese = 'HarmonyOS Sans SC';
-
-  static const _preferredFamilies = ['MiSans', chinese, 'HarmonyOS_Sans_SC'];
+  static const _preferredFamilies = ['MiSans'];
 
   /// Flutter registers the fonts listed in the manifest with each engine.
   static Future<String?> bundledFamily({AssetBundle? bundle}) async {
@@ -68,37 +66,30 @@ abstract final class NdFonts {
   static NdFontStack of(TargetPlatform platform, {String? bundledFamily}) {
     final system = switch (platform) {
       TargetPlatform.windows => const (
-        family: 'Noto Sans SC',
-        fallback: ['Microsoft YaHei UI', 'Segoe UI'],
+        family: 'Microsoft YaHei UI',
+        fallback: ['Segoe UI'],
         monospace: ['Cascadia Mono', 'JetBrains Mono', 'Consolas'],
       ),
-      TargetPlatform.macOS => const (
-        family: '.AppleSystemUIFont',
-        fallback: ['PingFang SC'],
+      TargetPlatform.macOS || TargetPlatform.iOS => const (
+        family: 'PingFang SC',
+        fallback: ['.AppleSystemUIFont'],
         monospace: ['SF Mono', 'Menlo'],
       ),
       _ => const (
         family: 'Noto Sans CJK SC',
-        fallback: ['Ubuntu', 'Cantarell'],
+        fallback: ['WenQuanYi Micro Hei', 'Ubuntu', 'Cantarell'],
         monospace: ['JetBrains Mono', 'DejaVu Sans Mono'],
       ),
     };
     return (
       family: latin,
-      fallback: [bundledFamily ?? chinese, system.family, ...system.fallback],
+      fallback: [?bundledFamily, system.family, ...system.fallback],
       monospace: system.monospace,
     );
   }
 }
 
 abstract final class NdTextStyle {
-  static const _fontFallback = [
-    NdFonts.chinese,
-    'Microsoft YaHei UI',
-    'Segoe UI',
-    'PingFang SC',
-    'Noto Sans CJK SC',
-  ];
   static const _tabularFigures = [FontFeature.tabularFigures()];
   static const tnum = TextStyle(fontFeatures: _tabularFigures);
   static TextStyle get mono => monospace(defaultTargetPlatform);
@@ -108,10 +99,11 @@ abstract final class NdTextStyle {
       DefaultTextStyle.of(context).style.merge(style);
 
   static TextStyle monospace(TargetPlatform platform) {
-    final fonts = NdFonts.of(platform).monospace;
+    final stack = NdFonts.of(platform);
+    final fonts = stack.monospace;
     return tnum.copyWith(
       fontFamily: fonts.first,
-      fontFamilyFallback: [...fonts.sublist(1), ..._fontFallback],
+      fontFamilyFallback: [...fonts.sublist(1), ...stack.fallback],
     );
   }
 

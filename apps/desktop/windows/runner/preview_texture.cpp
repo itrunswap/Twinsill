@@ -631,8 +631,8 @@ PreviewTexture::PreviewTexture(flutter::PluginRegistrarWindows* registrar,
       const auto width = Integer(*args, "targetWidth");
       const auto height = Integer(*args, "targetHeight");
       const bool valid = id && width && height && *width >= 0 && *height >= 0 &&
-          *width <= 4096 && *height <= 4096 && (*width == 0) == (*height == 0) &&
-          *width * *height <= 4096 * 2304;
+          *width <= 8192 && *height <= 8192 && (*width == 0) == (*height == 0) &&
+          *width * *height <= 8192 * 4320;
       if (valid) {
         for (const auto& item : textures_) {
           auto& texture = *item.second;

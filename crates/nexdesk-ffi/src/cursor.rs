@@ -37,27 +37,47 @@ pub(crate) fn post_string(port: i64, send: Post, value: &CStr) -> bool {
 }
 
 #[derive(Default)]
-pub(crate) struct CursorPorts {
+pub(crate) struct CursorPorts(std::sync::Mutex<CursorState>);
+
+#[derive(Default)]
+struct CursorState {
     kind: CursorKind,
     ports: Vec<(i64, Post)>,
 }
 
 impl CursorPorts {
-    pub(crate) fn update(&mut self, wire: Option<u32>) {
+    pub(crate) fn update(&self, wire: Option<u32>) {
         let kind = CursorKind::from_wire(wire.unwrap_or_default());
-        if kind != self.kind {
-            self.kind = kind;
-            self.ports
-                .retain(|&(port, send)| post_integer(port, send, kind as i32));
+        let ports = {
+            let Ok(mut state) = self.0.lock() else { return };
+            if kind == state.kind {
+                return;
+            }
+            state.kind = kind;
+            state.ports.clone()
+        };
+        for (port, send) in ports {
+            if !post_integer(port, send, kind as i32) {
+                self.subscribe(port, None);
+            }
         }
     }
-    fn subscribe(&mut self, port: i64, send: Option<Post>) -> bool {
-        self.ports.retain(|&(p, _)| p != port);
-        if let Some(send) = send {
-            if self.ports.len() >= 8 || !post_integer(port, send, self.kind as i32) {
-                return false;
-            }
-            self.ports.push((port, send));
+
+    fn subscribe(&self, port: i64, send: Option<Post>) -> bool {
+        let Ok(mut state) = self.0.lock() else {
+            return false;
+        };
+        state.ports.retain(|&(p, _)| p != port);
+        let Some(send) = send else { return true };
+        if state.ports.len() >= 8 {
+            return false;
+        }
+        state.ports.push((port, send));
+        let kind = state.kind;
+        drop(state);
+        if !post_integer(port, send, kind as i32) {
+            self.subscribe(port, None);
+            return false;
         }
         true
     }
@@ -78,11 +98,7 @@ pub unsafe extern "C" fn nexdesk_m2_cursor_port(
         let Some(context) = &viewer.desktop else {
             return false;
         };
-        port > 0
-            && context
-                .cursor
-                .lock()
-                .is_ok_and(|mut cursor| cursor.subscribe(port, send))
+        port > 0 && context.cursor.subscribe(port, send)
     })
 }
 
@@ -108,8 +124,22 @@ mod tests {
     }
 
     #[test]
+    fn cursor_posts_allow_reentrant_registry_access() {
+        static CURSOR: std::sync::OnceLock<CursorPorts> = std::sync::OnceLock::new();
+        extern "C" fn unlocked(_: i64, _: *mut c_void) -> bool {
+            CURSOR
+                .get()
+                .is_some_and(|cursor| cursor.0.try_lock().is_ok())
+        }
+        let cursor = CURSOR.get_or_init(CursorPorts::default);
+        assert!(cursor.subscribe(1, Some(unlocked)));
+        cursor.update(Some(2));
+        assert_eq!(cursor.0.lock().expect("cursor").ports.len(), 1);
+    }
+
+    #[test]
     fn new_listeners_get_latest_shape_and_cancel_stops_notifications() {
-        let mut cursor = CursorPorts::default();
+        let cursor = CursorPorts::default();
         EVENTS.with_borrow_mut(Vec::clear);
         assert!(cursor.subscribe(3, Some(record)));
         cursor.update(Some(2));
@@ -124,7 +154,7 @@ mod tests {
 
     #[test]
     fn temporary_and_embedded_cursor_states_reach_dart_separately() {
-        let mut cursor = CursorPorts::default();
+        let cursor = CursorPorts::default();
         EVENTS.with_borrow_mut(Vec::clear);
         cursor.update(Some(12));
         assert!(cursor.subscribe(7, Some(record)));

@@ -95,6 +95,9 @@ async fn run_cli() -> ExitCode {
         println!("Twinsill agent {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
+    if args.first().is_some_and(|command| command == "host") {
+        tokio::task::spawn_blocking(nexdesk_files::cleanup_stale_transfers);
+    }
     if let Err(error) = run(&args).await {
         if matches!(args.as_slice(), [command, options @ ..] if command == "host" && options.iter().any(|arg| arg == "--managed"))
         {
@@ -192,8 +195,8 @@ async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 [flag, pin] if flag == "--pin" => Some(pin.parse::<HostIdentity>()?),
                 _ => return Err(invalid("expected --pin HOST_IDENTITY").into()),
             };
-            let code = std::thread::spawn(read_probe_code)
-                .join()
+            let code = tokio::task::spawn_blocking(read_probe_code)
+                .await
                 .map_err(|_| invalid("could not read the pairing code"))??;
             run_probe(target.socket_addr(), code, pin).await?;
         }

@@ -351,7 +351,11 @@ impl DesktopPipes {
         let open = |id| {
             endpoint
                 .open_stream(id)
-                .map(ControlPipe::native)
+                .map(if id == StreamId::Files {
+                    ControlPipe::native_files
+                } else {
+                    ControlPipe::native
+                })
                 .map_err(|_| MediaError::NativeTransport)
         };
         Ok(Self {
@@ -2298,7 +2302,9 @@ fn valid_candidate(line: &str, routed: bool, relay_only: bool) -> bool {
                 && !ip.is_multicast()
                 && !matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
         }
-        Ok(IpAddr::V4(ip)) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+        Ok(IpAddr::V4(ip)) => {
+            nexdesk_core::local_ipv4(ip) || ip.is_loopback() || ip.is_link_local()
+        }
         Ok(IpAddr::V6(ip)) => {
             ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
         }
@@ -2311,7 +2317,7 @@ fn valid_candidate(line: &str, routed: bool, relay_only: bool) -> bool {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(PartialEq, Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct MediaStats {
     pub transport_engine: TransportEngine,
@@ -2395,7 +2401,7 @@ pub enum TransportEngine {
     NativeUdp,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(PartialEq, Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoLimitation {
     None,
@@ -2404,7 +2410,7 @@ pub enum VideoLimitation {
     Other,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(PartialEq, Clone, Debug, Deserialize, Serialize)]
 pub struct IcePathStats {
     pub protocol: String,
     /// The selected local relay candidate's client-to-TURN transport.
@@ -2622,7 +2628,7 @@ fn ice_path(entries: &[RtcStats], relay_only: bool) -> Option<IcePathStats> {
 fn address_scope(address: &str) -> &'static str {
     match address.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
         Ok(ip) if ip.is_loopback() => "loopback",
-        Ok(IpAddr::V4(ip)) if ip.is_private() || ip.is_link_local() => "private",
+        Ok(IpAddr::V4(ip)) if nexdesk_core::local_ipv4(ip) || ip.is_link_local() => "private",
         Ok(IpAddr::V6(ip)) if ip.is_unique_local() || ip.is_unicast_link_local() => "private",
         Ok(_) => "other",
         Err(_) if address.ends_with(".local") => "local-name",
@@ -3310,6 +3316,18 @@ mod tests {
             AppliedQuality::updated(Some(&state), smooth, rate).refresh,
             PictureRefresh::Resume
         );
+    }
+
+    #[test]
+    fn lan_webrtc_accepts_overlay_host_candidates_only_within_the_shared_range() {
+        for (ip, expected) in [
+            ("100.64.0.1", true),
+            ("100.127.255.254", true),
+            ("100.128.0.0", false),
+        ] {
+            let candidate = format!("candidate:1 1 udp 2122260223 {ip} 50102 typ host");
+            assert_eq!(valid_candidate(&candidate, false, false), expected);
+        }
     }
 
     #[test]

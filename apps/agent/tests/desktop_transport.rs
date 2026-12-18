@@ -348,6 +348,76 @@ async fn file_only_session(engine: TransportPreference) {
             _ => panic!("unexpected file response"),
         }
     }
+    // Exercise the actual negotiated channel, including NMP fragmentation
+    // and reassembly. The WebRTC path must stay inside the old envelope.
+    let native = engine == TransportPreference::NativeUdp;
+    let block_size = if native {
+        nexdesk_files::NATIVE_BLOCK
+    } else {
+        BLOCK
+    };
+    assert_eq!(session.file_block_size, block_size);
+    let data: Vec<u8> = (0..block_size).map(|n| (n % 251) as u8).collect();
+    std::fs::write(&from, &data).unwrap();
+    let (reply, _) = exchange_file(
+        files,
+        5,
+        FileRequest::ReadOpen {
+            path: RelativePath(vec!["sample.txt".into()]),
+            expected: None,
+        },
+        Vec::new(),
+    )
+    .await;
+    let Ok(FileReply::Source { stamp }) = reply else {
+        panic!("expected source stamp")
+    };
+    let packet = encode(6, &FileRequest::ReadBlock { offset: 0 }, Vec::new()).unwrap();
+    assert!(files.send_wait(&packet).await);
+    let packet = tokio::time::timeout(Duration::from_secs(5), files.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let unpack = if native {
+        nexdesk_session::envelope::decode_native_file::<Result<FileReply, FileError>>
+    } else {
+        decode::<Result<FileReply, FileError>>
+    };
+    let (id, reply, body) = unpack(&packet).unwrap();
+    assert_eq!(id, 6);
+    assert!(matches!(reply, Ok(FileReply::Block { offset: 0 })));
+    assert_eq!(body, data);
+    let (reply, _) = exchange_file(
+        files,
+        7,
+        FileRequest::WriteOpen {
+            id: 7,
+            path: RelativePath(vec!["renamed.txt".into()]),
+            stamp,
+            conflict: Conflict::Skip,
+        },
+        Vec::new(),
+    )
+    .await;
+    assert!(matches!(reply, Ok(FileReply::Destination { .. })));
+    let request = FileRequest::WriteBlock { id: 7, offset: 0 };
+    let packet = if native {
+        nexdesk_session::envelope::encode_native_file(8, &request, body)
+    } else {
+        encode(8, &request, body)
+    }
+    .unwrap();
+    assert!(files.send_wait(&packet).await);
+    let reply = tokio::time::timeout(Duration::from_secs(5), files.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(unpack(&reply), Some((8, Ok(FileReply::Written { offset }), _)) if offset == block_size as u64)
+    );
+    let (reply, _) = exchange_file(files, 9, FileRequest::Commit { id: 7 }, Vec::new()).await;
+    assert!(matches!(reply, Ok(FileReply::Complete { .. })));
+    assert_eq!(std::fs::read(&to).unwrap(), data);
     assert!(view.stats().await.unwrap().video_codec.is_none());
     let _ = pipes.control.send(
         &ControlMessage::Action(Action::simple(nexdesk_session::control::ActionKind::Close)).pack(),

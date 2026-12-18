@@ -79,7 +79,7 @@ pub(crate) async fn send_native(endpoint: Arc<Endpoint>, capture: Arc<Mutex<Audi
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[derive(PartialEq, Clone, Copy, Debug, Default, Serialize)]
 pub struct SoundStatus {
     pub decoded: u64,
     pub non_silent: u64,

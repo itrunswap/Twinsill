@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use axum::{Json, Router, http::StatusCode, routing::post};
 use nexdesk_core::{SCOPED_PAIRING_VERSION, TransportPreference};
 use nexdesk_session::{
-    DesktopRequest, SessionError,
+    DesktopRequest, LanTrust, SessionError,
     collaboration::Capabilities,
     connect_desktop, connect_routed,
     pairing::{
@@ -40,6 +40,7 @@ enum Peer {
     Denied,
     Busy,
     Downgrade,
+    Stripped,
 }
 
 // Stop at identity confirmation, before opening a data channel. Exercise the
@@ -54,8 +55,8 @@ async fn desktop_only_negotiates_legacy_format_after_parse_rejection()
     let pin = temporary.identity();
     let temporary = Arc::new(temporary);
     for routed in [false, true] {
-        for peer in [Current, Old, Denied, Busy, Downgrade] {
-            if !routed && matches!(peer, Downgrade) {
+        for peer in [Current, Old, Denied, Busy, Downgrade, Stripped] {
+            if routed && matches!(peer, Stripped) {
                 continue;
             }
             let starts = Arc::new(Mutex::new(Vec::new()));
@@ -83,7 +84,7 @@ async fn desktop_only_negotiates_legacy_format_after_parse_rejection()
                 };
                 calls.lock().unwrap().push(request.automatic());
                 let result = match peer {
-                    Current => temp.start_automatic(request, scope, true, Some(&long)),
+                    Current | Stripped => temp.start_automatic(request, scope, true, Some(&long)),
                     Old | Downgrade if request.automatic() => {
                         return Err(if routed {
                             StatusCode::BAD_REQUEST
@@ -96,7 +97,12 @@ async fn desktop_only_negotiates_legacy_format_after_parse_rejection()
                     Busy => return Err(StatusCode::TOO_MANY_REQUESTS),
                 };
                 result
-                    .map(|(_, reply)| Json(reply))
+                    .map(|(_, mut reply)| {
+                        if matches!(peer, Stripped) {
+                            reply.proof_version = None;
+                        }
+                        Json(reply)
+                    })
                     .map_err(|_| StatusCode::UNAUTHORIZED)
             });
             let app = Router::new()
@@ -131,7 +137,15 @@ async fn desktop_only_negotiates_legacy_format_after_parse_rejection()
                 )
                 .await
             } else {
-                connect_desktop(addr, secret, Some(pin), file_request(), cancel, unexpected).await
+                let trust = LanTrust {
+                    identity: Some(pin),
+                    min_pairing_version: if matches!(peer, Downgrade | Stripped) {
+                        2
+                    } else {
+                        1
+                    },
+                };
+                connect_desktop(addr, secret, trust, file_request(), cancel, unexpected).await
             };
             server.abort();
             let error = result.err().expect("no session expected");
@@ -142,9 +156,13 @@ async fn desktop_only_negotiates_legacy_format_after_parse_rejection()
                         | (Denied, SessionError::Rejected)
                         | (Busy, SessionError::Busy)
                         | (Downgrade, SessionError::ProtocolUpgrade)
+                        | (Downgrade | Stripped, SessionError::PairingDowngrade)
                 ),
                 "{peer:?} routed={routed}: {error:?}"
             );
+            if !routed && matches!(peer, Downgrade | Stripped) {
+                assert!(matches!(error, SessionError::PairingDowngrade));
+            }
             let expected = if matches!(peer, Old) {
                 vec![true, false]
             } else {

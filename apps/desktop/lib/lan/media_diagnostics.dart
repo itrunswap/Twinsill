@@ -57,6 +57,7 @@ const _nativeFallbackLabels = {
   'remote_vp8': '被控端选择了 VP8 编码',
   'native_negotiation_failed': 'Native UDP 协商响应无效',
   'local_gather_failed': '本机收集 UDP 候选失败',
+  'unsupported_turn_transport': 'UDP 无法连通，需要 WebRTC 使用 TCP 或 TLS 中继',
   'local_gather_timeout': '本机收集 UDP 候选超时',
   'remote_gather_failed': '被控端收集 UDP 候选失败',
   'no_remote_candidates': '被控端没有可用的 UDP 候选',

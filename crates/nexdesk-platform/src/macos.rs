@@ -81,6 +81,69 @@ unsafe extern "C" {
 
 pub fn initialize() {}
 
+// Binary property list with one NSString ("com.apple.backupd"), as used by
+// Time Machine. Work on the pinned descriptor, including for pre-existing keys.
+const BACKUP_ATTRIBUTE: &std::ffi::CStr = c"com.apple.metadata:com_apple_backup_excludeItem";
+const BACKUP_EXCLUSION: &[u8] = b"bplist00_\x10\x11com.apple.backupd\
+    \x08\x00\x00\x00\x00\x00\x00\x01\x01\
+    \x00\x00\x00\x00\x00\x00\x00\x01\
+    \x00\x00\x00\x00\x00\x00\x00\x00\
+    \x00\x00\x00\x00\x00\x00\x00\x1c";
+
+fn excluded_from_backup(file: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut value = [0; BACKUP_EXCLUSION.len()];
+    // SAFETY: The borrowed descriptor and NUL-terminated name stay live, and
+    // the writable buffer spans exactly the supplied number of bytes.
+    let n = unsafe {
+        libc::fgetxattr(
+            file.as_raw_fd(),
+            BACKUP_ATTRIBUTE.as_ptr(),
+            value.as_mut_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        )
+    };
+    n == value.len() as isize && value == BACKUP_EXCLUSION
+}
+
+pub fn exclude_from_backup(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    if excluded_from_backup(file) {
+        return Ok(());
+    }
+    // SAFETY: Both static buffers and the borrowed descriptor remain valid
+    // throughout this synchronous call. No path is resolved a second time.
+    let result = unsafe {
+        libc::fsetxattr(
+            file.as_raw_fd(),
+            BACKUP_ATTRIBUTE.as_ptr(),
+            BACKUP_EXCLUSION.as_ptr().cast(),
+            BACKUP_EXCLUSION.len(),
+            0,
+            0,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[test]
+fn backup_exclusion_stays_with_the_published_file() -> std::io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("key.tmp");
+    let key = temp.path().join("vault.key");
+    exclude_from_backup(&std::fs::File::create(&path)?)?;
+    std::fs::rename(path, &key)?;
+    let file = std::fs::File::open(key)?;
+    assert!(excluded_from_backup(&file));
+    exclude_from_backup(&file)
+}
+
 unsafe extern "C" {
     fn nexdesk_prevent_idle_sleep(assertion: *mut u32) -> bool;
     fn nexdesk_prevent_idle_display_sleep(assertion: *mut u32) -> bool;

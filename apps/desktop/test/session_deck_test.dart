@@ -17,6 +17,7 @@ import 'package:twinsill_desktop/lan/session_window.dart';
 import 'package:twinsill_desktop/preview/native_preview.dart';
 import 'package:twinsill_desktop/session/cascading_menu.dart';
 import 'package:twinsill_desktop/session/session_control_bar.dart';
+import 'package:twinsill_desktop/session/session_controller.dart';
 import 'package:twinsill_desktop/settings/workspace_preferences.dart';
 import 'package:twinsill_desktop/ui/components/nd_components.dart';
 import 'package:twinsill_desktop/ui/components/nd_popover.dart';
@@ -187,7 +188,43 @@ class _SlowDeck extends _DeckDesktop {
   }
 }
 
+class _RevisionDesktop extends MenuDesktopFixture {
+  int? revision = 1;
+  int reads = 0;
+
+  @override
+  int? infoRevision(int viewer) => revision;
+
+  @override
+  DesktopInfo inspect(int viewer) {
+    reads++;
+    return super.inspect(viewer);
+  }
+}
+
 void main() {
+  test(
+    'viewer snapshots follow revisions and fall back for older libraries',
+    () {
+      final native = _RevisionDesktop();
+      final session = SessionController(native, byId: false)..attach(1);
+      session.refresh();
+      session.refresh();
+      expect(native.reads, 1);
+      native.revision = 2;
+      session.refresh();
+      expect(native.reads, 2);
+      session.attach(2);
+      session.refresh();
+      expect(native.reads, 3);
+      native.revision = null;
+      session.refresh();
+      session.refresh();
+      expect(native.reads, 5);
+      session.clear();
+    },
+  );
+
   for (final password in [false, true]) {
     for (final scenario in ['unchanged', 'resume', 'newTab']) {
       testWidgets(

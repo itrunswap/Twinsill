@@ -21,8 +21,8 @@ constexpr DWORD kMaxOutputTypes = 64;
 constexpr auto kOutputWait = std::chrono::milliseconds(20);
 
 bool ValidSize(UINT32 width, UINT32 height) {
-  return width && height && width <= 4096 && height <= 4096 &&
-      ((width | height) & 1) == 0 && width * height <= 4096 * 2304;
+  return width && height && width <= 8192 && height <= 8192 &&
+      ((width | height) & 1) == 0 && width * height <= 8192 * 4320;
 }
 
 const GUID* Subtype(uint32_t codec) {

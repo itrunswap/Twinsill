@@ -35,11 +35,11 @@ static BOOL validSize(size_t w, size_t h) {
 static void fitNative(size_t *width, size_t *height, size_t maxWidth, size_t maxHeight) {
   size_t w = *width, h = *height;
   if (!maxWidth || !maxHeight) {
-    if (w <= 4096 && h <= 4096 && w * h <= 4096 * 2304) {
+    if (w <= 8192 && h <= 8192 && w * h <= 8192 * 4320) {
       *width = w & ~(size_t)1; *height = h & ~(size_t)1;
       return;
     }
-    maxWidth = 4096; maxHeight = 2304;
+    maxWidth = 8192; maxHeight = 4320;
   }
   if (h > w) {
     size_t swap = maxWidth;

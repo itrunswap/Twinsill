@@ -122,9 +122,17 @@ impl SendWindow {
         Ok(())
     }
 
-    pub(crate) fn ack_timed_out(&self, now: Instant) -> bool {
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub(crate) fn ack_timed_out(&self, now: Instant, stream: StreamId) -> bool {
+        let timeout = match stream {
+            StreamId::ControlInput => ACK_TIMEOUT,
+            _ => Duration::from_secs(30),
+        };
         self.unacknowledged_since
-            .is_some_and(|since| now - since >= ACK_TIMEOUT)
+            .is_some_and(|since| now - since >= timeout)
     }
 
     pub(crate) fn reserve(&mut self, now: Instant, rto: Duration) -> Option<u32> {
@@ -315,14 +323,14 @@ mod tests {
         let rto = Duration::from_millis(15);
         let mut window = SendWindow::default();
         window.push(vec![1]).unwrap();
-        assert!(!window.ack_timed_out(start + ACK_TIMEOUT));
+        assert!(!window.ack_timed_out(start + ACK_TIMEOUT, StreamId::ControlInput));
         for tick in 0..=500 {
             let now = start + Duration::from_millis(tick * 10);
             if let Some(sequence) = window.reserve(now, rto) {
                 assert_eq!(sequence, 1);
                 window.sent(sequence, now);
             }
-            assert!(!window.ack_timed_out(now));
+            assert!(!window.ack_timed_out(now, StreamId::ControlInput));
         }
         // Keep retrying after exponential backoff reaches its cap.
         assert_eq!(window.reserve(start + Duration::from_secs(6), rto), Some(1));
@@ -339,7 +347,22 @@ mod tests {
             window.push(vec![2]).unwrap();
         }
         assert!(!window.has_capacity());
-        assert!(!window.ack_timed_out(start + ACK_TIMEOUT));
+        assert!(!window.ack_timed_out(start + ACK_TIMEOUT, StreamId::ControlInput));
+    }
+
+    #[test]
+    fn non_control_streams_expire_only_after_thirty_seconds_without_progress() {
+        let start = Instant::now();
+        let mut window = SendWindow::default();
+        assert!(!window.has_pending());
+        window.push(vec![1]).unwrap();
+        assert!(window.has_pending());
+        assert_eq!(window.reserve(start, Duration::from_millis(50)), Some(1));
+        window.sent(1, start);
+        for stream in StreamId::ALL.into_iter().skip(1) {
+            assert!(!window.ack_timed_out(start + Duration::from_secs(29), stream));
+            assert!(window.ack_timed_out(start + Duration::from_secs(30), stream));
+        }
     }
 
     #[test]
@@ -352,8 +375,11 @@ mod tests {
             assert_eq!(window.reserve(start, rto), Some(sequence));
             window.sent(sequence, start);
         }
-        assert!(!window.ack_timed_out(start + ACK_TIMEOUT - Duration::from_millis(1)));
-        assert!(window.ack_timed_out(start + ACK_TIMEOUT));
+        assert!(!window.ack_timed_out(
+            start + ACK_TIMEOUT - Duration::from_millis(1),
+            StreamId::ControlInput
+        ));
+        assert!(window.ack_timed_out(start + ACK_TIMEOUT, StreamId::ControlInput));
         let ack = Ack {
             stream: StreamId::ControlInput,
             through: 0,
@@ -362,7 +388,10 @@ mod tests {
         let progress = start + Duration::from_secs(10);
         window.acknowledge(ack, progress);
         window.acknowledge(ack, start + Duration::from_secs(11));
-        assert!(!window.ack_timed_out(progress + ACK_TIMEOUT - Duration::from_millis(1)));
-        assert!(window.ack_timed_out(progress + ACK_TIMEOUT));
+        assert!(!window.ack_timed_out(
+            progress + ACK_TIMEOUT - Duration::from_millis(1),
+            StreamId::ControlInput
+        ));
+        assert!(window.ack_timed_out(progress + ACK_TIMEOUT, StreamId::ControlInput));
     }
 }

@@ -21,6 +21,40 @@ const MAX_TEXT_BYTES: usize = 128;
 const VALID: i32 = 0;
 const INVALID_TEXT: i32 = 4;
 
+#[derive(Clone, Default)]
+struct Revision(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl Revision {
+    fn changed(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    fn read(&self) -> u64 {
+        self.0
+            .load(std::sync::atomic::Ordering::Acquire)
+            .wrapping_add(1)
+    }
+}
+
+fn runtime() -> Result<&'static tokio::runtime::Runtime, nexdesk_store::StoreError> {
+    static RUNTIME: std::sync::OnceLock<std::io::Result<tokio::runtime::Runtime>> =
+        std::sync::OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(
+                    std::thread::available_parallelism()
+                        .map_or(2, usize::from)
+                        .clamp(2, 4),
+                )
+                .thread_name("nexdesk-ffi")
+                .enable_all()
+                .build()
+        })
+        .as_ref()
+        .map_err(|_| nexdesk_store::StoreError::Invalid)
+}
+
 fn ffi_guard<T>(failure: T, call: impl FnOnce() -> T) -> T {
     catch_unwind(AssertUnwindSafe(call)).unwrap_or(failure)
 }
@@ -99,6 +133,13 @@ unsafe fn input_text<'a>(data: *const u8, len: usize) -> Result<&'a str, ()> {
 #[cfg(test)]
 mod tests {
     use super::ffi_guard;
+
+    #[test]
+    fn viewers_and_local_operations_share_a_bounded_runtime() {
+        let runtime = super::runtime().expect("runtime");
+        assert!(std::ptr::eq(runtime, super::runtime().expect("runtime")));
+        assert!((2..=4).contains(&runtime.metrics().num_workers()));
+    }
 
     #[test]
     fn returns_the_abi_failure_value_when_a_call_panics() {

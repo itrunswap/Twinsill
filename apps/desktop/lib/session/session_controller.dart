@@ -23,6 +23,7 @@ final class SessionController {
   final bool byId;
   final quality = SessionQualityQueue();
   int? _viewer;
+  int? _infoRevision;
   PreviewState frames = const PreviewState();
   DesktopInfo info = const DesktopInfo();
   ToolbarState toolbar = (grant: null, volume: 0);
@@ -56,6 +57,7 @@ final class SessionController {
 
   void clear() {
     _viewer = null;
+    _infoRevision = null;
     quality.invalidate();
     _clearSelection();
     frames = const PreviewState();
@@ -74,7 +76,13 @@ final class SessionController {
     frames = native.preview.inspect(viewer);
     if (ready) _connectedAt ??= DateTime.now();
     if (details || frames.status == 34 || frames.status == 35) {
-      info = native.inspect(viewer);
+      final revision = native.infoRevision(viewer);
+      if (revision == null ||
+          revision != _infoRevision ||
+          previousFrame.status != frames.status) {
+        info = native.inspect(viewer);
+        _infoRevision = revision;
+      }
     }
     if (_acknowledgedLock == info.lockOnDisconnect) _acknowledgedLock = null;
     if (!ready) {

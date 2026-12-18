@@ -1,3 +1,5 @@
+#[cfg(test)]
+use std::thread;
 use std::{
     collections::HashMap,
     ffi::c_void,
@@ -10,16 +12,16 @@ use std::{
             Ordering::{AcqRel, Acquire, Relaxed, Release},
         },
     },
-    thread,
     time::{Duration, Instant},
 };
 
 use nexdesk_core::LanEndpoint;
 use nexdesk_media::PixelFrame;
 use nexdesk_session::{
-    SessionError, connect,
+    LanTrust, SessionError, connect,
     pairing::{AccessCode, HostIdentity, PairingError},
 };
+use nexdesk_store::{Store, credential_write_token};
 use tokio::sync::oneshot;
 
 use crate::desktop::DesktopContext;
@@ -352,13 +354,23 @@ impl Viewer {
         (backend, (micros > 0).then_some(micros as f64 / 1_000.0))
     }
 
+    fn record_render(&self, backend: u64, micros: u64) {
+        let previous = self.render.swap((backend << 32) | micros, Relaxed);
+        // Timing is sampled with media stats. Only backend changes need an immediate refresh.
+        if previous >> 32 != backend
+            && let Some(desktop) = &self.desktop
+        {
+            desktop.info_revision.changed();
+        }
+    }
+
     fn report_cpu_render(&self, sequence: u64, frame: &PixelFrame, started: Instant) {
         let elapsed = started.elapsed();
         // Keep the conversion cost when the engine requests the same cached
         // frame again. Record a sample immediately on switching to CPU.
         if mark_presented(self, sequence, frame) || self.render.load(Relaxed) >> 32 != 1 {
             let micros = elapsed.as_micros().clamp(1, u128::from(u32::MAX)) as u64;
-            self.render.store((1 << 32) | micros, Relaxed);
+            self.record_render(1, micros);
         }
     }
 
@@ -366,6 +378,13 @@ impl Viewer {
         let Ok(mut latest) = self.latest.lock() else {
             return false;
         };
+        if let Some(desktop) = &self.desktop
+            && latest.as_ref().is_none_or(|old| {
+                (old.frame.width, old.frame.height) != (frame.width, frame.height)
+            })
+        {
+            desktop.info_revision.changed();
+        }
         *latest = Some(PublishedFrame {
             sequence: self.revision.fetch_add(1, Relaxed) + 1,
             frame: Arc::new(frame),
@@ -378,7 +397,11 @@ impl Viewer {
     }
 
     pub(crate) fn set_status(&self, status: u32) {
-        self.status.store(status, Relaxed);
+        if self.status.swap(status, Relaxed) != status
+            && let Some(desktop) = &self.desktop
+        {
+            desktop.info_revision.changed();
+        }
     }
 
     pub(crate) fn status(&self) -> u32 {
@@ -386,8 +409,11 @@ impl Viewer {
     }
 
     pub(crate) fn clear(&self) {
-        if let Ok(mut latest) = self.latest.lock() {
-            *latest = None;
+        if let Ok(mut latest) = self.latest.lock()
+            && latest.take().is_some()
+            && let Some(desktop) = &self.desktop
+        {
+            desktop.info_revision.changed();
         }
     }
 }
@@ -436,39 +462,52 @@ pub unsafe extern "C" fn nexdesk_m1_connect(
         let Some((id, viewer)) = Viewer::create(None, cancel) else {
             return 0;
         };
-        if thread::Builder::new()
-            .name("nexdesk-viewer".into())
-            .spawn(move || run_viewer(viewer, address.socket_addr(), code, trusted, canceled))
-            .is_err()
-        {
+        let Ok(runtime) = crate::runtime() else {
             nexdesk_m1_disconnect(id);
             return 0;
-        }
+        };
+        runtime.spawn(async move {
+            let status = tokio::select! {
+                _ = canceled => STOPPED,
+                result = receive(&viewer, address.socket_addr(), code, trusted) => result,
+            };
+            viewer.set_status(status);
+            viewer.clear();
+        });
         id
     })
 }
 
-fn run_viewer(
-    viewer: Arc<Viewer>,
+pub(crate) async fn lan_trust(
     address: SocketAddr,
-    code: AccessCode,
-    trusted: Option<HostIdentity>,
-    canceled: oneshot::Receiver<()>,
-) {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build();
-    let status = match runtime {
-        Ok(runtime) => runtime.block_on(async {
-            tokio::select! {
-                _ = canceled => STOPPED,
-                result = receive(&viewer, address, code, trusted) => result,
-            }
-        }),
-        Err(_) => MEDIA_FAILED,
-    };
-    viewer.set_status(status);
-    viewer.clear();
+    identity: Option<HostIdentity>,
+) -> Result<LanTrust, SessionError> {
+    let min_pairing_version =
+        tokio::task::spawn_blocking(move || Store::open()?.min_pairing_version(address))
+            .await
+            .map_err(|_| SessionError::PairingStorage)?
+            .map_err(|_| SessionError::PairingStorage)?;
+    Ok(LanTrust {
+        identity,
+        min_pairing_version,
+    })
+}
+
+pub(crate) async fn record_pairing(
+    address: SocketAddr,
+    trust: LanTrust,
+    version: u8,
+    token: u64,
+) -> Result<(), SessionError> {
+    if version > trust.min_pairing_version {
+        tokio::task::spawn_blocking(move || {
+            Store::open()?.record_pairing_version(address, version, token)
+        })
+        .await
+        .map_err(|_| SessionError::PairingStorage)?
+        .map_err(|_| SessionError::PairingStorage)?;
+    }
+    Ok(())
 }
 
 async fn receive(
@@ -477,14 +516,25 @@ async fn receive(
     code: AccessCode,
     trusted: Option<HostIdentity>,
 ) -> u32 {
-    let mut session = match connect(address, code, trusted).await {
+    let token = credential_write_token();
+    let Ok(trust) = lan_trust(address, trusted).await else {
+        return MEDIA_FAILED;
+    };
+    let mut session = match connect(address, code, trust).await {
         Ok(session) => session,
         Err(SessionError::Pairing(PairingError::IdentityChanged)) => return HOST_CHANGED,
         Err(SessionError::Rejected | SessionError::Pairing(_)) => return REJECTED,
+        Err(SessionError::PairingDowngrade) => return crate::desktop::PAIRING_DOWNGRADE,
         Err(SessionError::Unreachable) => return UNREACHABLE,
         Err(SessionError::Busy) => return BUSY,
         Err(_) => return MEDIA_FAILED,
     };
+    if record_pairing(address, trust, session.pairing_version, token)
+        .await
+        .is_err()
+    {
+        return MEDIA_FAILED;
+    }
     let mut received = false;
     loop {
         match tokio::time::timeout(Duration::from_secs(8), session.view.next_frame()).await {
@@ -993,9 +1043,7 @@ unsafe fn report_gpu_render(
             // SAFETY: The raster callback still owns the corresponding Arc ref.
             let frame = unsafe { &*frame.cast::<PixelFrame>() };
             mark_presented(&viewer, sequence, frame);
-            viewer
-                .render
-                .store((backend << 32) | u64::from(render_us), Relaxed);
+            viewer.record_render(backend, u64::from(render_us));
         }
     });
 }

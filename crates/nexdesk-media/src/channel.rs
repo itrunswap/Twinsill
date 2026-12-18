@@ -55,6 +55,7 @@ enum PipeTransport {
     WebRtc(DataChannel),
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     Native {
+        limit: usize,
         sender: mpsc::Sender<Vec<u8>>,
         tasks: [JoinHandle<()>; 2],
     },
@@ -87,6 +88,16 @@ impl ControlPipe {
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(crate) fn native(stream: ReliableStream) -> Self {
+        Self::native_bounded(stream, CONTROL_PACKET_LIMIT)
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    pub(crate) fn native_files(stream: ReliableStream) -> Self {
+        Self::native_bounded(stream, nexdesk_core::NATIVE_FILE_PACKET_LIMIT)
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn native_bounded(stream: ReliableStream, limit: usize) -> Self {
         let (sender, mut receiver) = stream.split();
         let (queue, mut outgoing) = mpsc::channel::<Vec<u8>>(16);
         let (deliver, receive) = mpsc::channel(16);
@@ -109,7 +120,7 @@ impl ControlPipe {
         let recv_close = closed.clone();
         let recv_changed = changed.clone();
         let recv = tokio::spawn(async move {
-            while let Some(packet) = recv_record(&mut receiver).await {
+            while let Some(packet) = recv_record(&mut receiver, limit).await {
                 if deliver.send(packet).await.is_err() {
                     break;
                 }
@@ -118,6 +129,7 @@ impl ControlPipe {
         });
         Self {
             transport: PipeTransport::Native {
+                limit,
                 sender: queue,
                 tasks: [send, recv],
             },
@@ -315,8 +327,16 @@ impl ControlPipe {
             }
     }
 
+    fn packet_limit(&self) -> usize {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if let PipeTransport::Native { limit, .. } = &self.transport {
+            return *limit;
+        }
+        CONTROL_PACKET_LIMIT
+    }
+
     pub fn send(&self, packet: &[u8]) -> bool {
-        if !self.is_open() || !(1..=CONTROL_PACKET_LIMIT).contains(&packet.len()) {
+        if !self.is_open() || !(1..=self.packet_limit()).contains(&packet.len()) {
             return false;
         }
         match &self.transport {
@@ -338,7 +358,7 @@ impl ControlPipe {
 
     /// Wait for send capacity. The caller owns the deadline and cancellation.
     pub async fn send_wait(&self, packet: &[u8]) -> bool {
-        if !(1..=CONTROL_PACKET_LIMIT).contains(&packet.len()) {
+        if !(1..=self.packet_limit()).contains(&packet.len()) {
             return false;
         }
         match &self.transport {
@@ -438,11 +458,11 @@ async fn send_record(sender: &ReliableSender, packet: &[u8]) -> bool {
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
-async fn recv_record(receiver: &mut ReliableReceiver) -> Option<Vec<u8>> {
+async fn recv_record(receiver: &mut ReliableReceiver, limit: usize) -> Option<Vec<u8>> {
     let first = receiver.recv().await?;
     let (length, initial) = first.split_first_chunk::<4>()?;
     let size = u32::from_be_bytes(*length) as usize;
-    if !(1..=CONTROL_PACKET_LIMIT).contains(&size) || initial.len() > size {
+    if !(1..=limit).contains(&size) || initial.len() > size {
         return None;
     }
     let mut packet = Vec::with_capacity(size);

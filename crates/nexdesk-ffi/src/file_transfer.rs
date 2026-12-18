@@ -5,7 +5,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{
-            AtomicU8,
+            AtomicBool, AtomicU8,
             Ordering::{AcqRel, Acquire, Relaxed},
         },
     },
@@ -17,9 +17,8 @@ use futures_util::{
     stream::{self, FuturesOrdered},
 };
 use nexdesk_files::{
-    BLOCK, Conflict, Entry, EntryKind, FileError, FileReply, FileRequest, Incoming,
-    MAX_DIRECTORY_ENTRIES, MAX_ITEMS, MAX_TRANSFER_TASKS, Opened, Outgoing, Page, RelativePath,
-    Root, Stamp,
+    Conflict, Entry, EntryKind, FileError, FileReply, FileRequest, Incoming, MAX_DIRECTORY_ENTRIES,
+    MAX_ITEMS, MAX_TRANSFER_TASKS, Opened, Outgoing, Page, RelativePath, Root, Stamp, TransferMode,
 };
 use nexdesk_session::collaboration::Capabilities;
 use nexdesk_store::{Store, TransferHistoryRecord};
@@ -42,6 +41,15 @@ pub(crate) const METADATA_REQUEST: Duration = Duration::from_secs(15);
 const TRANSFER_REQUEST: Duration = Duration::from_secs(120);
 const MAX_PORTS: usize = 16;
 pub(crate) const PIPELINE_DEPTH: usize = 16;
+pub(crate) fn window(mode: TransferMode) -> usize {
+    match mode {
+        TransferMode::Legacy => PIPELINE_DEPTH,
+        TransferMode::NativeV3 => 64.min(8 * 1024 * 1024 / nexdesk_core::NATIVE_FILE_PACKET_LIMIT),
+    }
+}
+
+#[cfg(test)]
+use nexdesk_files::BLOCK;
 
 type Ports = Mutex<Vec<(i64, Post)>>;
 static DOWNLOAD_PORTS: Ports = Mutex::new(Vec::new());
@@ -86,18 +94,33 @@ fn register_port(ports: &Ports, port: i64, send: Option<Post>) -> bool {
     true
 }
 
+fn notify_ports(ports: &Ports, once: bool, send: impl Fn(i64, Post) -> bool) {
+    let Ok(listeners) = ports.lock().map(|ports| ports.clone()) else {
+        return;
+    };
+    for (port, post) in listeners.into_iter().rev() {
+        if send(port, post) {
+            if once {
+                break;
+            }
+        } else if let Ok(mut listeners) = ports.lock() {
+            listeners.retain(|&(p, _)| p != port);
+        }
+    }
+}
+
 pub(crate) fn notify_download_root(root: &str) {
-    if let Ok(path) = CString::new(root)
-        && let Ok(mut listeners) = DOWNLOAD_ROOT_PORTS.lock()
-    {
-        listeners.retain(|&(port, send)| post_string(port, send, &path));
+    if let Ok(path) = CString::new(root) {
+        notify_ports(&DOWNLOAD_ROOT_PORTS, false, |port, send| {
+            post_string(port, send, &path)
+        });
     }
 }
 
 pub(crate) fn notify_transfer_history() {
-    if let Ok(mut listeners) = TRANSFER_HISTORY_PORTS.lock() {
-        listeners.retain(|&(port, send)| post_integer(port, send, 1));
-    }
+    notify_ports(&TRANSFER_HISTORY_PORTS, false, |port, send| {
+        post_integer(port, send, 1)
+    });
 }
 
 async fn notify_download_completed(directory: PathBuf) {
@@ -109,22 +132,17 @@ async fn notify_download_completed(directory: PathBuf) {
             .is_ok_and(|settings| settings.auto_open_download_dir)
             && let Some(text) = directory.to_str()
             && let Ok(path) = CString::new(text)
-            && let Ok(mut listeners) = DOWNLOAD_PORTS.lock()
         {
-            // Deliver once, preferring the newest open window. Removing a
-            // child window restores delivery to the main window.
-            while let Some(&(port, post)) = listeners.last() {
-                if post_string(port, post, &path) {
-                    break;
-                }
-                listeners.pop();
-            }
+            notify_ports(&DOWNLOAD_PORTS, true, |port, send| {
+                post_string(port, send, &path)
+            });
         }
     })
     .await;
 }
 
 pub(crate) struct Files {
+    pub(crate) revision: crate::Revision,
     local: Mutex<Option<(String, Arc<Root>)>>,
     jobs: Mutex<BTreeMap<u64, Arc<Job>>>,
     pending_cancels: Mutex<BTreeSet<u64>>,
@@ -156,7 +174,14 @@ impl Drop for FlushGuard {
 
 impl Files {
     pub fn new(target: Option<Target>) -> Self {
+        static CLEANUP: std::sync::Once = std::sync::Once::new();
+        CLEANUP.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("transfer-cleanup".into())
+                .spawn(nexdesk_files::cleanup_stale_transfers);
+        });
         Self {
+            revision: Default::default(),
             local: Mutex::new(None),
             jobs: Mutex::new(BTreeMap::new()),
             pending_cancels: Mutex::new(BTreeSet::new()),
@@ -295,6 +320,22 @@ fn is_zero(value: &u64) -> bool {
 }
 
 impl Progress {
+    // The label changes only when a completed item is recorded. Avoid
+    // cloning path strings for every 12 KiB progress increment.
+    fn counters(&self) -> (Phase, u64, u64, usize, u64, u64, usize, bool, bool) {
+        (
+            self.phase,
+            self.bytes,
+            self.size,
+            self.completed,
+            self.skipped,
+            self.omitted,
+            self.items,
+            self.commit_unconfirmed,
+            self.started.is_some(),
+        )
+    }
+
     fn set_plan(&mut self, plan: &FrozenPlan) {
         self.items = plan.items.len();
         self.size = plan.size;
@@ -372,12 +413,14 @@ impl ResumeState {
 }
 
 struct Job {
+    revision: crate::Revision,
     // A delivery to the inbox must not resume in the file manager's share.
     quick_link: Option<Arc<AtomicU8>>,
     drop_only: bool,
     resume: Arc<Mutex<ResumeState>>,
     progress: Mutex<Progress>,
     action: watch::Sender<Control>,
+    discard_partial: Arc<AtomicBool>,
     spec: TransferSpec,
     root: Arc<Root>,
     local_base: PathBuf,
@@ -386,7 +429,11 @@ struct Job {
 impl Job {
     fn update(&self, apply: impl FnOnce(&mut Progress)) {
         if let Ok(mut state) = self.progress.lock() {
+            let before = state.counters();
             apply(&mut state);
+            if before != state.counters() {
+                self.revision.changed();
+            }
         }
     }
 
@@ -428,6 +475,7 @@ impl Job {
         }
         let (phase, status) = progress.outcome(error);
         progress.phase = phase;
+        self.revision.changed();
         progress.error = error.or_else(|| (phase == Phase::Failed).then_some(FileError::Invalid));
         progress.commit_unconfirmed &= matches!(
             error,
@@ -581,7 +629,12 @@ impl Files {
             }
         })
         .await?;
-        *self.local.lock().map_err(|_| FileError::Io)? = Some((path, Arc::new(root)));
+        let mut local = self.local.lock().map_err(|_| FileError::Io)?;
+        let changed = local.as_ref().is_none_or(|(label, _)| *label != path);
+        *local = Some((path, Arc::new(root)));
+        if changed {
+            self.revision.changed();
+        }
         Ok(())
     }
 
@@ -825,6 +878,7 @@ impl Files {
 
     pub fn clear_finished(&self, complete_only: bool) -> Result<(), FileError> {
         let mut jobs = self.jobs.lock().map_err(|_| FileError::Io)?;
+        let before = jobs.len();
         jobs.retain(|_, job| {
             !job.progress.lock().is_ok_and(|task| {
                 if complete_only {
@@ -834,6 +888,9 @@ impl Files {
                 }
             })
         });
+        if before != jobs.len() {
+            self.revision.changed();
+        }
         Ok(())
     }
 
@@ -1007,6 +1064,9 @@ impl Files {
     pub fn control(&self, id: u64, control: Control) -> Result<(), FileError> {
         let jobs = self.jobs.lock().map_err(|_| FileError::Io)?;
         let job = jobs.get(&id).ok_or(FileError::Missing)?;
+        if control == Control::Cancel {
+            job.discard_partial.store(true, Relaxed);
+        }
         job.action.send_if_modified(|action| {
             if *action == Control::Cancel || *action == control {
                 return false;
@@ -1198,6 +1258,7 @@ impl Files {
             .unconfirmed
             .is_some();
         let job = Arc::new(Job {
+            revision: self.revision.clone(),
             quick_link,
             drop_only,
             resume,
@@ -1220,11 +1281,13 @@ impl Files {
                 commit_unconfirmed,
             }),
             action: watch::Sender::new(Control::Resume),
+            discard_partial: Arc::default(),
             spec: spec.clone(),
             root: root.clone(),
             local_base,
         });
         jobs.insert(id, job.clone());
+        self.revision.changed();
         let target = self.target.clone();
         tokio::spawn(async move {
             let result = Work {
@@ -1618,7 +1681,7 @@ impl Work {
         mut selected: Option<BTreeSet<String>>,
     ) -> Result<(Vec<Entry>, u64), FileError> {
         let mut after = None;
-        let mut omitted = 0;
+        let mut omitted = 0u64;
         let mut entries = Vec::new();
         let mut scanned = 0;
         loop {
@@ -1665,9 +1728,7 @@ impl Work {
                     return Err(FileError::Changed);
                 }
             } else {
-                if after.is_none() {
-                    omitted = next.omitted;
-                }
+                omitted = omitted.saturating_add(next.omitted);
                 entries.extend(next.entries);
                 if entries.len() > MAX_ITEMS {
                     return Err(FileError::Limit);
@@ -1717,8 +1778,12 @@ impl Work {
         let context = self.context.clone();
         let job = self.job.clone();
         let path = item.source.clone();
+        let mode = self.pipe().await?.0.mode;
         let mut source = Some(
-            disk(move || Outgoing::open(&root, &path, None, || job.canceled(&context))).await?,
+            disk(move || {
+                Outgoing::open_for(&root, &path, None, || job.canceled(&context), |_| {}, mode)
+            })
+            .await?,
         );
         let stamp = source.as_ref().ok_or(FileError::Io)?.stamp().clone();
         if stamp.size != item.entry.size {
@@ -1740,6 +1805,9 @@ impl Work {
                 Ok(link) => link,
                 Err(error) => break error,
             };
+            if pipe.mode != mode {
+                break FileError::Changed;
+            }
             attempted = true;
             // Once Commit is submitted its reply stays live even if the user cancels.
             let step = job
@@ -1843,7 +1911,17 @@ impl Work {
         self.upload_file(pipe, id, offset, stamp.size, source, base)
             .await?;
         self.job.check_stream(&self.context)?;
-        let pending = submit(&self.context, pipe, &FileRequest::Commit { id }, Vec::new()).await?;
+        let mut reader = source.take().ok_or(FileError::Io)?;
+        let job = self.job.clone();
+        let context = self.context.clone();
+        let (reader, digest) = disk(move || {
+            let digest = reader.finish(|| job.canceled(&context))?;
+            Ok((reader, digest))
+        })
+        .await?;
+        *source = Some(reader);
+        let payload = digest.map(|d| d.to_vec()).unwrap_or_default();
+        let pending = submit(&self.context, pipe, &FileRequest::Commit { id }, payload).await?;
         self.job.update(|status| status.commit_unconfirmed = true);
         Ok(UploadStep::Committing(pending))
     }
@@ -1918,13 +1996,15 @@ impl Work {
                 self.job.check_stream(&self.context)?;
             }
             while next < size
-                && pending.len() < PIPELINE_DEPTH
+                && pending.len() < window(pipe.mode)
                 && self.job.dispatching(&self.context)
             {
                 let offset = next;
                 let mut reader = source.take().ok_or(FileError::Io)?;
+                let job = self.job.clone();
+                let context = self.context.clone();
                 let (reader, block) = disk(move || {
-                    let block = reader.block(offset)?;
+                    let block = reader.block_with_cancel(offset, || job.canceled(&context))?;
                     Ok((reader, block))
                 })
                 .await?;
@@ -2012,7 +2092,18 @@ impl Work {
                 .await;
             match result {
                 Err(TransferError::Lost) => self.job.phase(Phase::Reconnecting),
-                Err(TransferError::Paused) => self.suspend(0).await?,
+                Err(TransferError::Paused) => {
+                    if let Some(mut writer) = incoming.take() {
+                        incoming = Some(
+                            disk(move || {
+                                writer.pause()?;
+                                Ok(writer)
+                            })
+                            .await?,
+                        );
+                    }
+                    self.suspend(0).await?;
+                }
                 Err(error) => return Err(error.file()),
                 Ok(size) => return Ok(size),
             }
@@ -2038,6 +2129,9 @@ impl Work {
             return Err(FileError::Invalid.into());
         };
         if stamp.size != item.entry.size || expected.as_ref().is_some_and(|old| old != &stamp) {
+            if let Some(writer) = incoming.as_mut() {
+                writer.cancel();
+            }
             return Err(FileError::Changed.into());
         }
         *expected = Some(stamp.clone());
@@ -2046,11 +2140,36 @@ impl Work {
             let path = destination.clone();
             let spec = stamp.clone();
             let conflict = item.conflict;
-            *incoming = disk(move || Incoming::open(&root, &path, spec, conflict)).await?;
+            let mode = pipe.mode;
+            let peer = pipe.peer.clone();
+            let action = self.job.action.clone();
+            let discard = self.job.discard_partial.clone();
+            *incoming = disk(move || {
+                let mut opened = Incoming::open_for(
+                    &root,
+                    &path,
+                    spec,
+                    conflict,
+                    mode,
+                    peer.as_deref(),
+                    || *action.borrow() == Control::Cancel,
+                )?;
+                if let Some(writer) = &mut opened {
+                    writer.discard_if(move || discard.load(Relaxed));
+                }
+                Ok(opened)
+            })
+            .await?;
         }
         if incoming.is_none() {
             self.cancel_remote(0).await;
             return Ok(None);
+        }
+        if incoming
+            .as_ref()
+            .is_some_and(|writer| writer.mode() != pipe.mode)
+        {
+            return Err(FileError::Changed.into());
         }
         self.download_file(pipe, stamp.size, incoming, base).await?;
         self.job.check_stream(&self.context)?;
@@ -2065,6 +2184,29 @@ impl Work {
         base: u64,
     ) -> Result<(), TransferError> {
         let mut next = incoming.as_ref().ok_or(FileError::Io)?.offset();
+        let block_size = pipe.mode.block_size() as u64;
+        let streaming = pipe.mode.streaming(size);
+        // The last block may already be checkpointed when a process exits
+        // before publishing. Ask for the digest at EOF in that case.
+        if next == size && streaming {
+            let (FileReply::FinalBlock { offset, sha256 }, bytes) = call(
+                &self.context,
+                pipe,
+                &FileRequest::ReadBlock { offset: next },
+                vec![],
+            )
+            .await?
+            else {
+                return Err(FileError::Invalid.into());
+            };
+            if offset != size || !bytes.is_empty() {
+                return Err(FileError::Invalid.into());
+            }
+            incoming
+                .as_mut()
+                .ok_or(FileError::Io)?
+                .set_digest(Some(sha256))?;
+        }
         self.progress_bytes(base + next);
         let mut pending = FuturesOrdered::new();
         while next < size || !pending.is_empty() {
@@ -2072,7 +2214,7 @@ impl Work {
                 self.job.check_stream(&self.context)?;
             }
             while next < size
-                && pending.len() < PIPELINE_DEPTH
+                && pending.len() < window(pipe.mode)
                 && self.job.dispatching(&self.context)
             {
                 let offset = next;
@@ -2084,17 +2226,28 @@ impl Work {
                 )
                 .await?;
                 pending.push_back(async move { (offset, reply(queued).await) });
-                next += (size - offset).min(BLOCK as u64);
+                next += (size - offset).min(block_size);
             }
             if let Some((offset, result)) = pending.next().await {
-                let (FileReply::Block { offset: server }, block) = result? else {
-                    return Err(FileError::Invalid.into());
+                let (response, block) = result?;
+                let (server, digest) = match response {
+                    FileReply::Block { offset } => (offset, None),
+                    FileReply::FinalBlock { offset, sha256 } => (offset, Some(sha256)),
+                    _ => return Err(FileError::Invalid.into()),
                 };
-                if offset != server || block.len() as u64 != (size - offset).min(BLOCK as u64) {
+                let last = offset + block.len() as u64 == size;
+                if offset != server
+                    || block.len() as u64 != (size - offset).min(block_size)
+                    || digest.is_some() != (last && streaming)
+                {
+                    incoming.as_mut().ok_or(FileError::Io)?.cancel();
                     return Err(FileError::Changed.into());
                 }
                 let mut writer = incoming.take().ok_or(FileError::Io)?;
                 let (writer, written) = disk(move || {
+                    if last {
+                        writer.set_digest(digest)?;
+                    }
                     let written = writer.append(offset, &block)?;
                     Ok((writer, written))
                 })
@@ -2146,6 +2299,11 @@ impl Work {
     }
 
     async fn cancel_remote(&self, id: u64) {
+        // Session teardown also wakes paused jobs. It is not a user request
+        // to discard the receiver's persisted prefix.
+        if self.context.ended.load(Relaxed) && !self.job.discard_partial.load(Relaxed) {
+            return;
+        }
         if let Some(owner) = &self.job.quick_link {
             let Some(link) = self.context.link() else {
                 return;
@@ -2246,6 +2404,7 @@ impl Work {
                                         manager: false,
                                         stat_and_suspend: true,
                                         cancel_reports_commit: true,
+                                        mode: link.file_features.mode,
                                     },
                                 ));
                             }
@@ -2363,7 +2522,12 @@ async fn submit<'a>(
 async fn reply(pending: PendingReply<'_>) -> Result<(FileReply, Vec<u8>), TransferError> {
     let (result, block): (Result<FileReply, FileError>, _) = pending.receive().await?;
     let reply = result?;
-    if block.len() > BLOCK || (!matches!(reply, FileReply::Block { .. }) && !block.is_empty()) {
+    if block.len() > nexdesk_files::NATIVE_BLOCK
+        || (!matches!(
+            reply,
+            FileReply::Block { .. } | FileReply::FinalBlock { .. }
+        ) && !block.is_empty())
+    {
         return Err(FileError::Invalid.into());
     }
     Ok((reply, block))
@@ -2383,6 +2547,17 @@ mod port_tests {
 
     extern "C" fn post(_: i64, _: *mut std::ffi::c_void) -> bool {
         true
+    }
+
+    #[test]
+    fn callbacks_run_without_holding_the_port_registry() {
+        let ports = Mutex::new(Vec::new());
+        assert!(register_port(&ports, 1, Some(post)));
+        notify_ports(&ports, false, |_, _| {
+            assert!(ports.try_lock().is_ok());
+            false
+        });
+        assert!(ports.lock().expect("port registry").is_empty());
     }
 
     #[test]
@@ -2693,6 +2868,78 @@ mod pipeline_tests {
             .unwrap();
         assert_eq!(record.elapsed_secs, 2);
         job.cancel();
+    }
+
+    #[tokio::test]
+    async fn native_pipeline_uses_64_in_flight_blocks_and_verifies_streaming_both_ways() {
+        use nexdesk_files::{NATIVE_BLOCK, STREAM_THRESHOLD};
+        let mode = TransferMode::NativeV3;
+        assert_eq!(window(mode), 64);
+        assert!(window(mode) * nexdesk_core::NATIVE_FILE_PACKET_LIMIT <= 8 * 1024 * 1024);
+        assert_eq!(window(TransferMode::Legacy), 16);
+        let data = vec![0x39; STREAM_THRESHOLD as usize + 79];
+        for direction in [Direction::Upload, Direction::Download] {
+            let local = tempfile::tempdir().unwrap();
+            let remote = tempfile::tempdir().unwrap();
+            let (src, dst, cap) = if direction.is_download() {
+                (remote.path(), local.path(), Capabilities::FILE_READ)
+            } else {
+                (local.path(), remote.path(), Capabilities::FILE_WRITE)
+            };
+            fs::write(src.join(NAME), &data).unwrap();
+            let root = Root::open(remote.path()).unwrap();
+            let mut store = TransferStore::default();
+            store
+                .configure(mode, Some("authenticated-fixture".into()))
+                .unwrap();
+            let (context, _commands) = Context::new(None);
+            let (pipe, mut peer) = crate::rpc::test_pipe::pair_mode(window(mode), mode);
+            context.set_test_files(pipe, cap);
+            let job = begin(&context, local.path(), direction).await;
+            let mut blocks = 0;
+            let mut pending = Vec::new();
+            loop {
+                let (id, request, bytes) = peer.request::<FileRequest>().await;
+                let committing = matches!(request, FileRequest::Commit { .. });
+                if committing {
+                    assert_eq!(bytes.len(), 32);
+                }
+                let block = matches!(
+                    request,
+                    FileRequest::ReadBlock { .. } | FileRequest::WriteBlock { .. }
+                );
+                let (reply, body) = answer(&root, &mut store, request, &bytes);
+                let finished = committing || matches!(reply, Ok(FileReply::FinalBlock { .. }));
+                if block {
+                    let expected = NATIVE_BLOCK.min(data.len() - blocks * NATIVE_BLOCK);
+                    assert_eq!(
+                        if direction.is_download() {
+                            body.len()
+                        } else {
+                            bytes.len()
+                        },
+                        expected
+                    );
+                    blocks += 1;
+                    if blocks <= 64 {
+                        pending.push((id, reply, body));
+                        if blocks == 64 {
+                            assert!(peer.requests.try_recv().is_err());
+                            for (seq, response, payload) in pending.drain(..).rev() {
+                                peer.respond(seq, &response, payload).await;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                peer.respond(id, &reply, body).await;
+                if finished {
+                    break;
+                }
+            }
+            wait_phase(&context, job, Phase::Complete).await;
+            assert_eq!(fs::read(dst.join(NAME)).unwrap(), data);
+        }
     }
 
     #[tokio::test]

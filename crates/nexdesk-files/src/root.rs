@@ -1,5 +1,6 @@
 use std::{
-    collections::BTreeMap,
+    cmp::Reverse,
+    collections::{BTreeMap, BinaryHeap},
     io,
     path::{Component, Path, PathBuf},
     time::UNIX_EPOCH,
@@ -339,12 +340,12 @@ impl Root {
     }
 
     pub fn open(path: &Path) -> Result<Self, FileError> {
-        if !path.is_absolute() {
-            return Err(FileError::Invalid);
-        }
+        // Open the final component without following it. Metadata on an
+        // already resolved target cannot tell us that the root was a link.
+        let directory = pin_inbox_folder(path, false)?;
         Ok(Self(Scope::Shared {
             path: path.to_owned(),
-            directory: Dir::open_ambient_dir(path, ambient_authority())?,
+            directory,
         }))
     }
 
@@ -584,7 +585,7 @@ impl Root {
             Scope::System(_) => Some(FileAccessScope::FullSystem),
         };
         let directory = self.directory(&path.0)?;
-        let mut candidates = BTreeMap::new();
+        let mut names = Vec::new();
         let count = u64::from(after.is_none());
         let mut omitted = 0;
         for (index, item) in directory.entries()?.enumerate() {
@@ -602,30 +603,35 @@ impl Root {
                 }
                 continue;
             }
-            // On page one even entries beyond the cursor can be inaccessible.
-            if after.is_some_and(|cursor| name.as_str() <= cursor)
-                || (after.is_some()
-                    && candidates.len() > PAGE_SIZE
-                    && candidates
-                        .last_key_value()
-                        .is_some_and(|(last, _)| &name > last))
-            {
-                continue;
-            }
-            let meta = match item_metadata(&directory, &name) {
-                Ok(meta) => meta,
-                Err(FileError::Missing) => continue,
-                Err(_) => {
-                    omitted += count;
-                    continue;
-                }
-            };
-            candidates.insert(name.clone(), Entry::from_metadata(name, &meta));
-            if candidates.len() > PAGE_SIZE + 1 {
-                candidates.pop_last();
+            if after.is_none_or(|cursor| name.as_str() > cursor) {
+                names.push(Reverse(name));
             }
         }
-        Page::bounded(candidates.into_values(), scope, None, omitted)
+        // Name ordering needs no stat calls. Resolve only the visible entries
+        // and one lookahead, including inaccessible entries in their own page.
+        let mut names = BinaryHeap::from(names);
+        let mut candidates = Vec::with_capacity(PAGE_SIZE + 1);
+        let mut inaccessible = Vec::new();
+        while let Some(Reverse(name)) = names.pop() {
+            match item_metadata(&directory, &name) {
+                Ok(meta) => candidates.push(Entry::from_metadata(name, &meta)),
+                Err(FileError::Missing) => continue,
+                Err(_) => inaccessible.push(name),
+            }
+            if candidates.len() > PAGE_SIZE {
+                break;
+            }
+        }
+        let mut page = Page::bounded(
+            candidates.into_iter(),
+            scope,
+            None,
+            omitted + inaccessible.len() as u64,
+        )?;
+        if let Some(cursor) = &page.next {
+            page.omitted = omitted + inaccessible.partition_point(|name| name <= cursor) as u64;
+        }
+        Ok(page)
     }
 
     pub fn create_directory(
@@ -705,18 +711,24 @@ impl Root {
         if source == destination {
             return Ok(());
         }
-        match parent.symlink_metadata(destination) {
-            Ok(target) if file_identity(&target) != file_identity(&metadata) => {
-                return Err(FileError::Conflict);
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
         if canceled() {
             return Err(FileError::Canceled);
         }
-        parent.rename(source, &parent, destination)?;
+        if let Err(err) = crate::publish::rename(&parent, source, destination, false) {
+            // Case-insensitive APFS can reject a case-only change with EEXIST.
+            // Never retry a collision with another file or a hard-link alias.
+            if err.kind() == io::ErrorKind::AlreadyExists
+                && source.to_lowercase() == destination.to_lowercase()
+                && (metadata.is_dir() || cap_fs_ext::MetadataExt::nlink(&metadata) == 1)
+                && parent
+                    .symlink_metadata(destination)
+                    .is_ok_and(|target| file_identity(&target) == file_identity(&metadata))
+            {
+                parent.rename(source, &parent, destination)?;
+            } else {
+                return Err(err.into());
+            }
+        }
         Ok(())
     }
 
@@ -849,7 +861,7 @@ pub(crate) fn file_identity(metadata: &Metadata) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
 }
 
-fn pin_inbox_folder(path: &Path, create: bool) -> Result<Dir, FileError> {
+pub(crate) fn pin_inbox_folder(path: &Path, create: bool) -> Result<Dir, FileError> {
     if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
         return Err(FileError::Invalid);
     }
@@ -1000,22 +1012,31 @@ mod tests {
     }
 
     #[test]
-    fn inbox_does_not_follow_linked_destinations() -> Result<(), Box<dyn std::error::Error>> {
+    fn shared_and_inbox_roots_do_not_follow_linked_destinations()
+    -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
-        let other = tempfile::tempdir()?;
+        let other = temp.path().join("target");
+        std::fs::create_dir(&other)?;
         let link = temp.path().join("Twinsill");
         #[cfg(unix)]
-        std::os::unix::fs::symlink(other.path(), &link)?;
+        std::os::unix::fs::symlink(&other, &link)?;
         #[cfg(windows)]
-        if let Err(error) = std::os::windows::fs::symlink_dir(other.path(), &link) {
-            if error.raw_os_error() == Some(1314) {
-                return Ok(());
+        if let Err(error) = std::os::windows::fs::symlink_dir(&other, &link) {
+            if error.raw_os_error() != Some(1314) {
+                return Err(error.into());
             }
-            return Err(error.into());
+            // Without SeCreateSymbolicLinkPrivilege, exercise a real NTFS reparse point.
+            let junction = std::process::Command::new("cmd.exe")
+                .current_dir(temp.path())
+                .args(["/D", "/C", "mklink", "/J", "Twinsill", "target"])
+                .output()?;
+            assert!(junction.status.success(), "{junction:?}");
         }
+        assert_eq!(link.canonicalize()?, other.canonicalize()?);
         assert!(Root::inbox_under(Some(temp.path()), None).is_err());
+        assert!(matches!(Root::open(&link), Err(FileError::Denied)));
         assert!(Root::open_inbox(link.to_str().unwrap()).is_err());
-        assert_eq!(std::fs::read_dir(other.path())?.count(), 0);
+        assert_eq!(std::fs::read_dir(&other)?.count(), 0);
         Ok(())
     }
 
@@ -1216,9 +1237,10 @@ mod tests {
         let base = RelativePath::default();
         let mut after = None;
         let mut seen = 0;
+        let mut omitted = 0;
         loop {
             let page = root.page(&base, after.as_deref())?;
-            assert_eq!(page.omitted, if after.is_none() { 3 } else { 0 });
+            omitted += page.omitted;
             assert!(!page.entries.is_empty());
             assert!(page.entries.len() < PAGE_SIZE);
             assert!(serde_json::to_vec(&page)?.len() <= PAGE_JSON_LIMIT);
@@ -1236,6 +1258,7 @@ mod tests {
                 break;
             }
         }
+        assert_eq!(omitted, 3);
         assert_eq!(seen, names.len());
         Ok(())
     }

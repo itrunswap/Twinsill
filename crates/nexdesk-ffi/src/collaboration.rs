@@ -25,8 +25,8 @@ use tokio::{
 
 use crate::{
     cursor::{Post, post_integer},
-    desktop::{DesktopContext, Target, viewer_context, write_json},
-    file_transfer::{Control, Files, METADATA_REQUEST, PIPELINE_DEPTH, TransferSpec},
+    desktop::{Target, viewer_context, write_json},
+    file_transfer::{Control, Files, METADATA_REQUEST, TransferSpec},
     json_snapshot::JsonSnapshot,
     rpc::{CallError, Rpc},
 };
@@ -58,6 +58,7 @@ pub(crate) struct FileFeatures {
     pub manager: bool,
     pub stat_and_suspend: bool,
     pub cancel_reports_commit: bool,
+    pub mode: nexdesk_files::TransferMode,
 }
 
 #[derive(Clone)]
@@ -245,11 +246,16 @@ pub(crate) struct Command {
 }
 
 impl Context {
+    fn changed(&self) {
+        self.files.revision.changed();
+    }
+
     pub fn record_recovery(&self, stage: RecoveryStage) {
         if let Ok(mut info) = self.info.lock() {
             if info.recovery.len() >= 32 {
                 info.recovery.pop_front();
             }
+            self.changed();
             info.recovery.push_back(RecoveryEvent {
                 at_ms: self.started.elapsed().as_millis() as u64,
                 stage,
@@ -354,6 +360,7 @@ impl Context {
                 manager: false,
                 stat_and_suspend: file_ops_v2,
                 cancel_reports_commit: file_ops_v2,
+                mode: files.mode,
             },
             files: Some(files.clone()),
             remote_upload: Arc::default(),
@@ -435,6 +442,7 @@ impl Context {
         };
         match info.control_upgrade {
             ControlUpgrade::Available { first_id } if id >= first_id => {
+                self.changed();
                 info.control_upgrade = ControlUpgrade::Pending;
                 json!({"ok":null})
             }
@@ -548,7 +556,12 @@ impl Context {
                         (client, vec![task])
                     };
                     let files = pipes.files.take().map(|pipe| {
-                        let (client, worker) = Rpc::pipelined(pipe, PIPELINE_DEPTH);
+                        let (client, worker) = Rpc::files(
+                            pipe,
+                            crate::file_transfer::window(file_features.mode),
+                            file_features.mode,
+                            identity.to_string(),
+                        );
                         tasks.push(worker);
                         client
                     });
@@ -591,6 +604,7 @@ impl Context {
                         clipboard_png: Arc::default(),
                     });
                     if let Ok(mut info) = self.info.lock() {
+                        self.changed();
                         info.capabilities = Some(capabilities);
                         // Local toolbar hints above the 8-bit wire mask. Never
                         // sent back as capabilities or used to authorize requests.
@@ -612,7 +626,9 @@ impl Context {
                 return json!({"error":"invalid"});
             }
             Operation::Volume { level } if level <= 100 => {
-                self.volume.store(level, Relaxed);
+                if self.volume.swap(level, Relaxed) != level {
+                    self.changed();
+                }
                 Ok(Value::Null)
             }
             Operation::Volume { .. } => Err(FileError::Invalid),
@@ -892,6 +908,9 @@ impl Context {
                     if self.quality_epoch.load(Relaxed) != epoch {
                         return json!({"error":"changed"});
                     }
+                    if info.quality != Some(quality) {
+                        self.changed();
+                    }
                     info.quality = Some(quality);
                     info.restore_quality = Some(requested);
                 }
@@ -927,9 +946,11 @@ pub(crate) struct Attachment {
 impl Attachment {
     pub fn allow_control_request(&self, allowed: bool) {
         if let Ok(mut info) = self.context.info.lock() {
-            if !allowed {
+            if !allowed && !matches!(info.control_upgrade, ControlUpgrade::Disabled) {
+                self.context.changed();
                 info.control_upgrade = ControlUpgrade::Disabled;
-            } else if matches!(info.control_upgrade, ControlUpgrade::Disabled) {
+            } else if allowed && matches!(info.control_upgrade, ControlUpgrade::Disabled) {
+                self.context.changed();
                 info.control_upgrade = ControlUpgrade::Available {
                     first_id: self.context.ids.load(Relaxed),
                 };
@@ -950,6 +971,9 @@ impl Attachment {
     pub fn reset_rates(&mut self) {
         self.previous = None;
         if let Ok(mut info) = self.context.info.lock() {
+            if info.frames_per_second.is_some() || info.kilobits_per_second.is_some() {
+                self.context.changed();
+            }
             info.frames_per_second = None;
             info.kilobits_per_second = None;
         }
@@ -957,6 +981,11 @@ impl Attachment {
 
     pub fn update_sample(&mut self, now: Instant, sample: Option<MediaStats>, sound: SoundStatus) {
         if let Ok(mut info) = self.context.info.lock() {
+            let previous_rates = (info.frames_per_second, info.kilobits_per_second);
+            let changed = info.sound != sound
+                || sample
+                    .as_ref()
+                    .is_some_and(|stats| info.media.as_ref() != Some(stats));
             info.sound = sound;
             if let Some(stats) = sample {
                 if let Some((then, frames, bytes)) = self.previous {
@@ -968,6 +997,9 @@ impl Attachment {
                 }
                 self.previous = Some((now, stats.video_frames, stats.video_bytes));
                 info.media = Some(stats);
+            }
+            if changed || previous_rates != (info.frames_per_second, info.kilobits_per_second) {
+                self.context.changed();
             }
         }
     }
@@ -981,6 +1013,7 @@ impl Drop for Attachment {
             task.abort();
         }
         if let Ok(mut info) = self.context.info.lock() {
+            self.context.changed();
             *info = Info {
                 recovery: std::mem::take(&mut info.recovery),
                 restore_quality: info.restore_quality,
@@ -1120,47 +1153,67 @@ unsafe fn poll_reply(id: u64, request: u64, output: *mut u8, capacity: usize, hi
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nexdesk_m3_info(id: u64, output: *mut u8, capacity: usize) -> usize {
     crate::ffi_guard(0, || {
-        let Some(fields) = info_snapshot(id) else {
-            return 0;
-        };
-        // SAFETY: The caller exclusively owns the output buffer for the serialization.
-        unsafe { write_json(&fields, output, capacity) }
+        info_snapshot(id, |fields| {
+            // SAFETY: the caller owns the output buffer for this call.
+            unsafe { write_json(fields, output, capacity) }
+        })
+        .unwrap_or(0)
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nexdesk_m3_info_snapshot(id: u64) -> *mut JsonSnapshot {
     crate::ffi_guard(ptr::null_mut(), || {
-        info_snapshot(id).map_or(ptr::null_mut(), |value| JsonSnapshot::new(&value))
+        info_snapshot(id, |fields| JsonSnapshot::new(fields)).unwrap_or(ptr::null_mut())
     })
 }
 
-fn info_snapshot(id: u64) -> Option<Value> {
+#[derive(Serialize)]
+struct FrameDimensions {
+    width: u32,
+    height: u32,
+}
+
+#[derive(Serialize)]
+struct CollaborationSnapshot<'a> {
+    session: &'a Info,
+    system: &'static nexdesk_platform::SystemInfo,
+    transport_engine: Option<nexdesk_media::TransportEngine>,
+    native_fallback_reason: Option<nexdesk_session::transport::NativeFallbackReason>,
+    native_diagnostic: Option<nexdesk_session::native_ice::NativeDiagnostic>,
+    render_backend: Option<&'static str>,
+    decoded_frame: FrameDimensions,
+    tasks: Vec<crate::file_transfer::Progress>,
+    local_root: Option<String>,
+    volume: u8,
+}
+
+fn info_snapshot<T>(id: u64, read: impl FnOnce(&CollaborationSnapshot<'_>) -> T) -> Option<T> {
+    let viewer = crate::preview::lookup(id)?;
+    let desktop = viewer.desktop.as_ref()?;
     let context = viewer_context(id)?;
-    let frame_size = crate::preview::nexdesk_m1_frame_size(id);
-    let viewer = crate::preview::lookup(id);
-    let (transport_engine, native_fallback_reason, native_diagnostic) = viewer
-        .as_ref()
-        .and_then(|viewer| viewer.desktop.as_ref())
-        .map_or((None, None, None), DesktopContext::transport_status);
-    let mut session = json!(&*context.info.lock().ok()?);
-    let (render_backend, render_ms) = viewer.map_or((None, None), |viewer| viewer.render_metrics());
-    if let Some(media) = session.get_mut("media").and_then(Value::as_object_mut)
-        && let Some(ms) = render_ms
-    {
-        media.insert("render_ms".into(), json!(ms));
-    }
-    Some(json!({
-        "session": session,
-        "system": nexdesk_platform::system_info(),
-        "transport_engine": transport_engine,
-        "native_fallback_reason": native_fallback_reason,
-        "native_diagnostic": native_diagnostic,
-        "render_backend": render_backend,
-        "decoded_frame": {"width": frame_size >> 32, "height": frame_size as u32},
-        "tasks": context.files.snapshot(),
-        "local_root": context.files.root_label(),
-        "volume": context.volume.load(Relaxed),
+    let size = crate::preview::nexdesk_m1_frame_size(id);
+    let (transport_engine, native_fallback_reason, native_diagnostic) = desktop.transport_status();
+    let (render_backend, _) = viewer.render_metrics();
+    // system_info is backed by the platform's process-wide OnceLock.
+    let system = nexdesk_platform::system_info();
+    let tasks = context.files.snapshot();
+    let local_root = context.files.root_label();
+    let session = context.info.lock().ok()?;
+    Some(read(&CollaborationSnapshot {
+        session: &session,
+        system,
+        transport_engine,
+        native_fallback_reason,
+        native_diagnostic,
+        render_backend,
+        decoded_frame: FrameDimensions {
+            width: (size >> 32) as u32,
+            height: size as u32,
+        },
+        tasks,
+        local_root,
+        volume: context.volume.load(Relaxed),
     }))
 }
 
@@ -1477,6 +1530,36 @@ mod tests {
         assert_eq!(info.recovery.len(), 32);
         assert!(info.quality.is_none());
         assert_eq!(info.restore_quality, Some(quality));
+    }
+
+    #[test]
+    fn revisions_change_only_when_sample_values_change() {
+        let (context, _commands) = Context::new(None);
+        let mut attachment = Attachment {
+            context: context.clone(),
+            tasks: Vec::new(),
+            previous: None,
+        };
+        let revision = &context.files.revision;
+        let initial = revision.read();
+        let now = Instant::now();
+        attachment.update_sample(now, None, SoundStatus::default());
+        assert_eq!(revision.read(), initial);
+        attachment.update_sample(now, Some(MediaStats::default()), SoundStatus::default());
+        assert!(revision.read() > initial);
+        let sample = |seconds| now + Duration::from_secs(seconds);
+        attachment.update_sample(
+            sample(1),
+            Some(MediaStats::default()),
+            SoundStatus::default(),
+        );
+        let steady = revision.read();
+        attachment.update_sample(
+            sample(2),
+            Some(MediaStats::default()),
+            SoundStatus::default(),
+        );
+        assert_eq!(revision.read(), steady);
     }
 
     #[test]

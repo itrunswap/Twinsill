@@ -116,7 +116,7 @@ async fn connect(
         .headers_mut()
         .insert(PAIRING_HEADER, SCOPED_PAIRING_VERSION.to_string().parse()?);
     let (mut socket, _) = timeout(Duration::from_secs(10), async {
-        let proxy = tokio::task::spawn_blocking(|| Store::open()?.directory_proxy()).await??;
+        let proxy = tokio::task::spawn_blocking(|| Store::shared()?.directory_proxy()).await??;
         if let Some(proxy) = proxy {
             let stream = proxy.tunnel(origin).await?;
             stream.set_nodelay(true)?;
@@ -229,7 +229,12 @@ async fn handle(
     request: RoutedRequest,
 ) -> FromHost {
     let call = request.call;
-    let result = if token_bytes::<32>(&request.flow).is_none() || !request.ice.valid() {
+    let result = if token_bytes::<32>(&request.flow).is_none()
+        || !identity
+            .origin
+            .parse::<ServerOrigin>()
+            .is_ok_and(|origin| request.ice.valid_for(&origin))
+    {
         Err(StatusCode::BAD_REQUEST)
     } else {
         handle_pair(host, identity, closed, request).await
@@ -250,22 +255,30 @@ async fn handle_pair(
         PairStep::Start | PairStep::StartScoped => {
             let message: LoginRequest =
                 serde_json::from_value(request.body).map_err(|_| StatusCode::BAD_REQUEST)?;
-            let challenge = host.start_challenge(
-                request.source,
-                LoginRoute::Directory(request.flow),
-                message,
-                matches!(request.step, PairStep::StartScoped),
-            )?;
+            let challenge = tokio::task::spawn_blocking(move || {
+                host.start_challenge(
+                    request.source,
+                    LoginRoute::Directory(request.flow),
+                    message,
+                    matches!(request.step, PairStep::StartScoped),
+                )
+            })
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
             serde_json::to_value(challenge)
         }
         PairStep::Authenticate => {
             let proof =
                 serde_json::from_value(request.body).map_err(|_| StatusCode::BAD_REQUEST)?;
-            host.authenticate_directory(
-                request.source,
-                &LoginRoute::Directory(request.flow),
-                proof,
-            )?;
+            tokio::task::spawn_blocking(move || {
+                host.authenticate_directory(
+                    request.source,
+                    &LoginRoute::Directory(request.flow),
+                    proof,
+                )
+            })
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
             Ok(Value::Null)
         }
         PairStep::Finish | PairStep::FinishScoped => {

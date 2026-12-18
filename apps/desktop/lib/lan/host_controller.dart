@@ -635,6 +635,15 @@ final class HostController extends ChangeNotifier {
     }
   }
 
+  static bool isLanInterfaceAddress(InternetAddress ip) {
+    final octets = ip.rawAddress;
+    if (ip.type == InternetAddressType.IPv6) return (octets[0] & 0xfe) == 0xfc;
+    return octets[0] == 10 ||
+        (octets[0] == 100 && (octets[1] & 0xc0) == 64) ||
+        (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31) ||
+        (octets[0] == 192 && octets[1] == 168);
+  }
+
   static Future<List<String>> _listInterfaces() async {
     try {
       final adapters = await NetworkInterface.list(
@@ -644,21 +653,18 @@ final class HostController extends ChangeNotifier {
       final preferred = <String>{};
       final alternatives = <String>{};
       final virtual = RegExp(
-        r'vethernet|virtual|vmware|vbox|docker|wsl|tunnel',
+        r'vethernet|virtual|vmware|vbox|docker|wsl|tunnel|tailscale|zerotier',
         caseSensitive: false,
       );
       for (final adapter in adapters) {
         for (final ip in adapter.addresses) {
-          final octets = ip.rawAddress;
-          final ipv4 = ip.type == InternetAddressType.IPv4;
-          final private = ipv4
-              ? octets[0] == 10 ||
-                    (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31) ||
-                    (octets[0] == 192 && octets[1] == 168)
-              : (octets[0] & 0xfe) == 0xfc;
-          if (private) {
-            (ipv4 && !virtual.hasMatch(adapter.name) ? preferred : alternatives)
-                .add(ip.address);
+          if (isLanInterfaceAddress(ip)) {
+            // Keep existing physical interfaces first when an overlay appears.
+            final primary =
+                ip.type == InternetAddressType.IPv4 &&
+                ip.rawAddress.first != 100 &&
+                !virtual.hasMatch(adapter.name);
+            (primary ? preferred : alternatives).add(ip.address);
           }
         }
       }
