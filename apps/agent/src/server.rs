@@ -40,7 +40,8 @@ const MAX_PEERS: usize = 4;
 const MAX_STARTS: usize = 8;
 const MAX_GLOBAL_STARTS: usize = 32;
 const MAX_CHALLENGES: usize = 16;
-const WINDOW: Duration = Duration::from_secs(30);
+const START_WINDOW: Duration = Duration::from_secs(30);
+const WINDOW: Duration = nexdesk_core::PAIRING_WINDOW;
 const SESSION_DEADLINE: Duration = Duration::from_secs(10 * 60);
 
 pub struct Options {
@@ -142,7 +143,7 @@ impl Admission {
         } else {
             &mut self.starts
         };
-        starts.retain(|(_, at)| now.saturating_duration_since(*at) < WINDOW);
+        starts.retain(|(_, at)| now.saturating_duration_since(*at) < START_WINDOW);
         self.pending
             .retain(|_, challenge| now.saturating_duration_since(challenge.started) < WINDOW);
         let same_ip = starts.iter().filter(|(source, _)| *source == ip).count();
@@ -1047,7 +1048,7 @@ mod tests {
             gate.start(address, start, false),
             Err(StatusCode::TOO_MANY_REQUESTS)
         );
-        assert_eq!(gate.start(address, start + WINDOW, false), Ok(()));
+        assert_eq!(gate.start(address, start + START_WINDOW, false), Ok(()));
     }
 
     #[test]
@@ -1119,8 +1120,13 @@ mod tests {
                 .is_none()
         );
         assert!(
-            gate.take(&challenge.id, address, &LoginRoute::Collaboration, start)
-                .is_some()
+            gate.take(
+                &challenge.id,
+                address,
+                &LoginRoute::Collaboration,
+                start + Duration::from_secs(89)
+            )
+            .is_some()
         );
         assert!(
             gate.take(&challenge.id, address, &LoginRoute::Collaboration, start)

@@ -34,6 +34,7 @@ const _labels = {
   'capture_worker_failed': '采集线程启动失败',
   'no_common_codec': '没有可用的共同编码',
   'remote_gather_failed': '被控端收集网络候选失败',
+  'unsupported_turn_transport': 'UDP 无法连通，需要 WebRTC 使用 TCP 或 TLS 中继',
   'local_gather_timeout': '准备网络候选和编码超时',
   'no_remote_candidates': '没有可用的对端候选',
   'ice_timeout': '连通性检查超时',

@@ -6,7 +6,9 @@ mod cursor;
 mod target;
 pub use cursor::CursorKind;
 
-pub use target::{DEFAULT_LAN_PORT, DeviceId, LanEndpoint, TargetError, local_listener_ip};
+pub use target::{
+    DEFAULT_LAN_PORT, DeviceId, LanEndpoint, TargetError, local_ipv4, local_listener_ip,
+};
 
 /// Quota key only. Authentication and route binding still use the full address.
 pub fn rate_limit_key(ip: IpAddr) -> IpAddr {
@@ -72,3 +74,6 @@ pub const CONTROL_PACKET_LIMIT: usize = 16 * 1024;
 
 pub const PAIRING_HEADER: &str = "x-nexdesk-pairing";
 pub const SCOPED_PAIRING_VERSION: u8 = 2;
+
+/// Both sides expire an unfinished pairing step on the same schedule.
+pub const PAIRING_WINDOW: std::time::Duration = std::time::Duration::from_secs(90);

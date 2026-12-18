@@ -55,6 +55,7 @@ pub struct PendingNative {
     loopback: bool,
     lan: bool,
     relay_only: bool,
+    skipped_turn: bool,
 }
 
 struct IceLease {
@@ -124,6 +125,35 @@ fn ice_receive_closed(error: &webrtc_util::Error) -> bool {
     }
 }
 
+// webrtc-ice 0.17 parses TCP/TLS URLs, but only allocates UDP relays.
+// Preserve direct UDP paths and promote only candidate/connectivity failures.
+fn udp_failure(
+    skipped_turn: bool,
+    reason: NativeFallbackReason,
+    diagnostics: &NativeDiagnostics,
+) -> NativeFallbackReason {
+    use NativeFallbackReason::*;
+    if skipped_turn
+        && matches!(
+            reason,
+            LocalGatherFailed
+                | LocalGatherTimeout
+                | RemoteGatherFailed
+                | NoRemoteCandidates
+                | IceFailed
+                | IceTimeout
+        )
+    {
+        diagnostics.fail(
+            UnsupportedTurnTransport.code(),
+            UnsupportedTurnTransport.to_string(),
+        );
+        UnsupportedTurnTransport
+    } else {
+        reason
+    }
+}
+
 impl PendingNative {
     pub async fn gather(options: IceOptions, loopback: bool) -> Result<Self, NativeFallbackReason> {
         Self::gather_with_diagnostics(options, loopback, NativeDiagnostics::default()).await
@@ -146,6 +176,7 @@ impl PendingNative {
         use NativeFallbackReason::{LocalGatherFailed, LocalGatherTimeout};
         let lan = matches!(options, IceOptions::Lan);
         let mut invalid_url = None;
+        let mut skipped_turn = false;
         let (mut urls, relay_only): (Vec<_>, _) = match options {
             IceOptions::Lan => (Vec::new(), false),
             IceOptions::Routed {
@@ -170,6 +201,10 @@ impl PendingNative {
                                 url.password.clone_from(&server.password);
                                 Some(url)
                             }
+                            (SchemeType::Turns, _) | (SchemeType::Turn, ProtoType::Tcp) => {
+                                skipped_turn = true;
+                                None
+                            }
                             _ => None,
                         }
                     })
@@ -177,6 +212,7 @@ impl PendingNative {
                 relay_only,
             ),
         };
+        let failure = |reason| udp_failure(skipped_turn, reason, &diagnostics);
         urls.sort_by_key(|url| url.scheme != SchemeType::Turn);
         urls.truncate(12);
         if relay_only && urls.is_empty() {
@@ -186,7 +222,7 @@ impl PendingNative {
                     .as_deref()
                     .unwrap_or("relay-only ICE has no UDP TURN URL"),
             );
-            return Err(LocalGatherFailed);
+            return Err(failure(LocalGatherFailed));
         }
         if relay_only
             && urls
@@ -194,7 +230,7 @@ impl PendingNative {
                 .all(|url| url.username.is_empty() || url.password.is_empty())
         {
             diagnostics.fail("local_gather_failed", "UDP TURN credentials missing");
-            return Err(LocalGatherFailed);
+            return Err(failure(LocalGatherFailed));
         }
         let warnings = GatherMonitor::start(&urls, &diagnostics);
         let ip_filter = if !lan && !relay_only {
@@ -239,7 +275,7 @@ impl PendingNative {
                 "local_gather_failed",
                 format!("Agent::new: {}", agent_error(&error)),
             );
-            LocalGatherFailed
+            failure(LocalGatherFailed)
         })?;
         let lease = IceLease {
             agent: Arc::new(agent),
@@ -276,7 +312,7 @@ impl PendingNative {
                 format!("Agent::gather_candidates: {}", agent_error(&error)),
             );
             lease.close().await;
-            return Err(LocalGatherFailed);
+            return Err(failure(LocalGatherFailed));
         }
         let timeout = if lan {
             LAN_GATHER_TIMEOUT
@@ -294,7 +330,7 @@ impl PendingNative {
                     format!("Agent::get_local_candidates: {}", agent_error(&error)),
                 );
                 lease.close().await;
-                return Err(LocalGatherFailed);
+                return Err(failure(LocalGatherFailed));
             }
         };
         let candidates = select_candidates(local, lan, loopback);
@@ -331,7 +367,7 @@ impl PendingNative {
                 warnings.latest().as_deref().unwrap_or(detail),
             );
             lease.close().await;
-            return Err(reason);
+            return Err(failure(reason));
         }
         let (username_fragment, password) = lease.agent.get_local_user_credentials().await;
         Ok(Self {
@@ -339,6 +375,7 @@ impl PendingNative {
             loopback,
             lan,
             relay_only,
+            skipped_turn,
             candidates: NativeCandidates {
                 codecs: vec!["h264".into()],
                 bt709_full: cfg!(any(target_os = "windows", target_os = "macos")),
@@ -360,6 +397,10 @@ impl PendingNative {
             .into_iter()
             .filter_map(|codec| codec.native_name().map(str::to_owned))
             .collect();
+    }
+
+    pub(crate) fn path_failure(&self, reason: NativeFallbackReason) -> NativeFallbackReason {
+        udp_failure(self.skipped_turn, reason, self.diagnostics())
     }
 
     pub fn diagnostics(&self) -> &NativeDiagnostics {
@@ -398,6 +439,7 @@ impl PendingNative {
         let (conn, path) = match self.select_path(remote, role).await {
             Ok(selected) => selected,
             Err(reason) => {
+                let reason = self.path_failure(reason);
                 diagnostics.fail_if_empty(reason.code(), reason.to_string());
                 self.close().await;
                 return Err(reason);
@@ -801,7 +843,9 @@ fn address_scope(address: IpAddr) -> String {
         return "loopback".into();
     }
     match address {
-        IpAddr::V4(address) if address.is_private() || address.is_link_local() => "private",
+        IpAddr::V4(address) if nexdesk_core::local_ipv4(address) || address.is_link_local() => {
+            "private"
+        }
         IpAddr::V6(address) if address.is_unique_local() || address.is_unicast_link_local() => {
             "private"
         }
@@ -984,14 +1028,85 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn routes_authenticated_nmp_through_udp_turn() {
-        let (server, options) = turn_fixture(
+        let (server, mut options) = turn_fixture(
             Arc::new(Net::new(None)),
             SocketAddr::from(([127, 0, 0, 1], 0)),
             true,
         )
         .await;
+        if let IceOptions::Routed { servers, .. } = &mut options {
+            servers[0].urls.push("turns:relay.example.test:443".into());
+        }
         link(options, true).await;
         server.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_and_tls_only_relays_report_the_webrtc_fallback() {
+        for url in [
+            "turn:relay.example.test:3478?transport=tcp",
+            "turns:relay.example.test:443",
+            "turns:relay.example.test:5349?transport=tcp",
+        ] {
+            let options = IceOptions::Routed {
+                servers: vec![IceServer {
+                    urls: vec![url.into()],
+                    username: "fixture".into(),
+                    password: "secret".into(),
+                }],
+                relay_only: true,
+            };
+            let diagnostics = NativeDiagnostics::default();
+            assert!(
+                matches!(
+                    PendingNative::gather_with_diagnostics(options, true, diagnostics.clone())
+                        .await,
+                    Err(NativeFallbackReason::UnsupportedTurnTransport)
+                ),
+                "{url}"
+            );
+            assert_eq!(
+                diagnostics.latest().unwrap().code,
+                "unsupported_turn_transport"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_turn_preserves_direct_candidates_and_only_promotes_path_failures() {
+        use NativeFallbackReason::*;
+        let pending = PendingNative::gather(
+            IceOptions::Routed {
+                servers: vec![IceServer {
+                    urls: vec!["turns:relay.example.test:443".into()],
+                    username: "fixture".into(),
+                    password: "secret".into(),
+                }],
+                relay_only: false,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(!pending.candidates.candidates.is_empty());
+        for reason in [
+            IceTimeout,
+            IceFailed,
+            RemoteGatherFailed,
+            NoRemoteCandidates,
+            LocalGatherTimeout,
+        ] {
+            assert_eq!(pending.path_failure(reason), UnsupportedTurnTransport);
+            assert_eq!(udp_failure(false, reason, pending.diagnostics()), reason);
+        }
+        assert_eq!(pending.path_failure(NoCommonCodec), NoCommonCodec);
+        let mut remote = pending.candidates.clone();
+        remote.candidates.clear();
+        let (_, key) = exporters();
+        assert!(matches!(
+            pending.connect(remote, key, Role::Controller).await,
+            Err(UnsupportedTurnTransport)
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

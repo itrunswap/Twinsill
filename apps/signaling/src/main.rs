@@ -47,7 +47,7 @@ use serde_json::{Value, json};
 use tokio::{
     fs,
     io::AsyncReadExt,
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
 };
 use tokio_util::io::ReaderStream;
 
@@ -64,7 +64,7 @@ const MAX_LOOKUPS: usize = 512;
 const MAX_SOURCE_LOOKUPS: usize = 24;
 const MAX_SOURCE_DEVICE_LOOKUPS: usize = 6;
 const ROUTE_START_LIFE: Duration = Duration::from_secs(12);
-const ROUTE_LIFE: Duration = Duration::from_secs(90);
+const ROUTE_LIFE: Duration = nexdesk_core::PAIRING_WINDOW;
 const WINDOW: Duration = Duration::from_secs(30);
 const HEARTBEAT: Duration = Duration::from_secs(10);
 
@@ -72,7 +72,8 @@ struct Service {
     origin: ServerOrigin,
     registry: Arc<Registry>,
     enrollment: Option<[u8; 32]>,
-    proxy: Option<IpAddr>,
+    proxies: Vec<TrustedProxy>,
+    shutdown: watch::Sender<bool>,
     web: PathBuf,
     ice: IcePolicy,
     live: Mutex<Live>,
@@ -192,25 +193,20 @@ impl IcePolicy {
             env::var("NEXDESK_ENROLLMENT_KEY").ok().as_deref(),
             env::var("NEXDESK_ALLOW_OPEN_ENROLLMENT").as_deref() == Ok("1"),
         )?;
-        let secret = env::var("NEXDESK_TURN_SECRET")
-            .ok()
-            .filter(|secret| !secret.is_empty());
+        let secret = turn_secret(
+            !turn.is_empty(),
+            env::var("NEXDESK_TURN_SECRET").ok().as_deref(),
+        )?;
         let relay_only = env::var("NEXDESK_ICE_RELAY_ONLY").as_deref() == Ok("1");
-        if !turn.is_empty() && secret.as_ref().is_none_or(|secret| secret.len() < 16)
-            || relay_only && turn.is_empty()
-        {
-            return Err(io::Error::other(
-                "TURN URLs require a secret and relay-only mode requires TURN",
-            ));
+        if relay_only && turn.is_empty() {
+            return Err(io::Error::other("relay-only mode requires TURN"));
         }
         Ok((
             Self {
                 stun,
                 turn,
                 relay_only,
-                secret: secret.map(|secret| {
-                    hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, secret.as_bytes())
-                }),
+                secret,
             },
             enrollment,
         ))
@@ -234,7 +230,7 @@ impl IcePolicy {
                 .duration_since(UNIX_EPOCH)
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
                 .as_secs()
-                + 3600;
+                + 900;
             let username = format!("{expiry}:{}", random::<12>()?);
             let credential = STANDARD.encode(hmac::sign(secret, username.as_bytes()).as_ref());
             servers.push(IceServer {
@@ -248,6 +244,16 @@ impl IcePolicy {
             relay_only: authenticated && self.relay_only,
         })
     }
+}
+
+fn turn_secret(required: bool, value: Option<&str>) -> io::Result<Option<hmac::Key>> {
+    let value = value.filter(|secret| !secret.is_empty());
+    if (required || value.is_some()) && value.is_none_or(|secret| secret.trim().len() < 32) {
+        return Err(io::Error::other(
+            "NEXDESK_TURN_SECRET must contain at least 32 bytes",
+        ));
+    }
+    Ok(value.map(|secret| hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, secret.as_bytes())))
 }
 
 fn enrollment_key(turn: bool, key: Option<&str>, allow_open: bool) -> io::Result<Option<[u8; 32]>> {
@@ -341,11 +347,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         origin,
         registry: Arc::new(Registry::open(&database)?),
         enrollment,
-        proxy: env::var("NEXDESK_TRUSTED_PROXY")
-            .ok()
-            .filter(|value| !value.is_empty())
-            .map(|value| value.parse::<IpAddr>().map(|ip| ip.to_canonical()))
-            .transpose()?,
+        proxies: trusted_proxies(&env::var("NEXDESK_TRUSTED_PROXY").unwrap_or_default())?,
+        shutdown: watch::channel(false).0,
         web,
         ice,
         live: Mutex::new(Live::default()),
@@ -371,20 +374,59 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         )
         .fallback(static_file)
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
-        .with_state(service);
+        .with_state(service.clone());
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     println!("{}", json!({"event":"ready","listen":address}));
     if let Some(address) = metrics_address {
         println!("{}", json!({"event":"metrics_ready","listen":address}));
     }
-    axum::serve(
+    let shutdown = service.shutdown.clone();
+    let cache_task = tokio::spawn(refresh_registry(
+        service.registry.clone(),
+        shutdown.subscribe(),
+    ));
+    let result = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(async {
+    .with_graceful_shutdown(async move {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = terminate.recv() => {},
+        }
+        #[cfg(not(unix))]
         let _ = tokio::signal::ctrl_c().await;
+        shutdown.send_replace(true);
     })
-    .await?;
+    .await;
+    // Upgraded WebSockets are detached from axum's HTTP drain.
+    service.shutdown.send_replace(true);
+    service.shutdown.closed().await;
+    cache_task.await?;
+    let registry = service.registry.clone();
+    tokio::task::spawn_blocking(move || registry.checkpoint()).await??;
+    result?;
     Ok(())
+}
+
+async fn refresh_registry(registry: Arc<Registry>, mut shutdown: watch::Receiver<bool>) {
+    let mut timer = tokio::time::interval(Duration::from_secs(1));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = shutdown.wait_for(|stop| *stop) => break,
+            _ = timer.tick() => {}
+        }
+        let registry = registry.clone();
+        if !matches!(
+            tokio::task::spawn_blocking(move || registry.refresh()).await,
+            Ok(Ok(()))
+        ) {
+            eprintln!("Failed to refresh device revocations");
+        }
+    }
 }
 
 async fn upgrade_host(
@@ -404,9 +446,10 @@ async fn upgrade_host(
         Err(status) => return status.into_response(),
     };
     let scoped = supports_scoped_pairing(&headers);
+    let shutdown = service.shutdown.subscribe();
     ws.max_message_size(SOCKET_LIMIT)
         .max_frame_size(SOCKET_LIMIT)
-        .on_upgrade(move |socket| host_socket(service, socket, slot, scoped))
+        .on_upgrade(move |socket| host_socket(service, socket, slot, scoped, shutdown))
 }
 
 async fn send(socket: &mut WebSocket, message: ToHost) -> Option<()> {
@@ -425,6 +468,7 @@ async fn register(
     service: &Arc<Service>,
     socket: &mut WebSocket,
     source: IpAddr,
+    shutdown: &mut watch::Receiver<bool>,
 ) -> Option<DeviceId> {
     let nonce = random::<32>().ok()?;
     send(
@@ -434,11 +478,11 @@ async fn register(
         },
     )
     .await?;
-    let Message::Text(message) = tokio::time::timeout(Duration::from_secs(5), socket.recv())
-        .await
-        .ok()??
-        .ok()?
-    else {
+    let first = tokio::select! {
+        _ = shutdown.wait_for(|stop| *stop) => return None,
+        message = tokio::time::timeout(Duration::from_secs(5), socket.recv()) => message.ok()??.ok()?,
+    };
+    let Message::Text(message) = first else {
         return None;
     };
     let FromHost::Register(proof) = serde_json::from_str(&message).ok()? else {
@@ -533,12 +577,19 @@ async fn host_socket(
     mut socket: WebSocket,
     slot: RegistrationSlot,
     scoped: bool,
+    mut shutdown: watch::Receiver<bool>,
 ) {
+    if *shutdown.borrow() {
+        return;
+    }
     let source = slot.source;
-    let Some(device) = register(&service, &mut socket, source).await else {
+    let Some(device) = register(&service, &mut socket, source, &mut shutdown).await else {
         return;
     };
     drop(slot);
+    if *shutdown.borrow() {
+        return;
+    }
     let lease = service.serial.fetch_add(1, Relaxed);
     let (send_queue, mut queue) = mpsc::channel::<Dispatch>(16);
     if let Ok(mut live) = service.live.lock() {
@@ -581,9 +632,9 @@ async fn host_socket(
             let message = tokio::select! {
                 biased;
                 _ = heartbeat.tick() => {
-                    let registry = service.registry.clone();
-                    let id = device.clone();
-                    if !matches!(tokio::task::spawn_blocking(move || registry.allowed(&id)).await, Ok(Ok(true))) {
+                    // A stale cache closes the socket for a retry, never a false revocation.
+                    let Ok(allowed) = service.registry.allowed(&device) else { break; };
+                    if !allowed {
                         if let Some(message) = host_message(ToHost::Revoked) {
                             let _ = tokio::time::timeout(Duration::from_secs(5), sink.send(message)).await;
                         }
@@ -609,6 +660,7 @@ async fn host_socket(
     let mut pending = HashMap::<u64, oneshot::Sender<Reply>>::new();
     loop {
         tokio::select! {
+            _ = shutdown.wait_for(|stop| *stop) => break,
             _ = &mut writer => break,
             _ = tokio::time::sleep_until(activity + HEARTBEAT * 4) => break,
             queued = queue.recv() => {
@@ -965,13 +1017,64 @@ fn check_origin(service: &Service, headers: &HeaderMap) -> Result<(), StatusCode
     Ok(())
 }
 
+struct TrustedProxy {
+    network: IpAddr,
+    prefix: u32,
+}
+
+impl TrustedProxy {
+    fn contains(&self, address: IpAddr) -> bool {
+        match (self.network, address.to_canonical()) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => {
+                (u32::from(a) ^ u32::from(b)).leading_zeros() >= self.prefix
+            }
+            (IpAddr::V6(a), IpAddr::V6(b)) => {
+                (u128::from(a) ^ u128::from(b)).leading_zeros() >= self.prefix
+            }
+            _ => false,
+        }
+    }
+}
+
+fn trusted_proxies(raw: &str) -> io::Result<Vec<TrustedProxy>> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let invalid = || io::Error::other("invalid IP or CIDR in NEXDESK_TRUSTED_PROXY");
+    raw.split(',')
+        .map(|entry| {
+            let entry = entry.trim();
+            let (address, bits) = entry
+                .split_once('/')
+                .map_or((entry, None), |(a, b)| (a, Some(b)));
+            let address = address.parse::<IpAddr>().map_err(|_| invalid())?;
+            let width = if address.is_ipv4() { 32 } else { 128 };
+            let mut prefix = match bits {
+                Some(bits) if bits.bytes().all(|b| b.is_ascii_digit()) => {
+                    bits.parse::<u32>().map_err(|_| invalid())?
+                }
+                Some(_) => return Err(invalid()),
+                None => width,
+            };
+            if prefix > width {
+                return Err(invalid());
+            }
+            let network = address.to_canonical();
+            if address.is_ipv6() && network.is_ipv4() {
+                prefix = prefix.checked_sub(96).ok_or_else(invalid)?;
+            }
+            Ok(TrustedProxy { network, prefix })
+        })
+        .collect()
+}
+
 fn client_address(
     service: &Service,
     source: SocketAddr,
     headers: &HeaderMap,
 ) -> Result<IpAddr, StatusCode> {
     let ip = source.ip().to_canonical();
-    if service.proxy != Some(ip) {
+    if !service.proxies.iter().any(|proxy| proxy.contains(ip)) {
         return Ok(ip);
     }
     headers
@@ -1090,6 +1193,81 @@ mod tests {
     }
 
     #[test]
+    fn trusted_proxy_lists_match_only_configured_sources() {
+        let mut service = fixture();
+        Arc::get_mut(&mut service).unwrap().proxies =
+            trusted_proxies("172.30.88.2, 10.0.0.0/8,::1/128,2001:db8:1::/48,::ffff:192.0.2.0/120")
+                .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-nexdesk-source", "::ffff:203.0.113.9".parse().unwrap());
+        for source in [
+            "172.30.88.2",
+            "10.255.255.255",
+            "::1",
+            "2001:db8:1:ffff::1",
+            "::ffff:192.0.2.255",
+        ] {
+            let source = SocketAddr::new(source.parse().unwrap(), 80);
+            assert_eq!(
+                client_address(&service, source, &headers),
+                Ok("203.0.113.9".parse().unwrap())
+            );
+            assert_eq!(
+                client_address(&service, source, &HeaderMap::new()),
+                Err(StatusCode::BAD_REQUEST)
+            );
+        }
+        for source in [
+            "172.30.88.3",
+            "11.0.0.0",
+            "::2",
+            "2001:db8:2::",
+            "192.0.3.0",
+        ] {
+            let source = SocketAddr::new(source.parse().unwrap(), 80);
+            assert_eq!(client_address(&service, source, &headers), Ok(source.ip()));
+        }
+        assert!(trusted_proxies("").unwrap().is_empty());
+        for raw in [
+            "127.0.0.1,",
+            "10.0.0.0/33",
+            "::/129",
+            "::ffff:192.0.2.0/95",
+            "10.0.0.0/-1",
+            "localhost",
+            "10.0.0.0/8/8",
+        ] {
+            assert!(trusted_proxies(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn turn_secret_and_credential_lifetime() {
+        assert!(turn_secret(false, None).unwrap().is_none());
+        assert!(turn_secret(true, None).is_err());
+        assert!(turn_secret(true, Some(&"a".repeat(31))).is_err());
+        let mut service = fixture();
+        Arc::get_mut(&mut service).unwrap().ice.secret =
+            turn_secret(true, Some(&"a".repeat(32))).unwrap();
+        let now = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        let start = now();
+        let config = service.ice.configuration(true).unwrap();
+        let expiry: u64 = config.servers[0]
+            .username
+            .split_once(':')
+            .unwrap()
+            .0
+            .parse()
+            .unwrap();
+        assert!((start + 900..=now() + 900).contains(&expiry));
+    }
+
+    #[test]
     fn turn_requires_a_strong_key_or_explicit_open_testing() {
         for key in [
             None,
@@ -1137,7 +1315,8 @@ mod tests {
             origin: "http://127.0.0.1:54000".parse().unwrap(),
             registry: Arc::new(Registry::open(Path::new(":memory:")).unwrap()),
             enrollment: None,
-            proxy: None,
+            proxies: vec![],
+            shutdown: watch::channel(false).0,
             web: PathBuf::new(),
             ice: IcePolicy {
                 stun: vec![],

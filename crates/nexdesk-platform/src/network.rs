@@ -1,6 +1,9 @@
-//! Private IPv4 interface addresses and subnet masks. No adapter identifiers leave this module.
+//! Broadcast discovery on private and shared IPv4 subnets. Point-to-point
+//! and /32 interfaces remain available for explicit direct connections.
 
 use std::{io, net::Ipv4Addr};
+
+use nexdesk_core::local_ipv4;
 
 #[cfg(windows)]
 #[path = "network_windows.rs"]
@@ -19,14 +22,17 @@ pub struct PrivateSubnet {
 
 impl PrivateSubnet {
     pub fn new(address: Ipv4Addr, prefix: u8) -> Option<Self> {
-        if !address.is_private() || !(1..=30).contains(&prefix) {
+        if !local_ipv4(address) || !(1..=30).contains(&prefix) {
             return None;
         }
         let subnet = Self {
             address,
             mask: u32::MAX << (32 - prefix),
         };
-        (subnet.broadcast().is_private() && subnet.contains(address)).then_some(subnet)
+        (local_ipv4(Ipv4Addr::from(u32::from(address) & subnet.mask))
+            && local_ipv4(subnet.broadcast())
+            && subnet.contains(address))
+        .then_some(subnet)
     }
 
     pub fn address(self) -> Ipv4Addr {
@@ -41,7 +47,7 @@ impl PrivateSubnet {
         let local = u32::from(self.address);
         let peer = u32::from(source);
         let network = local & self.mask;
-        source.is_private()
+        local_ipv4(source)
             && peer & self.mask == network
             && peer != network
             && peer != u32::from(self.broadcast())
@@ -59,6 +65,16 @@ pub fn private_ipv4_subnets() -> io::Result<Vec<PrivateSubnet>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_subnets_keep_their_real_broadcast_boundary() {
+        let ip = Ipv4Addr::new(100, 64, 12, 1);
+        let network = PrivateSubnet::new(ip, 24).unwrap();
+        assert!(network.contains(Ipv4Addr::new(100, 64, 12, 2)));
+        assert!(!network.contains(Ipv4Addr::new(100, 64, 13, 2)));
+        assert!(PrivateSubnet::new(ip, 9).is_none());
+        assert!(PrivateSubnet::new(ip, 32).is_none());
+    }
 
     #[test]
     fn requires_private_unicast_in_the_actual_subnet() {

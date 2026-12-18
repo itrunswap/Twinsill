@@ -1,5 +1,13 @@
-use std::{error::Error, io, net::IpAddr, path::Path, sync::Mutex};
+use std::{
+    collections::HashMap,
+    error::Error,
+    io,
+    net::IpAddr,
+    path::Path,
+    sync::{Mutex, RwLock},
+};
 
+use super::HEARTBEAT;
 use nexdesk_core::{DeviceId, rate_limit_key};
 use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -8,7 +16,37 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 const NEW_DEVICES_PER_HOUR: u32 = 10;
 
-pub(crate) struct Registry(Mutex<Connection>);
+pub(crate) struct Registry {
+    database: Mutex<Connection>,
+    cache: RwLock<DeviceCache>,
+}
+
+struct DeviceCache {
+    version: i64,
+    checked: std::time::Instant,
+    // Keep active IDs too so a revoked row pruned between polls stays denied.
+    revoked: HashMap<DeviceId, bool>,
+}
+
+impl DeviceCache {
+    fn load(database: &Connection, version: i64) -> Result<Self> {
+        let mut statement = database.prepare("SELECT id, revoked FROM device")?;
+        let mut rows = statement.query([])?;
+        let mut revoked = HashMap::new();
+        while let Some(row) = rows.next()? {
+            revoked.insert(row.get::<_, String>(0)?.parse()?, row.get(1)?);
+        }
+        Ok(Self {
+            version,
+            revoked,
+            checked: std::time::Instant::now(),
+        })
+    }
+
+    fn version(database: &Connection) -> rusqlite::Result<i64> {
+        database.query_row("PRAGMA data_version", [], |row| row.get(0))
+    }
+}
 
 pub(crate) enum Enrollment {
     Registered(DeviceId),
@@ -45,7 +83,11 @@ impl Registry {
             )?;
         }
         transaction.commit()?;
-        Ok(Self(Mutex::new(database)))
+        let cache = DeviceCache::load(&database, DeviceCache::version(&database)?)?;
+        Ok(Self {
+            database: Mutex::new(database),
+            cache: RwLock::new(cache),
+        })
     }
 
     pub fn register(
@@ -56,7 +98,7 @@ impl Registry {
         source: IpAddr,
     ) -> Result<Enrollment> {
         let mut database = self
-            .0
+            .database
             .lock()
             .map_err(|_| io::Error::other("registry unavailable"))?;
         let transaction =
@@ -76,7 +118,7 @@ impl Registry {
             .optional()?;
         if let Some((device, fingerprint, revoked)) = saved {
             return if fingerprint == identity && !revoked {
-                Ok(Enrollment::Registered(device.parse()?))
+                self.mark_registered(device.parse()?)
             } else {
                 Ok(Enrollment::Denied)
             };
@@ -118,49 +160,105 @@ impl Registry {
                     [&source],
                 )?;
                 transaction.commit()?;
-                return Ok(Enrollment::Registered(id.parse()?));
+                return self.mark_registered(id.parse()?);
             }
         }
         Err(io::Error::other("failed to allocate a device ID").into())
     }
 
-    pub fn allowed(&self, device: &DeviceId) -> Result<bool> {
+    fn mark_registered(&self, device: DeviceId) -> Result<Enrollment> {
+        self.cache
+            .write()
+            .map_err(|_| io::Error::other("cache unavailable"))?
+            .revoked
+            .insert(device.clone(), false);
+        Ok(Enrollment::Registered(device))
+    }
+
+    pub fn allowed(&self, device: &DeviceId) -> io::Result<bool> {
+        let cache = self
+            .cache
+            .read()
+            .map_err(|_| io::Error::other("cache unavailable"))?;
+        if cache.checked.elapsed() >= HEARTBEAT {
+            return Err(io::Error::other("device revocation cache is stale"));
+        }
+        Ok(cache.revoked.get(device) == Some(&false))
+    }
+
+    // SQLite changes data_version only for commits made by another connection.
+    // Serialize reloads with local writes, but never hold the cache lock over SQL.
+    pub fn refresh(&self) -> Result<()> {
         let database = self
-            .0
+            .database
             .lock()
             .map_err(|_| io::Error::other("registry unavailable"))?;
-        let allowed = database
-            .query_row(
-                "SELECT revoked = 0 FROM device WHERE id = ?1",
-                [device.to_string()],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or(false);
-        Ok(allowed)
+        let version = DeviceCache::version(&database)?;
+        {
+            let mut cache = self
+                .cache
+                .write()
+                .map_err(|_| io::Error::other("cache unavailable"))?;
+            if cache.version == version {
+                cache.checked = std::time::Instant::now();
+                return Ok(());
+            }
+        }
+        self.reload(&database, version)
+    }
+
+    fn reload(&self, database: &Connection, version: i64) -> Result<()> {
+        let updated = DeviceCache::load(database, version)?;
+        *self
+            .cache
+            .write()
+            .map_err(|_| io::Error::other("cache unavailable"))? = updated;
+        Ok(())
+    }
+
+    pub fn checkpoint(&self) -> Result<()> {
+        let database = self
+            .database
+            .lock()
+            .map_err(|_| io::Error::other("registry unavailable"))?;
+        let busy: i64 =
+            database.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        if busy != 0 {
+            return Err(io::Error::other("registry WAL checkpoint busy").into());
+        }
+        Ok(())
     }
 
     pub fn revoke(&self, device: &DeviceId) -> Result<bool> {
         let database = self
-            .0
+            .database
             .lock()
             .map_err(|_| io::Error::other("registry unavailable"))?;
         let changed = database.execute(
             "UPDATE device SET revoked = 1, revoked_at = COALESCE(revoked_at, unixepoch()) WHERE id = ?1",
             [device.to_string()],
         )?;
+        if changed == 1 {
+            self.cache
+                .write()
+                .map_err(|_| io::Error::other("cache unavailable"))?
+                .revoked
+                .insert(device.clone(), true);
+        }
         Ok(changed == 1)
     }
 
     pub fn prune_revoked(&self, days: u32) -> Result<usize> {
         let database = self
-            .0
+            .database
             .lock()
             .map_err(|_| io::Error::other("registry unavailable"))?;
-        Ok(database.execute(
+        let count = database.execute(
             "DELETE FROM device WHERE revoked != 0 AND revoked_at <= unixepoch() - ?1 * 86400",
             [days],
-        )?)
+        )?;
+        self.reload(&database, DeviceCache::version(&database)?)?;
+        Ok(count)
     }
 
     pub fn backup(&self, to: &Path) -> Result<()> {
@@ -168,7 +266,7 @@ impl Registry {
             .to_str()
             .ok_or_else(|| io::Error::other("backup path is not UTF-8"))?;
         let database = self
-            .0
+            .database
             .lock()
             .map_err(|_| io::Error::other("registry unavailable"))?;
         std::fs::OpenOptions::new()
@@ -186,6 +284,43 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heartbeat_tracks_admin_commits_and_pruned_ids_without_sql() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("registry.db");
+        let registry = Registry::open(&path)?;
+        let Enrollment::Registered(device) =
+            registry.register("key", "pin", true, "127.0.0.1".parse()?)?
+        else {
+            panic!("registration failed")
+        };
+        {
+            let _held = registry.database.lock().unwrap();
+            assert!(registry.allowed(&device)?);
+        }
+        registry.cache.write().unwrap().checked -= HEARTBEAT;
+        assert!(registry.allowed(&device).is_err());
+        registry.refresh()?;
+        assert!(registry.allowed(&device)?);
+        let admin = Registry::open(&path)?;
+        assert!(admin.revoke(&device)?);
+        assert!(!admin.allowed(&device)?);
+        assert!(!Registry::open(&path)?.allowed(&device)?);
+        registry.refresh()?;
+        assert!(!registry.allowed(&device)?);
+        Connection::open(&path)?.execute("UPDATE device SET revoked=0, revoked_at=NULL", [])?;
+        registry.refresh()?;
+        assert!(registry.allowed(&device)?);
+        admin.revoke(&device)?;
+        assert_eq!(admin.prune_revoked(0)?, 1);
+        registry.refresh()?;
+        assert!(!registry.allowed(&device)?);
+        assert!(!admin.allowed(&device)?);
+        registry.checkpoint()?;
+        assert_eq!(tmp.path().join("registry.db-wal").metadata()?.len(), 0);
+        Ok(())
+    }
 
     #[test]
     fn enrollment_budget_survives_restart_and_exempts_reconnects() -> Result<()> {
@@ -215,7 +350,7 @@ mod tests {
             Enrollment::Registered(_)
         ));
         registry
-            .0
+            .database
             .lock()
             .unwrap()
             .execute("UPDATE enrollment_log SET created_at=unixepoch()-3600", [])?;
@@ -236,7 +371,7 @@ mod tests {
         )?;
         let registry = Registry::open(&path)?;
         assert_eq!(registry.prune_revoked(1)?, 0);
-        registry.0.lock().unwrap().execute(
+        registry.database.lock().unwrap().execute(
             "UPDATE device SET revoked_at=unixepoch()-86401 WHERE revoked=1",
             [],
         )?;

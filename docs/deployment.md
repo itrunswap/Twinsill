@@ -2,7 +2,9 @@
 
 一套服务提供设备目录、会话信令、浏览器页面和临时 TURN 凭据。桌面、浏览器、移动端和 CLI 使用同一个 HTTPS 地址。两种引擎均按可用路径选择直连或 TURN 中继。局域网的原生 IP 直连独立于这套服务。
 
-桌面端在「设置 → 网络与代理」同时设置主控和被控使用的传输引擎。Windows 和 macOS 默认使用 Native UDP，Linux 默认使用 WebRTC。连接双方须选择相同引擎，连接失败时不会自动切换。接收浏览器、移动端网页或仅支持 WebRTC 的客户端时，请在被控端选择 WebRTC。
+桌面端在「设置 → 网络与代理 → 连接方式」同时设置主控和被控使用的传输引擎。Windows 和 macOS 在「自动」下优先使用 Native UDP。通过设备 ID 连接时，如果目录提供 TCP 或 TLS TURN 而 UDP 收集或连通性检查失败，主控端会用已核验的设备身份重新尝试一次 WebRTC，保留原有中继限制和授权要求。双方都需允许 WebRTC。手动指定引擎时不会自动切换。Linux、浏览器和移动端网页使用 WebRTC。
+
+Tailscale、ZeroTier 等虚拟网卡可在局域网监听地址中选择 `100.64.0.0/10` 的本机地址。另一端用该地址和端口直连，无需公网中继。点对点接口通常不提供广播发现。运营商也会使用这个地址段，请先核对网卡归属和访问控制。
 
 ## 先在本机运行
 
@@ -88,6 +90,8 @@ curl -fsS https://desk.example.com/healthz
 sudo journalctl -u nexdesk-signaling -n 50 --no-pager
 ```
 
+`NEXDESK_TRUSTED_PROXY` 支持用逗号分隔的单个 IP 或 CIDR，例如 `172.30.88.2,10.0.0.0/8,::1/128`。只填写直接连接目录、会覆盖 `X-NexDesk-Source` 的受控代理地址。优先填写单个地址，避免信任整个客户端网段。未配置时按实际连接地址限流。
+
 `54000` 和 `54001` 保持回环监听。公网访问经 HTTPS 入口。[Nginx WebSocket 代理](https://nginx.org/en/docs/http/websocket.html) · [Certbot webroot](https://eff-certbot.readthedocs.io/en/stable/using.html#webroot)
 
 ## 升级与回滚
@@ -109,12 +113,18 @@ sudo journalctl -u nexdesk-signaling -n 50 --no-pager
 ```dotenv
 NEXDESK_ENROLLMENT_KEY=填写独立生成的至少32字节随机注册密钥
 NEXDESK_TURN_URLS="turn:desk.example.com:3478?transport=udp turn:desk.example.com:3478?transport=tcp"
-NEXDESK_TURN_SECRET=填写与coturn相同的至少32字符随机值
+NEXDESK_TURN_SECRET=填写与coturn相同的至少32字节随机值
 ```
 
-分别运行 `openssl rand -hex 32` 生成两个独立密钥。云防火墙和系统防火墙开放 3478 TCP/UDP，以及 49160–49287 UDP。此中继端口段含 128 个端口，对应默认的 128 个分配配额。如果服务器在静态 NAT 后，按本机地址和公网地址设置 `NEXDESK_TURN_BIND_IP` 与 `NEXDESK_TURN_EXTERNAL_IP`，后者接受 `公网IP/内网IP`。独立 coturn 使用同一共享密钥和附带的 `deploy/turnserver.conf` 作为基线。
+分别运行 `openssl rand -hex 32` 生成两个独立密钥。云防火墙和系统防火墙开放 3478 TCP/UDP，以及 49160–53255 UDP。该端口池含 4096 个端口。如果服务器在静态 NAT 后，按本机地址和公网地址设置 `NEXDESK_TURN_BIND_IP` 与 `NEXDESK_TURN_EXTERNAL_IP`，后者接受 `公网IP/内网IP`。独立 coturn 使用同一共享密钥和附带的 `deploy/turnserver.conf` 作为基线。
 
-TURN 默认每用户最多 16 个分配，实例总配额为 128，实际容量还受中继端口池限制。Windows 的「连接与媒体统计」显示最近的 Native UDP 故障。主控端与被控端在各自的 `%LOCALAPPDATA%\NexDesk\native-transport.log` 记录候选、桥接与会话结束事件。日志保留当前文件及一份轮转副本，每份上限 256 KiB。设置 `NEXDESK_DATA_DIR` 时，日志写入该目录。
+默认允许客户端通过 TCP 3478 连接 coturn。若出口仅允许 TLS，请移除 `deploy/turnserver.conf` 中的 `no-tls`，启用 `tls-listening-port=5349`、`cert` 和 `pkey`。将域名匹配的完整证书链和私钥以只读方式挂载到配置指定的位置，授予容器用户 65534 读取权限。开放 TCP 5349 并在 `NEXDESK_TURN_URLS` 追加 `turns:turn.example.com:5349?transport=tcp`，替换为实际域名。需要 TCP 443 时可将外部 443 转发到 5349，并同步修改 URL。请使用独立公网地址以免与 Caddy 冲突。若直接绑定 443，需确保进程有绑定低端口的权限。
+
+WebRTC 经 TCP/TLS 访问 TURN 时仍可使用 UDP 中继端口池。仅在需要 RFC 6062 对端 TCP 中继时移除 `no-tcp-relay`，并同步开放相应 TCP 中继端口。参见 [coturn 示例配置](https://github.com/coturn/coturn/blob/master/examples/etc/turnserver.conf)。
+
+TURN 默认每用户最多 4 个分配，实例总配额为 2048。临时凭据有效期为 900 秒，单次分配的最长租期为 600 秒。实际容量还受端口和带宽限制。
+
+Windows 的「连接与媒体统计」显示最近的 Native UDP 故障。主控端与被控端在各自的 `%LOCALAPPDATA%\NexDesk\native-transport.log` 记录候选、桥接与会话结束事件。日志保留当前文件及一份轮转副本，每份上限 256 KiB。设置 `NEXDESK_DATA_DIR` 时，日志写入该目录。
 
 附带的 coturn 配置默认禁止将流量转发到私网、链路本地地址和环回地址。对外服务应保留这些限制，并在出站防火墙中限制组织内部网段。内网专用部署若确实需要访问私网中继对端，可在独立的 TURN 实例上为受管地址添加精确的 `allowed-peer-ip`，再验证纯中继会话。
 
@@ -132,7 +142,9 @@ HTTPS 目录下发的 ICE 地址在原生主控和被控端都会校验。默认
 
 ## 注册限额与撤销清理
 
-每个 IPv4 地址或 IPv6 `/64` 每小时最多注册 10 台新设备，同时在线最多 16 台。现有设备重连不消耗新注册额度。WebSocket 注册响应须在 5 秒内到达。
+每个 IPv4 地址或 IPv6 `/64` 每小时最多注册 10 台新设备，同时在线最多 16 台。现有设备重连不消耗新注册额度。WebSocket 注册响应须在 5 秒内到达。配对挑战和信令配对路由的后续步骤有效期均为 90 秒。
+
+目录在启动时加载设备状态，每秒检查一次 SQLite 数据版本，有外部提交时刷新缓存。在线设备在 10 秒心跳时检查内存中的撤销状态。停止服务时使用 SIGTERM 或 Ctrl+C，让目录关闭连接并执行 WAL 检查点。
 
 备份数据库后，可运行 `twinsill-signaling prune-revoked DATABASE --older-than-days 30` 清除撤销已满 30 天的记录。省略天数选项会清除全部撤销记录。旧库没有撤销时间的行从升级时间开始计算。清理同时删除该注册密钥的撤销记录，持有有效注册口令的设备可以重新注册。
 

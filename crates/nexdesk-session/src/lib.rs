@@ -8,7 +8,7 @@ pub mod pairing;
 pub use lan::{
     ConnectedDesktop, ConnectedViewer, DesktopAnswer, DesktopConnection, DesktopOffer,
     DesktopRequest, FileTransferPeer, LanTrust, SessionError, connect, connect_desktop,
-    connect_routed, connect_via_directory, ice_options,
+    connect_routed, connect_via_directory, connect_via_directory_with_fallback, ice_options,
 };
 #[cfg(feature = "native")]
 pub mod collaboration;

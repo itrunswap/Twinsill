@@ -14,7 +14,7 @@ use nexdesk_media::{MediaStats, PeerConnectionState, TransportEngine};
 use nexdesk_session::{
     ConnectedDesktop, DesktopRequest, FileTransferPeer, SessionError,
     collaboration::Capabilities,
-    connect_desktop, connect_via_directory,
+    connect_desktop, connect_via_directory_with_fallback,
     control::{
         Action, ActionKind, ControlMessage, DesktopState, EndReason, Grant, INPUT_SILENCE,
         RECOVERY_GRACE, RESUME_TIME,
@@ -88,6 +88,7 @@ const FILE_DROP_UNCONFIRMED: u32 = 51;
 const DESKTOP_DECLINED: u32 = 52;
 const DESKTOP_APPROVAL_TIMEOUT: u32 = 53;
 pub(crate) const PAIRING_DOWNGRADE: u32 = 54;
+const UNSUPPORTED_TURN_TRANSPORT: u32 = 55;
 const MAX_OUTPUT: usize = 64 * 1024;
 const DEVICE_AUTHORIZATION: u32 = 8;
 const AUTO_CONFIRM_IDENTITY: u32 = 16;
@@ -1175,6 +1176,7 @@ async fn run_session(
     };
     let file_transfer_peer = FILE_TRANSFER_PEER.lock().ok().and_then(|peer| peer.clone());
     let mut resume = None;
+    let mut fallback_reason = None;
     let mut retries = ReconnectBudget::default();
     let mut resume_since = None;
     let mut control = options.control;
@@ -1220,7 +1222,8 @@ async fn run_session(
                 }
                 viewer.set_status(VERIFY_IDENTITY);
                 let accepted = tokio::time::timeout(
-                    Duration::from_secs(17),
+                    // Leave time for the proof and network exchange after TOFU.
+                    nexdesk_core::PAIRING_WINDOW - Duration::from_secs(10),
                     trusted.wait_for(|trusted| *trusted),
                 )
                 .await
@@ -1260,14 +1263,27 @@ async fn run_session(
                         .map_err(|_| SessionError::DirectoryUnavailable)?;
                     let directory = DirectoryClient::with_proxy(origin.clone(), proxy.as_ref())
                         .map_err(|_| SessionError::DirectoryUnavailable)?;
-                    connect_via_directory(
-                        directory,
-                        device.clone(),
+                    connect_via_directory_with_fallback(
+                        (directory, device.clone()),
                         next_code,
                         pin,
                         request,
                         confirm,
                         waiting,
+                        || {
+                            if !automatic {
+                                return false;
+                            }
+                            // No offer has been sent yet. Reuse the authenticated
+                            // route instead of spending another route quota.
+                            automatic = false;
+                            transport_engine = TransportPreference::WebRtc;
+                            fallback_reason = Some(NativeFallbackReason::UnsupportedTurnTransport);
+                            if let Ok(mut info) = context.info.lock() {
+                                info.begin_attempt(None);
+                            }
+                            true
+                        },
                     )
                     .await
                 }
@@ -1284,14 +1300,22 @@ async fn run_session(
             info.native_failure(*reason);
         }
         // The native offer is dropped here before rebuilding a WebRTC one.
-        // Pin the already verified identity for the second handshake, preserving
-        // the route, relay requirement, authorization scope and cancellation.
+        // After Finish, pin the verified identity on a fresh route. Preserve the
+        // relay requirement, authorization scope and cancellation.
         if automatic
             && let Err(error) = &connected
             && let Some(identity) = verified
-            && may_switch_before_approval(error, finish_sent, || recently_used_webrtc(identity))
+            && may_switch_to_webrtc(
+                error,
+                finish_sent,
+                matches!(options.target, Target::Directory(..)),
+                || recently_used_webrtc(identity),
+            )
         {
             automatic = false;
+            if let SessionError::Native(reason) = error {
+                fallback_reason = Some(*reason);
+            }
             pin = Some(identity);
             transport_engine = TransportPreference::WebRtc;
             viewer.set_status(preview::CONNECTING);
@@ -1318,7 +1342,10 @@ async fn run_session(
                 if let Ok(mut info) = context.info.lock() {
                     info.desktop = DesktopState::default();
                     info.transport_engine = Some(engine);
-                    info.native_fallback_reason = session.connection.native_fallback_reason;
+                    info.native_fallback_reason = session
+                        .connection
+                        .native_fallback_reason
+                        .or(fallback_reason);
                     if let Ok(mut cursor) = context.cursor.lock() {
                         cursor.update(None);
                     }
@@ -1502,15 +1529,19 @@ fn recently_used_webrtc(identity: HostIdentity) -> bool {
     })
 }
 
-fn may_switch_before_approval(
+fn may_switch_to_webrtc(
     error: &SessionError,
     finish_sent: bool,
+    directory: bool,
     known_webrtc: impl FnOnce() -> bool,
 ) -> bool {
     // For a native offer only, TransportMismatch is a protected pre-approval
     // rejection. A missing reply, ambiguous 403 or media failure is not.
     match error {
         SessionError::TransportMismatch => finish_sent,
+        // TURN is available only via authenticated directory pairing. UDP
+        // connectivity checks can fail after Finish, unlike local gathering.
+        SessionError::Native(NativeFallbackReason::UnsupportedTurnTransport) => directory,
         SessionError::Native(
             NativeFallbackReason::LocalGatherFailed
             | NativeFallbackReason::LocalGatherTimeout
@@ -1912,6 +1943,7 @@ fn status(error: SessionError) -> u32 {
                 NativeVideoIssue::Unknown => NATIVE_REMOTE_UNSUPPORTED,
             },
             NativeFallbackReason::NegotiationFailed => NATIVE_NEGOTIATION_FAILED,
+            NativeFallbackReason::UnsupportedTurnTransport => UNSUPPORTED_TURN_TRANSPORT,
             NativeFallbackReason::LocalGatherFailed => NATIVE_LOCAL_GATHER_FAILED,
             NativeFallbackReason::LocalGatherTimeout => NATIVE_LOCAL_GATHER_TIMEOUT,
             NativeFallbackReason::RemoteGatherFailed => NATIVE_REMOTE_GATHER_FAILED,
@@ -2752,9 +2784,20 @@ mod tests {
     }
 
     #[test]
+    fn automatic_turn_fallback_is_directory_only_and_needs_no_history() {
+        for sent in [false, true] {
+            let error = SessionError::Native(NativeFallbackReason::UnsupportedTurnTransport);
+            assert!(may_switch_to_webrtc(&error, sent, true, || false));
+            assert!(!may_switch_to_webrtc(&error, sent, false, || true));
+            assert_eq!(status(error), 55);
+        }
+    }
+
+    #[test]
     fn auto_switch_requires_pre_approval_evidence() {
-        assert!(may_switch_before_approval(
+        assert!(may_switch_to_webrtc(
             &SessionError::TransportMismatch,
+            true,
             true,
             || false
         ));
@@ -2765,10 +2808,10 @@ mod tests {
                 NativeFallbackReason::LocalGatherFailed,
             ] {
                 assert_eq!(
-                    may_switch_before_approval(&reason.into(), sent, || true),
+                    may_switch_to_webrtc(&reason.into(), sent, true, || true),
                     !sent
                 );
-                assert!(!may_switch_before_approval(&reason.into(), sent, || false));
+                assert!(!may_switch_to_webrtc(&reason.into(), sent, true, || false));
             }
             for issue in [
                 SessionError::Rejected,
@@ -2784,7 +2827,7 @@ mod tests {
                 NativeFallbackReason::IceTimeout.into(),
                 NativeFallbackReason::FirstFrameTimeout.into(),
             ] {
-                assert!(!may_switch_before_approval(&issue, sent, || true));
+                assert!(!may_switch_to_webrtc(&issue, sent, true, || true));
             }
         }
         assert_eq!(status(SessionError::UserDeclined), 52);

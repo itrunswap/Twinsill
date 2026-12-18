@@ -893,6 +893,29 @@ pub async fn connect_via_directory<F: Future<Output = bool>>(
     confirm_identity: impl FnOnce(HostIdentity) -> F,
     waiting_for_consent: impl FnOnce(),
 ) -> Result<ConnectedDesktop, SessionError> {
+    connect_via_directory_with_fallback(
+        (directory, device),
+        code,
+        trusted_host,
+        options,
+        confirm_identity,
+        waiting_for_consent,
+        || false,
+    )
+    .await
+}
+
+/// Before Finish a local TURN failure can reuse the verified route and ICE
+/// credentials. Only the caller knows whether the user allows a second engine.
+pub async fn connect_via_directory_with_fallback<F: Future<Output = bool>>(
+    (directory, device): (DirectoryClient, DeviceId),
+    code: impl Into<ConnectionSecret>,
+    trusted_host: Option<HostIdentity>,
+    mut options: DesktopRequest<'_>,
+    confirm_identity: impl FnOnce(HostIdentity) -> F,
+    waiting_for_consent: impl FnOnce(),
+    switch_to_webrtc: impl FnOnce() -> bool,
+) -> Result<ConnectedDesktop, SessionError> {
     check_transport(options.transport_engine)?;
     let remote = RemoteIdentity::new(directory.origin(), &device);
     let mut route = directory.open(&device).await.map_err(directory_error)?;
@@ -953,7 +976,15 @@ pub async fn connect_via_directory<F: Future<Output = bool>>(
     let ice = ice_options(ice);
     // ServerOrigin only accepts cleartext HTTP for local development.
     let loopback = directory.origin().as_str().starts_with("http://");
-    let transport = prepare_transport(options, Some((ice, shell)), loopback).await?;
+    let transport = match prepare_transport(options, Some((ice.clone(), shell)), loopback).await {
+        Err(SessionError::Native(NativeFallbackReason::UnsupportedTurnTransport))
+            if cfg!(feature = "webrtc") && switch_to_webrtc() =>
+        {
+            options.transport_engine = TransportPreference::WebRtc;
+            prepare_transport(options, Some((ice, shell)), loopback).await?
+        }
+        result => result?,
+    };
     let native_key = transport.native_key(&pairing)?;
     let options = DesktopRequest {
         capabilities: Some(options.capabilities.unwrap_or_default()),
@@ -1081,12 +1112,19 @@ async fn finish_desktop(
     }
     let advertised = TransportCapabilities::from_sdp(&answer.sdp);
     if let Some(ext) = advertised.as_ref()
-        && let Some(rejection) = ext.rejection_reason()
+        && let Some(mut rejection) = ext.rejection_reason()
     {
         // A protected mismatch can start one new connection immediately.
         // Drain the previous allocation before handing that decision to FFI.
         match transport {
-            PreparedTransport::Native(pending) => pending.close().await,
+            PreparedTransport::Native(pending) => {
+                // Older hosts report a generic remote gather failure. Use our
+                // authenticated directory configuration to classify that path.
+                if let TransportRejection::Native(reason) = &mut rejection {
+                    *reason = pending.path_failure(*reason);
+                }
+                pending.close().await;
+            }
             #[cfg(feature = "webrtc")]
             PreparedTransport::WebRtc(_) => {}
         }
@@ -1124,7 +1162,9 @@ async fn finish_desktop(
     let view = match transport {
         PreparedTransport::Native(pending) => {
             let key = native_key.ok_or(NativeFallbackReason::NegotiationFailed)?;
-            let candidates = answer_native_candidates(advertised.as_ref())?.clone();
+            let candidates = answer_native_candidates(advertised.as_ref())
+                .map_err(|reason| pending.path_failure(reason))?
+                .clone();
             finish_native(
                 pending,
                 key,

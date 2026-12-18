@@ -73,6 +73,8 @@ pub enum NativeFallbackReason {
     RemoteVideo(NativeVideoIssue),
     #[error("invalid or incompatible Native UDP signaling response")]
     NegotiationFailed,
+    #[error("UDP connectivity failed and Native UDP cannot use TURN over TCP or TLS")]
+    UnsupportedTurnTransport,
     #[error("local UDP candidate gathering failed")]
     LocalGatherFailed,
     #[error("local UDP candidate gathering timed out")]
@@ -110,6 +112,7 @@ impl NativeFallbackReason {
                 NativeVideoIssue::Unknown => "remote_unsupported",
             },
             Self::NegotiationFailed => "native_negotiation_failed",
+            Self::UnsupportedTurnTransport => "unsupported_turn_transport",
             Self::LocalGatherFailed => "local_gather_failed",
             Self::LocalGatherTimeout => "local_gather_timeout",
             Self::RemoteGatherFailed => "remote_gather_failed",

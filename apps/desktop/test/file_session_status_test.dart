@@ -2,6 +2,14 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:twinsill_desktop/lan/session_status.dart';
 
 void main() {
+  test('TCP or TLS relay failures point to WebRTC for video and files', () {
+    for (final video in [true, false]) {
+      final failure = sessionFailure(55, byId: true, videoEnabled: video)!;
+      expect(failure.hint, contains('WebRTC'));
+      expect(failure.action, FailureAction.steps);
+    }
+  });
+
   test('a LAN downgrade is blocked without suggesting a password retry', () {
     final failure = sessionFailure(54, byId: false, videoEnabled: false)!;
     expect(failure.title, contains('已阻止局域网配对降级'));

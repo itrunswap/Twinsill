@@ -288,7 +288,9 @@ impl ManagedReceivers {
             let advertised = active_lan
                 .filter(|_| !settings.lan_discovery_disabled)
                 .and_then(|lan| match lan.value {
-                    SocketAddr::V4(address) if address.ip().is_private() => Some(address),
+                    SocketAddr::V4(address) if nexdesk_core::local_ipv4(*address.ip()) => {
+                        Some(address)
+                    }
                     _ => None,
                 });
             sender.send_if_modified(|target| {

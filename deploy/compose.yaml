@@ -5,6 +5,8 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
     restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     environment:
       NEXDESK_SIGNAL_ORIGIN: ${NEXDESK_SIGNAL_ORIGIN:-https://${NEXDESK_HOST:?set NEXDESK_HOST}}
       NEXDESK_TRUSTED_PROXY: 172.30.88.2
@@ -29,6 +31,9 @@ services:
   https:
     image: caddy:2.11.9-alpine
     restart: unless-stopped
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: [no-new-privileges:true]
     environment:
       NEXDESK_HOST: ${NEXDESK_HOST:?set NEXDESK_HOST}
     ports:

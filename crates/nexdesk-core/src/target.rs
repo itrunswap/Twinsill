@@ -81,10 +81,16 @@ impl fmt::Display for LanEndpoint {
     }
 }
 
-/// The desktop receiver binds only to a private interface or loopback.
+/// RFC 6598 addresses are used by overlay interfaces as well as carrier NAT.
+/// The listener still binds a specific local address, never a wildcard.
+pub fn local_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    ip.is_private() || (a == 100 && b & 0b1100_0000 == 64)
+}
+
 pub fn local_listener_ip(ip: IpAddr) -> bool {
     match ip.to_canonical() {
-        IpAddr::V4(ip) => ip.is_private() || ip.is_loopback(),
+        IpAddr::V4(ip) => local_ipv4(ip) || ip.is_loopback(),
         IpAddr::V6(ip) => ip.is_unique_local() || ip.is_loopback(),
     }
 }
@@ -111,6 +117,20 @@ impl std::error::Error for TargetError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_listener_accepts_only_the_shared_ipv4_range() {
+        for (ip, expected) in [
+            ("100.63.255.255", false),
+            ("100.64.0.1", true),
+            ("100.127.255.254", true),
+            ("100.128.0.0", false),
+            ("::ffff:100.64.0.1", true),
+            ("0.0.0.0", false),
+        ] {
+            assert_eq!(local_listener_ip(ip.parse().unwrap()), expected, "{ip}");
+        }
+    }
 
     #[test]
     fn device_ids_preserve_leading_zeroes() -> Result<(), TargetError> {
