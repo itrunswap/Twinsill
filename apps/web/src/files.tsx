@@ -163,7 +163,7 @@ async function downloadFolder(
       );
       const { entries, next } = response.value.page;
       signal.throwIfAborted();
-      if (after === null) result.omitted += response.value.page.omitted ?? 0;
+      result.omitted += response.value.page.omitted ?? 0;
       for (const entry of entries) {
         signal.throwIfAborted();
         const name = permittedName(entry.name);

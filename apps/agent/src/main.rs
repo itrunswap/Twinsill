@@ -95,6 +95,9 @@ async fn run_cli() -> ExitCode {
         println!("Twinsill agent {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
+    if args.first().is_some_and(|command| command == "host") {
+        tokio::task::spawn_blocking(nexdesk_files::cleanup_stale_transfers);
+    }
     if let Err(error) = run(&args).await {
         if matches!(args.as_slice(), [command, options @ ..] if command == "host" && options.iter().any(|arg| arg == "--managed"))
         {

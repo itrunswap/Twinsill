@@ -7,7 +7,8 @@ use std::{
 };
 
 use nexdesk_files::{
-    BLOCK, FileError, FileReply, FileRequest, Opened, Outgoing, RelativePath, Root, TransferStore,
+    FileError, FileReply, FileRequest, Opened, Outgoing, RelativePath, Root, TransferMode,
+    TransferStore,
 };
 use nexdesk_media::ControlPipe;
 use nexdesk_session::collaboration::{Capabilities, decode, encode};
@@ -187,6 +188,8 @@ impl Drop for SessionFiles<'_> {
 }
 
 pub(crate) struct FileService {
+    pub mode: TransferMode,
+    pub peer_identity: Option<String>,
     pub quick: Option<Arc<crate::quick_files::QuickSession>>,
     pub scope: Option<(Arc<Root>, Arc<Mutex<TransferStore>>)>,
     pub capabilities: Capabilities,
@@ -215,7 +218,18 @@ impl FilePipe for ControlPipe {
 
 impl FileService {
     pub async fn run(self, pipe: ControlPipe, stopped: watch::Receiver<bool>) {
+        let scope = self.scope.clone();
+        let quick = self.quick.clone();
         self.serve(pipe, stopped, None).await;
+        let scopes = [scope, quick.and_then(|q| q.destination())];
+        let _ = tokio::task::spawn_blocking(move || {
+            for (_, store) in scopes.into_iter().flatten() {
+                if let Ok(mut transfers) = store.lock() {
+                    transfers.disconnect();
+                }
+            }
+        })
+        .await;
     }
 
     async fn serve(
@@ -224,6 +238,16 @@ impl FileService {
         mut stopped: watch::Receiver<bool>,
         mut committing: Option<(u64, FileJob)>,
     ) {
+        let decode_request = if self.mode == TransferMode::NativeV3 {
+            nexdesk_session::envelope::decode_native_file::<FileRequest>
+        } else {
+            decode::<FileRequest>
+        };
+        let encode_reply = if self.mode == TransferMode::NativeV3 {
+            nexdesk_session::envelope::encode_native_file::<Result<FileReply, FileError>>
+        } else {
+            encode::<Result<FileReply, FileError>>
+        };
         let mut opening: Option<FileJob> = None;
         let mut opening_size: Option<oneshot::Receiver<u64>> = None;
         let mut deferred = None;
@@ -320,12 +344,11 @@ impl FileService {
                     (id, std::mem::take(&mut job.activity), result)
                 }
                 Input::Packet(packet) => {
-                    let Some((id, request, bytes)) =
-                        packet.as_deref().and_then(decode::<FileRequest>)
+                    let Some((id, request, bytes)) = packet.as_deref().and_then(decode_request)
                     else {
                         break;
                     };
-                    if bytes.len() > BLOCK || !self.allows(&request) {
+                    if bytes.len() > self.mode.block_size() || !self.allows(&request) {
                         (id, ActivityRequest::Other, Err(FileError::Denied))
                     } else if self.scope.is_some() || self.quick.is_some() {
                         let scope = self.scope.clone();
@@ -438,7 +461,7 @@ impl FileService {
             if !reading {
                 files.observe(id, &activity, reply.as_ref().ok(), block_len);
             }
-            let packet = encode(id, &reply, block)
+            let packet = encode_reply(id, &reply, block)
                 .or_else(|| encode(id, &Err::<FileReply, _>(FileError::Limit), Vec::new()));
             let Some(mut packet) = packet else { break };
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -552,7 +575,10 @@ impl SessionFiles<'_> {
             {
                 self.finish_activity(false, "canceled", None);
             }
-            (ActivityRequest::ReadBlock, Some(FileReply::Block { offset })) => {
+            (
+                ActivityRequest::ReadBlock,
+                Some(FileReply::Block { offset } | FileReply::FinalBlock { offset, .. }),
+            ) => {
                 let Some(file) = self.reading.as_mut() else {
                     return;
                 };
@@ -634,6 +660,16 @@ impl FileService {
         let cancellation = canceled.clone();
         let activity = ActivityRequest::from(&request);
         let quick = self.quick.clone();
+        let mode = self.mode;
+        let open = matches!(
+            request,
+            FileRequest::ReadOpen { .. } | FileRequest::WriteOpen { .. }
+        );
+        let peer = if open {
+            self.peer_identity.clone()
+        } else {
+            None
+        };
         let worker = tokio::task::spawn_blocking(move || {
             let mut request = request;
             let exporting = matches!(
@@ -660,6 +696,12 @@ impl FileService {
             };
             if !root.shared_path_is_current() {
                 return Err(FileError::Denied);
+            }
+            if open {
+                transfers
+                    .lock()
+                    .map_err(|_| FileError::Io)?
+                    .configure(mode, peer)?;
             }
             execute_with_open(
                 &root,
@@ -759,10 +801,16 @@ fn execute_with_open(
     opened: impl FnOnce(u64),
 ) -> FileResult {
     if let FileRequest::Commit { id } = request {
-        if !bytes.is_empty() {
+        if !matches!(bytes.len(), 0 | 32) {
             return Err(FileError::Invalid);
         }
-        let reply = TransferStore::commit_shared(transfers, id, cancellation, interrupted)?;
+        let reply = TransferStore::commit_shared_with_digest(
+            transfers,
+            id,
+            cancellation,
+            interrupted,
+            bytes,
+        )?;
         return Ok((reply, Vec::new()));
     }
     let canceled = || cancellation.load(Ordering::Acquire) || interrupted();
@@ -770,7 +818,8 @@ fn execute_with_open(
         if !bytes.is_empty() {
             return Err(FileError::Invalid);
         }
-        let reader = Outgoing::open_with_size(root, &path, expected.as_ref(), canceled, opened)?;
+        let mode = transfers.lock().map_err(|_| FileError::Io)?.mode();
+        let reader = Outgoing::open_for(root, &path, expected.as_ref(), canceled, opened, mode)?;
         let mut store = transfers.lock().map_err(|_| FileError::Io)?;
         if canceled() {
             return Err(FileError::Canceled);
@@ -785,6 +834,7 @@ fn execute_with_open(
 
 #[cfg(test)]
 mod tests {
+    use nexdesk_files::BLOCK;
     use std::cell::Cell;
 
     use super::*;
@@ -883,6 +933,8 @@ mod tests {
         let mut service = FileService {
             quick: None,
             scope: None,
+            mode: TransferMode::Legacy,
+            peer_identity: None,
             allow_file_changes: true,
             capabilities: Capabilities::FILE_READ,
             revoked,
@@ -1047,6 +1099,8 @@ mod tests {
         let service = FileService {
             quick: Some(quick.clone()),
             scope: None,
+            mode: TransferMode::Legacy,
+            peer_identity: None,
             allow_file_changes: true,
             capabilities: Capabilities::CLIPBOARD,
             revoked,
@@ -1148,6 +1202,8 @@ mod tests {
         let service = FileService {
             quick: None,
             scope: Some((root, Arc::new(Mutex::new(store)))),
+            mode: TransferMode::Legacy,
+            peer_identity: None,
             allow_file_changes: true,
             capabilities: Capabilities::FILE_WRITE,
             revoked,

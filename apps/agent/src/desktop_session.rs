@@ -188,6 +188,7 @@ pub(crate) async fn finish_session(
         .transpose()
         .map_err(|_| StatusCode::UNAUTHORIZED)?
         .flatten();
+    let file_identity = controller.as_ref().map(|id| id.encoded());
     let remote = directory.as_ref().map(|session| &session.remote);
     if offer.capabilities.is_some() != extended || offer.remote.as_ref() != remote {
         return Err(StatusCode::BAD_REQUEST);
@@ -556,6 +557,7 @@ pub(crate) async fn finish_session(
         video_enabled,
     };
     answer.advertise_file_ops();
+    let block_size = answer.negotiate_file_stream(&offer, engine);
     if offer.supports_file_changes() {
         answer.advertise_file_policy(allow_file_changes, desktop.manager_hint(id));
     }
@@ -615,6 +617,12 @@ pub(crate) async fn finish_session(
             .zip(desktop.file_abort(id))
             .map(|(pipe, abort_file)| {
                 let service = FileService {
+                    mode: if block_size == nexdesk_files::NATIVE_BLOCK {
+                        nexdesk_files::TransferMode::NativeV3
+                    } else {
+                        nexdesk_files::TransferMode::Legacy
+                    },
+                    peer_identity: file_identity,
                     allow_file_changes,
                     scope: file_scope,
                     quick: quick.clone(),

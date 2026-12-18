@@ -42,7 +42,7 @@ pub use native::{
     request_screen_recording, screen_recording_allowed,
 };
 #[cfg(target_os = "windows")]
-pub use native::{downloads_directory, file_volumes, prepare_managed_receiver};
+pub use native::{downloads_directory, file_volumes, move_file, prepare_managed_receiver};
 
 #[cfg(not(target_os = "windows"))]
 pub fn file_volumes() -> Vec<std::path::PathBuf> {

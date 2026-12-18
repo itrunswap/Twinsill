@@ -1682,6 +1682,11 @@ async fn drive(
                 manager: session.manager.is_some(),
                 stat_and_suspend: session.file_ops_v2,
                 cancel_reports_commit: session.cancel_reports_commit,
+                mode: if session.file_block_size == nexdesk_files::NATIVE_BLOCK {
+                    nexdesk_files::TransferMode::NativeV3
+                } else {
+                    nexdesk_files::TransferMode::Legacy
+                },
             },
         ),
         None => (pipes.control, None),

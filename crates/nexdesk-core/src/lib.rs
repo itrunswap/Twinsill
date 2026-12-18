@@ -71,6 +71,9 @@ impl Default for TransportPreference {
 }
 
 pub const CONTROL_PACKET_LIMIT: usize = 16 * 1024;
+/// Only the authenticated Native Files stream may opt into this record size.
+pub const NATIVE_FILE_BLOCK: usize = 64 * 1024;
+pub const NATIVE_FILE_PACKET_LIMIT: usize = NATIVE_FILE_BLOCK + 4096;
 
 pub const PAIRING_HEADER: &str = "x-nexdesk-pairing";
 pub const SCOPED_PAIRING_VERSION: u8 = 2;

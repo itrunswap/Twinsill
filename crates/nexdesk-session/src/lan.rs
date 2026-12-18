@@ -262,6 +262,26 @@ pub struct DesktopAnswer {
     pub video_enabled: bool,
 }
 
+// SDP extensions are covered by the pairing proof and ignored by legacy peers.
+// V1 couples the 64 KiB record with streaming SHA-256 (Commit payload / FinalBlock).
+const FILE_STREAM: &str = "a=x-nexdesk-file-stream:1 block_size=65536 sha256=commit";
+
+fn advertise_stream(sdp: &mut String) {
+    if let Some(at) = sdp.find("\nm=") {
+        sdp.insert_str(at + 1, &format!("{FILE_STREAM}\r\n"));
+    }
+}
+
+fn file_block_size(sdp: &str, engine: TransportPreference) -> usize {
+    if engine == TransportPreference::NativeUdp
+        && session_lines(sdp).any(|line| line == FILE_STREAM)
+    {
+        nexdesk_core::NATIVE_FILE_BLOCK
+    } else {
+        12 * 1024
+    }
+}
+
 fn session_lines(sdp: &str) -> impl Iterator<Item = &str> {
     sdp.lines().take_while(|line| !line.starts_with("m="))
 }
@@ -330,6 +350,18 @@ impl DesktopAnswer {
     const FILE_OPS_V2: &str = "a=x-nexdesk-file-ops:2";
     // Early V2 hosts also acknowledged cancellation of already published files.
     const CANCEL_RESULT: &str = "a=x-nexdesk-cancel-result:1";
+
+    pub fn negotiate_file_stream(
+        &mut self,
+        offer: &DesktopOffer,
+        engine: TransportPreference,
+    ) -> usize {
+        let size = file_block_size(&offer.sdp, engine);
+        if size == nexdesk_core::NATIVE_FILE_BLOCK {
+            advertise_stream(&mut self.sdp);
+        }
+        file_block_size(&self.sdp, engine)
+    }
 
     pub fn advertise_file_ops(&mut self) {
         if self.capabilities.is_some_and(|caps| caps.any_files())
@@ -582,6 +614,7 @@ pub struct ConnectedDesktop {
     pub resume: Zeroizing<String>,
     pub capabilities: Option<Capabilities>,
     pub file_ops_v2: bool,
+    pub file_block_size: usize,
     pub file_changes: bool,
     pub manager: Option<(u64, Capabilities)>,
     pub cancel_reports_commit: bool,
@@ -779,6 +812,7 @@ fn desktop_sdp(
     match transport {
         PreparedTransport::Native(pending) => {
             let mut sdp = Zeroizing::new(NATIVE_DESCRIPTION.to_owned());
+            advertise_stream(&mut sdp);
             nexdesk_media::advertise_native_media(
                 &mut sdp,
                 options.video_enabled && options.system_cursor,
@@ -1192,6 +1226,7 @@ async fn finish_desktop(
             && answer.advertises(DesktopOffer::CHANGES),
         manager: answer.manager(),
         file_ops_v2: answer.advertises(DesktopAnswer::FILE_OPS_V2),
+        file_block_size: file_block_size(&answer.sdp, options.transport_engine),
         cancel_reports_commit: answer.advertises(DesktopAnswer::CANCEL_RESULT),
         connection: DesktopConnection {
             identity,
@@ -1393,6 +1428,29 @@ mod tests {
         .await;
         assert!(matches!(result, Err(NativeFallbackReason::NoCommonCodec)));
         assert_eq!(diagnostics.latest().unwrap().code, "no_common_codec");
+    }
+
+    #[test]
+    fn file_stream_requires_native_and_an_exact_capability() {
+        let mut sdp = NATIVE_DESCRIPTION.to_owned();
+        assert_eq!(file_block_size(&sdp, TransportPreference::NativeUdp), 12288);
+        advertise_stream(&mut sdp);
+        assert_eq!(file_block_size(&sdp, TransportPreference::NativeUdp), 65536);
+        assert_eq!(file_block_size(&sdp, TransportPreference::WebRtc), 12288);
+        assert_eq!(
+            file_block_size(
+                &sdp.replace("65536", "131072"),
+                TransportPreference::NativeUdp
+            ),
+            12288
+        );
+        assert_eq!(
+            file_block_size(
+                &format!("{NATIVE_DESCRIPTION}{FILE_STREAM}"),
+                TransportPreference::NativeUdp
+            ),
+            12288
+        );
     }
 
     #[test]

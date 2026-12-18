@@ -351,7 +351,11 @@ impl DesktopPipes {
         let open = |id| {
             endpoint
                 .open_stream(id)
-                .map(ControlPipe::native)
+                .map(if id == StreamId::Files {
+                    ControlPipe::native_files
+                } else {
+                    ControlPipe::native
+                })
                 .map_err(|_| MediaError::NativeTransport)
         };
         Ok(Self {

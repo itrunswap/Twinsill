@@ -466,3 +466,34 @@ fn scan_code(usage: u32) -> Option<u16> {
         _ => return None,
     })
 }
+
+/// Rename within a pinned parent. MoveFileExW does not replace a destination
+/// unless MOVEFILE_REPLACE_EXISTING was explicitly requested.
+pub fn move_file(
+    source: &std::path::Path,
+    target: &std::path::Path,
+    replace: bool,
+) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
+    let wide = |path: &std::path::Path| -> std::io::Result<Vec<u16>> {
+        let mut text: Vec<_> = path.as_os_str().encode_wide().collect();
+        if text.contains(&0) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        text.push(0);
+        Ok(text)
+    };
+    let from = wide(source)?;
+    let to = wide(target)?;
+    let flags = if replace {
+        MOVEFILE_REPLACE_EXISTING
+    } else {
+        0
+    };
+    // SAFETY: both NUL-terminated UTF-16 buffers remain alive through the call.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}

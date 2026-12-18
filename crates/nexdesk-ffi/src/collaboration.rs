@@ -26,7 +26,7 @@ use tokio::{
 use crate::{
     cursor::{Post, post_integer},
     desktop::{DesktopContext, Target, viewer_context, write_json},
-    file_transfer::{Control, Files, METADATA_REQUEST, PIPELINE_DEPTH, TransferSpec},
+    file_transfer::{Control, Files, METADATA_REQUEST, TransferSpec},
     json_snapshot::JsonSnapshot,
     rpc::{CallError, Rpc},
 };
@@ -58,6 +58,7 @@ pub(crate) struct FileFeatures {
     pub manager: bool,
     pub stat_and_suspend: bool,
     pub cancel_reports_commit: bool,
+    pub mode: nexdesk_files::TransferMode,
 }
 
 #[derive(Clone)]
@@ -354,6 +355,7 @@ impl Context {
                 manager: false,
                 stat_and_suspend: file_ops_v2,
                 cancel_reports_commit: file_ops_v2,
+                mode: files.mode,
             },
             files: Some(files.clone()),
             remote_upload: Arc::default(),
@@ -548,7 +550,12 @@ impl Context {
                         (client, vec![task])
                     };
                     let files = pipes.files.take().map(|pipe| {
-                        let (client, worker) = Rpc::pipelined(pipe, PIPELINE_DEPTH);
+                        let (client, worker) = Rpc::files(
+                            pipe,
+                            crate::file_transfer::window(file_features.mode),
+                            file_features.mode,
+                            identity.to_string(),
+                        );
                         tasks.push(worker);
                         client
                     });
