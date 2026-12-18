@@ -18,6 +18,9 @@ permissions:
 
 jobs:
   checksums:
+    # Partial rebuilds need draft assets to compute the complete SHA256SUMS.txt.
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     env:
       TAG: ${{ inputs.tag }}

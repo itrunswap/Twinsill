@@ -217,4 +217,4 @@ macOS 预览包使用 ad hoc 签名。遇到辅助功能或录屏授权失效时
 
 四种桌面目标各提供便携包和安装包。Windows 使用 Inno Setup 6 打包并在临时目录静默安装、逐文件校验和卸载。macOS 使用 `pkgbuild`，Linux 使用 `dpkg-deb`，两者都解开安装包与原始便携版比对并运行 CLI 检查。Windows 和 Linux 另有自托管包。
 
-汇总任务会校验十四个包并生成 `SHA256SUMS.txt`。仅重建 Linux、单独更新 macOS 或跳过 Windows 时，清单会同时覆盖草稿中保留的平台包。只有最终上传任务可以更新草稿，公开发布前仍需核对[发行资产清单](releases/1.0.3.md#发行资产)和工作流结果。macOS 脚本另外生成两个 ZIP 的校验文件。Windows 用户可用 `Get-FileHash -Algorithm SHA256 -LiteralPath <下载文件>` 核对所下载的归档。发布后从公开发行页复查下载地址和校验文件。
+汇总任务会校验十四个包并生成 `SHA256SUMS.txt`。仅重建 Linux、单独更新 macOS 或跳过 Windows 时，清单会同时覆盖草稿中保留的平台包。各平台构建任务保持只读。版本检查和汇总任务使用 `contents: write` 读取草稿，只有最终上传任务会更新草稿。公开发布前仍需核对[发行资产清单](releases/1.0.3.md#发行资产)和工作流结果。macOS 脚本另外生成两个 ZIP 的校验文件。Windows 用户可用 `Get-FileHash -Algorithm SHA256 -LiteralPath <下载文件>` 核对所下载的归档。发布后从公开发行页复查下载地址和校验文件。

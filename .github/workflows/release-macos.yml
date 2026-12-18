@@ -65,6 +65,9 @@ jobs:
       verify_download: ${{ inputs.verify_download }}
 
   collect:
+    # Partial rebuilds need draft assets to compute the complete SHA256SUMS.txt.
+    permissions:
+      contents: write
     needs: package
     if: ${{ !inputs.verify_download && !inputs.archive_only && inputs.tag }}
     uses: ./.github/workflows/collect-packages.yml

@@ -40,6 +40,9 @@ env:
 
 jobs:
   version:
+    # gh release view/download need contents: write to read draft releases.
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     outputs:
       name: ${{ steps.version.outputs.name }}
@@ -92,6 +95,21 @@ jobs:
           fi
           printf 'name=%s\n' "$version" >> "$GITHUB_OUTPUT"
           printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+      - name: Restore Web files from the draft release
+        if: ${{ inputs.linux_only }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.name }}
+        run: |
+          archive="Twinsill-$VERSION-Web.zip"
+          gh release download "$RELEASE_TAG" --dir "$RUNNER_TEMP" --pattern "$archive"
+          unzip -q "$RUNNER_TEMP/$archive" -d apps/web/dist
+      - uses: actions/upload-artifact@v4
+        if: ${{ inputs.linux_only }}
+        with:
+          name: browser
+          path: apps/web/dist/
+          if-no-files-found: error
 
   macos:
     needs: version
@@ -163,18 +181,9 @@ jobs:
           ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@v4
-        if: ${{ !inputs.linux_only }}
         with:
           name: browser
           path: apps/web/dist
-      - name: Restore Web files from the draft release
-        if: ${{ inputs.linux_only }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          archive="Twinsill-$VERSION-Web.zip"
-          gh release download "$RELEASE_TAG" --dir "$RUNNER_TEMP" --pattern "$archive"
-          unzip -q "$RUNNER_TEMP/$archive" -d apps/web/dist
       - uses: actions/setup-node@v6
         with:
           node-version: 24
@@ -394,6 +403,9 @@ jobs:
           compression-level: 0
 
   collect:
+    # Partial rebuilds need draft assets to compute the complete SHA256SUMS.txt.
+    permissions:
+      contents: write
     needs: [version, macos, web, linux, windows, mobile]
     if: >-
       !cancelled() && needs.version.result == 'success' && needs.linux.result == 'success' &&
