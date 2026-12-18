@@ -17,9 +17,9 @@ use windows_sys::Win32::{
     Networking::WinSock::{AF_INET, IpDadStatePreferred, SOCKADDR_IN},
 };
 
-use super::PrivateSubnet;
+use super::{MacAddress, PrivateSubnet};
 
-pub(super) fn private_ipv4_subnets() -> io::Result<Vec<PrivateSubnet>> {
+pub(super) fn enumerate() -> io::Result<(Vec<PrivateSubnet>, Vec<MacAddress>)> {
     let flags = GAA_FLAG_SKIP_ANYCAST
         | GAA_FLAG_SKIP_MULTICAST
         | GAA_FLAG_SKIP_DNS_SERVER
@@ -38,6 +38,8 @@ pub(super) fn private_ipv4_subnets() -> io::Result<Vec<PrivateSubnet>> {
         } {
             0 => {
                 let mut result = Vec::new();
+                let mut macs = Vec::new();
+                let mut wired = 0;
                 let mut current = head;
                 // SAFETY: On success the adapter and unicast lists are initialized in buffer.
                 // We read them only while the buffer is live and never move their contents.
@@ -47,6 +49,7 @@ pub(super) fn private_ipv4_subnets() -> io::Result<Vec<PrivateSubnet>> {
                     {
                         continue;
                     }
+                    let start = result.len();
                     let mut unicast = interface.FirstUnicastAddress;
                     // SAFETY: This is a member of the live returned adapter list.
                     while let Some(entry) = unsafe { unicast.as_ref() } {
@@ -73,10 +76,27 @@ pub(super) fn private_ipv4_subnets() -> io::Result<Vec<PrivateSubnet>> {
                             result.push(subnet);
                         }
                     }
+                    // IANA ifTypes ethernetCsmacd and ieee80211. Prefer wired LAN.
+                    if result.len() > start
+                        && matches!(interface.IfType, 6 | 71)
+                        && interface.PhysicalAddressLength == 6
+                        && let Some(mac) = MacAddress::from_octets(
+                            interface.PhysicalAddress[..6].try_into().unwrap(),
+                        )
+                        && !macs.contains(&mac)
+                    {
+                        if interface.IfType == 6 {
+                            // Preserve OS route priority within each interface type.
+                            macs.insert(wired, mac);
+                            wired += 1;
+                        } else {
+                            macs.push(mac);
+                        }
+                    }
                 }
-                return Ok(result);
+                return Ok((result, macs));
             }
-            ERROR_NO_DATA => return Ok(Vec::new()),
+            ERROR_NO_DATA => return Ok(Default::default()),
             ERROR_BUFFER_OVERFLOW if bytes > 0 && bytes <= 1024 * 1024 => {}
             error => return Err(io::Error::from_raw_os_error(error as i32)),
         }

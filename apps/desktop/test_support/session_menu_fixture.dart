@@ -229,6 +229,8 @@ class MenuCollaborationFixture extends Fake implements NativeCollaboration {
   Map<String, Object?> inspect(int viewer) => mediaSample;
   final calls = <String>[];
   final lockRequests = <(int, bool, bool)>[];
+  final virtualRequests = <(String, Map<String, Object?>)>[];
+  final privacyRequests = <(int, String, bool)>[];
   final powerRequests = <(int, String)>[];
   final textRequests = <(int, int, String)>[];
   final lockOnDisconnect = <int, bool>{};
@@ -310,6 +312,22 @@ class MenuCollaborationFixture extends Fake implements NativeCollaboration {
               if (includeDevices) 'devices': devices,
             },
           },
+        };
+      case 'create_virtual_display':
+      case 'remove_virtual_display':
+        virtualRequests.add((kind, fields));
+        return const {
+          'ok': {'kind': 'ok'},
+        };
+      case 'set_privacy_control':
+        final feature = fields['feature'] as String;
+        final enabled = fields['enabled'] as bool;
+        privacyRequests.add((viewer, feature, enabled));
+        final bit = PrivacyFeature.values
+            .singleWhere((f) => f.key == feature)
+            .bit;
+        return {
+          'ok': {'kind': 'privacy_control', 'active': enabled ? bit : 0},
         };
       case 'set_lock_on_disconnect':
         final enabled = fields['enabled'] as bool;

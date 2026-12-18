@@ -3,6 +3,8 @@
 use std::net::{IpAddr, Ipv6Addr};
 
 mod cursor;
+mod mac_address;
+pub use mac_address::MacAddress;
 mod target;
 pub use cursor::CursorKind;
 

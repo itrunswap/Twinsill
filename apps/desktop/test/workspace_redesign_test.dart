@@ -27,6 +27,19 @@ import 'package:twinsill_desktop/ui/components/nd_components.dart';
 
 import '../test_support/session_menu_fixture.dart';
 
+class _StatusDesktop extends MenuDesktopFixture {
+  String serviceStatus = 'not_installed';
+  int queries = 0;
+
+  @override
+  Future<Object?> local(Map<String, Object?> request) async {
+    if (request['operation'] != 'service_status') return super.local(request);
+    queries++;
+    if (serviceStatus == 'error') throw StateError('unknown operation');
+    return serviceStatus;
+  }
+}
+
 class _LanValidator extends Fake implements TargetValidator {
   @override
   int get defaultLanPort => 53980;
@@ -42,6 +55,67 @@ class _LanValidator extends Fake implements TargetValidator {
 }
 
 void main() {
+  testWidgets(
+    'service status is read-only, refreshable and never promises secure desktop control',
+    (tester) async {
+      final native = _StatusDesktop();
+      final host = HostController(
+        native,
+        defaultDirectory: 'https://example.test',
+      )..loading = false;
+      addTearDown(host.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: nexdeskTheme(Brightness.light),
+          home: Scaffold(
+            body: SettingsPage(
+              category: SettingsCategory.general,
+              onCategory: (_) {},
+              preferences: const WorkspacePreferences(),
+              host: host,
+              saving: false,
+              onSave: (_) async {},
+              onReceiverChanged: (_) async {},
+              onResetPresets: () {},
+              onSaveProxy: (_, _) async => false,
+              onTemporaryPassword: () {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      if (defaultTargetPlatform != TargetPlatform.windows) {
+        expect(native.queries, 0);
+        expect(find.text('系统服务'), findsNothing);
+        return;
+      }
+      final refresh = find.byTooltip('刷新系统服务状态');
+      await tester.ensureVisible(refresh);
+      await tester.pumpAndSettle();
+      expect(find.text('未安装'), findsOneWidget);
+      for (final (state, expected) in [
+        ('running', '运行中'),
+        ('stopped', '已停止'),
+        ('access_denied', '无查询权限'),
+        ('error', '无法查询'),
+      ]) {
+        native.serviceStatus = state;
+        await tester.tap(refresh);
+        await tester.pumpAndSettle();
+        expect(find.text(expected), findsOneWidget);
+        if (state == 'running') {
+          expect(find.textContaining('不支持登录页和 UAC'), findsOneWidget);
+        }
+      }
+      expect(native.queries, 5);
+      expect(find.text('安装系统服务'), findsNothing);
+    },
+    variant: TargetPlatformVariant(<TargetPlatform>{
+      TargetPlatform.windows,
+      TargetPlatform.linux,
+    }),
+  );
+
   testWidgets(
     'window, Mac keyboard and privacy settings save real preferences',
     (tester) async {
@@ -1156,7 +1230,7 @@ void main() {
   });
 
   testWidgets(
-    'persists display preferences and only previews upcoming controls',
+    'persists display preferences including automatic virtual displays',
     (tester) async {
       await tester.binding.setSurfaceSize(const Size(960, 620));
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -1209,18 +1283,20 @@ void main() {
       await tester.pumpAndSettle();
       expect(prefs.get<bool>('chroma_444'), isFalse);
       expect(find.text('阶段 2'), findsNothing);
-      expect(find.text('计划支持'), findsNWidgets(3));
-      for (final title in ['虚拟屏幕', '被控静音运行', '隐私屏']) {
-        expect(find.text(title), findsOneWidget);
-        expect(setting(title), findsNothing);
-        expect(
-          find.byWidgetPredicate(
-            (w) =>
-                w is Tooltip && w.message?.startsWith('$title · 计划支持') == true,
-          ),
-          findsOneWidget,
-        );
+      expect(find.text('计划支持'), findsNothing);
+      for (final title in ['允许远控端开启隐私屏', '允许远控端静音本机扬声器', '允许远控端禁用本地键鼠']) {
+        final control = tester.widget<NdSwitch>(setting(title));
+        expect(control.value, isFalse);
+        expect(control.onChanged, isNull);
       }
+      final autoDisplay = setting('连接时自动创建虚拟屏幕');
+      expect(tester.widget<NdSwitch>(autoDisplay).value, isFalse);
+      await tester.ensureVisible(autoDisplay);
+      await tester.tap(autoDisplay);
+      await tester.pumpAndSettle();
+      expect(prefs.autoVirtualDisplay, isTrue);
+      expect(prefs.forSession()['auto_virtual_display'], isTrue);
+      expect(setting('允许远控端创建虚拟屏幕'), findsOneWidget);
       expect(prefs.scaleCursor && prefs.hardwareDecode, isTrue);
       for (final label in ['缩放鼠标', '硬解优先']) {
         final control = setting(label);
@@ -1296,7 +1372,7 @@ void main() {
       final rates = tester.widget<NdSelect<int>>(
         find.widgetWithText(NdSelect<int>, '30 FPS'),
       );
-      expect(rates.options.keys, [0, 30, 60, 144, 160, 240]);
+      expect(rates.options.keys, [0, 30, 60, 120, 144, 160, 240]);
       expect(tester.widget<NdSwitch>(trueColor).value, isTrue);
       expect(find.text('兼容画质参数'), findsNothing);
       expect(find.text('被控端编码'), findsNothing);

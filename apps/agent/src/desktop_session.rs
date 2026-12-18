@@ -639,6 +639,7 @@ pub(crate) async fn finish_session(
             });
         run(DesktopSession {
             owner: desktop,
+            grant,
             trace,
             id,
             peer,
@@ -914,6 +915,7 @@ async fn start_transport(
 }
 
 struct DesktopSession {
+    grant: Grant,
     owner: Arc<DesktopHost>,
     trace: SessionTrace,
     id: u64,
@@ -1012,6 +1014,7 @@ impl Drop for KeepDisplayAwake {
 
 async fn run(session: DesktopSession) {
     let DesktopSession {
+        grant,
         owner,
         trace,
         id,
@@ -1040,15 +1043,33 @@ async fn run(session: DesktopSession) {
         mut closed,
         mut slot,
     } = session;
-    let display_awake = if video_enabled {
-        KeepDisplayAwake::for_session().await
+    let (display_awake, mac_address) = if video_enabled && collaboration.is_some() {
+        let (awake, addresses) = tokio::join!(
+            KeepDisplayAwake::for_session(),
+            tokio::task::spawn_blocking(nexdesk_platform::primary_mac_addresses)
+        );
+        (
+            awake,
+            addresses
+                .ok()
+                .and_then(|v| v.first().map(ToString::to_string)),
+        )
+    } else if video_enabled {
+        (KeepDisplayAwake::for_session().await, None)
     } else {
-        None
+        (None, None)
     };
     let peer = Arc::new(peer);
     let clipboard = capabilities.includes(Capabilities::CLIPBOARD);
-    let security = collaboration.is_some().then_some(SessionSecurity {
+    let mut security = collaboration.is_some().then_some(SessionSecurity {
+        mac_address,
+        wol_relay: None,
         lock_on_disconnect: inherited_lock,
+        virtual_display_supported: Some(false),
+        virtual_display_active: None,
+        virtual_display_status: None,
+        privacy_capabilities: Some(0),
+        privacy_active: Some(0),
         power_actions: video_enabled.then_some(true),
         quick_files: quick.as_ref().and_then(|q| q.advertised()),
         clipboard_sync: clipboard.then_some(true),
@@ -1062,6 +1083,9 @@ async fn run(session: DesktopSession) {
         file_root,
         SessionAlive::new(revoked.clone(), shutdown.clone(), closed.clone()),
     );
+    if let Some(s) = &mut security {
+        s.wol_relay = Some(collaboration.configure_wake(video_enabled, grant));
+    }
     collaboration.quick = quick.clone();
     let mut cursor = peer.cursor.as_deref().cloned();
     let mut desktop = RemoteDesktop::new(target, input, can_switch_displays, dimension_limit);
@@ -1069,7 +1093,19 @@ async fn run(session: DesktopSession) {
     {
         desktop.state.notice = notice.into();
     }
-    desktop.state.security = security;
+    desktop.state.security = security.map(Box::new);
+    if desktop.state.security.is_some() && video_enabled {
+        if grant == Grant::Control
+            && can_switch_displays
+            && is_screen(target)
+            && capabilities.includes(Capabilities::DISPLAY)
+        {
+            desktop
+                .virtual_screen
+                .configure(owner.virtual_display.subscribe());
+        }
+        desktop.privacy.configure(grant, owner.privacy.subscribe());
+    }
     desktop.state.cursor_kind = cursor
         .as_ref()
         .map(|c| *c.borrow())
@@ -1096,6 +1132,16 @@ async fn run(session: DesktopSession) {
             _ = revoked.changed() => break (EndReason::Revoked, false, "permission revoked"),
             _ = capture.changed(), if video_enabled => break (EndReason::Revoked, false, "capture revoked"),
             _ = receiver_closed(&mut closed), if closed.is_some() => break (EndReason::Revoked, false, "host listener closed"),
+            Some(change) = desktop.privacy.changes.recv() => {
+                if let Some((id, result)) = desktop.privacy.observe(change) {
+                    collaboration.reply(id, result);
+                }
+                desktop.refresh_privacy();
+                if channel.is_open() && last_sent.as_ref() != Some(&desktop.state)
+                    && channel.send(&ControlMessage::State(desktop.state.clone()).pack()) {
+                    last_sent = Some(desktop.state.clone());
+                }
+            }
             _ = &mut fixture => break (EndReason::Closed, true, "test interruption"),
             _ = tick.tick() => {
                 let now = Instant::now();
@@ -1129,6 +1175,7 @@ async fn run(session: DesktopSession) {
                     match desktop.update(&peer, collaboration.display_busy()) {
                         Ok(Some(choice)) => collaboration.select(choice, "display_changed", &peer, &mut desktop),
                         Ok(None) => {}
+                        Err(()) if collaboration.recover_virtual(&peer,&mut desktop) => continue,
                         Err(()) => break (EndReason::CaptureUnavailable, false, "desktop capture unavailable"),
                     }
                 }
@@ -1221,6 +1268,7 @@ async fn run(session: DesktopSession) {
             }
         }
     };
+    desktop.privacy.stop();
     owner.control_ready(id, false);
     if reason == EndReason::Revoked && !slot.connected() {
         slot.revoke_startup();
@@ -1241,6 +1289,7 @@ async fn run(session: DesktopSession) {
     desktop.release();
     collaboration.cancel();
     let _ = files_stop.send(true);
+    collaboration.restore().await;
     if let Some(mut file_task) = file_task {
         // Let FileService retire visible transfers before the session ends.
         if tokio::time::timeout(Duration::from_millis(200), &mut file_task)
@@ -1259,7 +1308,6 @@ async fn run(session: DesktopSession) {
     if let Some(shell_task) = shell_task {
         let _ = tokio::time::timeout(Duration::from_secs(2), shell_task).await;
     }
-    collaboration.restore().await;
     peer.stop_capture();
     // Reconnecting sessions can acquire the display while this release is queued.
     drop(display_awake);
@@ -1316,6 +1364,8 @@ async fn receiver_closed(closed: &mut Option<watch::Receiver<bool>>) {
     }
 }
 
+pub(crate) mod virtual_display;
+
 #[derive(Clone, PartialEq)]
 pub(crate) struct Choice {
     display: Display,
@@ -1333,6 +1383,9 @@ impl Choice {
 }
 
 pub(crate) struct RemoteDesktop {
+    virtual_screen: virtual_display::Session,
+    pub(crate) privacy: crate::privacy::PrivacySession,
+    privacy_backend: Option<&'static str>,
     target: CaptureTarget,
     can_switch_displays: bool,
     dimension_limit: u32,
@@ -1361,6 +1414,9 @@ impl RemoteDesktop {
             dimension_limit,
             choices: Vec::new(),
             enumeration: tokio::task::JoinSet::new(),
+            virtual_screen: Default::default(),
+            privacy: Default::default(),
+            privacy_backend: None,
             selected_since: now,
             next_refresh: now,
             state: DesktopState {
@@ -1398,7 +1454,10 @@ impl RemoteDesktop {
         let status = peer.status();
         self.state.capture_zero_copy = status.zero_copy;
         self.state.h264_profile_idc = status.h264_profile_idc;
-        self.state.hardware_encoding = if status.mf_software_fallback || status.mf_native_software {
+        self.state.hardware_encoding = if status.mf_software_fallback
+            || status.mf_native_software
+            || status.videotoolbox_software
+        {
             Some(false)
         } else {
             (status.hardware_encoded > 0).then_some(true)
@@ -1417,6 +1476,8 @@ impl RemoteDesktop {
         if let Some(capture) = status.region {
             self.apply_region(capture);
         }
+        self.privacy_backend = status.capture_backend.filter(|_| is_screen(self.target));
+        self.refresh_privacy();
         Ok(None)
     }
 
@@ -1526,6 +1587,7 @@ impl RemoteDesktop {
 
     pub(crate) fn begin_mode_change(&mut self) {
         self.changing_display = true;
+        self.refresh_privacy();
         self.release();
         self.state.generation += 1;
         self.state.can_input = false;
@@ -1541,6 +1603,14 @@ impl RemoteDesktop {
 
     pub(crate) fn has_picture(&self) -> bool {
         self.state.width > 0
+    }
+
+    fn refresh_privacy(&mut self) {
+        self.privacy.refresh(
+            self.state.can_input && !self.input_suspended && !self.changing_display,
+            self.privacy_backend,
+            self.state.security.as_deref_mut(),
+        );
     }
 
     pub(crate) fn can_input(&self) -> bool {
@@ -1606,6 +1676,7 @@ impl RemoteDesktop {
             self.state.generation += 1;
             self.state.can_input = false;
             self.input_suspended = true;
+            self.refresh_privacy();
         }
     }
 
@@ -1684,7 +1755,12 @@ impl RefreshSource {
     }
 
     pub(crate) fn refresh_rate(self) -> Option<u16> {
-        let millihertz = self.monitor()?.current().ok()?.refresh_millihz;
+        let monitor = self.monitor()?;
+        let millihertz = monitor.current().ok()?.refresh_millihz;
+        #[cfg(target_os = "macos")]
+        if millihertz == 0 {
+            return monitor.adaptive_refresh_rate();
+        }
         u16::try_from((millihertz + 500) / 1000)
             .ok()
             .filter(|fps| *fps >= 10)
@@ -1965,7 +2041,7 @@ mod recovery_tests {
     #[test]
     fn disconnect_lock_requires_input_and_preserves_an_explicit_opt_out() {
         let mut desktop = RemoteDesktop::new(CaptureTarget::Pattern, None, false, 4096);
-        desktop.state.security = Some(SessionSecurity::default());
+        desktop.state.security = Some(Box::default());
         assert!(matches!(
             desktop.set_lock_on_disconnect(true, false),
             Err(Problem::Denied)

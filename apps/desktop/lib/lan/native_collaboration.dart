@@ -271,7 +271,45 @@ interface class NativeCollaboration {
       });
 }
 
+enum PrivacyFeature {
+  privacyScreen('privacy_screen', 1, '隐私屏'),
+  blockLocalInput('block_local_input', 2, '禁用被控键鼠'),
+  localMute('local_mute', 4, '被控静音运行');
+
+  const PrivacyFeature(this.key, this.bit, this.label);
+  final String key, label;
+  final int bit;
+}
+
 extension SessionSecurityRequests on NativeCollaboration {
+  Future<void> setVirtualDisplay(int viewer, Map<String, Object?>? spec) async {
+    final result = await remote(
+      viewer,
+      spec == null ? 'remove_virtual_display' : 'create_virtual_display',
+      fields: spec ?? const {},
+    );
+    if (result case {'ok': {'kind': 'ok'}}) return;
+    throw const CollaborationIssue('virtual_display_unavailable');
+  }
+
+  Future<void> setPrivacyControl(
+    int viewer,
+    PrivacyFeature feature,
+    bool enabled,
+  ) async {
+    final reply = await remote(
+      viewer,
+      'set_privacy_control',
+      fields: {'feature': feature.key, 'enabled': enabled},
+    );
+    if (reply
+        case {'ok': {'kind': 'privacy_control', 'active': final int active}}
+        when (active & feature.bit != 0) == enabled) {
+      return;
+    }
+    throw const CollaborationIssue('unavailable');
+  }
+
   Future<bool> setLockOnDisconnect(
     int viewer,
     bool enabled, {
@@ -312,6 +350,8 @@ class CollaborationIssue implements Exception {
 
   String get message => switch (code) {
     'denied' => '本次会话没有授予该权限。',
+    'virtual_display_unavailable' => '被控端无法切换虚拟屏幕，请检查驱动和空闲显示输出。',
+    'privacy_unavailable' => '被控端无法验证遮罩、退出热键或音频设备状态，操作未生效。',
     'unsupported' => '被控端版本不支持此操作。',
     'unavailable' => '系统暂时无法完成此操作。',
     'invalid' => '输入无效，或文本超出会话限制。',

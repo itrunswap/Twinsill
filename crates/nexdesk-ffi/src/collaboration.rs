@@ -3,7 +3,7 @@ use std::{
     ptr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
@@ -72,7 +72,10 @@ pub(crate) struct Link {
     remote: Rpc,
     identity: HostIdentity,
     session_security: Arc<AtomicBool>,
+    wol_relay: Arc<AtomicBool>,
     power_actions: Arc<AtomicBool>,
+    virtual_display: Arc<AtomicBool>,
+    privacy: Arc<AtomicU32>,
     clipboard_sync: Arc<AtomicBool>,
     clipboard_media: Arc<AtomicBool>,
     clipboard_text_variant: Arc<AtomicBool>,
@@ -369,7 +372,10 @@ impl Context {
                 .parse()
                 .expect("valid test host identity"),
             session_security: Arc::new(AtomicBool::new(false)),
+            wol_relay: Arc::new(AtomicBool::new(false)),
             power_actions: Arc::new(AtomicBool::new(false)),
+            virtual_display: Arc::default(),
+            privacy: Arc::default(),
             clipboard_sync: Arc::new(AtomicBool::new(false)),
             quick_files: Arc::default(),
             quick_requestable: Arc::default(),
@@ -381,6 +387,11 @@ impl Context {
 
     pub fn note_session_security(&self, security: Option<SessionSecurity>) {
         if let Some(link) = self.link() {
+            let security = security.as_ref();
+            link.virtual_display.store(
+                security.and_then(|s| s.virtual_display_supported) == Some(true),
+                Relaxed,
+            );
             let quick = match security.and_then(|s| s.quick_files) {
                 Some(1) if !link.capabilities.any_files() && link.files.is_some() => 1,
                 Some(3)
@@ -408,6 +419,14 @@ impl Context {
                 self.files.retire_revoked_quick(&link);
             }
             link.session_security.store(security.is_some(), Relaxed);
+            link.privacy.store(
+                security
+                    .and_then(|s| s.privacy_capabilities)
+                    .unwrap_or_default(),
+                Relaxed,
+            );
+            link.wol_relay
+                .store(security.and_then(|s| s.wol_relay) == Some(true), Relaxed);
             link.power_actions.store(
                 security.and_then(|value| value.power_actions) == Some(true),
                 Relaxed,
@@ -595,7 +614,10 @@ impl Context {
                         remote,
                         identity,
                         session_security: Arc::new(AtomicBool::new(false)),
+                        wol_relay: Arc::new(AtomicBool::new(false)),
                         power_actions: Arc::new(AtomicBool::new(false)),
+                        virtual_display: Arc::default(),
+                        privacy: Arc::default(),
                         clipboard_sync: Arc::new(AtomicBool::new(false)),
                         quick_files: Arc::default(),
                         quick_requestable: Arc::default(),
@@ -738,6 +760,22 @@ impl Context {
         }
     }
 
+    pub async fn wake_lan(&self, mac: nexdesk_core::MacAddress) -> Value {
+        let Some(link) = self.link() else {
+            return json!({"error":Problem::Disconnected});
+        };
+        self.remote(
+            self.next(),
+            link,
+            Request::WakeLan {
+                mac: mac.to_string(),
+            },
+            false,
+            0,
+        )
+        .await
+    }
+
     async fn remote(
         &self,
         id: u64,
@@ -749,7 +787,26 @@ impl Context {
         if let Request::Quality { quality } = request {
             return self.send_quality(&link.remote, id, epoch, quality).await;
         }
+        if matches!(request, Request::WakeLan { .. }) && !link.wol_relay.load(Relaxed) {
+            return json!({"error":Problem::Unsupported});
+        }
         if matches!(request, Request::AskQuickFiles) && !link.quick_requestable.load(Relaxed) {
+            return json!({"error":Problem::Unsupported});
+        }
+        if matches!(
+            request,
+            Request::CreateVirtualDisplay { .. } | Request::RemoveVirtualDisplay
+        ) {
+            if !link.virtual_display.load(Relaxed) {
+                return json!({"error": Problem::Unsupported});
+            }
+            if !link.capabilities.includes(Capabilities::DISPLAY) {
+                return json!({"error": Problem::Denied});
+            }
+        }
+        if let Request::SetPrivacyControl { feature, .. } = request
+            && link.privacy.load(Relaxed) & feature as u32 == 0
+        {
             return json!({"error":Problem::Unsupported});
         }
         if matches!(request, Request::PowerAction { .. }) && !link.power_actions.load(Relaxed) {
@@ -1286,6 +1343,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wake_only_uses_the_advertised_link_and_sends_no_destination() {
+        let (context, _commands) = Context::new(None);
+        let (rpc, mut peer) = crate::rpc::test_pipe::pair(1);
+        context.set_test_files(rpc, Capabilities::default());
+        let mac = "02-00-00-00-00-AA".parse().unwrap();
+        for wol_relay in [None, Some(false)] {
+            context.note_session_security(Some(SessionSecurity {
+                wol_relay,
+                ..Default::default()
+            }));
+            assert_eq!(context.wake_lan(mac).await, json!({"error":"unsupported"}));
+            assert!(peer.requests.try_recv().is_err());
+        }
+        context.note_session_security(Some(SessionSecurity {
+            wol_relay: Some(true),
+            ..Default::default()
+        }));
+        let (reply, ()) = tokio::join!(context.wake_lan(mac), async {
+            let (id, request, body) = peer.request::<Request>().await;
+            assert!(matches!(request, Request::WakeLan { mac } if mac=="02:00:00:00:00:AA"));
+            assert!(body.is_empty());
+            peer.respond(id, &Ok::<_, Problem>(Reply::Ok), Vec::new())
+                .await;
+        });
+        assert_eq!(reply["ok"]["kind"], "ok");
+    }
+
+    #[tokio::test]
     async fn quick_requests_require_an_explicit_invitation_on_the_current_video_link() {
         let (context, _commands) = Context::new(None);
         for caps in [
@@ -1377,6 +1462,126 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn virtual_display_advertisement_cannot_override_the_display_grant() {
+        let (context, _commands) = Context::new(None);
+        let (rpc, mut peer) = crate::rpc::test_pipe::pair(1);
+        context.set_test_files(rpc, Capabilities::default());
+        context.note_session_security(Some(SessionSecurity {
+            virtual_display_supported: Some(true),
+            ..Default::default()
+        }));
+        let result = context
+            .remote(
+                context.next(),
+                context.link().unwrap(),
+                Request::CreateVirtualDisplay {
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    scale_percent: 100,
+                },
+                false,
+                0,
+            )
+            .await;
+        assert_eq!(result, json!({"error":"denied"}));
+        assert!(peer.requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn virtual_display_requires_an_explicit_capability_and_roundtrips() {
+        let (context, _commands) = Context::new(None);
+        let (rpc, mut peer) = crate::rpc::test_pipe::pair(1);
+        context.set_test_files(rpc, Capabilities::DISPLAY);
+        for request in [
+            Request::CreateVirtualDisplay {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                scale_percent: 100,
+            },
+            Request::RemoveVirtualDisplay,
+        ] {
+            let call = || {
+                context.remote(
+                    context.next(),
+                    context.link().unwrap(),
+                    request.clone(),
+                    false,
+                    0,
+                )
+            };
+            for bit in [None, Some(false)] {
+                context.note_session_security(Some(SessionSecurity {
+                    virtual_display_supported: bit,
+                    ..Default::default()
+                }));
+                assert_eq!(call().await, json!({"error":"unsupported"}));
+                assert!(peer.requests.try_recv().is_err());
+            }
+            context.note_session_security(Some(SessionSecurity {
+                virtual_display_supported: Some(true),
+                ..Default::default()
+            }));
+            let (reply, ()) = tokio::join!(call(), async {
+                let (id, req, _) = peer.request::<Request>().await;
+                assert_eq!(json!(req), json!(request));
+                peer.respond(id, &Ok::<_, Problem>(Reply::Ok), Vec::new())
+                    .await;
+            });
+            assert_eq!(reply["ok"]["kind"], "ok");
+        }
+    }
+
+    #[tokio::test]
+    async fn privacy_requires_the_specific_advertised_bit() {
+        use nexdesk_session::collaboration::PrivacyFeature;
+        let (context, _commands) = Context::new(None);
+        let (rpc, mut peer) = crate::rpc::test_pipe::pair(1);
+        context.set_test_files(rpc, Capabilities::default());
+        let mute = || {
+            context.remote(
+                context.next(),
+                context.link().unwrap(),
+                Request::SetPrivacyControl {
+                    feature: PrivacyFeature::LocalMute,
+                    enabled: true,
+                },
+                false,
+                0,
+            )
+        };
+        for bits in [None, Some(0), Some(3), Some(128)] {
+            context.note_session_security(Some(SessionSecurity {
+                privacy_capabilities: bits,
+                ..Default::default()
+            }));
+            assert_eq!(mute().await, json!({"error":"unsupported"}));
+            assert!(peer.requests.try_recv().is_err());
+        }
+        context.note_session_security(Some(SessionSecurity {
+            privacy_capabilities: Some(4),
+            ..Default::default()
+        }));
+        let (reply, ()) = tokio::join!(mute(), async {
+            let (id, req, _) = peer.request::<Request>().await;
+            assert!(matches!(
+                req,
+                Request::SetPrivacyControl {
+                    feature: PrivacyFeature::LocalMute,
+                    enabled: true
+                }
+            ));
+            let reply = Ok::<_, Problem>(Reply::PrivacyControl { active: 4 });
+            peer.respond(id, &reply, Vec::new()).await;
+        });
+        assert_eq!(reply["ok"]["active"], 4);
+        context.note_session_security(None);
+        assert_eq!(mute().await, json!({"error":"unsupported"}));
+        assert!(peer.requests.try_recv().is_err());
     }
 
     #[tokio::test]

@@ -18,6 +18,7 @@ import 'package:twinsill_desktop/preview/native_preview.dart';
 import 'package:twinsill_desktop/session/cascading_menu.dart';
 import 'package:twinsill_desktop/session/session_control_bar.dart';
 import 'package:twinsill_desktop/session/session_controller.dart';
+import 'package:twinsill_desktop/session/virtual_display.dart';
 import 'package:twinsill_desktop/settings/workspace_preferences.dart';
 import 'package:twinsill_desktop/ui/components/nd_components.dart';
 import 'package:twinsill_desktop/ui/components/nd_popover.dart';
@@ -203,6 +204,58 @@ class _RevisionDesktop extends MenuDesktopFixture {
 }
 
 void main() {
+  testWidgets(
+    'virtual display request respects the pixel budget on large and odd windows',
+    (tester) async {
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.view.devicePixelRatio = 4;
+      for (final size in [
+        const Size(8192, 8192),
+        const Size(8193, 4321),
+        const Size(1001, 701),
+        const Size(12000, 640),
+      ]) {
+        tester.view.physicalSize = size;
+        final spec = virtualDisplaySpec(tester.view);
+        final width = spec['width'] as int;
+        final height = spec['height'] as int;
+        expect(width * height, lessThanOrEqualTo(8192 * 4320));
+        expect(width.isEven && height.isEven, isTrue);
+        expect(width, inInclusiveRange(640, 8192));
+        expect(height, inInclusiveRange(640, 8192));
+        expect(spec['scale_percent'], 300);
+      }
+    },
+  );
+
+  testWidgets(
+    'virtual display follows the connection, not a change of controlling view',
+    (tester) async {
+      final native = MenuDesktopFixture()
+        ..info = const DesktopInfo(
+          canInput: true,
+          virtualDisplaySupported: true,
+        );
+      final session = SessionController(native, byId: false)..attach(7);
+      session.refresh(autoVirtualDisplay: false);
+      session.refresh(autoVirtualDisplay: true);
+      expect(native.collaboration.virtualRequests, isEmpty);
+      session.attach(7, connectedAt: DateTime.now());
+      session.refresh(autoVirtualDisplay: true);
+      expect(native.collaboration.virtualRequests, isEmpty);
+      session.attach(8);
+      native.collaboration.grant = 0;
+      session.refresh(autoVirtualDisplay: true);
+      expect(native.collaboration.virtualRequests, isEmpty);
+      native.collaboration.grant = CollaborationCapability.display.bit;
+      session.refresh(autoVirtualDisplay: true);
+      session.refresh(autoVirtualDisplay: true);
+      expect(native.collaboration.virtualRequests, hasLength(1));
+      session.clear();
+    },
+  );
+
   test(
     'viewer snapshots follow revisions and fall back for older libraries',
     () {

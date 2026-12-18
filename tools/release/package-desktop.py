@@ -36,7 +36,13 @@ def package(bundle, native, runtime):
     files = {f"twinsill_desktop{suffix}": bundle / f"twinsill_desktop{suffix}"}
     for name in (f"twinsill-agent{suffix}", f"twinsill-cli{suffix}", core):
         files[name] = native / name
+    extra_notices = []
     if windows:
+        files["twinsill-service.exe"] = native / "twinsill-service.exe"
+        extra_notices = [
+            "--extra", "twinsill-service.exe (nexdesk-service, Apache-2.0)",
+            str(ROOT / "LICENSE"),
+        ]
         files["flutter_windows.dll"] = bundle / "flutter_windows.dll"
         if runtime is None:
             raise ValueError("supply the Visual C++ redistributable DLL directory")
@@ -55,7 +61,8 @@ def package(bundle, native, runtime):
         subprocess.run(
             [sys.executable, str(ROOT / "tools/release/notices.py"),
              str(staged / "THIRD-PARTY-NOTICES.txt"), "--rust-target", target, "--flutter",
-             "--extra", "Twinsill bundled fonts", str(ROOT / "apps/desktop/assets/fonts/LICENSE.txt")],
+             "--extra", "Twinsill bundled fonts", str(ROOT / "apps/desktop/assets/fonts/LICENSE.txt"),
+             *extra_notices],
             cwd=ROOT,
             check=True,
         )

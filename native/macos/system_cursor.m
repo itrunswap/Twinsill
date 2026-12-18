@@ -176,6 +176,35 @@ static int sampleOnMain(void) {
   }
 }
 
+// Variable-refresh modes may report 0 Hz through CGDisplayMode.
+static uint32_t screenRate(CGDirectDisplayID display) {
+  if (agentAppStatus != CursorOK) return 0;
+  if (@available(macOS 12.0, *)) {
+    @try {
+      for (NSScreen *screen in NSScreen.screens) {
+        if ([screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue] == display)
+          return (uint32_t)screen.maximumFramesPerSecond;
+      }
+    } @catch (NSException *exception) { return 0; }
+  }
+  return 0;
+}
+
+uint32_t nexdesk_screen_max_fps(CGDirectDisplayID display) {
+  @autoreleasepool {
+    if (NSThread.isMainThread) return screenRate(display);
+    __block uint32_t value = 0;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      value = screenRate(display);
+      dispatch_semaphore_signal(done);
+    });
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC)))
+      return 0;
+    return value;
+  }
+}
+
 int nexdesk_system_cursor(void) {
   @autoreleasepool {
     if (NSThread.isMainThread) return sampleOnMain();

@@ -26,6 +26,15 @@ struct RawFrame {
 }
 
 unsafe extern "C" {
+    fn nexdesk_macos_capture_rate(handle: *mut c_void, fps: u32);
+    fn nexdesk_macos_low_power() -> i32;
+    fn nexdesk_macos_snapshot_begin(handle: *mut c_void, w: u32, h: u32) -> *mut c_void;
+    fn nexdesk_macos_snapshot_poll(
+        ticket: *mut c_void,
+        bytes: *mut *const u8,
+        length: usize,
+    ) -> i32;
+    fn nexdesk_macos_snapshot_close(ticket: *mut c_void);
     fn nexdesk_macos_capture_available() -> i32;
     fn nexdesk_macos_capture_open(
         kind: u32,
@@ -91,7 +100,59 @@ pub(crate) fn sources(kind: CaptureKind) -> Result<Vec<crate::CaptureSourceInfo>
     }
 }
 
+pub(crate) fn low_power() -> bool {
+    // SAFETY: Read-only Foundation query with no retained arguments.
+    unsafe { nexdesk_macos_low_power() != 0 }
+}
+
+pub(super) struct StreamRate {
+    requested: u16,
+    effective: u16,
+    next: Instant,
+}
+
+impl StreamRate {
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            requested: 60,
+            effective: 60,
+            next: now,
+        }
+    }
+
+    pub(super) fn update(&mut self, handle: NonNull<c_void>, requested: u16, now: Instant) -> u16 {
+        if self.requested != requested || (requested > 60 && now >= self.next) {
+            self.requested = requested;
+            self.next = now + Duration::from_secs(1);
+            let fps = if requested > 60 && low_power() {
+                60
+            } else {
+                requested.clamp(1, 120)
+            };
+            if fps != self.effective {
+                self.effective = fps;
+                // SAFETY: The caller owns this active ScreenCaptureKit handle.
+                unsafe { nexdesk_macos_capture_rate(handle.as_ptr(), u32::from(fps)) };
+            }
+        }
+        self.effective
+    }
+}
+
+struct Snapshot {
+    ticket: NonNull<c_void>,
+    started: Instant,
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        // SAFETY: begin transferred one strong reference to the capture worker.
+        unsafe { nexdesk_macos_snapshot_close(self.ticket.as_ptr()) };
+    }
+}
+
 struct Capture {
+    snapshot: Option<Snapshot>,
     handle: NonNull<c_void>,
     limit: Option<ResolutionLimit>,
     color: VideoColorSpace,
@@ -117,6 +178,7 @@ impl Capture {
             )
         };
         Ok(Self {
+            snapshot: None,
             handle: NonNull::new(handle).ok_or(MediaError::CaptureUnavailable)?,
             limit,
             color,
@@ -131,6 +193,49 @@ impl Capture {
             // serializes the limit change with its sample handler.
             unsafe { nexdesk_macos_capture_limit(self.handle.as_ptr(), width, height) };
         }
+    }
+
+    /// None means pending. Older macOS and failed or late screenshots use
+    /// the retained video surface once, without restarting the capture.
+    fn snapshot(&mut self, image: &Image, now: Instant) -> Option<Vec<u8>> {
+        let size = image.size;
+        if self.snapshot.is_none() {
+            // SAFETY: The stream and checked dimensions belong to this worker.
+            let ticket = unsafe {
+                nexdesk_macos_snapshot_begin(self.handle.as_ptr(), size.width, size.height)
+            };
+            self.snapshot = NonNull::new(ticket).map(|ticket| Snapshot {
+                ticket,
+                started: now,
+            });
+        }
+        let row = size.width as usize * 4;
+        let length = row * size.height as usize;
+        if let Some(request) = &self.snapshot
+            && now.duration_since(request.started) < Duration::from_millis(800)
+        {
+            let mut bytes = std::ptr::null();
+            // SAFETY: poll only writes a borrowed pointer for an exact-length result.
+            match unsafe {
+                nexdesk_macos_snapshot_poll(request.ticket.as_ptr(), &mut bytes, length)
+            } {
+                0 => return None,
+                1 => {
+                    // SAFETY: The immutable BGRA bytes live until the ticket drops.
+                    let pixels = unsafe { std::slice::from_raw_parts(bytes, length) }.to_vec();
+                    self.snapshot = None;
+                    return Some(pixels);
+                }
+                _ => {}
+            }
+        }
+        self.snapshot = None;
+        let mut pixels = vec![0; length];
+        Some(if image.convert(size, &mut pixels, row, false) {
+            pixels
+        } else {
+            Vec::new()
+        })
     }
 
     fn wait(&self, timeout: u32) -> Result<CaptureEvent, MediaError> {
@@ -198,6 +303,7 @@ pub(crate) fn run_visible(
     let mut capture = Capture::open(source, settings, color)?;
     let mut startup = Instant::now();
     let mut clock = FrameClock::new(startup);
+    let mut rate = StreamRate::new(startup);
     let mut cached = None;
     let mut revision = settings.revision.load(Relaxed);
     let mut scene = None;
@@ -207,6 +313,7 @@ pub(crate) fn run_visible(
             return Ok(());
         }
         capture.limit(settings.resolution_limit());
+        let fps = rate.update(capture.handle, settings.fps.load(Relaxed), Instant::now());
         let timeout = if cached.is_some() && fixed_fps {
             0
         } else if cached.is_some() {
@@ -226,6 +333,7 @@ pub(crate) fn run_visible(
             CaptureEvent::Frame(image, region) => cached = Some((image, region)),
             CaptureEvent::Invalidated => {
                 cached = None;
+                capture.snapshot = None;
                 startup = now;
                 scene = None;
                 if let Some(still) = settings.still.get() {
@@ -246,6 +354,9 @@ pub(crate) fn run_visible(
         let next_revision = settings.revision.load(Relaxed);
         let changed = new_image || next_revision != revision;
         let budget = settings.still_bytes_per_second_at(now);
+        if changed || budget == 0 {
+            capture.snapshot = None;
+        }
         if !changed
             && !fixed_fps
             && now < clock.revisit
@@ -261,24 +372,20 @@ pub(crate) fn run_visible(
             }
             let scene =
                 scene.get_or_insert_with(|| SurfaceScene::new(still.begin_surface_scene(), now));
-            if scene.snapshot_due(now, budget) {
+            if scene.snapshot_due(now, budget)
+                && let Some(bgra) = capture.snapshot(image, now)
+            {
                 scene.read = true;
-                let row = image.size.width as usize * 4;
-                let mut bgra = vec![0; row * image.size.height as usize];
-                // The optional quiet-scene enhancement copies NV12 to RGB once.
-                // Live video encoding never locks the IOSurface for CPU access.
-                if image.convert(image.size, &mut bgra, row, false) {
-                    pacer.while_running(|| {
-                        still.publish_surface(scene.id, image.size, bgra, || {
-                            settings.still_bytes_per_second()
-                        })
-                    });
-                }
+                pacer.while_running(|| {
+                    still.publish_surface(scene.id, image.size, bgra, || {
+                        settings.still_bytes_per_second()
+                    })
+                });
             }
             scene.id
         });
         deliver(image, *region, scene_id, now)?;
         revision = next_revision;
-        clock.submitted(now, changed, settings.fps.load(Relaxed), fixed_fps);
+        clock.submitted(now, changed, fps, fixed_fps);
     }
 }

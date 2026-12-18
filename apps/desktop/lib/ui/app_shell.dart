@@ -1292,8 +1292,41 @@ class _AppShellState extends State<AppShell> {
     );
   }
 
+  Future<void> _wakeDevice(RecentDevice device) async {
+    final desktop = widget.desktop;
+    final mac = device.macAddress;
+    if (desktop == null || mac == null) return;
+    final relays = <int, String>{
+      for (final session in _wall.sessions)
+        if (session.target != recentTarget(device) &&
+            desktop.preview.inspect(session.viewer).status == 2 &&
+            desktop.inspect(session.viewer).wolRelay)
+          session.viewer: session.label,
+    };
+    final route = await showWakeDialog(context, device, relays);
+    if (!mounted || route == null) return;
+    try {
+      final response = await desktop.local({
+        'operation': 'wake_lan',
+        'mac': mac,
+        if (route != 0) 'relay_viewer': route,
+      });
+      if (!mounted) return;
+      _notice(switch (response) {
+        {'ok': 'ok'} || {'ok': {'kind': 'ok'}} => '已发送唤醒包。设备上线可能需要一些时间。',
+        {'error': 'busy'} => '跳板设备忙或发送过于频繁，请稍后再试。',
+        _ => '未能发送唤醒包，请检查局域网和跳板连接。',
+      });
+    } on StateError {
+      if (mounted) _notice('无法发送唤醒包。');
+    }
+  }
+
   Future<void> _editRecent(RecentDevice device, RecentAction action) async {
     switch (action) {
+      case RecentAction.wake:
+        await _wakeDevice(device);
+        return;
       case RecentAction.presence:
         await _history.checkPresence(device);
         return;
@@ -1303,14 +1336,17 @@ class _AppShellState extends State<AppShell> {
           _endViewer(session.viewer);
         }
         return;
+      case RecentAction.mac:
       case RecentAction.rename:
       case RecentAction.group:
       case RecentAction.forget:
       case RecentAction.remove:
         break;
     }
+    if (!mounted) return;
     final display = DeviceDisplayInfo.resolve(_withMetadata(device));
     final value = switch (action) {
+      RecentAction.mac => await editDeviceMac(context, device.macAddress),
       RecentAction.rename => await _editLabel(
         '编辑别名',
         display.manualAlias ?? display.hostName ?? '',
@@ -1327,7 +1363,8 @@ class _AppShellState extends State<AppShell> {
     if (!mounted ||
         (action == RecentAction.rename &&
             (value == null || value.trim().isEmpty)) ||
-        (action == RecentAction.group && value == null)) {
+        ((action == RecentAction.group || action == RecentAction.mac) &&
+            value == null)) {
       return;
     }
     if (action == RecentAction.remove) {

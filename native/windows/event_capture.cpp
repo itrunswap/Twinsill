@@ -15,6 +15,13 @@
 #include <vector>
 #include <memory>
 
+// Opt-in on the receiver. Desktop Duplication does not promise exclusion
+// of the local notice, so start new privacy-capable captures with WGC.
+static std::atomic<bool> preferWgc{false};
+extern "C" void nexdesk_prefer_private_capture(int enabled) {
+  preferWgc.store(enabled != 0);
+}
+
 namespace {
 using namespace winrt;
 using namespace winrt::Windows::Graphics::Capture;
@@ -61,7 +68,7 @@ class Capture {
     if (mapped_) context_->Unmap(staging_.get(), 0);
   }
 
-  bool start(uint32_t kind, uint64_t id, bool cursor, bool gpu = false) {
+  bool start(uint32_t kind, uint64_t id, bool cursor, bool gpu, bool wgcOnly) {
     include_cursor_ = cursor;
     gpu_ = gpu;
     if (!signal_->wake) return false;
@@ -75,7 +82,7 @@ class Capture {
       monitor_ = MonitorFromPoint(center, MONITOR_DEFAULTTONULL);
       MONITORINFOEXW info{}; info.cbSize = sizeof(info);
       if (!monitor_ || !GetMonitorInfoW(monitor_, &info) || _wcsicmp(info.szDevice, adapter.DeviceName)) return false;
-      if (!cursor) {
+      if (!cursor && !wgcOnly) {
         auto duplication = std::make_unique<DesktopDuplication>();
         if (duplication->open(monitor_, gpu_)) { duplication_ = std::move(duplication); return true; }
       }
@@ -270,14 +277,24 @@ class Capture {
   UINT stage_width_ = 0, stage_height_ = 0;
   bool mapped_ = false;
 };
+
+Capture* openCapture(uint32_t kind, uint64_t id, bool cursor, bool gpu) {
+  // A failing WGC setup must not prevent ordinary viewing. Discard the
+  // partial capture before trying DXGI. Only WGC advertises privacy.
+  bool wgcOnly = kind == 0 && !cursor && preferWgc.load();
+  for (;;) {
+    try {
+      auto capture = std::make_unique<Capture>();
+      if (capture->start(kind, id, cursor, gpu, wgcOnly)) return capture.release();
+    } catch (...) {}
+    if (!wgcOnly) return nullptr;
+    wgcOnly = false;
+  }
+}
 }  // namespace
 
 extern "C" void* nexdesk_capture_open(uint32_t kind, uint64_t id, uint32_t cursor) {
-  try {
-    auto capture = std::make_unique<Capture>();
-    if (capture->start(kind, id, cursor != 0)) return capture.release();
-  } catch (...) {}
-  return nullptr;
+  return openCapture(kind, id, cursor != 0, false);
 }
 extern "C" int32_t nexdesk_capture_wait(void* handle, uint32_t timeout, NexDeskDesktopFrame* frame) {
   if (!handle || !frame) return -1;
@@ -287,11 +304,7 @@ extern "C" int32_t nexdesk_capture_wait(void* handle, uint32_t timeout, NexDeskD
 extern "C" void nexdesk_capture_close(void* handle) { delete static_cast<Capture*>(handle); }
 
 extern "C" void* nexdesk_gpu_capture_open(uint32_t kind, uint64_t id, uint32_t cursor) {
-  try {
-    auto capture = std::make_unique<Capture>();
-    if (capture->start(kind, id, cursor != 0, true)) return capture.release();
-  } catch (...) {}
-  return nullptr;
+  return openCapture(kind, id, cursor != 0, true);
 }
 
 extern "C" int32_t nexdesk_gpu_capture_convert(void* handle, uint32_t width, uint32_t height,

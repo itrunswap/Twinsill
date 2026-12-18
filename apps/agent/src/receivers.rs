@@ -261,6 +261,12 @@ impl ManagedReceivers {
         }
         desktop.configure_inbox(&settings.download_root);
         desktop.configure_permissions(settings.permissions);
+        #[cfg(any(windows, target_os = "macos"))]
+        nexdesk_media::prefer_private_capture(settings.privacy_allowed & 1 != 0);
+        desktop
+            .virtual_display
+            .send_replace(settings.allow_virtual_display);
+        desktop.privacy.send_replace(settings.privacy_allowed);
         desktop.configure_approval(settings.approval_policy);
         desktop.configure_encoding(settings.video.encoding);
         if self.discovery.is_none()

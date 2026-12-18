@@ -1018,6 +1018,7 @@ async fn run(viewer: &Viewer, options: ConnectOptions, commands: Commands) -> u3
 
 #[derive(Clone, Default, PartialEq, Eq)]
 struct RecentMetadata {
+    mac: Option<nexdesk_core::MacAddress>,
     name: Option<String>,
     os: Option<String>,
 }
@@ -1039,6 +1040,16 @@ impl RecentMetadata {
                     .find(|os| os.eq_ignore_ascii_case(raw.trim()))
             });
         let mut changed = false;
+        if let Some(mac) = state
+            .security
+            .as_ref()
+            .and_then(|s| s.mac_address.as_deref())
+            .and_then(|s| s.parse().ok())
+            && self.mac != Some(mac)
+        {
+            self.mac = Some(mac);
+            changed = true;
+        }
         for (field, value) in [(&mut self.name, name), (&mut self.os, os)] {
             if let Some(value) = value
                 && field.as_deref() != Some(value)
@@ -1066,8 +1077,8 @@ impl RecentMetadata {
             &target.history_device_id(),
             identity,
             token,
-            self.name.as_deref(),
-            self.os.as_deref(),
+            (self.name.as_deref(), self.os.as_deref()),
+            self.mac,
         )
     }
 }
@@ -1773,6 +1784,9 @@ async fn drive(
                     Some(ControlMessage::State(mut next)) => {
                         context.cursor.update(next.cursor_kind);
                         next.can_input &= session.grant == Grant::Control;
+                        if (!video_enabled || session.grant != Grant::Control) && let Some(s) = next.security.as_mut() {
+                            s.wol_relay = None;
+                        }
                         if state.can_input && !next.can_input {
                             context.release_input();
                         }
@@ -1781,7 +1795,7 @@ async fn drive(
                                 && can_request_control(video_enabled, session.grant, &next));
                         }
                         if let Some(feature) = feature {
-                            feature.note_session_security(next.security);
+                            feature.note_session_security(next.security.as_deref().cloned());
                         }
                         commands.metadata.send_if_modified(|metadata| metadata.observe(&next));
                         if let Ok(mut info) = context.info.lock() && info.desktop != next { info.desktop = next.clone(); info.revision.changed(); }
@@ -1996,6 +2010,7 @@ fn status(error: SessionError) -> u32 {
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum LocalOperation {
     BuildInfo,
+    ServiceStatus,
     DirectoryHealth {
         origin: String,
     },
@@ -2004,6 +2019,16 @@ enum LocalOperation {
         device: String,
     },
     DiscoverLan,
+    WakeLan {
+        mac: String,
+        broadcast: Option<std::net::Ipv4Addr>,
+        relay_viewer: Option<u64>,
+    },
+    SetDeviceMac {
+        origin: Option<String>,
+        target: String,
+        mac: Option<String>,
+    },
     Recent,
     DirectoryRecent,
     RecentGroup {
@@ -2153,6 +2178,10 @@ fn workspace_snapshot(settings: WorkspacePreferences) -> Value {
 }
 
 fn local_operation(operation: LocalOperation) -> Result<Value, StoreError> {
+    // Read-only system diagnostics must not open a user profile or vault.
+    if matches!(operation, LocalOperation::ServiceStatus) {
+        return Ok(json!(nexdesk_service::status().as_str()));
+    }
     if matches!(operation, LocalOperation::BuildInfo) {
         return Ok(json!({
             "version": option_env!("NEXDESK_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
@@ -2167,6 +2196,27 @@ fn local_operation(operation: LocalOperation) -> Result<Value, StoreError> {
     }
     if let LocalOperation::SetPreventSleep { enabled } = operation {
         return Ok(json!(nexdesk_platform::set_prevent_sleep(enabled)));
+    }
+    if let LocalOperation::WakeLan {
+        mac,
+        broadcast,
+        relay_viewer,
+    } = operation
+    {
+        let mac = mac.parse().map_err(|_| StoreError::Invalid)?;
+        if let Some(viewer) = relay_viewer {
+            if broadcast.is_some() {
+                return Err(StoreError::Invalid);
+            }
+            let Some(context) = viewer_context(viewer) else {
+                return Ok(json!({"error":"disconnected"}));
+            };
+            return Ok(crate::runtime()?.block_on(context.wake_lan(mac)));
+        }
+        return Ok(match nexdesk_platform::send_wol(mac, broadcast) {
+            Ok(()) => json!({"ok":"ok"}),
+            Err(_) => json!({"error":"unavailable"}),
+        });
     }
     if matches!(operation, LocalOperation::DiscoverLan) {
         use nexdesk_session::discovery::{ScanResult, discover};
@@ -2214,12 +2264,26 @@ fn local_operation(operation: LocalOperation) -> Result<Value, StoreError> {
     };
     match operation {
         LocalOperation::BuildInfo
+        | LocalOperation::ServiceStatus
         | LocalOperation::DirectoryPresence { .. }
         | LocalOperation::DirectoryHealth { .. }
         | LocalOperation::SetPreventSleep { .. }
         | LocalOperation::SetFileTransferPeer { .. }
+        | LocalOperation::WakeLan { .. }
         | LocalOperation::DiscoverLan => {
             unreachable!("handled before database access")
+        }
+        LocalOperation::SetDeviceMac {
+            origin,
+            target,
+            mac,
+        } => {
+            let mac = mac
+                .map(|s| s.parse())
+                .transpose()
+                .map_err(|_| StoreError::Invalid)?;
+            store.set_device_mac(origin.as_deref().unwrap_or_default(), &target, mac)?;
+            Ok(Value::Null)
         }
         LocalOperation::Recent => Ok(json!(store.recent()?)),
         LocalOperation::DirectoryRecent => Ok(json!(store.directory_recent()?)),
@@ -2382,6 +2446,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn service_diagnostics_are_read_only_and_report_a_known_state() {
+        let request = serde_json::from_value(json!({"operation":"service_status"})).unwrap();
+        let status = local_operation(request).unwrap();
+        assert!(matches!(
+            status.as_str(),
+            Some(
+                "running"
+                    | "stopped"
+                    | "paused"
+                    | "pending"
+                    | "not_installed"
+                    | "unavailable"
+                    | "access_denied"
+                    | "unsupported"
+            )
+        ));
+        assert!(
+            serde_json::from_value::<LocalOperation>(json!({"operation":"install_service"}))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn only_ready_view_grants_can_request_control() {
         let mut state = DesktopState::default();
         assert!(!can_request_control(true, Grant::View, &state));
@@ -2522,6 +2609,10 @@ mod tests {
             let next = DesktopState {
                 host_name: Some("Studio".into()),
                 host_os: Some("macOS".into()),
+                security: Some(Box::new(nexdesk_session::control::SessionSecurity {
+                    mac_address: Some("02-03-04-05-06-07".into()),
+                    ..Default::default()
+                })),
                 ..first
             };
             assert!(tx.send_if_modified(|m| m.observe(&next)));
@@ -2533,17 +2624,18 @@ mod tests {
                 target.history_device_label(&store, &id).as_deref(),
                 Some("我的备注")
             );
-            let (name, os) = match &target {
+            let (name, os, mac) = match &target {
                 Target::Lan(_) => {
                     let device = store.recent()?.remove(0);
-                    (device.host_name, device.host_os)
+                    (device.host_name, device.host_os, device.mac_address)
                 }
                 Target::Directory(..) => {
                     let device = store.directory_recent()?.remove(0);
-                    (device.host_name, device.host_os)
+                    (device.host_name, device.host_os, device.mac_address)
                 }
             };
             assert_eq!((name.as_str(), os.as_str()), ("Studio", "macos"));
+            assert_eq!(mac.as_deref(), Some("02:03:04:05:06:07"));
         }
         Ok(())
     }

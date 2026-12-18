@@ -413,6 +413,27 @@ final class HostController extends ChangeNotifier {
   static Future<Process> _startManaged() =>
       Process.start(_executable, ['host', '--managed']);
 
+  Future<String?>? _serviceStatus;
+
+  Future<String?> serviceStatus({bool refresh = false}) {
+    if (refresh) _serviceStatus = null;
+    return _serviceStatus ??= _readServiceStatus();
+  }
+
+  Future<String?> _readServiceStatus() async {
+    try {
+      final result = await native
+          .local(const {'operation': 'service_status'})
+          .timeout(const Duration(seconds: 3), onTimeout: () => null);
+      return result is String ? result : null;
+    } on StateError {
+      // Older local libraries do not recognize the diagnostic operation.
+      return null;
+    } on Exception {
+      return null;
+    }
+  }
+
   Future<void> initialize() async {
     _publishFilePeer();
     try {
@@ -436,6 +457,10 @@ final class HostController extends ChangeNotifier {
       _notify();
       if (!_disposed) {
         if (supportsMacPermissions) _observeMacPermissions();
+        // Never queue a service query ahead of starting the receiver.
+        if (defaultTargetPlatform == TargetPlatform.windows) {
+          unawaited(serviceStatus());
+        }
         _syncStartupAddress();
         unawaited(_syncSource());
         _networkTimer = Timer.periodic(

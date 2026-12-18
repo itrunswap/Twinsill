@@ -153,6 +153,7 @@ final class WorkspacePreferences {
   static const deviceCoverStyleKey = 'device_cover_style';
   static const assistLayoutKey = 'assist_layout';
   static const devicesLayoutKey = 'devices_layout';
+  static const autoVirtualDisplayKey = 'auto_virtual_display';
   static const lockRemoteOnDisconnectKey = 'lock_remote_on_disconnect';
   static const preventSleepKey = 'prevent_sleep';
   static const autoOpenDownloadDirKey = 'auto_open_download_dir';
@@ -174,6 +175,7 @@ final class WorkspacePreferences {
   static const windowsBackspaceKey = 'windows_backspace_key';
   static const maxIgnoredShortcuts = 32;
   static const keepScreenAwakeKey = 'keep_screen_awake_when_controlled';
+  bool get autoVirtualDisplay => enabled(autoVirtualDisplayKey);
   bool get lockRemoteOnDisconnect => enabled(lockRemoteOnDisconnectKey);
   bool get preventSleep => enabled(preventSleepKey);
   bool get autoOpenDownloadDir => enabled(autoOpenDownloadDirKey);

@@ -97,12 +97,26 @@ impl Capabilities {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     AskQuickFiles,
+    WakeLan {
+        mac: String,
+    },
     Quality {
         quality: Quality,
     },
     Diagnostics {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         include_devices: bool,
+    },
+    CreateVirtualDisplay {
+        width: u32,
+        height: u32,
+        fps: u32,
+        scale_percent: u32,
+    },
+    RemoveVirtualDisplay,
+    SetPrivacyControl {
+        feature: PrivacyFeature,
+        enabled: bool,
     },
     SetLockOnDisconnect {
         enabled: bool,
@@ -186,6 +200,15 @@ impl Request {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[repr(u32)]
+pub enum PrivacyFeature {
+    PrivacyScreen = 1,
+    BlockLocalInput = 2,
+    LocalMute = 4,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PowerAction {
     Lock,
     Restart,
@@ -204,6 +227,9 @@ pub enum Reply {
         // Extend the MediaStats object so they can still read the old fields.
         media: Box<MediaStats>,
         audio: AudioStatus,
+    },
+    PrivacyControl {
+        active: u32,
     },
     LockOnDisconnect {
         enabled: bool,

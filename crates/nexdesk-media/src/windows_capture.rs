@@ -77,6 +77,7 @@ fn run_visible(
     hardware: &HardwareSink,
     deliver: &impl Fn(CapturedSurface),
 ) -> Option<bool> {
+    let _ = nexdesk_platform::sync_input_desktop();
     // SAFETY: The handle is exclusively owned by this capture worker.
     let Some(handle) = NonNull::new(unsafe {
         nexdesk_gpu_capture_open(

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -35,6 +36,8 @@ class _SessionSecurityPopoverState extends State<SessionSecurityPopover> {
   (SessionDisplayController, int?, bool)? _source;
   Map<String, Object?>? _devices;
   bool _readingDevices = false;
+  bool _settingPrivacy = false;
+  bool _settingVirtual = false;
 
   SessionDisplayController get _session => widget.session;
 
@@ -56,6 +59,8 @@ class _SessionSecurityPopoverState extends State<SessionSecurityPopover> {
     final source = (_session, viewer, supported);
     if (_source == source) return;
     _source = source;
+    _settingPrivacy = false;
+    _settingVirtual = false;
     final epoch = ++_requestEpoch;
     final backend = _session.collaboration;
     _devices = null;
@@ -155,9 +160,9 @@ class _SessionSecurityPopoverState extends State<SessionSecurityPopover> {
               ? SessionVolumeMenu.inline(session: session)
               : const NdBadge('未授权'),
         ),
-        _planned(PlannedFeature.privacyScreen),
+        for (final feature in PrivacyFeature.values) _privacy(tools, feature),
         _planned(PlannedFeature.displayOff),
-        _planned(PlannedFeature.virtualDisplay),
+        _virtualDisplay(tools),
         _row(
           sessionLockOnDisconnectLabel,
           Row(
@@ -207,6 +212,120 @@ class _SessionSecurityPopoverState extends State<SessionSecurityPopover> {
       Expanded(child: Text(label, style: NdTextStyle.label)),
     ],
   );
+
+  Widget _virtualDisplay(SessionToolActions tools) {
+    final info = _session.info;
+    final status = info.virtualDisplayStatus;
+    final missing = status == 'missing_driver';
+    final message = switch (status) {
+      'missing_driver' => '未检测到虚拟显示驱动',
+      'checking' => '正在检测显示驱动…',
+      'denied' => '被控端未允许或当前会话无控制权',
+      'unsupported' when info.remoteOs == 'Windows' => '驱动不兼容、签名未验证或没有空闲输出',
+      'unsupported' => '被控系统暂不支持虚拟屏幕',
+      _ when info.virtualDisplaySupported == null => '被控端未声明虚拟屏幕能力',
+      _ when !tools.canSetVirtualDisplay => '等待被控端就绪并启用键鼠控制',
+      'CGVirtualDisplay' => 'macOS 原生虚拟显示器',
+      'VDD' || 'Parsec VDD' => status!,
+      _ => '被控端支持虚拟屏幕',
+    };
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _row(
+          '虚拟屏幕',
+          NdSwitch(
+            key: const ValueKey('session-virtual-display'),
+            label: '虚拟屏幕',
+            value: info.virtualDisplayActive != null,
+            onChanged: !tools.canSetVirtualDisplay || _settingVirtual
+                ? null
+                : (enabled) async {
+                    final epoch = _requestEpoch;
+                    setState(() => _settingVirtual = true);
+                    try {
+                      await tools.setVirtualDisplay(enabled);
+                    } finally {
+                      if (mounted && epoch == _requestEpoch) {
+                        setState(() => _settingVirtual = false);
+                      }
+                    }
+                  },
+          ),
+        ),
+        Wrap(
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: NdSpace.xs,
+          children: [
+            Text(
+              message,
+              style: NdTextStyle.caption.copyWith(
+                color: context.nd.textSecondary,
+              ),
+            ),
+            if (missing ||
+                status == 'unsupported' && info.remoteOs == 'Windows')
+              NdButton(
+                variant: NdButtonVariant.secondary,
+                size: NdButtonSize.sm,
+                onPressed: _driverGuide,
+                child: const Text('安装指南'),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Future<void> _driverGuide() async {
+    const url =
+        'https://github.com/VirtualDrivers/Virtual-Display-Driver#readme';
+    try {
+      await Process.start(
+        Platform.isWindows
+            ? 'explorer.exe'
+            : Platform.isMacOS
+            ? '/usr/bin/open'
+            : 'xdg-open',
+        [url],
+        mode: ProcessStartMode.detached,
+      );
+    } on ProcessException {
+      if (mounted) NdToastOverlay.show(context, '请在浏览器打开 $url');
+    }
+  }
+
+  Widget _privacy(SessionToolActions tools, PrivacyFeature feature) {
+    final hint = tools.privacyHint(feature);
+    return _row(
+      feature.label,
+      Row(
+        spacing: NdSpace.sm,
+        children: [
+          NdSwitch(
+            key: ValueKey('session-${feature.key}'),
+            label: feature.label,
+            // The host can revoke this locally, even while an RPC is pending.
+            value: _session.info.privacyActive & feature.bit != 0,
+            onChanged: hint != null || _settingPrivacy
+                ? null
+                : (enabled) async {
+                    final epoch = _requestEpoch;
+                    setState(() => _settingPrivacy = true);
+                    try {
+                      await tools.setPrivacyControl(feature, enabled);
+                    } finally {
+                      if (mounted && epoch == _requestEpoch) {
+                        setState(() => _settingPrivacy = false);
+                      }
+                    }
+                  },
+          ),
+          if (hint != null) _hint(hint),
+        ],
+      ),
+    );
+  }
 
   Widget _planned(PlannedFeature feature) => _row(
     feature.label,

@@ -15,6 +15,8 @@ import 'package:twinsill_desktop/lan/host_controller.dart';
 import 'package:twinsill_desktop/lan/native_desktop.dart';
 import 'package:twinsill_desktop/lan/receiver_diagnostics.dart';
 import 'package:twinsill_desktop/settings/feedback_page.dart';
+import 'package:twinsill_desktop/settings/settings_page.dart';
+import 'package:twinsill_desktop/settings/workspace_preferences.dart';
 import 'package:twinsill_desktop/ui/host_file_access_bar.dart';
 import 'package:twinsill_desktop/ui/theme/nd_theme.dart';
 
@@ -205,10 +207,19 @@ void main() {
       (tester) async {
         const origin = 'https://directory.example.test';
         final receiver = _Receiver()..directoryGeneration = 7;
+        final desktop = _Desktop();
+        if (platform == 'macos') {
+          desktop.settings = const DesktopSettings(
+            useSelfHosted: true,
+            directory: origin,
+          ).toJson();
+        }
         final host = HostController.withReceiver(
-          _Desktop(),
+          desktop,
           platform: platform,
-          defaultDirectory: origin,
+          defaultDirectory: platform == 'windows'
+              ? origin
+              : 'https://default.example.test',
           startReceiver: () async => receiver,
         );
         await host.initialize();
@@ -217,7 +228,23 @@ void main() {
           MaterialApp(
             navigatorKey: nav,
             theme: buildNexDeskTheme(Brightness.light),
-            home: const Scaffold(),
+            home: Scaffold(
+              body: ListenableBuilder(
+                listenable: host,
+                builder: (_, _) => SettingsPage(
+                  category: SettingsCategory.network,
+                  onCategory: (_) {},
+                  host: host,
+                  preferences: const WorkspacePreferences(),
+                  saving: false,
+                  onSave: (_) async {},
+                  onReceiverChanged: (_) async {},
+                  onResetPresets: () {},
+                  onSaveProxy: (_, _) async => false,
+                  onTemporaryPassword: () {},
+                ),
+              ),
+            ),
           ),
         );
         Future<void> status(String value, {int generation = 7}) async {
@@ -234,6 +261,11 @@ void main() {
         await status('enrollment_required', generation: 6);
         expect(host.shouldPromptEnrollment, isFalse);
         await status('enrollment_required');
+        if (platform == 'macos') {
+          host.setPermissionGuideVisible(true);
+          expect(host.shouldPromptEnrollment, isFalse);
+          host.setPermissionGuideVisible(false);
+        }
         expect(host.shouldPromptEnrollment, isTrue);
         void open() =>
             unawaited(showEnrollmentDialog(nav.currentContext!, host));
@@ -246,8 +278,12 @@ void main() {
         await status('enrollment_required');
         expect(host.shouldPromptEnrollment, isFalse);
         expect(host.needsEnrollment, isTrue);
-        open();
+        final manual = find.text('填写密钥');
+        await tester.ensureVisible(manual);
         await tester.pumpAndSettle();
+        await tester.tap(manual);
+        await tester.pumpAndSettle();
+        expect(find.text('注册这台设备'), findsOneWidget);
         final input = find.byKey(const ValueKey('directory-enrollment-key'));
         expect(tester.widget<TextField>(input).obscureText, isTrue);
         for (final key in ['wrong', 'correct']) {
@@ -260,17 +296,27 @@ void main() {
           expect(receiver.enrollments.last, containsPair('key', key));
           if (key == 'wrong') {
             await status('enrollment_invalid');
-            expect(find.text('注册密钥错误，请重新输入。'), findsOneWidget);
+            final invalid = find.text('注册密钥错误，请重新输入。');
+            expect(
+              find.descendant(of: find.byType(Dialog), matching: invalid),
+              findsOneWidget,
+            );
+            expect(
+              find.descendant(of: find.byType(SettingsPage), matching: invalid),
+              findsOneWidget,
+            );
           }
         }
         await status('online');
         expect(find.text('注册这台设备'), findsNothing);
         expect(host.directoryDevice, '012345678');
+        expect(find.text('本机已注册，无需再次填写。'), findsOneWidget);
         expect(host.shouldPromptEnrollment, isFalse);
         expect(jsonEncode(host.settings.toJson()), isNot(contains('correct')));
         expect(jsonEncode(receiver.applied), isNot(contains('correct')));
         await host.enrollDirectory(origin, 'unused');
         await status('revoked');
+        expect(find.text('设备已被撤销，请联系管理员。'), findsOneWidget);
         expect(host.shouldPromptEnrollment, isFalse);
         expect(await host.enrollDirectory(origin, 'unused'), contains('撤销'));
         expect(receiver.enrollments, hasLength(2));

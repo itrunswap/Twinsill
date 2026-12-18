@@ -23,6 +23,7 @@ struct Preview {
 
 #[derive(Default)]
 pub(crate) struct Resolution {
+    pub(crate) virtual_screen: Option<crate::desktop_session::virtual_display::Lease>,
     change: Option<Change>,
     next: u64,
 }
@@ -165,6 +166,11 @@ impl Resolution {
         false
     }
 
+    fn finish(&mut self) {
+        self.restore();
+        self.virtual_screen = None;
+    }
+
     pub fn restore(&mut self) {
         if let Some(active) = self.change.take()
             && active.applied != active.initial
@@ -177,7 +183,7 @@ impl Resolution {
 
 impl Drop for Resolution {
     fn drop(&mut self) {
-        self.restore();
+        self.finish();
     }
 }
 
@@ -210,19 +216,23 @@ impl ResolutionWorker {
     }
 
     pub async fn restore(&self) {
-        let _ = self.run(Resolution::restore).await;
+        let _ = self.run(Resolution::finish).await;
     }
 }
 
 impl Drop for ResolutionWorker {
     fn drop(&mut self) {
-        if self.0.try_lock().is_ok_and(|state| state.change.is_none()) {
+        if self
+            .0
+            .try_lock()
+            .is_ok_and(|state| state.change.is_none() && state.virtual_screen.is_none())
+        {
             return;
         }
         let state = self.0.clone();
         let restore = move || {
             if let Ok(mut resolution) = state.lock() {
-                resolution.restore();
+                resolution.finish();
             }
         };
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {

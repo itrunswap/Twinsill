@@ -491,6 +491,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   void _refresh(int id) {
     if (_viewer != id) return;
     final update = _session.refresh(
+      autoVirtualDisplay: !_controlPaused && _preferences.autoVirtualDisplay,
       enableDefaultLock: _preferences.lockRemoteOnDisconnect,
     );
     if (update.reconnecting) {

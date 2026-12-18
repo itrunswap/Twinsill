@@ -120,6 +120,7 @@ pub struct WorkspacePreferences {
     pub save_passwords: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lock_remote_on_disconnect: bool,
+    pub auto_virtual_display: bool,
     pub keep_screen_awake_when_controlled: bool,
     pub shortcuts: [Option<WorkspaceShortcut>; 5],
     pub proxy: WorkspaceProxy,
@@ -176,6 +177,7 @@ impl Default for WorkspacePreferences {
             swap_buttons: false,
             save_passwords: true,
             lock_remote_on_disconnect: false,
+            auto_virtual_display: false,
             keep_screen_awake_when_controlled: true,
             shortcuts: [None; 5],
             proxy: WorkspaceProxy::default(),
@@ -690,9 +692,12 @@ mod tests {
             .execute("INSERT INTO workspace_preferences VALUES (1,'{}')", [])?;
         let mut preferences = store.workspace_preferences()?;
         assert!(!preferences.lock_remote_on_disconnect);
+        assert!(!preferences.auto_virtual_display);
+        preferences.auto_virtual_display = true;
         preferences.lock_remote_on_disconnect = true;
         store.save_workspace_preferences(preferences)?;
         assert!(store.workspace_preferences()?.lock_remote_on_disconnect);
+        assert!(store.workspace_preferences()?.auto_virtual_display);
         Ok(())
     }
 

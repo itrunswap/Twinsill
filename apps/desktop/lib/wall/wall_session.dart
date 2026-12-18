@@ -222,6 +222,11 @@ final class WallSession extends ChangeNotifier
     final visible = _presentation != WallPresentation.hidden;
     final update = _session.refresh(
       details: visible || inspectHidden,
+      autoVirtualDisplay:
+          !inDeck &&
+          !controlPaused &&
+          launch.videoEnabled &&
+          preferences.autoVirtualDisplay,
       enableDefaultLock:
           !inDeck && launch.videoEnabled && preferences.lockRemoteOnDisconnect,
     );

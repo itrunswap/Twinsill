@@ -21,6 +21,11 @@ use tokio::sync::{mpsc, oneshot, watch};
 #[cfg_attr(windows, path = "shell_windows.rs")]
 mod platform;
 
+#[cfg(windows)]
+pub(crate) fn user_session() -> bool {
+    platform::user_session()
+}
+
 pub(crate) fn ordinary_user() -> bool {
     platform::ordinary_user()
 }

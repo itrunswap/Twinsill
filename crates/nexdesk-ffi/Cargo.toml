@@ -22,6 +22,7 @@ nexdesk-files.workspace = true
 nexdesk-media.workspace = true
 nexdesk-platform.workspace = true
 nexdesk-session = { workspace = true, features = ["native"] }
+nexdesk-service.workspace = true
 nexdesk-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true

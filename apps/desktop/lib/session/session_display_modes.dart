@@ -95,7 +95,14 @@ final class SessionDisplayModes extends ChangeNotifier {
             .toList(growable: false);
       }
       remembered = PhysicalDisplayMode.parse(response['remembered']);
-      if (!_initialized.contains(display) && autoMatch != null) {
+      // The virtual screen already has the negotiated size. Avoid applying a
+      // physical preset while a connection-time virtual request is starting.
+      final virtual =
+          session.info.virtualDisplayActive == display ||
+          session.preferences.autoVirtualDisplay &&
+              (session.info.virtualDisplaySupported == true ||
+                  session.info.virtualDisplayStatus == 'checking');
+      if (!_initialized.contains(display) && autoMatch != null && !virtual) {
         _initialized.add(display);
         automatic = session.preferences.rememberPresets ? remembered : null;
         if (automatic == null &&

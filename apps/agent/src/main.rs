@@ -5,6 +5,7 @@ mod desktop_host;
 mod desktop_session;
 mod directory_host;
 mod file_service;
+mod privacy;
 mod quick_files;
 mod receivers;
 mod resolution;
@@ -91,12 +92,16 @@ fn main() -> ExitCode {
 async fn run_cli() -> ExitCode {
     nexdesk_session::NativeIceLog::install_if_unset();
     let args = env::args().skip(1).collect::<Vec<_>>();
+    if args.as_slice() == ["privacy-audio"] {
+        return if nexdesk_platform::run_mute_helper() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     if args.as_slice() == ["--version"] {
         println!("Twinsill agent {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
-    }
-    if args.first().is_some_and(|command| command == "host") {
-        tokio::task::spawn_blocking(nexdesk_files::cleanup_stale_transfers);
     }
     if let Err(error) = run(&args).await {
         if matches!(args.as_slice(), [command, options @ ..] if command == "host" && options.iter().any(|arg| arg == "--managed"))
@@ -135,6 +140,12 @@ fn mac_permission_status() -> serde_json::Value {
 }
 
 async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    if matches!(args, [command, ..] if command == "host" || command == "serve")
+        && !shell::user_session()
+    {
+        return Err(invalid("receiver requires a signed-in user session").into());
+    }
     nexdesk_platform::initialize();
     match args {
         [command, options @ ..] if command == "serve" => {
@@ -143,6 +154,7 @@ async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         [command, options @ ..] if command == "host" => {
             let options = serve_options(options, true)?;
+            tokio::task::spawn_blocking(nexdesk_files::cleanup_stale_transfers);
             #[cfg(target_os = "windows")]
             if options.managed {
                 nexdesk_platform::prepare_managed_receiver();
@@ -303,6 +315,7 @@ fn serve_options(args: &[String], desktop: bool) -> Result<server::Options, io::
             "--browser" => options.browser = true,
             "--volatile" if desktop => options.volatile = true,
             "--managed" if desktop => options.managed = true,
+            "--service" => return Err(invalid("system service hosting is unsupported")),
             "--allow-shell" if desktop => options.allow_shell = true,
             "--directory" if desktop => {
                 options.directory = Some(
@@ -394,6 +407,17 @@ fn invalid(message: &str) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn service_hosting_cannot_fall_back_to_the_user_profile() {
+        for args in [
+            vec!["--service".into()],
+            vec!["--managed".into(), "--service".into()],
+        ] {
+            assert!(super::serve_options(&args, true).is_err());
+        }
+        assert!(super::serve_options(&["--managed".into()], true).is_ok());
+    }
+
     #[test]
     fn macos_appkit_is_reserved_for_prompts_and_capture() {
         for (command, expected) in [

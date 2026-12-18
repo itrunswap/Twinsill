@@ -103,7 +103,7 @@ enum SessionQualityPreset {
 
 final class VideoQuality {
   static const maxFps = 240;
-  static const frameRates = [0, 30, 60, 144, 160, maxFps];
+  static const frameRates = [0, 30, 60, 120, 144, 160, maxFps];
   static const bandwidthLimits = [1, 3, 5, 10, 20, 30, 40, 50];
 
   static String frameRateLabel(int fps) => fps == 0 ? '自动' : '$fps FPS';

@@ -22,7 +22,6 @@ import '../preview/native_preview.dart';
 import '../transfer/local_directories.dart';
 import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
-import 'planned_features.dart';
 import 'workspace_preferences.dart';
 
 part 'settings_controls.dart';
@@ -230,9 +229,31 @@ class SettingsPage extends StatelessWidget {
         !host.loading &&
         !host.applying &&
         config != null;
+    Widget privacy(PrivacyFeature feature, String title, String description) {
+      final supported =
+          (Platform.isWindows || Platform.isMacOS) &&
+          feature != PrivacyFeature.blockLocalInput;
+      final bits = config?.privacyAllowed ?? 0;
+      return _receiverToggle(
+        title,
+        Platform.isLinux ? 'Linux 暂不支持本机隐私控制。' : description,
+        value: supported && bits & feature.bit != 0,
+        onChanged: canApply && supported
+            ? (value) => onReceiverChanged(
+                config.withLanListener(
+                  privacyAllowed: value
+                      ? bits | feature.bit
+                      : bits & ~feature.bit,
+                ),
+              )
+            : null,
+      );
+    }
+
     return switch (section) {
       SettingsCategory.general => [
         _BackgroundSettings(
+          host: host,
           preventSleep: _row(
             '防止电脑休眠',
             NativeDesktop.supportsPreventSleep
@@ -337,7 +358,11 @@ class SettingsPage extends StatelessWidget {
             selector: const ['跟随被控', '自适应本机'],
           ),
           _toggle('极速刷新模式', '优先传输实时画面以降低延迟，开启后暂停静帧无损。', 'low_latency'),
-          _upcoming(PlannedFeature.localMute),
+          privacy(
+            PrivacyFeature.localMute,
+            '允许远控端静音本机扬声器',
+            '仅限已授予键鼠控制的会话。结束时恢复原静音状态，部分设备可能同时影响远端收听。',
+          ),
           _toggle(
             '本机播放被控声音',
             '获得音频授权后，被控端的声音将传输至本机播放。',
@@ -350,10 +375,37 @@ class SettingsPage extends StatelessWidget {
             'chroma_444',
             fallback: preferences.get<int>('quality') != 1,
           ),
-          _upcoming(PlannedFeature.virtualDisplay),
+          _toggle(
+            '连接时自动创建虚拟屏幕',
+            '获得控制权后，按本机窗口大小请求一块临时屏幕。需要被控端支持并允许。',
+            WorkspacePreferences.autoVirtualDisplayKey,
+          ),
+          _receiverToggle(
+            '允许远控端创建虚拟屏幕',
+            Platform.isLinux
+                ? 'Linux 暂不支持创建虚拟屏幕。'
+                : Platform.isWindows
+                ? '需要已签名的虚拟显示驱动和空闲输出。断开会话后自动移除。'
+                : '需要 macOS 14 或更高版本。断开会话后自动移除。',
+            value: !Platform.isLinux && (config?.allowVirtualDisplay ?? true),
+            onChanged: canApply && !Platform.isLinux
+                ? (value) => onReceiverChanged(
+                    config.withLanListener(allowVirtualDisplay: value),
+                  )
+                : null,
+          ),
         ]),
         _group('安全与交互', '远控期间的本地操作偏好', [
-          _upcoming(PlannedFeature.privacyScreen),
+          privacy(
+            PrivacyFeature.privacyScreen,
+            '允许远控端开启隐私屏',
+            '重新连接后可由对方开启。本机按 ${Platform.isMacOS ? "Cmd+Option+Ctrl+Esc" : "Ctrl+Alt+Shift+P"} 退出。',
+          ),
+          privacy(
+            PrivacyFeature.blockLocalInput,
+            '允许远控端禁用本地键鼠',
+            '为保证本机始终能通过热键退出，当前系统暂不支持。',
+          ),
           _toggle(
             '同步剪贴板',
             '聚焦时自动同步新文本（最多 1 MiB）。在 Windows 和 macOS 间可按需复制粘贴图片（最多 8 MiB）。',
@@ -1247,13 +1299,6 @@ class SettingsPage extends StatelessWidget {
 
   void _set(String field, Object value) =>
       onSave(preferences.withValue(field, value));
-
-  Widget _upcoming(PlannedFeature feature) => _row(
-    feature.label,
-    feature.description,
-    PlannedFeatureInfo(feature),
-    tag: feature.status,
-  );
 
   Widget _toggle(
     String title,

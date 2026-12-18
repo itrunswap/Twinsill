@@ -46,7 +46,7 @@ use zeroize::Zeroizing;
 const HOST_ACCOUNT: &str = "local-host-v2";
 const DIRECTORY_HOST_ACCOUNT: &str = "local-id-host-v1";
 const PROFILE_VERSION: u8 = 1;
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 4;
 
 // Keep successive connections to a profile ordered even when no Store is open
 // between callbacks. In-memory databases each get their own order book.
@@ -74,6 +74,60 @@ pub fn credential_write_token() -> u64 {
 #[cfg(test)]
 mod recent_tests {
     use super::*;
+
+    #[test]
+    fn upgrade_recent_macs_preserves_rows_and_manual_edits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for version in 0..=3 {
+            let dir = tempfile::tempdir()?;
+            let store = Store::open_in(dir.path())?;
+            let addr = "192.168.1.3:54015".parse()?;
+            let pin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".parse()?;
+            store.connected_secret_if_current(addr, pin, None, credential_write_token())?;
+            for table in ["lan_recent", "id_recent"] {
+                store.db.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN mac_address; ALTER TABLE {table} DROP COLUMN mac_manual;"))?;
+            }
+            store.db.pragma_update(None, "user_version", version)?;
+            drop(store);
+            let store = Store::open_in(dir.path())?;
+            assert_eq!(
+                store
+                    .db
+                    .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
+                SCHEMA_VERSION
+            );
+            assert!(store.directory_recent()?.is_empty());
+            assert_eq!(store.recent()?[0].mac_address, None);
+            let token = credential_write_token();
+            store.connected_secret_if_current(addr, pin, None, token)?;
+            let target = addr.to_string();
+            let observe = || {
+                store.update_connection_metadata(
+                    "",
+                    &target,
+                    pin,
+                    token,
+                    (None, None),
+                    Some("02:00:00:00:00:01".parse().unwrap()),
+                )
+            };
+            observe()?;
+            assert_eq!(
+                store.recent()?[0].mac_address.as_deref(),
+                Some("02:00:00:00:00:01")
+            );
+            store.set_device_mac("", &target, Some("02-00-00-00-00-AA".parse().unwrap()))?;
+            observe()?;
+            assert_eq!(
+                store.recent()?[0].mac_address.as_deref(),
+                Some("02:00:00:00:00:AA")
+            );
+            store.set_device_mac("", &target, None)?;
+            observe()?;
+            assert_eq!(store.recent()?[0].mac_address, None);
+        }
+        Ok(())
+    }
 
     #[test]
     fn versioned_reopens_skip_schema_work() -> Result<(), Box<dyn std::error::Error>> {
@@ -142,7 +196,14 @@ mod recent_tests {
                 }
             };
             let update = |pin, token, name, os| {
-                store.update_connection_metadata(server, &target, pin, token, Some(name), Some(os))
+                store.update_connection_metadata(
+                    server,
+                    &target,
+                    pin,
+                    token,
+                    (Some(name), Some(os)),
+                    None,
+                )
             };
             let first = credential_write_token();
             connect(old, first)?;
@@ -670,6 +731,8 @@ pub struct RecentDevice {
     pub host_name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub host_os: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mac_address: Option<String>,
     pub group: String,
     pub identity: String,
     pub remembered: bool,
@@ -919,6 +982,12 @@ impl Store {
              CREATE TABLE IF NOT EXISTS desktop_first_run (
                 id INTEGER PRIMARY KEY CHECK(id=1)
              );
+             CREATE TABLE IF NOT EXISTS desktop_virtual_display (
+                id INTEGER PRIMARY KEY CHECK(id=1), allowed INTEGER NOT NULL CHECK(allowed IN (0,1))
+             );
+             CREATE TABLE IF NOT EXISTS desktop_privacy (
+                id INTEGER PRIMARY KEY CHECK(id=1), allowed INTEGER NOT NULL CHECK(allowed BETWEEN 0 AND 7)
+             );
              CREATE TABLE IF NOT EXISTS desktop_file_changes (
                 id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL CHECK(enabled IN (0,1))
              );
@@ -1026,6 +1095,8 @@ impl Store {
              );",
         )?;
         for table in ["lan_recent", "id_recent"] {
+            ensure_column(db, table, "mac_address", "TEXT")?;
+            ensure_column(db, table, "mac_manual", "INTEGER NOT NULL DEFAULT 0")?;
             for column in ["host_name", "host_os"] {
                 ensure_column(db, table, column, "TEXT NOT NULL DEFAULT ''")?;
             }
@@ -1075,7 +1146,7 @@ impl Store {
 
     pub fn recent(&self) -> Result<Vec<RecentDevice>, StoreError> {
         let mut statement = self.db.prepare(
-            "SELECT endpoint, label, identity, remembered, connected_at, COALESCE(g.name,''), r.host_name, r.host_os
+            "SELECT endpoint, label, identity, remembered, connected_at, COALESCE(g.name,''), r.host_name, r.host_os, r.mac_address
              FROM lan_recent r LEFT JOIN recent_group g ON g.origin='' AND g.target=r.endpoint
              ORDER BY connected_at DESC, endpoint LIMIT 32",
         )?;
@@ -1099,6 +1170,7 @@ impl Store {
                 group: row.get(5)?,
                 host_name: row.get(6)?,
                 host_os: row.get(7)?,
+                mac_address: row.get(8)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -1264,13 +1336,40 @@ impl Store {
         Ok(Some(remembered))
     }
 
+    /// A manual correction (including clearing the address) takes precedence
+    /// over the host's automatically selected network interface.
+    pub fn set_device_mac(
+        &self,
+        origin: &str,
+        target: &str,
+        mac: Option<nexdesk_core::MacAddress>,
+    ) -> Result<(), StoreError> {
+        let mac = mac.map(|value| value.to_string());
+        let changed = if origin.is_empty() {
+            self.db.execute(
+                "UPDATE lan_recent SET mac_address=?2, mac_manual=1 WHERE endpoint=?1",
+                params![target, mac],
+            )?
+        } else {
+            self.db.execute(
+                "UPDATE id_recent SET mac_address=?3, mac_manual=1 WHERE origin=?1 AND device=?2",
+                params![origin, target, mac],
+            )?
+        };
+        if changed == 1 {
+            Ok(())
+        } else {
+            Err(StoreError::Invalid)
+        }
+    }
+
     pub fn update_recent_metadata(
         &self,
         addr: SocketAddr,
         host_name: Option<&str>,
         host_os: Option<&str>,
     ) -> Result<(), StoreError> {
-        self.write_recent_metadata("", &addr.to_string(), None, host_name, host_os)
+        self.write_recent_metadata("", &addr.to_string(), None, host_name, host_os, None)
     }
 
     /// An asynchronous viewer may only update the record it established.
@@ -1280,8 +1379,8 @@ impl Store {
         target: &str,
         identity: HostIdentity,
         token: u64,
-        host_name: Option<&str>,
-        host_os: Option<&str>,
+        host: (Option<&str>, Option<&str>),
+        mac: Option<nexdesk_core::MacAddress>,
     ) -> Result<(), StoreError> {
         let _guard = self.lock_credentials()?;
         let current = self
@@ -1294,7 +1393,7 @@ impl Store {
         if !current {
             return Ok(());
         }
-        self.write_recent_metadata(origin, target, Some(identity), host_name, host_os)
+        self.write_recent_metadata(origin, target, Some(identity), host.0, host.1, mac)
     }
 
     fn write_recent_metadata(
@@ -1304,23 +1403,27 @@ impl Store {
         identity: Option<HostIdentity>,
         host_name: Option<&str>,
         host_os: Option<&str>,
+        mac: Option<nexdesk_core::MacAddress>,
     ) -> Result<(), StoreError> {
+        let mac = mac.map(|value| value.to_string());
         let (name, os) = recent_metadata(host_name, host_os);
-        if name.is_none() && os.is_none() {
+        if name.is_none() && os.is_none() && mac.is_none() {
             return Ok(());
         }
         let identity = identity.map(|pin| pin.to_string());
         if origin.is_empty() {
             self.db.execute(
-                "UPDATE lan_recent SET host_name=COALESCE(?2,host_name), host_os=COALESCE(?3,host_os)
+                "UPDATE lan_recent SET host_name=COALESCE(?2,host_name), host_os=COALESCE(?3,host_os),
+                 mac_address=CASE WHEN mac_manual=0 THEN COALESCE(?5,mac_address) ELSE mac_address END
                  WHERE endpoint=?1 AND (?4 IS NULL OR identity=?4)",
-                params![target, name, os, identity],
+                params![target, name, os, identity, mac],
             )?;
         } else {
             self.db.execute(
-                "UPDATE id_recent SET host_name=COALESCE(?3,host_name), host_os=COALESCE(?4,host_os)
+                "UPDATE id_recent SET host_name=COALESCE(?3,host_name), host_os=COALESCE(?4,host_os),
+                 mac_address=CASE WHEN mac_manual=0 THEN COALESCE(?6,mac_address) ELSE mac_address END
                  WHERE origin=?1 AND device=?2 AND (?5 IS NULL OR identity=?5)",
-                params![origin, target, name, os, identity],
+                params![origin, target, name, os, identity, mac],
             )?;
         }
         Ok(())
