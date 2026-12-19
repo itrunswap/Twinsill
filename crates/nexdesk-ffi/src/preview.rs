@@ -1,22 +1,27 @@
+#[cfg(test)]
+use std::thread;
 use std::{
     collections::HashMap,
     ffi::c_void,
     net::SocketAddr,
     ptr,
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering::Relaxed},
+        Arc, Condvar, Mutex, MutexGuard, OnceLock,
+        atomic::{
+            AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize,
+            Ordering::{AcqRel, Acquire, Relaxed, Release},
+        },
     },
-    thread,
     time::{Duration, Instant},
 };
 
 use nexdesk_core::LanEndpoint;
 use nexdesk_media::PixelFrame;
 use nexdesk_session::{
-    SessionError, connect,
+    LanTrust, SessionError, connect,
     pairing::{AccessCode, HostIdentity, PairingError},
 };
+use nexdesk_store::{Store, credential_write_token};
 use tokio::sync::oneshot;
 
 use crate::desktop::DesktopContext;
@@ -38,7 +43,11 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) struct Viewer {
     id: u64,
+    refs: AtomicUsize,
+    disconnected: AtomicBool,
     callbacks: FrameCallbacks,
+    // Only explicit visibility votes participate. Key zero belongs to the legacy viewer API.
+    visibility: Mutex<HashMap<u64, bool>>,
     status: AtomicU32,
     latest: Mutex<Option<PublishedFrame>>,
     sharpness: AtomicU16,
@@ -59,50 +68,142 @@ struct FrameCallbacks {
     drained: Condvar,
 }
 
-#[derive(Default)]
-struct CallbackState {
-    // Opaque context. Only the registered foreign callback interprets it.
-    hook: Option<(FrameCallback, usize)>,
+struct Subscriber {
+    callback: FrameCallback,
+    // Only the foreign callback interprets the opaque context.
+    context: usize,
     in_flight: usize,
-    replacing: bool,
+    removing: bool,
+}
+
+impl Subscriber {
+    fn new(callback: FrameCallback, context: usize) -> Self {
+        Self {
+            callback,
+            context,
+            in_flight: 0,
+            removing: false,
+        }
+    }
+}
+
+struct CallbackState {
+    subscribers: HashMap<u64, Subscriber>,
+    next_token: u64,
     stopped: bool,
 }
 
-impl FrameCallbacks {
-    fn replace(&self, hook: Option<(FrameCallback, usize)>, stop: bool) {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut state = self
-            .drained
-            .wait_while(state, |s| s.replacing)
-            .unwrap_or_else(|e| e.into_inner());
-        state.replacing = true;
-        state.hook = None;
-        let mut state = self
-            .drained
-            .wait_while(state, |s| s.in_flight != 0)
-            .unwrap_or_else(|e| e.into_inner());
-        state.stopped |= stop;
-        if !state.stopped {
-            state.hook = hook;
+impl Default for CallbackState {
+    fn default() -> Self {
+        Self {
+            subscribers: HashMap::new(),
+            next_token: 1,
+            stopped: false,
         }
-        state.replacing = false;
+    }
+}
+
+impl FrameCallbacks {
+    fn lock(&self) -> MutexGuard<'_, CallbackState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn subscribe(&self, callback: FrameCallback, context: usize) -> u64 {
+        let mut state = self.lock();
+        let token = state.next_token;
+        if state.stopped || token == 0 {
+            return 0;
+        }
+        // Never reuse a token, even after its context has been released.
+        state.next_token = token.checked_add(1).unwrap_or(0);
+        state
+            .subscribers
+            .insert(token, Subscriber::new(callback, context));
+        token
+    }
+
+    fn unsubscribe(&self, token: u64) {
+        self.replace(token, None);
+    }
+
+    fn replace_legacy(&self, hook: Option<(FrameCallback, usize)>) {
+        self.replace(
+            0,
+            hook.map(|(callback, context)| Subscriber::new(callback, context)),
+        );
+    }
+
+    fn replace(&self, token: u64, replacement: Option<Subscriber>) {
+        // Concurrent writers to slot zero must drain each other's registrations
+        // in order. Waiting releases the mutex for producers and unrelated tokens.
+        let mut state = self
+            .drained
+            .wait_while(self.lock(), |s| {
+                token == 0
+                    && !s.stopped
+                    && s.subscribers.get(&token).is_some_and(|sub| sub.removing)
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(sub) = state.subscribers.get_mut(&token) {
+            sub.removing = true;
+            state = self
+                .drained
+                .wait_while(state, |s| {
+                    s.subscribers
+                        .get(&token)
+                        .is_some_and(|sub| sub.in_flight != 0)
+                })
+                .unwrap_or_else(|e| e.into_inner());
+            state.subscribers.remove(&token);
+            self.drained.notify_all();
+        }
+        if !state.stopped
+            && let Some(sub) = replacement
+        {
+            state.subscribers.insert(token, sub);
+        }
+    }
+
+    fn stop_all(&self) {
+        let mut state = self.lock();
+        state.stopped = true;
+        for sub in state.subscribers.values_mut() {
+            sub.removing = true;
+        }
+        let mut state = self
+            .drained
+            .wait_while(state, |s| {
+                s.subscribers.values().any(|sub| sub.in_flight != 0)
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        state.subscribers.clear();
         self.drained.notify_all();
     }
 
     fn notify(&self, id: u64) {
-        let (callback, context) = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(hook) = state.hook else { return };
-            state.in_flight += 1;
-            hook
+        let calls: Vec<_> = {
+            let mut state = self.lock();
+            state
+                .subscribers
+                .iter_mut()
+                .filter(|(_, sub)| !sub.removing)
+                .map(|(&token, sub)| {
+                    sub.in_flight += 1;
+                    (token, sub.callback, sub.context)
+                })
+                .collect()
         };
-        // SAFETY: Registration guarantees validity until replacement/stop drains this call.
-        // No registry, callback or frame mutex is held while entering foreign code.
-        unsafe { callback(id, ptr::with_exposed_provenance_mut(context)) };
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.in_flight -= 1;
-        if state.in_flight == 0 && state.replacing {
-            self.drained.notify_all();
+        for (token, callback, context) in calls {
+            // SAFETY: The token's drain pins its context until this call returns.
+            // No registry, callback or frame mutex is held across foreign code.
+            unsafe { callback(id, ptr::with_exposed_provenance_mut(context)) };
+            let mut state = self.lock();
+            if let Some(sub) = state.subscribers.get_mut(&token) {
+                sub.in_flight -= 1;
+                if sub.in_flight == 0 && sub.removing {
+                    self.drained.notify_all();
+                }
+            }
         }
     }
 }
@@ -174,6 +275,35 @@ pub extern "C" fn nexdesk_m2_viewers_full() -> bool {
 }
 
 impl Viewer {
+    pub(crate) fn update_visibility(&self, token: u64, visible: Option<bool>) -> bool {
+        let Some(desktop) = &self.desktop else {
+            return false;
+        };
+        // Serialize validation, mutation and publication so an old vote cannot
+        // arrive after unsubscribe. Never hold this lock across a callback drain.
+        let mut votes = self.visibility.lock().unwrap_or_else(|e| e.into_inner());
+        if self.disconnected.load(Acquire) {
+            return false;
+        }
+        if let Some(visible) = visible {
+            if token != 0
+                && self
+                    .callbacks
+                    .lock()
+                    .subscribers
+                    .get(&token)
+                    .is_none_or(|sub| sub.removing)
+            {
+                return false;
+            }
+            votes.insert(token, visible);
+        } else if votes.remove(&token).is_none() {
+            return false;
+        }
+        desktop.set_video_visible(votes.is_empty() || votes.values().any(|&v| v));
+        true
+    }
+
     pub(crate) fn create(
         desktop: Option<DesktopContext>,
         cancel: oneshot::Sender<()>,
@@ -189,7 +319,10 @@ impl Viewer {
         let id = NEXT_ID.fetch_add(1, Relaxed);
         let viewer = Arc::new(Self {
             id,
+            refs: AtomicUsize::new(1),
+            disconnected: AtomicBool::new(false),
             callbacks: FrameCallbacks::default(),
+            visibility: Mutex::default(),
             status: AtomicU32::new(CONNECTING),
             latest: Mutex::new(None),
             sharpness: AtomicU16::new(100),
@@ -221,13 +354,23 @@ impl Viewer {
         (backend, (micros > 0).then_some(micros as f64 / 1_000.0))
     }
 
+    fn record_render(&self, backend: u64, micros: u64) {
+        let previous = self.render.swap((backend << 32) | micros, Relaxed);
+        // Timing is sampled with media stats. Only backend changes need an immediate refresh.
+        if previous >> 32 != backend
+            && let Some(desktop) = &self.desktop
+        {
+            desktop.info_revision.changed();
+        }
+    }
+
     fn report_cpu_render(&self, sequence: u64, frame: &PixelFrame, started: Instant) {
         let elapsed = started.elapsed();
         // Keep the conversion cost when the engine requests the same cached
         // frame again. Record a sample immediately on switching to CPU.
         if mark_presented(self, sequence, frame) || self.render.load(Relaxed) >> 32 != 1 {
             let micros = elapsed.as_micros().clamp(1, u128::from(u32::MAX)) as u64;
-            self.render.store((1 << 32) | micros, Relaxed);
+            self.record_render(1, micros);
         }
     }
 
@@ -235,6 +378,13 @@ impl Viewer {
         let Ok(mut latest) = self.latest.lock() else {
             return false;
         };
+        if let Some(desktop) = &self.desktop
+            && latest.as_ref().is_none_or(|old| {
+                (old.frame.width, old.frame.height) != (frame.width, frame.height)
+            })
+        {
+            desktop.info_revision.changed();
+        }
         *latest = Some(PublishedFrame {
             sequence: self.revision.fetch_add(1, Relaxed) + 1,
             frame: Arc::new(frame),
@@ -247,7 +397,11 @@ impl Viewer {
     }
 
     pub(crate) fn set_status(&self, status: u32) {
-        self.status.store(status, Relaxed);
+        if self.status.swap(status, Relaxed) != status
+            && let Some(desktop) = &self.desktop
+        {
+            desktop.info_revision.changed();
+        }
     }
 
     pub(crate) fn status(&self) -> u32 {
@@ -255,8 +409,11 @@ impl Viewer {
     }
 
     pub(crate) fn clear(&self) {
-        if let Ok(mut latest) = self.latest.lock() {
-            *latest = None;
+        if let Ok(mut latest) = self.latest.lock()
+            && latest.take().is_some()
+            && let Some(desktop) = &self.desktop
+        {
+            desktop.info_revision.changed();
         }
     }
 }
@@ -305,39 +462,52 @@ pub unsafe extern "C" fn nexdesk_m1_connect(
         let Some((id, viewer)) = Viewer::create(None, cancel) else {
             return 0;
         };
-        if thread::Builder::new()
-            .name("nexdesk-viewer".into())
-            .spawn(move || run_viewer(viewer, address.socket_addr(), code, trusted, canceled))
-            .is_err()
-        {
+        let Ok(runtime) = crate::runtime() else {
             nexdesk_m1_disconnect(id);
             return 0;
-        }
+        };
+        runtime.spawn(async move {
+            let status = tokio::select! {
+                _ = canceled => STOPPED,
+                result = receive(&viewer, address.socket_addr(), code, trusted) => result,
+            };
+            viewer.set_status(status);
+            viewer.clear();
+        });
         id
     })
 }
 
-fn run_viewer(
-    viewer: Arc<Viewer>,
+pub(crate) async fn lan_trust(
     address: SocketAddr,
-    code: AccessCode,
-    trusted: Option<HostIdentity>,
-    canceled: oneshot::Receiver<()>,
-) {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build();
-    let status = match runtime {
-        Ok(runtime) => runtime.block_on(async {
-            tokio::select! {
-                _ = canceled => STOPPED,
-                result = receive(&viewer, address, code, trusted) => result,
-            }
-        }),
-        Err(_) => MEDIA_FAILED,
-    };
-    viewer.set_status(status);
-    viewer.clear();
+    identity: Option<HostIdentity>,
+) -> Result<LanTrust, SessionError> {
+    let min_pairing_version =
+        tokio::task::spawn_blocking(move || Store::open()?.min_pairing_version(address))
+            .await
+            .map_err(|_| SessionError::PairingStorage)?
+            .map_err(|_| SessionError::PairingStorage)?;
+    Ok(LanTrust {
+        identity,
+        min_pairing_version,
+    })
+}
+
+pub(crate) async fn record_pairing(
+    address: SocketAddr,
+    trust: LanTrust,
+    version: u8,
+    token: u64,
+) -> Result<(), SessionError> {
+    if version > trust.min_pairing_version {
+        tokio::task::spawn_blocking(move || {
+            Store::open()?.record_pairing_version(address, version, token)
+        })
+        .await
+        .map_err(|_| SessionError::PairingStorage)?
+        .map_err(|_| SessionError::PairingStorage)?;
+    }
+    Ok(())
 }
 
 async fn receive(
@@ -346,14 +516,25 @@ async fn receive(
     code: AccessCode,
     trusted: Option<HostIdentity>,
 ) -> u32 {
-    let mut session = match connect(address, code, trusted).await {
+    let token = credential_write_token();
+    let Ok(trust) = lan_trust(address, trusted).await else {
+        return MEDIA_FAILED;
+    };
+    let mut session = match connect(address, code, trust).await {
         Ok(session) => session,
         Err(SessionError::Pairing(PairingError::IdentityChanged)) => return HOST_CHANGED,
         Err(SessionError::Rejected | SessionError::Pairing(_)) => return REJECTED,
+        Err(SessionError::PairingDowngrade) => return crate::desktop::PAIRING_DOWNGRADE,
         Err(SessionError::Unreachable) => return UNREACHABLE,
         Err(SessionError::Busy) => return BUSY,
         Err(_) => return MEDIA_FAILED,
     };
+    if record_pairing(address, trust, session.pairing_version, token)
+        .await
+        .is_err()
+    {
+        return MEDIA_FAILED;
+    }
     let mut received = false;
     loop {
         match tokio::time::timeout(Duration::from_secs(8), session.view.next_frame()).await {
@@ -380,12 +561,56 @@ pub extern "C" fn nexdesk_m1_status(id: u64) -> u32 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nexdesk_m2_retain_viewer(id: u64) -> bool {
+    crate::ffi_guard(false, || {
+        let Some(viewer) = lookup(id) else {
+            return false;
+        };
+        viewer
+            .refs
+            .fetch_update(AcqRel, Acquire, |refs| {
+                if refs == 0 || viewer.disconnected.load(Acquire) {
+                    return None;
+                }
+                refs.checked_add(1)
+            })
+            .is_ok()
+            && !viewer.disconnected.load(Acquire)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nexdesk_m2_release_viewer(id: u64) -> bool {
+    crate::ffi_guard(false, || {
+        let Some(viewer) = lookup(id) else {
+            return false;
+        };
+        if viewer.refs.fetch_update(AcqRel, Acquire, |refs| {
+            if viewer.disconnected.load(Acquire) {
+                return None;
+            }
+            refs.checked_sub(1)
+        }) != Ok(1)
+        {
+            return false;
+        }
+        nexdesk_m1_disconnect(id);
+        true
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nexdesk_m1_disconnect(id: u64) {
     crate::ffi_guard((), || {
         let Some(viewer) = lookup(id) else { return };
+        let already_disconnected = viewer.disconnected.swap(true, AcqRel);
+        viewer.refs.store(0, Release);
         // Keep the entry discoverable until all callbacks drain: a concurrent
         // detach must observe the same barrier even when disconnect wins the race.
-        viewer.callbacks.replace(None, true);
+        viewer.callbacks.stop_all();
+        if already_disconnected {
+            return;
+        }
         if let Ok(mut registry) = viewers().lock() {
             registry.remove(&id);
         }
@@ -416,9 +641,43 @@ pub unsafe extern "C" fn nexdesk_m1_set_frame_callback(
         if let Some(viewer) = lookup(id) {
             viewer
                 .callbacks
-                .replace(callback.map(|f| (f, user_data.expose_provenance())), false);
+                .replace_legacy(callback.map(|f| (f, user_data.expose_provenance())));
         }
     });
+}
+
+/// # Safety
+/// The callback must be thread-safe and must not unwind or synchronously drain
+/// callbacks on this viewer. Keep its context alive until unsubscribe or stop returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nexdesk_m1_subscribe_frames(
+    id: u64,
+    callback: Option<FrameCallback>,
+    user_data: *mut c_void,
+) -> u64 {
+    crate::ffi_guard(0, || {
+        let (Some(viewer), Some(callback)) = (lookup(id), callback) else {
+            return 0;
+        };
+        if viewer.disconnected.load(Acquire) {
+            return 0;
+        }
+        viewer
+            .callbacks
+            .subscribe(callback, user_data.expose_provenance())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nexdesk_m1_unsubscribe_frames(id: u64, token: u64) {
+    crate::ffi_guard((), || {
+        if token != 0
+            && let Some(viewer) = lookup(id)
+        {
+            viewer.callbacks.unsubscribe(token);
+            viewer.update_visibility(token, None);
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -784,9 +1043,7 @@ unsafe fn report_gpu_render(
             // SAFETY: The raster callback still owns the corresponding Arc ref.
             let frame = unsafe { &*frame.cast::<PixelFrame>() };
             mark_presented(&viewer, sequence, frame);
-            viewer
-                .render
-                .store((backend << 32) | u64::from(render_us), Relaxed);
+            viewer.record_render(backend, u64::from(render_us));
         }
     });
 }
@@ -838,6 +1095,7 @@ pub extern "C" fn nexdesk_m1_set_sharpness(id: u64, percent: u16) -> bool {
 }
 
 fn mark_presented(viewer: &Viewer, sequence: u64, frame: &PixelFrame) -> bool {
+    // This metric counts distinct viewer revisions, never individual texture reads.
     let advanced = viewer.last_presented.fetch_max(sequence, Relaxed) < sequence;
     if advanced {
         viewer.presented.fetch_add(1, Relaxed);
@@ -913,7 +1171,7 @@ pub unsafe extern "C" fn nexdesk_m1_release_frame(frame: *const c_void) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Barrier, atomic::AtomicUsize, mpsc};
+    use std::sync::{Barrier, mpsc};
 
     #[test]
     fn registry_accepts_both_session_quotas_and_reuses_released_capacity() {
@@ -984,10 +1242,15 @@ mod tests {
                 let mut portable = std::mem::MaybeUninit::<PreviewFrame>::uninit();
                 let lease = nexdesk_m1_acquire_frame(id, portable.as_mut_ptr());
                 assert!(!lease.is_null());
+                let second = nexdesk_m1_acquire_frame(id, portable.as_mut_ptr());
+                assert!(!second.is_null());
                 let portable = portable.assume_init();
                 assert_eq!((portable.width, portable.height), (size.width, size.height));
-                assert_eq!(*portable.pixels.add(3), 255);
+                assert_eq!(nexdesk_m1_presented_frames(id), 1);
+                viewer.clear();
                 nexdesk_m1_release_frame(lease);
+                assert_eq!(*portable.pixels.add(3), 255);
+                nexdesk_m1_release_frame(second);
             }
             nexdesk_m1_disconnect(id);
         }
@@ -999,6 +1262,225 @@ mod tests {
         calls: AtomicUsize,
     }
 
+    impl CallbackProbe {
+        fn new() -> Self {
+            Self {
+                entered: Barrier::new(2),
+                finish: Barrier::new(2),
+                calls: AtomicUsize::default(),
+            }
+        }
+    }
+
+    unsafe extern "C" fn count_frame(_: u64, context: *mut c_void) {
+        // SAFETY: The tests keep their counters alive through the drain.
+        unsafe { &*context.cast::<AtomicUsize>() }.fetch_add(1, Relaxed);
+    }
+
+    #[test]
+    fn draining_one_subscription_keeps_other_callbacks_live() {
+        let (id, viewer) = Viewer::create(None, oneshot::channel().0).unwrap();
+        let probe = CallbackProbe::new();
+        let counter = AtomicUsize::default();
+        let (a, b) = thread::scope(|scope| {
+            // SAFETY: Both contexts outlive their subscriptions.
+            let a = scope.spawn(|| unsafe {
+                nexdesk_m1_subscribe_frames(
+                    id,
+                    Some(blocking_frame),
+                    ptr::from_ref(&probe).cast_mut().cast(),
+                )
+            });
+            // SAFETY: The counter is atomic and remains alive through unsubscribe.
+            let b = unsafe {
+                nexdesk_m1_subscribe_frames(
+                    id,
+                    Some(count_frame),
+                    ptr::from_ref(&counter).cast_mut().cast(),
+                )
+            };
+            (a.join().unwrap(), b)
+        });
+        assert!(a > 0 && b > 0 && a != b);
+        thread::scope(|scope| {
+            scope.spawn(|| viewer.callbacks.notify(id));
+            probe.entered.wait();
+            let remove = scope.spawn(|| nexdesk_m1_unsubscribe_frames(id, a));
+            let draining = wait_for_removal(&viewer, a);
+            let before = counter.load(Relaxed);
+            if draining {
+                viewer.callbacks.notify(id);
+            }
+            let received = counter.load(Relaxed) - before;
+            let early = remove.is_finished();
+            probe.finish.wait();
+            assert!(draining && !early);
+            assert_eq!(received, 1);
+        });
+        assert_eq!(probe.calls.load(Relaxed), 1);
+        assert_eq!(counter.load(Relaxed), 2);
+        // The legacy slot may coexist with B and only clears itself.
+        let legacy = AtomicUsize::default();
+        // SAFETY: The counter stays in scope until slot zero is drained.
+        unsafe {
+            nexdesk_m1_set_frame_callback(
+                id,
+                Some(count_frame),
+                ptr::from_ref(&legacy).cast_mut().cast(),
+            );
+            nexdesk_m1_unsubscribe_frames(id, 0);
+            viewer.callbacks.notify(id);
+            nexdesk_m1_set_frame_callback(id, None, ptr::null_mut());
+        }
+        viewer.callbacks.notify(id);
+        assert_eq!(legacy.load(Relaxed), 1);
+        assert_eq!(counter.load(Relaxed), 4);
+        nexdesk_m1_unsubscribe_frames(id, b);
+        viewer.callbacks.notify(id);
+        assert_eq!(counter.load(Relaxed), 4);
+        nexdesk_m1_stop(id);
+    }
+
+    #[test]
+    fn idle_token_detaches_during_another_callback_but_force_stop_waits() {
+        let (tx, mut cancelled) = oneshot::channel();
+        let (id, viewer) = Viewer::create(None, tx).unwrap();
+        assert!(nexdesk_m2_retain_viewer(id));
+        let probe = CallbackProbe::new();
+        // SAFETY: The probe remains live until the disconnect has drained the callback.
+        let busy = unsafe {
+            nexdesk_m1_subscribe_frames(
+                id,
+                Some(blocking_frame),
+                ptr::from_ref(&probe).cast_mut().cast(),
+            )
+        };
+        assert_ne!(busy, 0);
+        thread::scope(|scope| {
+            scope.spawn(|| viewer.callbacks.notify(id));
+            probe.entered.wait();
+            // Register after the snapshot so the second token has no pending call.
+            // SAFETY: The atomic counter also lives until all threads finish.
+            let idle = unsafe {
+                nexdesk_m1_subscribe_frames(
+                    id,
+                    Some(count_frame),
+                    ptr::from_ref(&probe.calls).cast_mut().cast(),
+                )
+            };
+            let (done, completed) = mpsc::channel();
+            scope.spawn(move || {
+                nexdesk_m1_unsubscribe_frames(id, idle);
+                done.send(()).unwrap();
+            });
+            let detached = completed.recv_timeout(Duration::from_secs(5)).is_ok();
+            let stop = scope.spawn(|| nexdesk_m1_stop(id));
+            let draining = wait_for_removal(&viewer, busy);
+            let early = stop.is_finished();
+            let retained = nexdesk_m2_retain_viewer(id);
+            probe.finish.wait();
+            assert!(idle != 0 && detached);
+            assert!(draining && !early && !retained);
+        });
+        assert_eq!(viewer.refs.load(Acquire), 0);
+        assert!(lookup(id).is_none());
+        assert_eq!(cancelled.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn only_last_release_disconnects_and_a_closed_viewer_cannot_be_retained() {
+        let (tx, mut cancelled) = oneshot::channel();
+        let (id, viewer) = Viewer::create(None, tx).unwrap();
+        viewer.set_status(STREAMING);
+        assert!(nexdesk_m2_retain_viewer(id));
+        assert_eq!(viewer.refs.load(Acquire), 2);
+        assert!(!nexdesk_m2_release_viewer(id));
+        assert_eq!(nexdesk_m1_status(id), STREAMING);
+        assert_eq!(
+            cancelled.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
+        assert!(nexdesk_m2_release_viewer(id));
+        assert_eq!(cancelled.try_recv(), Ok(()));
+        assert!(lookup(id).is_none());
+        assert_eq!(viewer.refs.load(Acquire), 0);
+        assert!(!nexdesk_m2_retain_viewer(id));
+        assert!(!nexdesk_m2_release_viewer(id));
+    }
+
+    #[test]
+    fn concurrent_owners_have_exactly_one_final_release() {
+        let (id, _) = Viewer::create(None, oneshot::channel().0).unwrap();
+        let start = Barrier::new(9);
+        let last = AtomicUsize::default();
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let retained = nexdesk_m2_retain_viewer(id);
+                    start.wait();
+                    assert!(retained);
+                    if nexdesk_m2_release_viewer(id) {
+                        last.fetch_add(1, Relaxed);
+                    }
+                });
+            }
+            start.wait();
+            if nexdesk_m2_release_viewer(id) {
+                last.fetch_add(1, Relaxed);
+            }
+        });
+        assert_eq!(last.load(Relaxed), 1);
+        assert!(lookup(id).is_none());
+    }
+
+    #[test]
+    fn visibility_combines_votes_and_removes_them_with_each_subscription() {
+        use crate::desktop::{
+            nexdesk_m2_subscription_visible as vote, nexdesk_m2_video_visible as legacy,
+        };
+        let (context, visible, releases) = DesktopContext::for_visibility_test();
+        let (id, _) = Viewer::create(Some(context), oneshot::channel().0).unwrap();
+        let counter = AtomicUsize::default();
+        // SAFETY: The counter lives until both tokens are drained.
+        let subscribe = || unsafe {
+            nexdesk_m1_subscribe_frames(
+                id,
+                Some(count_frame),
+                ptr::from_ref(&counter).cast_mut().cast(),
+            )
+        };
+        let (a, b) = (subscribe(), subscribe());
+        assert!(*visible.borrow());
+        assert!(!vote(id, 0, true));
+        assert!(vote(id, b, true));
+        assert!(vote(id, a, false));
+        assert!(*visible.borrow());
+        assert_eq!(*releases.borrow(), 0);
+        assert!(vote(id, b, false));
+        assert!(!*visible.borrow());
+        assert_eq!(*releases.borrow(), 1);
+        assert!(vote(id, b, true));
+        nexdesk_m1_unsubscribe_frames(id, b);
+        assert!(!*visible.borrow());
+        assert_eq!(*releases.borrow(), 2);
+        assert!(!vote(id, b, true));
+        nexdesk_m1_unsubscribe_frames(id, a);
+        assert!(*visible.borrow());
+
+        let c = subscribe();
+        assert!(legacy(id, false));
+        assert!(!*visible.borrow());
+        assert!(vote(id, c, true));
+        assert!(*visible.borrow());
+        assert!(legacy(id, true));
+        assert!(vote(id, c, false));
+        assert!(*visible.borrow());
+        assert!(legacy(id, false));
+        nexdesk_m1_unsubscribe_frames(id, c);
+        assert!(!*visible.borrow());
+        nexdesk_m1_disconnect(id);
+    }
+
     unsafe extern "C" fn blocking_frame(id: u64, context: *mut c_void) {
         // SAFETY: The test owns this probe through the synchronous drain.
         let probe = unsafe { &*context.cast::<CallbackProbe>() };
@@ -1008,16 +1490,29 @@ mod tests {
         probe.finish.wait();
     }
 
+    fn wait_for_removal(viewer: &Viewer, token: u64) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if viewer
+                .callbacks
+                .lock()
+                .subscribers
+                .get(&token)
+                .is_some_and(|sub| sub.removing)
+            {
+                return true;
+            }
+            thread::yield_now();
+        }
+        false
+    }
+
     #[test]
     fn detach_and_stop_drain_callbacks_before_the_foreign_context_can_drop() {
         for stop in [false, true] {
             let (tx, _rx) = oneshot::channel();
             let (id, viewer) = Viewer::create(None, tx).unwrap();
-            let probe = CallbackProbe {
-                entered: Barrier::new(2),
-                finish: Barrier::new(2),
-                calls: AtomicUsize::default(),
-            };
+            let probe = CallbackProbe::new();
             // SAFETY: All threads finish before this stack allocation goes out of scope.
             unsafe {
                 nexdesk_m1_set_frame_callback(
@@ -1040,13 +1535,7 @@ mod tests {
                     done.send(()).unwrap();
                 });
                 // The test does not unblock until the remover has actually disarmed the hook.
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                while !viewer.callbacks.state.lock().unwrap().replacing
-                    && std::time::Instant::now() < deadline
-                {
-                    thread::yield_now();
-                }
-                let draining = viewer.callbacks.state.lock().unwrap().replacing;
+                let draining = wait_for_removal(&viewer, 0);
                 let returned_early = completed.try_recv().is_ok();
                 probe.finish.wait();
                 assert!(draining && !returned_early);
@@ -1054,8 +1543,8 @@ mod tests {
             });
             if stop {
                 // A producer or registration that looked up the viewer before stop cannot rearm it.
-                viewer.callbacks.replace(Some((blocking_frame, 0)), false);
-                assert!(viewer.callbacks.state.lock().unwrap().hook.is_none());
+                viewer.callbacks.replace_legacy(Some((blocking_frame, 0)));
+                assert!(viewer.callbacks.lock().subscribers.is_empty());
             }
             viewer.callbacks.notify(id);
             assert_eq!(probe.calls.load(Relaxed), 1);

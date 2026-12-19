@@ -121,6 +121,12 @@ impl Quality {
             && self.max_mbps.is_none_or(|rate| (1..=80).contains(&rate))
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn macos_capture_limit(self, refresh: Option<u16>, low_power: bool) -> u16 {
+        let high_rate = self.fps >= 120 && !low_power && self.max_mbps.is_none_or(|mbps| mbps >= 4);
+        refresh.unwrap_or(60).min(if high_rate { 120 } else { 60 })
+    }
+
     pub(crate) fn at_capture_limit(self, limit: u16) -> Self {
         let limit = limit.clamp(10, Self::MAX_FPS);
         Self {
@@ -189,6 +195,20 @@ impl Quality {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_high_refresh_requires_requested_rate_display_power_and_bandwidth() {
+        let mut q = Quality::new(Preset::Clear, 120);
+        assert_eq!(q.macos_capture_limit(Some(144), false), 120);
+        assert_eq!(q.macos_capture_limit(Some(60), false), 60);
+        assert_eq!(q.macos_capture_limit(None, false), 60);
+        assert_eq!(q.macos_capture_limit(Some(120), true), 60);
+        q.max_mbps = Some(3);
+        assert_eq!(q.macos_capture_limit(Some(120), false), 60);
+        q.max_mbps = None;
+        q.fps = 0;
+        assert_eq!(q.macos_capture_limit(Some(120), false), 60);
+    }
 
     #[test]
     fn true_color_defaults_to_the_preset_and_preserves_an_explicit_choice() {

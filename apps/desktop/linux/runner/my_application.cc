@@ -285,9 +285,6 @@ class SessionWindows {
     SessionWindows* owner;
     gint64 id;
     FlMethodChannel* channel;
-    bool docking = false;
-    bool docked = false;
-    guint64 dock_request = 0;
     bool ready = false;
   };
 
@@ -387,6 +384,11 @@ class SessionWindows {
       Forward(child->channel, call, fl_value_get_list_value(args, 2));
     } else if (g_strcmp0(name, "imeSettings") == 0 || g_strcmp0(name, "savePasswords") == 0) {
       respond(call, self->UpdateSetting(name, args));
+    } else if (g_strcmp0(name, "removeTab") == 0) {
+      // The home engine has already force-disconnected this viewer.
+      const auto window = self->windows_.find(session_id(args));
+      if (window != self->windows_.end()) CloseLater(GTK_WIDGET(window->second));
+      respond(call, window != self->windows_.end());
     } else if (g_strcmp0(name, "focus") == 0 ||
                g_strcmp0(name, "requestClose") == 0) {
       respond(call, self->Focus(session_id(args), g_strcmp0(name, "requestClose") == 0));
@@ -406,37 +408,6 @@ class SessionWindows {
         SendSetting(child, "savePasswords", child->owner->save_passwords_.get());
       }
       respond(call, true);
-      return;
-    }
-    if (g_strcmp0(name, "fitFrame") == 0) {
-      GtkWindow* window = GTK_WINDOW(data);
-      FlValue* dims = fl_method_call_get_args(call);
-      if (!dims || fl_value_get_type(dims) != FL_VALUE_TYPE_LIST || fl_value_get_length(dims) != 2) {
-        respond(call, false);
-        return;
-      }
-      const auto w = session_id(fl_value_get_list_value(dims, 0));
-      const auto h = session_id(fl_value_get_list_value(dims, 1));
-      GdkWindow* native = gtk_widget_get_window(GTK_WIDGET(window));
-      auto* screen = native ? gdk_display_get_monitor_at_window(gdk_window_get_display(native), native) : nullptr;
-      if (!screen || w < 1 || w > 8192 || h < 1 || h > 8192 || (gdk_window_get_state(native) & GDK_WINDOW_STATE_FULLSCREEN)) {
-        respond(call, false);
-        return;
-      }
-      GdkRectangle work{}, frame{};
-      gdk_monitor_get_workarea(screen, &work);
-      gdk_window_get_frame_extents(native, &frame);
-      gint current_w, current_h;
-      gtk_window_get_size(window, &current_w, &current_h);
-      const double scale = gtk_widget_get_scale_factor(GTK_WIDGET(window));
-      const double width = w / scale, height = h / scale;
-      const double factor = MIN(1.0, MIN((work.width - MAX(0, frame.width-current_w)) / width,
-                                         (work.height - MAX(0, frame.height-current_h)) / height));
-      if (factor > 0) {
-        gtk_window_unmaximize(window);
-        gtk_window_resize(window, MAX(1, static_cast<int>(width*factor)), MAX(1, static_cast<int>(height*factor)));
-      }
-      respond(call, factor > 0);
       return;
     }
     if (g_strcmp0(name, "minimize") == 0) {
@@ -462,56 +433,23 @@ class SessionWindows {
       Forward(child->owner->channel_, call, fl_method_call_get_args(call));
       return;
     }
-    const bool query = g_strcmp0(name, "dockStatus") == 0;
-    if (query || g_strcmp0(name, "dock") == 0) {
-      if (query && (!child->docking || child->docked)) {
-        respond(call, child->docked);
-        return;
-      }
+    const bool pin = g_strcmp0(name, "pinToWall") == 0;
+    if (pin || g_strcmp0(name, "viewerEnded") == 0) {
       auto* args = fl_method_call_get_args(call);
-      if (!args || fl_value_get_type(args) != FL_VALUE_TYPE_LIST ||
-          fl_value_get_length(args) < 2 || fl_value_get_length(args) > 4 ||
-          (!query && child->docking) || child->owner->closing_) {
+      if (!child->owner || child->owner->closing_ || session_id(args) != child->id) {
         respond(call, false);
         return;
       }
-      g_autoptr(FlValue) offer = fl_value_new_list();
-      fl_value_append_take(offer, fl_value_new_int(child->id));
-      for (size_t i = 0; i < fl_value_get_length(args); ++i) {
-        fl_value_append(offer, fl_value_get_list_value(args, i));
-      }
-      child->docking = true;
-      struct Pending { GtkWidget* window; FlMethodCall* call; guint64 serial; };
-      auto* pending = new Pending{GTK_WIDGET(g_object_ref(data)), FL_METHOD_CALL(g_object_ref(call)),
-                                  ++child->dock_request};
-      fl_method_channel_invoke_method(child->owner->channel_, query ? "dockStatus" : "acceptDock", offer, nullptr,
-          [](GObject* source, GAsyncResult* result, gpointer context) {
-            auto* request = static_cast<Pending*>(context);
-            auto* entry = static_cast<Child*>(
-                g_object_get_data(G_OBJECT(request->window), "nexdesk-session-child"));
-            g_autoptr(FlMethodResponse) response = fl_method_channel_invoke_method_finish(
-                FL_METHOD_CHANNEL(source), result, nullptr);
-            auto* value = response ? fl_method_response_get_result(response, nullptr) : nullptr;
-            if (entry && entry->owner && entry->dock_request != request->serial) {
-              respond(request->call, false);
-            } else if (entry && entry->owner) {
-              entry->docked = value && fl_value_get_type(value) == FL_VALUE_TYPE_BOOL &&
-                              fl_value_get_bool(value);
-              entry->docking = entry->docked;
-              respond(request->call, entry->docked);
-              if (entry->docked) CloseLater(request->window);
-            }
-            g_object_unref(request->call);
-            g_object_unref(request->window);
-            delete request;
-          }, pending);
+      if (pin) gtk_window_present(child->owner->home_);
+      Forward(child->owner->channel_, call, args);
       return;
-    } else if (g_strcmp0(name, "close") != 0) {
+    }
+    if (g_strcmp0(name, "close") != 0) {
       fl_method_call_respond_not_implemented(call, nullptr);
       return;
     }
-    respond(call, !child->docking);
-    if (!child->docking) CloseLater(GTK_WIDGET(data));
+    respond(call, true);
+    CloseLater(GTK_WIDGET(data));
   }
 
   static void CloseLater(GtkWidget* data) {
@@ -537,15 +475,9 @@ class SessionWindows {
     fl_method_channel_set_method_call_handler(child->channel, nullptr, nullptr, nullptr);
     owner->windows_.erase(child->id);
     if (!owner->closing_) {
-      if (child->docked) {
-        gtk_widget_show(GTK_WIDGET(owner->home_));
-        gtk_window_deiconify(owner->home_);
-        gtk_window_present(owner->home_);
-      } else {
-        g_autoptr(FlValue) id = fl_value_new_int(child->id);
-        fl_method_channel_invoke_method(owner->channel_, "closed", id,
-                                        nullptr, nullptr, nullptr);
-      }
+      g_autoptr(FlValue) id = fl_value_new_int(child->id);
+      fl_method_channel_invoke_method(owner->channel_, "closed", id,
+                                      nullptr, nullptr, nullptr);
     }
   }
 

@@ -10,6 +10,10 @@ mod desktop_capture;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 #[allow(unsafe_code)]
 mod event_capture;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub use event_capture::prefer_private_capture;
+#[cfg(target_os = "macos")]
+pub use event_capture::private_capture_ready;
 mod h264;
 #[cfg(all(target_os = "macos", feature = "webrtc"))]
 #[allow(unsafe_code)]

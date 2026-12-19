@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -14,6 +16,7 @@ import 'package:twinsill_desktop/lan/session_screen.dart';
 import 'package:twinsill_desktop/lan/session_window.dart';
 import 'package:twinsill_desktop/preview/native_preview.dart';
 import 'package:twinsill_desktop/session/session_display_controller.dart';
+import 'package:twinsill_desktop/session/session_clipboard.dart';
 import 'package:twinsill_desktop/session/session_file_overlay.dart';
 import 'package:twinsill_desktop/session/transfer_mini_pill.dart';
 import 'package:twinsill_desktop/transfer/dual_pane_file_browser.dart';
@@ -44,14 +47,16 @@ Future<void> _nativeEvent(WidgetTester tester, String method, Object? args) =>
     );
 
 void main() {
+  late String selectedPath;
   setUp(() {
+    selectedPath = r'C:\sample.txt';
     useEmbeddedWall();
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(
           _texture,
           (call) async => switch (call.method) {
             'selectDirectory' => r'C:\Other',
-            'selectFiles' => [r'C:\sample.txt'],
+            'selectFiles' => [selectedPath],
             'defaultDownloadDirectory' => r'C:\Downloads',
             _ => null,
           },
@@ -103,8 +108,7 @@ void main() {
                   files: files,
                   transfers: center,
                   devices: const [_centerDevice],
-                  connectAddress: (_) async => null,
-                  connectDevice: (device, {required openWindow}) async {
+                  connectDevice: (device, {required openWindow, batch}) async {
                     expect(openWindow, isTrue);
                     final existing = files.sessionFor(recentTarget(device));
                     if (existing != null) {
@@ -172,8 +176,9 @@ void main() {
   );
 
   testWidgets(
-    'a denied file-only connection can be retried for the same device',
+    'a delivery retries with a fresh manifest and never uses a manager grant',
     (tester) async {
+      selectedPath = File('pubspec.yaml').absolute.path;
       final backend = _FileBackend()..grant = 0;
       final native = _FileOnlyDesktop(backend)..recent = [_recentJson];
       await tester.binding.setSurfaceSize(const Size(1060, 700));
@@ -197,19 +202,36 @@ void main() {
 
       await tester.tap(find.text('添加文件'));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('file-center-mode-address')));
-      await tester.pumpAndSettle();
       final input = find.byKey(const ValueKey('file-center-target'));
       final send = find.byKey(const ValueKey('file-center-confirm-send'));
-      await tester.enterText(input, '192.168.0.7:53980');
+      await tester.tap(
+        find.byKey(ValueKey(('file-center-select', _centerDevice.target))),
+      );
+      await tester.enterText(input, '192.168.0.7：53980');
       await tester.pumpAndSettle();
+      expect(find.text('1 项 → 1 台设备'), findsOneWidget);
+      expect(find.text('已匹配下方勾选设备，发送时自动去重'), findsOneWidget);
+      expect(find.byType(NdDeviceCollection), findsOneWidget);
+      expect(find.byType(NdViewModeToggle), findsOneWidget);
 
       Future<void> connect() async {
         await tester.ensureVisible(send);
         await tester.tap(send);
+        for (
+          var i = 0;
+          i < 5 &&
+              find
+                  .byKey(const ValueKey('connection-password'))
+                  .evaluate()
+                  .isEmpty;
+          i++
+        ) {
+          await tester.runAsync(() => File(selectedPath).readAsString());
+          await tester.pump();
+        }
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 300));
-        expect(find.text('将请求文件传输权限'), findsOneWidget);
+        expect(find.text('仅请求对方接收所选文件或文件夹'), findsOneWidget);
         await tester.enterText(
           find.byKey(const ValueKey('connection-password')),
           'A1b2C3',
@@ -223,6 +245,13 @@ void main() {
 
       await connect();
       expect(native.requestedVideo, isFalse);
+      expect(
+        native.requestedCapabilities,
+        CollaborationCapability.fileDrop.bit,
+      );
+      expect(native.manifest, [
+        ('pubspec.yaml', File(selectedPath).lengthSync()),
+      ]);
       expect(native.connections, 1);
       expect(find.text('被控端尚未授权文件传输。'), findsOneWidget);
       expect(
@@ -235,29 +264,92 @@ void main() {
       backend.grant = _read;
       await connect();
       expect(native.connections, 2);
-      expect(files.sessions.single.capabilities, _read);
-      expect(find.text('接收设备尚未授权写入文件。'), findsOneWidget);
+      expect(files.sessions, isEmpty);
       expect(
         backend.requests.where((item) => item['operation'] == 'upload_path'),
         isEmpty,
       );
       expect(find.byType(DualPaneFileBrowser), findsNothing);
 
-      backend.grant = _read | _write;
-      await tester.pump(TransferCenter.pollInterval);
-      await tester.enterText(input, _target.label);
-      await tester.pumpAndSettle();
-      await tester.ensureVisible(send);
-      await tester.tap(send);
-      await tester.pumpAndSettle();
-      expect(native.connections, 2);
+      backend.grant = CollaborationCapability.fileDrop.bit;
+      await connect();
+      expect(native.connections, 3);
+      expect(native.endpoints, List.filled(3, _centerDevice.target));
       expect(
         backend.requests.where((item) => item['operation'] == 'upload_path'),
-        [containsPair('path', r'C:\sample.txt')],
+        [containsPair('path', selectedPath)],
       );
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  testWidgets('a bare IP does not borrow the saved password for another port', (
+    tester,
+  ) async {
+    selectedPath = File('pubspec.yaml').absolute.path;
+    final backend = _FileBackend()..grant = 0;
+    final native = _FileOnlyDesktop(backend)
+      ..recent = [
+        {
+          ..._recentJson,
+          'port': 60000,
+          'endpoint': '192.168.0.7:60000',
+          'remembered': true,
+        },
+      ];
+    await tester.binding.setSurfaceSize(const Size(1060, 700));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (_, child) => NdToastOverlay(child: child!),
+        home: AppShell(
+          validator: _LanValidator(),
+          desktop: native,
+          defaultDirectory: '',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('workspace-nav-transfer')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('添加文件'));
+    await tester.pumpAndSettle();
+    final saved = sessionTarget(null, '192.168.0.7', 60000);
+    final tile = find.byKey(ValueKey(('file-center-select', saved)));
+    await tester.tap(tile);
+    await tester.enterText(
+      find.byKey(const ValueKey('file-center-target')),
+      '192.168.0.7',
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('1 项 → 2 台设备'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('file-center-confirm-send')));
+    final password = find.byKey(const ValueKey('connection-password'));
+    for (var i = 0; i < 30 && password.evaluate().isEmpty; i++) {
+      await tester.runAsync(() => File(selectedPath).readAsString());
+      await tester.pump(const Duration(milliseconds: 150));
+    }
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(native.endpoints, [saved]);
+    expect(native.stored, [true]);
+    expect(password, findsOneWidget);
+    backend.grant = CollaborationCapability.fileDrop.bit;
+    await tester.enterText(password, 'A1b2C3');
+    await tester.pump();
+    await tester.tap(find.text('确认连接'));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pumpAndSettle();
+    expect(native.endpoints, [saved, _centerDevice.target]);
+    expect(native.stored, [true, false]);
+    expect(
+      backend.requests.where((r) => r['operation'] == 'upload_path'),
+      hasLength(1),
+    );
+    expect(tester.widget<Semantics>(tile).properties.selected, isTrue);
+    expect(find.text('1 项 → 1 台设备'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets('only the window requesting files shows the viewer limit', (
     tester,
@@ -350,6 +442,7 @@ void main() {
   ) async {
     final backend = _FileBackend()..grant = _read | _write;
     final native = _FileOnlyDesktop(backend)
+      ..info = const DesktopInfo(identity: 'verified')
       ..companionViewer = 17
       ..recent = [
         {
@@ -399,8 +492,9 @@ void main() {
     );
     await tester.tap(find.byKey(const ValueKey('workspace-nav-devices')));
     await tester.pumpAndSettle();
-    tester.widget<DevicesPage>(find.byType(DevicesPage)).host!.directoryDevice =
-        '123456789';
+    tester.widget<DevicesPage>(find.byType(DevicesPage)).host!
+      ..directoryStatus = 'online'
+      ..directoryDevice = '123456789';
     await tester.tap(find.text(_target.label));
     await tester.pumpAndSettle();
     final files = find.descendant(
@@ -427,8 +521,9 @@ void main() {
     await tester.tap(files);
     await tester.pumpAndSettle();
     expect(native.companionRequests, [7, 7]);
-    expect(find.byKey(const ValueKey('connection-password')), findsOneWidget);
-    expect(find.textContaining('无法建立独立文件连接'), findsNothing);
+    expect(native.connections, 0);
+    expect(find.byKey(const ValueKey('connection-password')), findsNothing);
+    expect(find.textContaining('无法建立独立文件连接'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -482,8 +577,7 @@ void main() {
                     writable: false,
                   ),
                 ],
-                connectDevice: (_, {required openWindow}) async => null,
-                connectAddress: (_) async => null,
+                connectDevice: (_, {required openWindow, batch}) async => null,
               ),
             ),
           ),
@@ -542,7 +636,7 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        expect(find.text('全盘访问 · 仅只读'), findsOneWidget);
+        expect(find.text('可用目录 · 只读'), findsOneWidget);
         expect(find.byTooltip(r'管理 C:\'), findsNothing);
         await tester.tap(find.text(r'C:\'));
         await tester.pumpAndSettle();
@@ -550,6 +644,9 @@ void main() {
         expect(name, findsOneWidget);
         expect(find.byTooltip('管理 远端样本.txt'), findsNothing);
         capabilities.value |= _write;
+        await tester.pumpAndSettle();
+        expect(find.byTooltip('管理 远端样本.txt'), findsNothing);
+        capabilities.value |= 0x100;
         await tester.pumpAndSettle();
         await tester.tap(name);
         await tester.pumpAndSettle();
@@ -579,6 +676,9 @@ void main() {
           await tester.tap(find.text('删除'));
           await tester.pumpAndSettle();
           expect(find.text('删除远端文件？'), findsOneWidget);
+          expect(find.textContaining('目标设备  ${_target.label}'), findsOneWidget);
+          expect(find.text(r'目标路径  C:\重命名后.txt'), findsOneWidget);
+          expect(find.textContaining('永久删除 1 个文件，无法恢复'), findsOneWidget);
           expect(
             tester
                 .widget<NdButton>(find.widgetWithText(NdButton, '删除'))
@@ -620,7 +720,8 @@ void main() {
   testWidgets(
     'batch picker includes files and folders and applies one policy to the chosen devices',
     (tester) async {
-      final backend = _FileBackend()..grant = _read | _write;
+      final backend = _FileBackend()
+        ..grant = CollaborationCapability.fileDrop.bit;
       final native = MenuDesktopFixture(collaboration: backend);
       final center = TransferCenter.withTransport(
         backend.request,
@@ -643,6 +744,7 @@ void main() {
             displayName: target.label,
             videoEnabled: false,
           ),
+          delivery: true,
         );
       }
       await tester.binding.setSurfaceSize(const Size(1060, 760));
@@ -668,11 +770,15 @@ void main() {
                       writable: true,
                     ),
                 ],
-                connectDevice: (device, {required openWindow}) async {
+                connectDevice: (device, {required openWindow, batch}) async {
                   expect(openWindow, isFalse);
-                  return files.sessionFor(recentTarget(device));
+                  expect(batch?.paths.length, 2);
+                  expect(batch?.conflict, 'skip');
+                  expect(files.sessionFor(recentTarget(device)), isNull);
+                  return files.sessions.singleWhere(
+                    (s) => s.target == recentTarget(device),
+                  );
                 },
-                connectAddress: (_) async => null,
               ),
             ),
           ),
@@ -680,7 +786,7 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.text('添加文件'));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('添加文件夹'));
+        await tester.tap(find.widgetWithText(NdButton, '文件夹'));
         await tester.pumpAndSettle();
         expect(find.text('sample.txt'), findsOneWidget);
         expect(find.text('Other'), findsOneWidget);
@@ -691,7 +797,7 @@ void main() {
         await tester.tap(remove);
         await tester.pumpAndSettle();
         expect(find.text('sample.txt'), findsNothing);
-        await tester.tap(find.text('添加文件'));
+        await tester.tap(find.widgetWithText(NdButton, '文件'));
         await tester.pumpAndSettle();
         final recipients = [
           for (final device
@@ -899,7 +1005,7 @@ void main() {
           tester.getCenter(find.text('主控端')).dy,
           lessThan(tester.getCenter(find.text('测试设备')).dy),
         );
-        expect(find.text('共享目录 · 仅只读'), findsOneWidget);
+        expect(find.text('共享目录 · 只读'), findsOneWidget);
         Finder tool(String label) => find.byWidgetPredicate(
           (widget) => widget is NdIconButton && widget.tooltip == label,
         );
@@ -923,6 +1029,88 @@ void main() {
         expect(tester.takeException(), isNull);
       } finally {
         await tester.pumpWidget(const SizedBox.shrink());
+        center.dispose();
+      }
+    },
+  );
+
+  testWidgets(
+    'approved quick drop queues without opening a second viewer and rejects a stale hover',
+    (tester) async {
+      final backend = _FileBackend();
+      backend.mediaSample = const {'tasks': []};
+      final session = _QuickSession(backend);
+      final center = TransferCenter.withTransport(
+        backend.request,
+        backend.inspect,
+      );
+      var opened = 0;
+      Future<void> show() async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: RemoteFileTransferScope(
+                request: (viewer, paths) async {
+                  opened++;
+                  return 8;
+                },
+                child: TransferScope(
+                  center: center,
+                  child: SessionFileArea(
+                    session: session,
+                    preview: MenuPreviewFixture(),
+                    child: const SizedBox.expand(),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      Future<void> drag() async {
+        await _nativeEvent(tester, 'fileDrag', [120.0, 120.0]);
+        await tester.pump();
+      }
+
+      Future<void> drop(String name) async {
+        await _nativeEvent(tester, 'filesDropped', {
+          'paths': [name],
+          'position': [120.0, 120.0],
+        });
+        await tester.pumpAndSettle();
+      }
+
+      try {
+        await show();
+        await drag();
+        expect(find.textContaining('同名保留两份'), findsOneWidget);
+        expect(find.textContaining('「测试设备」的收件目录'), findsOneWidget);
+        session.generation++;
+        await show();
+        expect(find.textContaining('同名保留两份'), findsNothing);
+        await drop('stale');
+        expect(center.tasks, isEmpty);
+        await drag();
+        await _nativeEvent(tester, 'fileDrag', null);
+        await tester.pump();
+        await drop('canceled');
+        expect(center.tasks, isEmpty);
+        await drag();
+        await drop(r'C:\Shared\ok.bin');
+        await drop(r'C:\Shared\duplicate.bin');
+        expect(
+          backend.requests,
+          contains(
+            equals({'operation': 'upload_path', 'path': r'C:\Shared\ok.bin'}),
+          ),
+        );
+        expect(center.tasks.single.target.viewer, session.viewer);
+        expect(opened, 0);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        session.clipboard.dispose();
         center.dispose();
       }
     },
@@ -1217,8 +1405,11 @@ class _FileOnlyDesktop extends MenuDesktopFixture {
       );
 
   bool? requestedVideo;
+  List<(String, int?)> manifest = [];
   int? requestedCapabilities;
   int connections = 0;
+  final endpoints = <SessionTarget>[];
+  final stored = <bool>[];
   int companionViewer = 0;
   bool full = false;
   @override
@@ -1252,8 +1443,12 @@ class _FileOnlyDesktop extends MenuDesktopFixture {
     bool forceRelay = false,
     TransportEnginePreference? transportEngine,
     bool videoEnabled = true,
+    List<(String, int?)> delivery = const [],
   }) {
     connections++;
+    endpoints.add(sessionTarget(origin, address, port));
+    stored.add(password.stored);
+    manifest = delivery;
     requestedVideo = videoEnabled;
     requestedCapabilities = password.capabilities;
     return full ? 0 : _target.viewer;
@@ -1266,11 +1461,29 @@ class _LanValidator extends Fake implements TargetValidator {
 
   @override
   TargetIssue? checkLan(String address, String port) =>
-      address == '192.168.0.7' && port == '53980' ? null : TargetIssue.address;
+      address == '192.168.0.7' && (port == '53980' || port == '60000')
+      ? null
+      : TargetIssue.address;
+}
+
+class _QuickSession extends _FileSession {
+  _QuickSession(super.collaboration);
+  int generation = 1;
+  @override
+  final clipboard = SessionClipboard();
+  @override
+  DesktopInfo get info =>
+      DesktopInfo(canInput: true, quickFiles: 1, generation: generation);
+  @override
+  bool get canControl => true;
+  @override
+  bool allows(CollaborationCapability capability) => false;
 }
 
 class _FileSession extends Fake implements SessionDisplayController {
   _FileSession(this.collaboration);
+  @override
+  DesktopInfo get info => const DesktopInfo();
 
   @override
   final NativeCollaboration collaboration;

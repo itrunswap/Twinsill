@@ -162,7 +162,9 @@ class _TrustedDevicesDialogState extends State<TrustedDevicesDialog> {
   String? _error;
   bool _working = false;
 
-  Future<void> _revoke(String scope, String identity) async {
+  Future<void> _revoke(Map<String, Object?> device) async {
+    final scope = device['scope'] as String;
+    final identity = device['identity'] as String;
     final confirmed = await NdModal.show<bool>(
       context,
       builder: (dialog) => NdModal(
@@ -179,7 +181,9 @@ class _TrustedDevicesDialogState extends State<TrustedDevicesDialog> {
             child: const Text('撤销授权'),
           ),
         ],
-        child: const Text('设备的免确认授权将失效，此连接模式中的接收会话将结束。'),
+        child: Text(
+          '撤销设备 ${_displayId(identity)} 在该接入方式下的全部桌面和文件授权，结束该设备对应的会话。\n${_description(device)}',
+        ),
       ),
     );
     if (!mounted || confirmed != true) return;
@@ -219,18 +223,13 @@ class _TrustedDevicesDialogState extends State<TrustedDevicesDialog> {
               ListTile(
                 contentPadding: EdgeInsets.zero,
                 title: Text(
-                  (device['identity'] as String).substring(0, 12),
+                  _displayId(device['identity'] as String),
                   style: NdTextStyle.mono,
                 ),
                 subtitle: Text(_description(device), style: NdTextStyle.tnum),
                 trailing: NdButton(
                   variant: NdButtonVariant.danger,
-                  onPressed: _working
-                      ? null
-                      : () => _revoke(
-                          device['scope'] as String,
-                          device['identity'] as String,
-                        ),
+                  onPressed: _working ? null : () => _revoke(device),
                   child: const Text('撤销'),
                 ),
               ),
@@ -241,20 +240,40 @@ class _TrustedDevicesDialogState extends State<TrustedDevicesDialog> {
     ),
   );
 
+  static String _displayId(String id) =>
+      id.length <= 12 ? id : id.substring(0, 12);
+
+  static String _expiry(Object? time) {
+    if (time is! int || time <= 0) return '有效期未知';
+    final expires = DateTime.fromMillisecondsSinceEpoch(time * 1000);
+    final date = '${expires.year}-${expires.month}-${expires.day}';
+    return expires.isAfter(DateTime.now()) ? '$date 到期' : '已于 $date 到期';
+  }
+
   static String _description(Map<String, Object?> device) {
     final scope = device['scope'] == 'lan' ? 'IP 直连' : device['scope'];
     final grant = device['input'] == true ? '可控制' : '仅观看';
-    final expires = DateTime.fromMillisecondsSinceEpoch(
-      (device['expires_at'] as int) * 1000,
-    );
-    final date = '${expires.year}-${expires.month}-${expires.day}';
-    final expiry = expires.isAfter(DateTime.now()) ? '$date 到期' : '已于 $date 到期';
     final permissions = device['capabilities'] as int? ?? 0;
     final clipboard = permissions & CollaborationCapability.clipboard.bit == 0
         ? ''
         : device['clipboard_media'] == true
         ? ' · 剪贴板文本及图片'
         : ' · 仅剪贴板文本';
-    return '$scope · $grant$clipboard · $expiry';
+    final files = device['file_capabilities'] as int? ?? 0;
+    final root = device['share_root'] as String? ?? '';
+    final range = switch (device['file_access_scope']) {
+      'share_root' when root.isNotEmpty => root,
+      'full_system' => '本机全部可用目录',
+      _ => '范围未知',
+    };
+    return [
+      '$scope',
+      if (device['desktop_trusted'] != false)
+        '桌面 · $grant$clipboard · ${_expiry(device['expires_at'])}',
+      if (device['quick_files'] == 'both') '远控中允许双向传文件',
+      if (device['quick_files'] == 'receive') '远控中仅接收文件',
+      if (files & HostRequest.fileMask != 0)
+        '文件 · ${fileAccessLabel(files)} · $range · ${_expiry(device['file_expires_at'])}',
+    ].join('\n');
   }
 }

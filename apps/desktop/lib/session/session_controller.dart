@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:ui' show PlatformDispatcher;
 
 import '../lan/native_collaboration.dart';
 import '../lan/native_desktop.dart';
 import '../lan/session_status.dart';
 import '../preview/native_preview.dart';
+import 'virtual_display.dart';
 
 typedef SessionUpdate = ({
   bool changed,
@@ -23,6 +25,7 @@ final class SessionController {
   final bool byId;
   final quality = SessionQualityQueue();
   int? _viewer;
+  int? _infoRevision, _connectionAttempt;
   PreviewState frames = const PreviewState();
   DesktopInfo info = const DesktopInfo();
   ToolbarState toolbar = (grant: null, volume: 0);
@@ -33,6 +36,16 @@ final class SessionController {
   bool _lockDefaultPending = false, _lockDefaultSet = false;
   DateTime? _lockRetryAfter;
   bool? _acknowledgedLock;
+  int _connection = 0;
+  VirtualStartup _virtual = VirtualStartup.waiting;
+  VirtualStartup get virtualStartup => _virtual;
+  bool _virtualChanged = false;
+  bool get deferPhysicalPreset =>
+      _virtual == VirtualStartup.creating ||
+      _virtual == VirtualStartup.created ||
+      _virtual == VirtualStartup.waiting &&
+          (info.virtualDisplayStatus == 'checking' ||
+              info.virtualDisplaySupported == true);
   bool _settingLock = false;
 
   bool get ready => frames.status == 2;
@@ -47,15 +60,28 @@ final class SessionController {
   bool? get lockOnDisconnect => _acknowledgedLock ?? info.lockOnDisconnect;
   bool get settingLockOnDisconnect => _settingLock;
 
-  void attach(int viewer, {DateTime? connectedAt}) {
+  void attach(
+    int viewer, {
+    DateTime? connectedAt,
+    VirtualStartup? virtualStartup,
+    int? connectionAttempt,
+  }) {
     clear();
     _viewer = viewer;
+    _connectionAttempt = connectionAttempt;
     _connectedAt = connectedAt;
+    // Attaching a second view to an existing connection is not a new login.
+    _virtual =
+        virtualStartup ??
+        (connectedAt == null ? VirtualStartup.waiting : VirtualStartup.skipped);
     frames = const PreviewState(status: 1);
   }
 
   void clear() {
+    _connection++;
+    _virtualChanged = false;
     _viewer = null;
+    _infoRevision = _connectionAttempt = null;
     quality.invalidate();
     _clearSelection();
     frames = const PreviewState();
@@ -66,15 +92,27 @@ final class SessionController {
     _resetLockDefault();
   }
 
-  SessionUpdate refresh({bool details = true, bool enableDefaultLock = false}) {
+  SessionUpdate refresh({
+    bool details = true,
+    bool enableDefaultLock = false,
+    bool autoVirtualDisplay = false,
+  }) {
     final viewer = _viewer!;
     final previousFrame = frames;
     final previousInfo = info;
     final previousToolbar = toolbar;
     frames = native.preview.inspect(viewer);
-    if (ready) _connectedAt ??= DateTime.now();
-    if (details || frames.status == 34 || frames.status == 35) {
-      info = native.inspect(viewer);
+    // A hidden tile needs the new connection's display state before applying
+    // startup defaults, even between its periodic detail polls.
+    final inspectDetails = details || ready && previousFrame.status != 2;
+    if (inspectDetails || frames.status == 34 || frames.status == 35) {
+      final revision = native.infoRevision(viewer);
+      if (revision == null ||
+          revision != _infoRevision ||
+          previousFrame.status != frames.status) {
+        info = native.inspect(viewer);
+        _infoRevision = revision;
+      }
     }
     if (_acknowledgedLock == info.lockOnDisconnect) _acknowledgedLock = null;
     if (!ready) {
@@ -83,15 +121,66 @@ final class SessionController {
       toolbar = backend.toolbarState(viewer);
       if (toolbar.volume > 0) _lastAudibleVolume = toolbar.volume;
     }
-    final displayChanged = info.generation != previousInfo.generation;
-    final reconnecting = frames.status == 11 && previousFrame.status != 11;
-    final lostReady = previousFrame.status == 2 && !ready;
+    // A hidden window may miss the reconnecting frame, or the connection
+    // may change between snapshot validation and the first poll of a new tab.
+    final attempt = info.connectionAttempt;
+    var changedAttempt = false;
+    if (frames.status == 11) {
+      _connectionAttempt = null;
+    } else if (ready && inspectDetails && attempt != null && attempt > 0) {
+      changedAttempt =
+          _connectionAttempt != null && attempt != _connectionAttempt;
+      _connectionAttempt = attempt;
+    }
+    final displayChanged =
+        changedAttempt || info.generation != previousInfo.generation;
+    final reconnecting =
+        changedAttempt || frames.status == 11 && previousFrame.status != 11;
+    final lostReady = previousFrame.status == 2 && (!ready || changedAttempt);
     if (lostReady) _resetLockDefault();
     if (enableDefaultLock) _applyLockDefault(viewer);
+    if (reconnecting) {
+      _connectedAt = null;
+      _connection++;
+      _virtual = VirtualStartup.waiting;
+    }
+    if (ready) _connectedAt ??= DateTime.now();
+    final virtualChanged = _virtualChanged;
+    _virtualChanged = false;
+    if (ready && info.virtualDisplayActive != null) {
+      _virtual = VirtualStartup.active;
+    } else if (ready &&
+        !autoVirtualDisplay &&
+        _virtual == VirtualStartup.waiting) {
+      // Gaining control later, including after a tab handoff, isn't a login.
+      _virtual = VirtualStartup.skipped;
+    }
+    if (autoVirtualDisplay &&
+        _virtual == VirtualStartup.waiting &&
+        ready &&
+        info.canInput &&
+        !info.mediaInterrupted &&
+        info.virtualDisplaySupported == true &&
+        (toolbar.grant ?? 0) & CollaborationCapability.display.bit != 0 &&
+        native.collaboration != null) {
+      final view = PlatformDispatcher.instance.views.firstOrNull;
+      if (view != null) {
+        _virtual = VirtualStartup.creating;
+        unawaited(
+          _requestVirtual(
+            native.collaboration!,
+            viewer,
+            virtualDisplaySpec(view),
+            _connection,
+          ),
+        );
+      }
+    }
     final endedSelection = (displayChanged || !ready) && switchingDisplay;
     if (endedSelection) _clearSelection();
     return (
       changed:
+          virtualChanged ||
           endedSelection ||
           frames.status != previousFrame.status ||
           frames.width != previousFrame.width ||
@@ -104,14 +193,37 @@ final class SessionController {
       releaseInput:
           displayChanged ||
           reconnecting ||
+          lostReady ||
+          !previousInfo.mediaInterrupted && info.mediaInterrupted ||
           previousInfo.canInput && !info.canInput,
       sourceChanged:
           info.sourceWidth > 0 &&
           (previousInfo.selected != info.selected ||
               previousInfo.sourceWidth != info.sourceWidth ||
               previousInfo.sourceHeight != info.sourceHeight),
-      gainedGrant: previousToolbar.grant == null && toolbar.grant != null,
+      gainedGrant:
+          (changedAttempt || previousToolbar.grant == null) &&
+          toolbar.grant != null,
     );
+  }
+
+  Future<void> _requestVirtual(
+    NativeCollaboration backend,
+    int viewer,
+    Map<String, Object?> spec,
+    int connection,
+  ) async {
+    var result = VirtualStartup.created;
+    try {
+      await backend.setVirtualDisplay(viewer, spec);
+    } on CollaborationIssue {
+      result = VirtualStartup.failed;
+    }
+    // A late response must not rearm defaults in a different connection.
+    if (_connection == connection && _virtual == VirtualStartup.creating) {
+      _virtual = result;
+      _virtualChanged = true;
+    }
   }
 
   void _resetLockDefault() {

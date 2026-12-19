@@ -2,6 +2,8 @@ use std::{cell::OnceCell, ffi::OsStr, fs::File, io, path::Path};
 
 #[cfg(all(unix, any(target_os = "macos", test)))]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(all(windows, test))]
+use std::os::windows::fs::OpenOptionsExt;
 #[cfg(any(target_os = "macos", test))]
 use std::{
     fs::{self, OpenOptions},
@@ -330,22 +332,30 @@ fn key_path(database: &Path, namespace: Option<&str>) -> PathBuf {
 
 #[cfg(any(target_os = "macos", test))]
 fn read_key_file(path: &Path) -> Result<Option<MasterKey>, StoreError> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if !metadata.is_file() => return Err(StoreError::Invalid),
-        Ok(_) => {}
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(windows)]
+    options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    let mut file = match options.open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(unavailable(error)),
-    }
-    let mut file = File::open(path).map_err(unavailable)?;
+    };
     let metadata = file.metadata().map_err(unavailable)?;
-    if metadata.len() != KEY_LEN as u64 {
+    if !metadata.is_file() || metadata.len() != KEY_LEN as u64 {
         return Err(StoreError::Invalid);
     }
     #[cfg(unix)]
-    if metadata.permissions().mode() & 0o7777 != 0o600 {
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(unavailable)?;
+    if metadata.permissions().mode() & 0o077 != 0 {
+        return Err(unavailable(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "vault.key must not be accessible by group or others (expected mode 0600)",
+        )));
     }
+    #[cfg(target_os = "macos")]
+    nexdesk_platform::exclude_from_backup(&file).map_err(unavailable)?;
     let mut master = Zeroizing::new([0; KEY_LEN]);
     file.read_exact(master.as_mut()).map_err(unavailable)?;
     Ok(Some(master))
@@ -364,6 +374,8 @@ fn write_key_file(path: &Path, master: &MasterKey) -> Result<(), StoreError> {
     let result = (|| -> io::Result<()> {
         #[cfg(unix)]
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        #[cfg(target_os = "macos")]
+        nexdesk_platform::exclude_from_backup(&file)?;
         file.write_all(master.as_ref())?;
         file.sync_all()?;
         drop(file);
@@ -459,6 +471,32 @@ mod tests {
             Vault::new(Path::new(":memory:"), Some(OsStr::new("../secret"))),
             Err(StoreError::Invalid)
         ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_file_refuses_links_and_does_not_repair_insecure_permissions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let key = dir.path().join("vault.key");
+        let link = dir.path().join("linked.key");
+        write_key_file(&key, &new_key()?)?;
+        std::os::unix::fs::symlink(&key, &link)?;
+        assert!(matches!(
+            read_key_file(&link),
+            Err(StoreError::Credentials(_))
+        ));
+        for mode in [0o640, 0o604] {
+            fs::set_permissions(&key, fs::Permissions::from_mode(mode))?;
+            assert!(matches!(
+                read_key_file(&key),
+                Err(StoreError::Credentials(_))
+            ));
+            assert_eq!(fs::metadata(&key)?.permissions().mode() & 0o777, mode);
+        }
+        fs::remove_file(&key)?;
+        assert!(read_key_file(&link).is_err());
         Ok(())
     }
 

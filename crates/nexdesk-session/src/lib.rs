@@ -7,13 +7,14 @@ pub mod pairing;
 #[cfg(feature = "native")]
 pub use lan::{
     ConnectedDesktop, ConnectedViewer, DesktopAnswer, DesktopConnection, DesktopOffer,
-    DesktopRequest, FileTransferPeer, SessionError, connect, connect_desktop, connect_routed,
-    connect_via_directory, ice_options,
+    DesktopRequest, FileTransferPeer, LanTrust, SessionError, connect, connect_desktop,
+    connect_routed, connect_routed_with_fallback, connect_via_directory,
+    connect_via_directory_with_fallback, ice_options, may_switch_to_webrtc,
 };
 #[cfg(feature = "native")]
 pub mod collaboration;
 pub mod control;
-#[cfg(feature = "native")]
+#[cfg(feature = "preferences")]
 pub mod controller;
 #[cfg(feature = "native")]
 pub mod discovery;
@@ -22,6 +23,8 @@ pub mod envelope;
 pub mod native_ice;
 #[cfg(feature = "native")]
 mod native_ice_diagnostics;
+#[cfg(feature = "preferences")]
+pub mod preferences;
 #[cfg(feature = "native")]
 pub use native_ice_diagnostics::NativeIceLog;
 #[cfg(feature = "native")]

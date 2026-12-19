@@ -1,8 +1,9 @@
 part of 'settings_page.dart';
 
 class _BackgroundSettings extends StatefulWidget {
-  const _BackgroundSettings({required this.preventSleep});
+  const _BackgroundSettings({required this.preventSleep, required this.host});
 
+  final HostController? host;
   final Widget preventSleep;
 
   @override
@@ -61,7 +62,7 @@ class _BackgroundSettingsState extends State<_BackgroundSettings> {
     children: [
       _SettingRow(
         title: '开机自动启动',
-        description: '无人值守请禁用系统休眠',
+        description: '登录系统后自动启动邻窗。电脑休眠时无法接收远控。',
         control: NdSwitch(
           label: '开机自动启动',
           value: _status['startupEnabled'] == true,
@@ -84,9 +85,60 @@ class _BackgroundSettingsState extends State<_BackgroundSettings> {
               : null,
         ),
       ),
+      if (defaultTargetPlatform == TargetPlatform.windows &&
+          widget.host != null) ...[
+        Divider(height: 1, color: context.nd.border),
+        _ServiceStatus(host: widget.host!),
+      ],
       if (_error case final message?)
         Semantics(liveRegion: true, child: Text(message)),
     ],
+  );
+}
+
+class _ServiceStatus extends StatefulWidget {
+  const _ServiceStatus({required this.host});
+  final HostController host;
+
+  @override
+  State<_ServiceStatus> createState() => _ServiceStatusState();
+}
+
+class _ServiceStatusState extends State<_ServiceStatus> {
+  @override
+  Widget build(BuildContext context) => FutureBuilder<String?>(
+    future: widget.host.serviceStatus(),
+    builder: (context, snapshot) {
+      final loading = snapshot.connectionState != ConnectionState.done;
+      final status = loading
+          ? '查询中'
+          : switch (snapshot.data) {
+              'running' => '运行中',
+              'not_installed' => '未安装',
+              'stopped' => '已停止',
+              'paused' => '已暂停',
+              'pending' => '状态切换中',
+              'access_denied' => '无查询权限',
+              'unsupported' => '当前系统不支持',
+              _ => '无法查询',
+            };
+      return _SettingRow(
+        title: '系统服务',
+        tag: status,
+        description: snapshot.data == 'running' && !loading
+            ? '检测到同名服务 TwinsillService。当前客户端仍使用登录用户权限，不支持登录页和 UAC 安全桌面。'
+            : '邻窗在当前用户登录后运行。锁屏、登录页和 UAC 安全桌面不支持远控。',
+        control: NdIconButton(
+          glyph: NdGlyph.refresh,
+          tooltip: '刷新系统服务状态',
+          onPressed: loading
+              ? null
+              : () => setState(() {
+                  widget.host.serviceStatus(refresh: true);
+                }),
+        ),
+      );
+    },
   );
 }
 
@@ -136,15 +188,18 @@ class _DownloadFolderSettingsState extends State<_DownloadFolderSettings> {
 
   @override
   Widget build(BuildContext context) => SettingsSection(
-    title: '文件默认存储路径',
+    title: '文件接收位置',
     children: [
       FutureBuilder<String?>(
         future: widget.directory.isEmpty ? _defaultFolder : null,
         builder: (_, snapshot) => _SettingRow(
-          title: '本机文件接收目录',
+          title: widget.directory.isEmpty ? '默认接收文件夹' : '自定义接收文件夹',
           description: widget.directory.isNotEmpty
               ? widget.directory
-              : snapshot.data ?? '系统默认下载目录',
+              : snapshot.data ??
+                    (snapshot.connectionState == ConnectionState.done
+                        ? '无法定位系统下载目录，请选择接收文件夹。'
+                        : '系统下载目录下的 Twinsill 文件夹'),
           control: Wrap(
             spacing: NdSpace.sm,
             runSpacing: NdSpace.sm,
@@ -154,6 +209,15 @@ class _DownloadFolderSettingsState extends State<_DownloadFolderSettings> {
                     ? null
                     : _change,
                 child: const Text('更改目录'),
+              ),
+              NdButton(
+                onPressed:
+                    _picking ||
+                        widget.directory.isEmpty ||
+                        widget.onChangeDirectory == null
+                    ? null
+                    : () => widget.onChangeDirectory!(''),
+                child: const Text('恢复默认'),
               ),
               NdButton(
                 glyph: NdGlyph.folder,
@@ -168,6 +232,11 @@ class _DownloadFolderSettingsState extends State<_DownloadFolderSettings> {
           ),
         ),
       ),
+      Text(
+        '接收和下载的文件默认保存在这里。更改位置不会移动已有文件，也不会更改远程文件管理的共享目录。',
+        style: NdTextStyle.caption.copyWith(color: context.nd.textSecondary),
+      ),
+      const SizedBox(height: NdSpace.md),
       Divider(height: 1, color: context.nd.border),
       NdCheckbox(
         key: const ValueKey('settings-auto-open-download-dir'),

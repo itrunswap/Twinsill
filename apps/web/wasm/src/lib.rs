@@ -5,7 +5,8 @@ use nexdesk_session::{
     control::{Action, ControlMessage},
     envelope,
     pairing::{
-        AccessCode, ClientConfirmation, ClientPairing, LoginChallenge, PairingScope, SignalKey,
+        ClientConfirmation, ClientPairing, ConnectionSecret, LoginChallenge, PairingScope,
+        SignalKey,
     },
 };
 use serde_json::{Value, json};
@@ -24,9 +25,24 @@ pub struct BrowserPairing {
 impl BrowserPairing {
     #[wasm_bindgen(constructor)]
     pub fn new(code: &[u8]) -> Result<Self, JsValue> {
-        let code = AccessCode::parse(code).map_err(error)?;
-        let (client, request) =
-            ClientPairing::start_in(code, PairingScope::Directory).map_err(error)?;
+        Self::begin(ConnectionSecret::entered(code).map_err(error)?, false)
+    }
+
+    // wasm-bindgen copies the mutable slice back to JS when returning from
+    // this function. Erase both copies even if password validation fails.
+    pub fn for_route(code: &mut [u8], automatic: bool) -> Result<Self, JsValue> {
+        let secret = ConnectionSecret::entered(code);
+        code.fill(0);
+        Self::begin(secret.map_err(error)?, automatic)
+    }
+
+    fn begin(code: ConnectionSecret, automatic: bool) -> Result<Self, JsValue> {
+        let (client, request) = if automatic {
+            ClientPairing::start_automatic(code, PairingScope::Directory)
+        } else {
+            ClientPairing::start_in(code, PairingScope::Directory)
+        }
+        .map_err(error)?;
         Ok(Self {
             client: Some(client),
             request: serde_json::to_string(&request).map_err(error)?,

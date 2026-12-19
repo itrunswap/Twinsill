@@ -153,6 +153,7 @@ final class WorkspacePreferences {
   static const deviceCoverStyleKey = 'device_cover_style';
   static const assistLayoutKey = 'assist_layout';
   static const devicesLayoutKey = 'devices_layout';
+  static const autoVirtualDisplayKey = 'auto_virtual_display';
   static const lockRemoteOnDisconnectKey = 'lock_remote_on_disconnect';
   static const preventSleepKey = 'prevent_sleep';
   static const autoOpenDownloadDirKey = 'auto_open_download_dir';
@@ -174,6 +175,7 @@ final class WorkspacePreferences {
   static const windowsBackspaceKey = 'windows_backspace_key';
   static const maxIgnoredShortcuts = 32;
   static const keepScreenAwakeKey = 'keep_screen_awake_when_controlled';
+  bool get autoVirtualDisplay => enabled(autoVirtualDisplayKey);
   bool get lockRemoteOnDisconnect => enabled(lockRemoteOnDisconnectKey);
   bool get preventSleep => enabled(preventSleepKey);
   bool get autoOpenDownloadDir => enabled(autoOpenDownloadDirKey);
@@ -239,7 +241,8 @@ final class WorkspacePreferences {
           if (!input._partial || input._values.containsKey(entry.key))
             entry.key: entry.value,
       });
-  bool get keepScreenAwakeWhenControlled => enabled(keepScreenAwakeKey);
+  bool get keepScreenAwakeWhenControlled =>
+      enabled(keepScreenAwakeKey, defaultValue: true);
   MacModifierKey _macKey(String key, MacModifierKey fallback) =>
       MacModifierKey.values
           .where((item) => item.name == get<String>(key))
@@ -293,10 +296,29 @@ final class WorkspacePreferences {
     );
   }
 
+  bool get supportsWebRtc => enabled('supports_webrtc', defaultValue: true);
+  bool get supportsAutomatic =>
+      TransportEnginePreference.supportsNative &&
+      supportsWebRtc &&
+      (_values.containsKey('transport_auto') ||
+          !_values.containsKey('transport_engine'));
+
+  bool get _automaticTransport => enabled(
+    'transport_auto',
+    defaultValue: !_values.containsKey('transport_engine'),
+  );
+
   TransportEnginePreference? get configuredTransportEngine =>
-      TransportEnginePreference.tryParse(get<String>('transport_engine'));
+      _automaticTransport
+      ? null
+      : TransportEnginePreference.tryParse(get<String>('transport_engine'));
   TransportEnginePreference get transportEngine =>
       configuredTransportEngine ?? TransportEnginePreference.platformDefault;
+
+  TransportEnginePreference get transportPolicy =>
+      _automaticTransport && supportsAutomatic
+      ? TransportEnginePreference.automatic
+      : transportEngine;
   static const sessionWindowChromeKey = 'session_window_chrome';
   SessionWindowChrome get sessionWindowChrome =>
       SessionWindowChrome.tryParse(_values[sessionWindowChromeKey]) ??
@@ -309,13 +331,25 @@ final class WorkspacePreferences {
   };
 
   WorkspacePreferences withValue(String key, Object? value) =>
-      WorkspacePreferences({..._values, key: value});
+      WorkspacePreferences({
+        ..._values,
+        key: value,
+        if (key == 'quality' && value != get<int>('quality')) 'bandwidth': 0,
+        if ((key == 'fps' && value == 0) ||
+            (key == 'fixed_fps' && get<int>('fps') == 0))
+          'fixed_fps': false,
+      });
 
   WorkspacePreferences withThemeMode(ThemeMode mode) =>
       withValue('theme_mode', mode.name);
 
   WorkspacePreferences withTransportEngine(TransportEnginePreference engine) =>
-      withValue('transport_engine', engine.value);
+      WorkspacePreferences({
+        ..._values,
+        'transport_engine': engine.concrete.value,
+        if (supportsAutomatic || _values.containsKey('transport_auto'))
+          'transport_auto': engine == TransportEnginePreference.automatic,
+      });
 
   Map<String, Object?> toJson() =>
       {
@@ -324,11 +358,14 @@ final class WorkspacePreferences {
           deviceCoverStyleKey: deviceCoverStyle.name,
           assistLayoutKey: assistLayout.name,
           devicesLayoutKey: devicesLayout.name,
-          'transport_engine': transportEngine.value,
+          'transport_engine': transportEngine.concrete.value,
+          if (supportsAutomatic || _values.containsKey('transport_auto'))
+            'transport_auto': _automaticTransport,
           sessionWindowChromeKey: sessionWindowChrome.value,
           remoteImeModeKey: remoteImeMode.name,
         }
         ..remove('theme_preset')
+        ..remove('supports_webrtc')
         ..removeWhere(
           (key, value) =>
               (key == preventSleepKey || key == autoOpenDownloadDirKey) &&
@@ -416,7 +453,7 @@ final class SavedSessionPreset {
       zoomPercent: value['zoom_percent'] as int?,
       liftShadows: value['lift_shadows'] as bool?,
       quality: quality is Map
-          ? VideoQuality.fromJson(quality.cast<String, Object?>())
+          ? VideoQuality.fromPreference(quality.cast<String, Object?>())
           : null,
       volume: value['volume'] as int?,
     );
@@ -431,7 +468,7 @@ final class SavedSessionPreset {
     'scale': scale,
     if (zoomPercent != null) 'zoom_percent': zoomPercent,
     'lift_shadows': liftShadows,
-    'quality': quality?.toJson(),
+    'quality': quality?.toPreference(),
     'volume': volume,
   };
 

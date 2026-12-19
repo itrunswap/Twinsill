@@ -15,8 +15,9 @@ pub use preferences::{ApprovalPolicy, DesktopPermissions, DesktopPreferences};
 pub use transfer_history::{TransferHistoryEntry, TransferHistoryRecord};
 pub use trusted::{TrustedDevice, controller_key};
 pub use workspace::{
-    AssistLayout, DeviceCoverStyle, DevicesLayout, RemoteImeMode, SessionPreset,
-    SessionWindowChrome, WorkspacePreferences, WorkspaceProxy, WorkspaceThemeMode,
+    AssistLayout, DeviceCoverStyle, DevicesLayout, RemoteImeMode, SavedQuality, SessionPreset,
+    SessionQualityPreset, SessionWindowChrome, WorkspacePreferences, WorkspaceProxy,
+    WorkspaceThemeMode,
 };
 
 use std::{
@@ -45,6 +46,7 @@ use zeroize::Zeroizing;
 const HOST_ACCOUNT: &str = "local-host-v2";
 const DIRECTORY_HOST_ACCOUNT: &str = "local-id-host-v1";
 const PROFILE_VERSION: u8 = 1;
+const SCHEMA_VERSION: i64 = 5;
 
 // Keep successive connections to a profile ordered even when no Store is open
 // between callbacks. In-memory databases each get their own order book.
@@ -74,6 +76,104 @@ mod recent_tests {
     use super::*;
 
     #[test]
+    fn upgrade_recent_macs_preserves_rows_and_manual_edits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for version in 0..=3 {
+            let dir = tempfile::tempdir()?;
+            let store = Store::open_in(dir.path())?;
+            let addr = "192.168.1.3:54015".parse()?;
+            let pin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".parse()?;
+            store.connected_secret_if_current(addr, pin, None, credential_write_token())?;
+            for table in ["lan_recent", "id_recent"] {
+                store.db.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN mac_address; ALTER TABLE {table} DROP COLUMN mac_manual;"))?;
+            }
+            store.db.pragma_update(None, "user_version", version)?;
+            drop(store);
+            let store = Store::open_in(dir.path())?;
+            assert_eq!(
+                store
+                    .db
+                    .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
+                SCHEMA_VERSION
+            );
+            assert!(store.directory_recent()?.is_empty());
+            assert_eq!(store.recent()?[0].mac_address, None);
+            let token = credential_write_token();
+            store.connected_secret_if_current(addr, pin, None, token)?;
+            let target = addr.to_string();
+            let observe = || {
+                store.update_connection_metadata(
+                    "",
+                    &target,
+                    pin,
+                    token,
+                    (None, None),
+                    Some("02:00:00:00:00:01".parse().unwrap()),
+                )
+            };
+            observe()?;
+            assert_eq!(
+                store.recent()?[0].mac_address.as_deref(),
+                Some("02:00:00:00:00:01")
+            );
+            store.set_device_mac("", &target, Some("02-00-00-00-00-AA".parse().unwrap()))?;
+            observe()?;
+            assert_eq!(
+                store.recent()?[0].mac_address.as_deref(),
+                Some("02:00:00:00:00:AA")
+            );
+            store.set_device_mac("", &target, None)?;
+            observe()?;
+            assert_eq!(store.recent()?[0].mac_address, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn versioned_reopens_skip_schema_work() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open_in(dir.path())?;
+        assert_eq!(
+            store
+                .db
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+            SCHEMA_VERSION
+        );
+        store.db.execute_batch("DROP TABLE session_event")?;
+        drop(store);
+        let store = Store::open_in(dir.path())?;
+        assert!(!store.db.table_exists(None, "session_event")?);
+        store.db.pragma_update(None, "user_version", 0)?;
+        drop(store);
+        assert!(
+            Store::open_in(dir.path())?
+                .db
+                .table_exists(None, "session_event")?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lan_pairing_floor_survives_restart_and_password_removal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let addr = "192.0.2.1:53980".parse()?;
+        let store = Store::open_in(dir.path())?;
+        assert_eq!(store.min_pairing_version(addr)?, 1);
+        store.record_pairing_version(addr, 2, credential_write_token())?;
+        drop(store);
+        let store = Store::open_in(dir.path())?;
+        store.record_pairing_version(addr, 1, credential_write_token())?;
+        store.forget(addr, false)?;
+        assert_eq!(store.min_pairing_version(addr)?, 2);
+        let old = credential_write_token();
+        store.forget(addr, true)?;
+        store.record_pairing_version(addr, 2, old)?;
+        assert_eq!(store.min_pairing_version(addr)?, 1);
+        Ok(())
+    }
+
+    #[test]
     fn groups_and_metadata_only_apply_to_the_current_recent_record()
     -> Result<(), Box<dyn std::error::Error>> {
         let addr: SocketAddr = "127.0.0.1:54015".parse()?;
@@ -96,7 +196,14 @@ mod recent_tests {
                 }
             };
             let update = |pin, token, name, os| {
-                store.update_connection_metadata(server, &target, pin, token, Some(name), Some(os))
+                store.update_connection_metadata(
+                    server,
+                    &target,
+                    pin,
+                    token,
+                    (Some(name), Some(os)),
+                    None,
+                )
             };
             let first = credential_write_token();
             connect(old, first)?;
@@ -614,6 +721,17 @@ pub enum StoreError {
     Controller(#[from] nexdesk_session::controller::ControllerError),
 }
 
+impl StoreError {
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::Database(error) if matches!(error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)))
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        matches!(self, Self::Database(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ReadOnly))
+    }
+}
+
 #[derive(Serialize)]
 pub struct RecentDevice {
     pub endpoint: String,
@@ -624,6 +742,8 @@ pub struct RecentDevice {
     pub host_name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub host_os: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mac_address: Option<String>,
     pub group: String,
     pub identity: String,
     pub remembered: bool,
@@ -654,22 +774,15 @@ fn ensure_column(
     column: &str,
     definition: &str,
 ) -> Result<(), StoreError> {
-    let exists = || {
-        db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
-            params![table, column],
-            |row| row.get::<_, bool>(0),
-        )
-    };
-    if !exists()? {
-        // A second viewer may have migrated the same profile while we waited.
-        let migration = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
-        if !exists()? {
-            migration.execute_batch(&format!(
-                "ALTER TABLE {table} ADD COLUMN {column} {definition}"
-            ))?;
-        }
-        migration.commit()?;
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+        params![table, column],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        db.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+        ))?;
     }
     Ok(())
 }
@@ -755,6 +868,20 @@ impl Store {
         Self::open_in(dirs.data_local_dir())
     }
 
+    /// Reuse the default profile for short synchronous operations. Release
+    /// the guard before awaiting network or UI work. Explicit profiles stay isolated.
+    pub fn shared() -> Result<std::sync::MutexGuard<'static, Self>, StoreError> {
+        static STORE: std::sync::OnceLock<Mutex<Store>> = std::sync::OnceLock::new();
+        if STORE.get().is_none() {
+            let _ = STORE.set(Mutex::new(Self::open()?));
+        }
+        STORE
+            .get()
+            .ok_or(StoreError::Invalid)?
+            .lock()
+            .map_err(|_| StoreError::Invalid)
+    }
+
     /// Open preferences for an explicit, isolated data directory.
     pub fn open_in(dir: &Path) -> Result<Self, StoreError> {
         if !dir.is_absolute() {
@@ -779,11 +906,53 @@ impl Store {
         if mode != "wal" && mode != "memory" {
             db.pragma_update(None, "journal_mode", "WAL")?;
         }
+        let version = |db: &Connection| {
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+        };
+        if version(&db)? < SCHEMA_VERSION {
+            let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
+            // Another process may have completed migration while we waited.
+            if version(&tx)? < SCHEMA_VERSION {
+                Self::migrate(&tx)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            tx.commit()?;
+        }
+        let credential_lock_path =
+            (path != Path::new(":memory:")).then(|| path.with_file_name("credentials.lock"));
+        let credential_orders = match &credential_lock_path {
+            Some(path) => PROFILE_ORDERS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .entry(path.clone())
+                .or_default()
+                .clone(),
+            None => CredentialOrders::default(),
+        };
+        Ok(Self {
+            db,
+            credential_lock_path,
+            credential_orders,
+            vault,
+        })
+    }
+
+    fn migrate(db: &Transaction<'_>) -> Result<(), StoreError> {
+        // An upgraded database may never have saved a settings row. It is
+        // still an existing installation and must retain the manual default.
+        let fresh: bool = db.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table')",
+            [],
+            |row| row.get(0),
+        )?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS lan_recent (
                 endpoint TEXT PRIMARY KEY, label TEXT NOT NULL, identity TEXT NOT NULL,
                 remembered INTEGER NOT NULL, connected_at INTEGER NOT NULL,
                 host_name TEXT NOT NULL DEFAULT '', host_os TEXT NOT NULL DEFAULT ''
+             );
+             CREATE TABLE IF NOT EXISTS lan_pairing (
+                endpoint TEXT PRIMARY KEY, min_pairing_version INTEGER NOT NULL DEFAULT 1
              );
              CREATE TABLE IF NOT EXISTS lan_listener (
                 id INTEGER PRIMARY KEY CHECK (id=1), address TEXT NOT NULL,
@@ -821,11 +990,27 @@ impl Store {
                 allow_shell INTEGER NOT NULL, download_root TEXT NOT NULL,
                 quality TEXT NOT NULL, fps INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS desktop_first_run (
+                id INTEGER PRIMARY KEY CHECK(id=1)
+             );
+             CREATE TABLE IF NOT EXISTS desktop_access_review (
+                id INTEGER PRIMARY KEY CHECK(id=1)
+             );
+             CREATE TABLE IF NOT EXISTS desktop_virtual_display (
+                id INTEGER PRIMARY KEY CHECK(id=1), allowed INTEGER NOT NULL CHECK(allowed IN (0,1))
+             );
+             CREATE TABLE IF NOT EXISTS desktop_privacy (
+                id INTEGER PRIMARY KEY CHECK(id=1), allowed INTEGER NOT NULL CHECK(allowed BETWEEN 0 AND 7)
+             );
+             CREATE TABLE IF NOT EXISTS desktop_file_changes (
+                id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL CHECK(enabled IN (0,1))
+             );
              CREATE TABLE IF NOT EXISTS desktop_access_policy (
                 id INTEGER PRIMARY KEY CHECK (id=1), unattended INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS desktop_file_access (
-                id INTEGER PRIMARY KEY CHECK (id=1), full_system INTEGER NOT NULL
+                id INTEGER PRIMARY KEY CHECK (id=1), full_system INTEGER NOT NULL,
+                ask_version INTEGER NOT NULL DEFAULT 0 CHECK (ask_version IN (0,1))
              );
              CREATE TABLE IF NOT EXISTS desktop_transport (
                 id INTEGER PRIMARY KEY CHECK (id=1), force_relay INTEGER NOT NULL
@@ -839,9 +1024,34 @@ impl Store {
              CREATE TABLE IF NOT EXISTS workspace_preferences (
                 id INTEGER PRIMARY KEY CHECK (id=1), json TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS workspace_transport_policy (
+                id INTEGER PRIMARY KEY CHECK (id=1)
+             );
+             CREATE TRIGGER IF NOT EXISTS clear_workspace_transport_on_update
+                AFTER UPDATE ON workspace_preferences
+                BEGIN DELETE FROM workspace_transport_policy WHERE id=NEW.id; END;
+             CREATE TRIGGER IF NOT EXISTS clear_workspace_transport_on_insert
+                AFTER INSERT ON workspace_preferences
+                BEGIN DELETE FROM workspace_transport_policy WHERE id=NEW.id; END;
              CREATE TABLE IF NOT EXISTS workspace_keyboard_preferences (
                 id INTEGER PRIMARY KEY CHECK (id=1), json TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS video_fps_overrides (
+                scope TEXT PRIMARY KEY CHECK (scope IN ('desktop','workspace')),
+                fps INTEGER NOT NULL CHECK (fps=0 OR (scope='desktop' AND fps BETWEEN 61 AND 240))
+             );
+             CREATE TRIGGER IF NOT EXISTS clear_workspace_fps_on_update
+                AFTER UPDATE ON workspace_preferences
+                BEGIN DELETE FROM video_fps_overrides WHERE scope='workspace'; END;
+             CREATE TRIGGER IF NOT EXISTS clear_workspace_fps_on_insert
+                AFTER INSERT ON workspace_preferences
+                BEGIN DELETE FROM video_fps_overrides WHERE scope='workspace'; END;
+             CREATE TRIGGER IF NOT EXISTS clear_desktop_fps_on_update
+                AFTER UPDATE ON desktop_preferences
+                BEGIN DELETE FROM video_fps_overrides WHERE scope='desktop'; END;
+             CREATE TRIGGER IF NOT EXISTS clear_desktop_fps_on_insert
+                AFTER INSERT ON desktop_preferences
+                BEGIN DELETE FROM video_fps_overrides WHERE scope='desktop'; END;
              CREATE TABLE IF NOT EXISTS device_session_presets (
                 mode TEXT NOT NULL, identity TEXT NOT NULL, json TEXT NOT NULL,
                 updated_at INTEGER NOT NULL,
@@ -850,6 +1060,9 @@ impl Store {
              CREATE TABLE IF NOT EXISTS desktop_video (
                 id INTEGER PRIMARY KEY CHECK (id=1), resolution INTEGER, max_mbps INTEGER,
                 codec INTEGER, software INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS desktop_inbox (
+                id INTEGER PRIMARY KEY CHECK (id=1), enabled INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS desktop_permissions (
                 id INTEGER PRIMARY KEY CHECK (id=1), request_control INTEGER NOT NULL,
@@ -860,6 +1073,14 @@ impl Store {
              CREATE TABLE IF NOT EXISTS trusted_controller (
                 scope TEXT NOT NULL, identity TEXT NOT NULL, input INTEGER NOT NULL,
                 capabilities INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+                PRIMARY KEY(scope, identity)
+             );
+             CREATE TABLE IF NOT EXISTS trusted_file_controller (
+                scope TEXT NOT NULL, identity TEXT NOT NULL, full_system INTEGER NOT NULL,
+                share_root TEXT NOT NULL, root_identity TEXT NOT NULL,
+                capabilities INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+                CHECK ((full_system=1 AND share_root='' AND root_identity='')
+                    OR (full_system=0 AND share_root<>'' AND root_identity<>'')),
                 PRIMARY KEY(scope, identity)
              );
              CREATE TABLE IF NOT EXISTS session_event (
@@ -888,28 +1109,21 @@ impl Store {
              );",
         )?;
         for table in ["lan_recent", "id_recent"] {
+            ensure_column(db, table, "mac_address", "TEXT")?;
+            ensure_column(db, table, "mac_manual", "INTEGER NOT NULL DEFAULT 0")?;
             for column in ["host_name", "host_os"] {
-                ensure_column(&db, table, column, "TEXT NOT NULL DEFAULT ''")?;
+                ensure_column(db, table, column, "TEXT NOT NULL DEFAULT ''")?;
             }
         }
-        workspace::split_inline_keyboard_preferences(&db)?;
-        let credential_lock_path =
-            (path != Path::new(":memory:")).then(|| path.with_file_name("credentials.lock"));
-        let credential_orders = match &credential_lock_path {
-            Some(path) => PROFILE_ORDERS
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .entry(path.clone())
-                .or_default()
-                .clone(),
-            None => CredentialOrders::default(),
-        };
-        Ok(Self {
+        ensure_column(
             db,
-            credential_lock_path,
-            credential_orders,
-            vault,
-        })
+            "desktop_file_access",
+            "ask_version",
+            "INTEGER NOT NULL DEFAULT 0 CHECK (ask_version IN (0,1))",
+        )?;
+        preferences::initialize_file_access(db, fresh)?;
+        workspace::split_inline_keyboard_preferences(db)?;
+        Ok(())
     }
 
     /// Serialize key initialization and credential updates across the agent and clients.
@@ -917,19 +1131,24 @@ impl Store {
         let Some(path) = &self.credential_lock_path else {
             return Ok(LockedVault::new(self, None));
         };
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(StoreError::CredentialLock)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let lock = options.open(path).map_err(StoreError::CredentialLock)?;
         let deadline = Instant::now() + Duration::from_secs(2);
+        let mut backoff = [2, 5, 10].into_iter();
         loop {
             match lock.try_lock() {
                 Ok(()) => return Ok(LockedVault::new(self, Some(lock))),
                 Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(20));
+                    thread::sleep(
+                        Duration::from_millis(backoff.next().unwrap_or(20))
+                            .min(deadline.saturating_duration_since(Instant::now())),
+                    );
                 }
                 Err(TryLockError::WouldBlock) => {
                     return Err(StoreError::CredentialLock(io::ErrorKind::TimedOut.into()));
@@ -941,7 +1160,7 @@ impl Store {
 
     pub fn recent(&self) -> Result<Vec<RecentDevice>, StoreError> {
         let mut statement = self.db.prepare(
-            "SELECT endpoint, label, identity, remembered, connected_at, COALESCE(g.name,''), r.host_name, r.host_os
+            "SELECT endpoint, label, identity, remembered, connected_at, COALESCE(g.name,''), r.host_name, r.host_os, r.mac_address
              FROM lan_recent r LEFT JOIN recent_group g ON g.origin='' AND g.target=r.endpoint
              ORDER BY connected_at DESC, endpoint LIMIT 32",
         )?;
@@ -965,10 +1184,45 @@ impl Store {
                 group: row.get(5)?,
                 host_name: row.get(6)?,
                 host_os: row.get(7)?,
+                mac_address: row.get(8)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
+    }
+
+    // Independent of first-frame history and password storage. A file-only session
+    // also authenticates the peer, and its next connection must not downgrade.
+    pub fn min_pairing_version(&self, addr: SocketAddr) -> Result<u8, StoreError> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT min_pairing_version FROM lan_pairing WHERE endpoint=?1",
+                [addr.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(1))
+    }
+
+    pub fn record_pairing_version(
+        &self,
+        addr: SocketAddr,
+        version: u8,
+        token: u64,
+    ) -> Result<(), StoreError> {
+        if version < nexdesk_core::SCOPED_PAIRING_VERSION {
+            return Ok(());
+        }
+        let _guard = self.lock_credentials()?;
+        if self.write_is_current(&(String::new(), addr.to_string()), token, false) {
+            self.db.execute(
+                "INSERT INTO lan_pairing(endpoint, min_pairing_version) VALUES(?1, ?2)
+                 ON CONFLICT(endpoint) DO UPDATE SET min_pairing_version=MAX(min_pairing_version, excluded.min_pairing_version)",
+                params![addr.to_string(), version],
+            )?;
+        }
+        Ok(())
     }
 
     pub fn pin(&self, addr: SocketAddr) -> Result<Option<HostIdentity>, StoreError> {
@@ -1096,13 +1350,40 @@ impl Store {
         Ok(Some(remembered))
     }
 
+    /// A manual correction (including clearing the address) takes precedence
+    /// over the host's automatically selected network interface.
+    pub fn set_device_mac(
+        &self,
+        origin: &str,
+        target: &str,
+        mac: Option<nexdesk_core::MacAddress>,
+    ) -> Result<(), StoreError> {
+        let mac = mac.map(|value| value.to_string());
+        let changed = if origin.is_empty() {
+            self.db.execute(
+                "UPDATE lan_recent SET mac_address=?2, mac_manual=1 WHERE endpoint=?1",
+                params![target, mac],
+            )?
+        } else {
+            self.db.execute(
+                "UPDATE id_recent SET mac_address=?3, mac_manual=1 WHERE origin=?1 AND device=?2",
+                params![origin, target, mac],
+            )?
+        };
+        if changed == 1 {
+            Ok(())
+        } else {
+            Err(StoreError::Invalid)
+        }
+    }
+
     pub fn update_recent_metadata(
         &self,
         addr: SocketAddr,
         host_name: Option<&str>,
         host_os: Option<&str>,
     ) -> Result<(), StoreError> {
-        self.write_recent_metadata("", &addr.to_string(), None, host_name, host_os)
+        self.write_recent_metadata("", &addr.to_string(), None, host_name, host_os, None)
     }
 
     /// An asynchronous viewer may only update the record it established.
@@ -1112,8 +1393,8 @@ impl Store {
         target: &str,
         identity: HostIdentity,
         token: u64,
-        host_name: Option<&str>,
-        host_os: Option<&str>,
+        host: (Option<&str>, Option<&str>),
+        mac: Option<nexdesk_core::MacAddress>,
     ) -> Result<(), StoreError> {
         let _guard = self.lock_credentials()?;
         let current = self
@@ -1126,7 +1407,7 @@ impl Store {
         if !current {
             return Ok(());
         }
-        self.write_recent_metadata(origin, target, Some(identity), host_name, host_os)
+        self.write_recent_metadata(origin, target, Some(identity), host.0, host.1, mac)
     }
 
     fn write_recent_metadata(
@@ -1136,23 +1417,27 @@ impl Store {
         identity: Option<HostIdentity>,
         host_name: Option<&str>,
         host_os: Option<&str>,
+        mac: Option<nexdesk_core::MacAddress>,
     ) -> Result<(), StoreError> {
+        let mac = mac.map(|value| value.to_string());
         let (name, os) = recent_metadata(host_name, host_os);
-        if name.is_none() && os.is_none() {
+        if name.is_none() && os.is_none() && mac.is_none() {
             return Ok(());
         }
         let identity = identity.map(|pin| pin.to_string());
         if origin.is_empty() {
             self.db.execute(
-                "UPDATE lan_recent SET host_name=COALESCE(?2,host_name), host_os=COALESCE(?3,host_os)
+                "UPDATE lan_recent SET host_name=COALESCE(?2,host_name), host_os=COALESCE(?3,host_os),
+                 mac_address=CASE WHEN mac_manual=0 THEN COALESCE(?5,mac_address) ELSE mac_address END
                  WHERE endpoint=?1 AND (?4 IS NULL OR identity=?4)",
-                params![target, name, os, identity],
+                params![target, name, os, identity, mac],
             )?;
         } else {
             self.db.execute(
-                "UPDATE id_recent SET host_name=COALESCE(?3,host_name), host_os=COALESCE(?4,host_os)
+                "UPDATE id_recent SET host_name=COALESCE(?3,host_name), host_os=COALESCE(?4,host_os),
+                 mac_address=CASE WHEN mac_manual=0 THEN COALESCE(?6,mac_address) ELSE mac_address END
                  WHERE origin=?1 AND device=?2 AND (?5 IS NULL OR identity=?5)",
-                params![origin, target, name, os, identity],
+                params![origin, target, name, os, identity, mac],
             )?;
         }
         Ok(())
@@ -1220,6 +1505,10 @@ impl Store {
             [addr.to_string()],
         )?;
         if remove_recent {
+            transaction.execute(
+                "DELETE FROM lan_pairing WHERE endpoint=?1",
+                [addr.to_string()],
+            )?;
             self.set_recent_group("", &addr.to_string(), "")?;
         }
         transaction.commit()?;

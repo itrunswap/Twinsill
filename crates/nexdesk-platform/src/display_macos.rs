@@ -85,6 +85,15 @@ impl Monitor {
         mode_value(mode.get()).ok_or(InputError::Unsupported)
     }
 
+    pub fn adaptive_refresh_rate(&self) -> Option<u16> {
+        unsafe extern "C" {
+            fn nexdesk_screen_max_fps(display: u32) -> u32;
+        }
+        // SAFETY: The bridge takes a scalar ID and accesses NSScreen on the main queue.
+        let fps = unsafe { nexdesk_screen_max_fps(self.id) };
+        u16::try_from(fps).ok().filter(|&fps| fps >= 10)
+    }
+
     pub fn scale_percent(&self) -> Option<u16> {
         self.check().ok()?;
         // SAFETY: The display is active and Copy returns an owned mode. Both

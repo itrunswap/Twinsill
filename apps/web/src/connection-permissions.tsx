@@ -1,5 +1,5 @@
 import { useState, type KeyboardEvent } from "react";
-import { Capability } from "./protocol";
+import { Capability, desktopMask } from "./protocol";
 
 export type ConnectionPermissions = {
   input: boolean;
@@ -10,31 +10,16 @@ const storageKey = "nexdesk.connection-permissions.v1";
 const choices = [
   [Capability.Audio, "系统声音"],
   [Capability.Clipboard, "文本剪贴板"],
-  [Capability.FileRead, "读取共享文件"],
-  [Capability.FileWrite, "写入共享目录"],
   [Capability.Display, "调整远端分辨率"],
   [Capability.Text, "发送输入法文本"],
 ] as const;
-const ordinary = choices.reduce((mask, [bit]) => mask | bit, 0);
-const profiles = {
-  viewing: { label: "仅观看", input: false, capabilities: Capability.Audio },
-  everyday: {
-    label: "日常远控",
-    input: true,
-    capabilities: Capability.Audio | Capability.Clipboard | Capability.Text,
-  },
-  full: { label: "完整远控", input: true, capabilities: ordinary },
-} as const;
-type Profile = keyof typeof profiles | "custom";
-
 function normalized(
   input: boolean,
   capabilities: number,
 ): ConnectionPermissions {
   return {
     input,
-    capabilities:
-      capabilities & (input ? ordinary : ordinary & ~Capability.Text),
+    capabilities: capabilities & (input ? desktopMask : Capability.Audio),
   };
 }
 
@@ -52,19 +37,32 @@ export function loadConnectionPermissions(): ConnectionPermissions {
       typeof value.capabilities === "number" &&
       Number.isInteger(value.capabilities) &&
       value.capabilities >= 0 &&
-      value.capabilities <= ordinary
+      value.capabilities <= 63
     ) {
       return normalized(value.input, value.capabilities);
     }
+    if (
+      value &&
+      typeof value === "object" &&
+      "input" in value &&
+      value.input === false
+    )
+      return normalized(false, 0);
   } catch {
     // Private or restricted storage can still use in-memory preferences.
   }
-  return normalized(profiles.everyday.input, profiles.everyday.capabilities);
+  return normalized(
+    true,
+    Capability.Audio | Capability.Clipboard | Capability.Text,
+  );
 }
 
 export function storeConnectionPermissions(settings: ConnectionPermissions) {
   try {
-    localStorage.setItem(storageKey, JSON.stringify(settings));
+    localStorage.setItem(
+      storageKey,
+      JSON.stringify(normalized(settings.input, settings.capabilities)),
+    );
   } catch {
     /* In-memory settings apply. */
   }
@@ -106,17 +104,6 @@ export function PermissionsDialog({
   onForget?: () => void;
 }) {
   const [custom, setCustom] = useState(value);
-  const [profile, setProfile] = useState<Profile>(() => {
-    for (const key of Object.keys(profiles) as Array<keyof typeof profiles>) {
-      const selected = profiles[key];
-      if (
-        selected.input === value.input &&
-        selected.capabilities === value.capabilities
-      )
-        return key;
-    }
-    return "custom";
-  });
   return (
     <div className="scrim">
       <form
@@ -131,66 +118,44 @@ export function PermissionsDialog({
         onKeyDown={(event) => handleConnectionDialogKey(event, onClose)}
       >
         <h2 id="permission-heading">连接偏好</h2>
-        <label>
-          默认请求权限
-          <select
-            name="access-profile"
-            autoFocus
-            value={profile}
-            onChange={(event) => {
-              const choice = event.target.value as Profile;
-              setProfile(choice);
-              if (choice !== "custom") {
-                const selected = profiles[choice];
-                setCustom(normalized(selected.input, selected.capabilities));
-              }
-            }}
-          >
-            {Object.entries(profiles).map(([name, choice]) => (
-              <option key={name} value={name}>
-                {choice.label}
-              </option>
-            ))}
-            <option value="custom">自定义</option>
-          </select>
-        </label>
-        <p>实际权限由被控电脑批准，文件访问限于它设置的共享目录。</p>
-        {profile === "custom" && (
-          <div className="permission-options">
-            <label className="check">
+        <p>
+          远程协助只请求下列权限，发送文件和浏览目录单独申请。关闭键鼠控制可只观看画面。
+        </p>
+        <div className="permission-options">
+          <label className="check">
+            <input
+              type="checkbox"
+              autoFocus
+              checked={custom.input}
+              onChange={(event) => {
+                setCustom(
+                  normalized(event.target.checked, custom.capabilities),
+                );
+              }}
+            />
+            键鼠控制
+          </label>
+          {choices.map(([bit, name]) => (
+            <label className="check" key={bit}>
               <input
                 type="checkbox"
-                checked={custom.input}
-                onChange={(event) => {
+                checked={Boolean(custom.capabilities & bit)}
+                disabled={bit !== Capability.Audio && !custom.input}
+                onChange={(event) =>
                   setCustom(
-                    normalized(event.target.checked, custom.capabilities),
-                  );
-                }}
+                    normalized(
+                      custom.input,
+                      event.target.checked
+                        ? custom.capabilities | bit
+                        : custom.capabilities & ~bit,
+                    ),
+                  )
+                }
               />
-              键鼠控制
+              {name}
             </label>
-            {choices.map(([bit, name]) => (
-              <label className="check" key={bit}>
-                <input
-                  type="checkbox"
-                  checked={Boolean(custom.capabilities & bit)}
-                  disabled={bit === Capability.Text && !custom.input}
-                  onChange={(event) =>
-                    setCustom(
-                      normalized(
-                        custom.input,
-                        event.target.checked
-                          ? custom.capabilities | bit
-                          : custom.capabilities & ~bit,
-                      ),
-                    )
-                  }
-                />
-                {name}
-              </label>
-            ))}
-          </div>
-        )}
+          ))}
+        </div>
         <div className="bar">
           {onForget && (
             <button type="button" onClick={onForget}>

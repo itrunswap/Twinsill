@@ -12,12 +12,20 @@ import {
   Capability,
   RemoteSession,
   forgetIdentity,
+  validPassword,
   type ConnectionOptions,
   type DesktopState,
   type DisplayMode,
   type ResumeGrant,
 } from "./protocol";
-import { Files } from "./files";
+import { sameMode } from "./replies";
+import { fileIntent, type FileIntent } from "./files";
+import {
+  FileFields,
+  FileTools,
+  FileView,
+  type FileKind,
+} from "./file-connection";
 import { VideoQualityControls } from "./video-quality";
 import {
   handleConnectionDialogKey,
@@ -32,7 +40,10 @@ const embedded =
   new URLSearchParams(location.search).get("client") === "mobile";
 const mobile = embedded || matchMedia("(any-pointer: coarse)").matches;
 
-type Target = Pick<ConnectionOptions, "device" | "input" | "capabilities">;
+type Target = Pick<
+  ConnectionOptions,
+  "device" | "input" | "capabilities" | "purpose"
+>;
 
 function clearCode(code: { current: Uint8Array | undefined }) {
   code.current?.fill(0);
@@ -40,26 +51,37 @@ function clearCode(code: { current: Uint8Array | undefined }) {
 }
 
 function errorText(error: unknown) {
-  if (error === "peer identity did not match")
+  if (
+    typeof error === "string" &&
+    error.startsWith("peer identity did not match")
+  )
     return "设备指纹已变化，请重新独立核对。";
   if (error === "pairing rejected") return "配对失败，请核对连接密码。";
-  if (error instanceof Error) return error.message;
-  return typeof error === "string" ? error : "操作失败。";
+  if (error instanceof TypeError)
+    return "暂时联系不上连接服务，请检查网络后重试。";
+  if (error instanceof Error && /[\u4e00-\u9fff]/u.test(error.message))
+    return error.message;
+  return "操作没有成功，请重试或更新两端版本。";
 }
 
 type ConnectionAttempt = {
   controller: AbortController;
   pendingCancels: Set<number>;
+  intent?: FileIntent;
 };
 
 function Screen() {
   const [device, setDevice] = useState("");
+  const [kind, setKind] = useState<"desktop" | FileKind>("desktop");
+  const [write, setWrite] = useState(false);
+  const [files, setFiles] = useState<File[]>([]);
   const [permissions, setPermissions] = useState(loadConnectionPermissions);
   const [editingPermissions, setEditingPermissions] = useState(false);
   const [status, setStatus] = useState("");
   const [connecting, setConnecting] = useState(false);
   const [session, setSession] = useState<{
     remote: RemoteSession;
+    intent?: FileIntent;
     pendingCancels: Set<number>;
   }>();
   const [desktop, setDesktop] = useState<DesktopState>();
@@ -87,6 +109,27 @@ function Screen() {
       if (document.hidden) pause();
       else resume();
     };
+    const leave = () => {
+      const previous = attempt.current;
+      attempt.current = undefined;
+      previous?.controller.abort();
+      clearCode(savedCode);
+      trust.current?.(false);
+      trust.current = undefined;
+      active.current?.close();
+      active.current = undefined;
+      if (secret.current) secret.current.value = "";
+      setFingerprint("");
+      setDevice("");
+      setFiles([]);
+      setKind("desktop");
+      setWrite(false);
+      setSession(undefined);
+      setConnecting(false);
+      setDesktop(undefined);
+      setStatus("");
+    };
+    window.addEventListener("pagehide", leave);
     window.addEventListener("nexdesk:suspend", pause);
     window.addEventListener("nexdesk:resume", resume);
     document.addEventListener("visibilitychange", visibility);
@@ -97,6 +140,7 @@ function Screen() {
       clearCode(savedCode);
       trust.current?.(false);
       active.current?.close();
+      window.removeEventListener("pagehide", leave);
       window.removeEventListener("nexdesk:suspend", pause);
       window.removeEventListener("nexdesk:resume", resume);
       document.removeEventListener("visibilitychange", visibility);
@@ -153,7 +197,12 @@ function Screen() {
     }
     active.current = connected;
     connected.setForeground(foreground.current);
-    setSession({ remote: connected, pendingCancels: owner.pendingCancels });
+    setSession({
+      remote: connected,
+      pendingCancels: owner.pendingCancels,
+      intent: owner.intent,
+    });
+    setFiles([]);
     setConnecting(false);
     setStatus("");
   }
@@ -183,14 +232,19 @@ function Screen() {
             setFingerprint(identity);
           }
         }),
-      status: setStatus,
-      desktop: setDesktop,
+      status: (text) => {
+        if (attempt.current === owner) setStatus(text);
+      },
+      desktop: (state) => {
+        if (attempt.current === owner && target.purpose.kind === "desktop")
+          setDesktop(state);
+      },
       closed: (reason, token) => {
         if (attempt.current !== owner) return;
         active.current = undefined;
         setSession(undefined);
         setDesktop(undefined);
-        if (token && savedCode.current) {
+        if (token && savedCode.current && !owner.intent?.batch?.stopped) {
           void restore(owner, target.device, token);
         } else {
           finish(owner, reason || "会话已结束。");
@@ -222,6 +276,7 @@ function Screen() {
             owner,
             {
               device,
+              purpose: owner.intent?.purpose ?? { kind: "desktop" },
               input: resume.input,
               capabilities: resume.capabilities,
             },
@@ -235,9 +290,7 @@ function Screen() {
           if (bounded.signal.aborted) break;
           const retryable =
             error instanceof TypeError ||
-            ["被控端正忙，请稍后重试。", "请求过于频繁，请稍后重试。"].includes(
-              errorText(error),
-            );
+            ["被控端正忙，请稍后重试。"].includes(errorText(error));
           if (!retryable) break;
         }
       }
@@ -252,7 +305,20 @@ function Screen() {
     event.preventDefault();
     if (editingPermissions || attempt.current || !secret.current) return;
     if (!window.isSecureContext || !window.RTCPeerConnection) {
-      setStatus("请通过可信 HTTPS 和支持 WebRTC 的浏览器打开页面。");
+      setStatus("请用支持视频通话的新版浏览器，通过安全网址打开页面。");
+      return;
+    }
+    if (!validPassword(secret.current.value)) {
+      setStatus(
+        "请输入 6 至 24 位连接密码，可使用英文字母、数字和标点，不含空格。",
+      );
+      return;
+    }
+    let intent: FileIntent | undefined;
+    try {
+      if (kind !== "desktop") intent = fileIntent(kind, files, write);
+    } catch (error) {
+      setStatus(errorText(error));
       return;
     }
     const code = new TextEncoder().encode(secret.current.value);
@@ -260,6 +326,7 @@ function Screen() {
     // Only restore() reuses the same attempt and its unfinished writer IDs.
     const owner = {
       controller: new AbortController(),
+      intent,
       pendingCancels: new Set<number>(),
     };
     savedCode.current = code.slice();
@@ -271,7 +338,13 @@ function Screen() {
         owner,
         {
           device,
-          ...permissions,
+          ...(intent
+            ? {
+                purpose: intent.purpose,
+                input: intent.input,
+                capabilities: intent.capabilities,
+              }
+            : { purpose: { kind: "desktop" as const }, ...permissions }),
         },
         code,
       );
@@ -289,7 +362,7 @@ function Screen() {
   return (
     <main
       className={[
-        session ? "shell shell-session" : "shell",
+        session && !session.intent ? "shell shell-session" : "shell",
         mobile && "mobile-client",
         embedded && "embedded-client",
       ]
@@ -305,10 +378,21 @@ function Screen() {
           <span className="edition">Web 控制台</span>
         </header>
       )}
-      {session ? (
+      {session?.intent ? (
+        <FileView
+          intent={session.intent}
+          session={session.remote}
+          cancels={session.pendingCancels}
+          cancel={cancel}
+        />
+      ) : session ? (
         <Workspace
           session={session.remote}
-          pendingCancels={session.pendingCancels}
+          credential={() =>
+            active.current === session.remote
+              ? savedCode.current?.slice()
+              : undefined
+          }
           state={desktop}
           cancel={cancel}
         />
@@ -332,7 +416,7 @@ function Screen() {
                 Twinsill，确认它已连接同一服务，然后使用该电脑显示的设备 ID
                 和连接密码。
               </p>
-              <p>被控电脑授权后，会在此浏览器中打开远程桌面。</p>
+              <p>发送文件和浏览对方文件单独授权，无需打开远程画面。</p>
             </aside>
           )}
           <form className="connect" onSubmit={(event) => void connect(event)}>
@@ -346,6 +430,36 @@ function Screen() {
               >
                 连接偏好
               </button>
+            </div>
+            <div
+              className="connection-actions"
+              role="group"
+              aria-label="连接用途"
+            >
+              {(
+                [
+                  ["desktop", "远程协助"],
+                  ["deliver", "发送文件"],
+                  ["browse", "浏览对方文件"],
+                ] as const
+              ).map(([mode, label]) => (
+                <button
+                  type="button"
+                  key={mode}
+                  disabled={connecting}
+                  aria-pressed={kind === mode}
+                  onClick={() => {
+                    if (mode !== kind) {
+                      setKind(mode);
+                      setWrite(false);
+                      setFiles([]);
+                      setStatus("");
+                    }
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
             </div>
             <label>
               设备 ID{" "}
@@ -368,13 +482,33 @@ function Screen() {
                 type="password"
                 autoComplete="off"
                 ref={secret}
-                pattern="[A-Za-z0-9]{6}"
-                maxLength={6}
-                placeholder="输入六位连接密码"
+                autoCapitalize="off"
+                autoCorrect="off"
+                spellCheck={false}
+                placeholder="输入 6 至 24 位连接密码"
+                onPaste={(event) => {
+                  const pasted = event.clipboardData.getData("text/plain");
+                  if (/[^!-~]/u.test(pasted)) {
+                    event.preventDefault();
+                    event.currentTarget.value = "";
+                    setStatus(
+                      "连接密码不能包含空格、换行或非英文字符，请重新输入。",
+                    );
+                  }
+                }}
                 required
                 disabled={connecting}
               />
             </label>
+            {kind !== "desktop" && (
+              <FileFields
+                kind={kind}
+                disabled={connecting}
+                write={write}
+                setWrite={setWrite}
+                choose={setFiles}
+              />
+            )}
             <div className="bar connect-actions">
               {connecting ? (
                 <button type="button" ref={connectionButton} onClick={cancel}>
@@ -386,7 +520,13 @@ function Screen() {
                   type="submit"
                   ref={connectionButton}
                 >
-                  连接
+                  {kind === "desktop"
+                    ? permissions.input
+                      ? "连接"
+                      : "仅观看"
+                    : kind === "deliver"
+                      ? "发送文件"
+                      : "浏览对方文件"}
                 </button>
               )}
             </div>
@@ -457,12 +597,12 @@ function Screen() {
 
 export function Workspace({
   session,
-  pendingCancels,
+  credential,
   state,
   cancel,
 }: {
   session: RemoteSession;
-  pendingCancels: Set<number>;
+  credential?: () => Uint8Array | undefined;
   state: DesktopState | undefined;
   cancel: () => void;
 }) {
@@ -491,6 +631,8 @@ export function Workspace({
   const [preview, setPreview] = useState<{
     token: number;
     expires_ms: number;
+    display: string;
+    mode: DisplayMode;
   }>();
   const view = useRef<HTMLDivElement>(null);
   const menuButton = useRef<HTMLButtonElement>(null);
@@ -524,7 +666,7 @@ export function Workspace({
       const { value } = await session.collaboration.request<{
         display?: string;
         choices: DisplayMode[];
-      }>({ kind: "modes", display: targetDisplay });
+      }>(session.modesRequest(targetDisplay));
       if (
         !current() ||
         (value.display !== undefined && value.display !== targetDisplay)
@@ -633,32 +775,45 @@ export function Workspace({
       </button>
     </form>
   );
+  const canReadLocal = typeof navigator.clipboard?.readText === "function";
+  const canWriteLocal =
+    typeof navigator.clipboard?.writeText === "function" ||
+    (typeof ClipboardItem !== "undefined" &&
+      typeof navigator.clipboard?.write === "function");
   const clipboard = async (read: boolean) => {
-    if (!navigator.clipboard) throw new Error("此浏览器未开放本地剪贴板。");
-    if (read) {
-      // Start the write inside the user gesture, including on Safari.
-      const reply = session.collaboration.request<{ text: string }>({
-        kind: "clipboard_read",
-      });
-      if (typeof ClipboardItem !== "undefined" && navigator.clipboard.write) {
-        await navigator.clipboard.write([
-          new ClipboardItem({
-            "text/plain": reply.then(
-              ({ value }) => new Blob([value.text], { type: "text/plain" }),
-            ),
-          }),
-        ]);
+    try {
+      if (!navigator.clipboard) throw new Error("此浏览器未开放本地剪贴板。");
+      if (read) {
+        // Start the write inside the user gesture, including on Safari.
+        const reply = session.collaboration.request<{ text: string }>({
+          kind: "clipboard_read",
+        });
+        if (typeof ClipboardItem !== "undefined" && navigator.clipboard.write) {
+          await navigator.clipboard.write([
+            new ClipboardItem({
+              "text/plain": reply.then(
+                ({ value }) => new Blob([value.text], { type: "text/plain" }),
+              ),
+            }),
+          ]);
+        } else {
+          await navigator.clipboard.writeText((await reply).value.text);
+        }
       } else {
-        await navigator.clipboard.writeText((await reply).value.text);
+        const local = await navigator.clipboard.readText();
+        if (new TextEncoder().encode(local).length > 4096)
+          throw new Error("剪贴板文本超过 4 KiB。");
+        await session.collaboration.request({
+          kind: "clipboard_write",
+          text: local,
+        });
       }
-    } else {
-      const local = await navigator.clipboard.readText();
-      if (new TextEncoder().encode(local).length > 4096)
-        throw new Error("剪贴板文本超过 4 KiB。");
-      await session.collaboration.request({
-        kind: "clipboard_write",
-        text: local,
-      });
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "NotAllowedError")
+        throw new Error(
+          "无法使用本机剪贴板，请在浏览器或系统提示中允许访问后重试。",
+        );
+      throw error;
     }
   };
 
@@ -800,7 +955,7 @@ export function Workspace({
                 {keyboard ? "收起键盘" : "键盘"}
               </button>
             )}
-            {(grant(Capability.FileRead) || grant(Capability.FileWrite)) && (
+            {credential && (
               <button
                 aria-expanded={filesVisible}
                 onClick={() => {
@@ -853,6 +1008,7 @@ export function Workspace({
               {grant(Capability.Clipboard) && (
                 <>
                   <button
+                    disabled={!canWriteLocal}
                     onClick={() =>
                       run(() => clipboard(true), "已复制远端文本。")
                     }
@@ -860,12 +1016,16 @@ export function Workspace({
                     读远端剪贴板
                   </button>
                   <button
+                    disabled={!canReadLocal}
                     onClick={() =>
                       run(() => clipboard(false), "已写入远端剪贴板。")
                     }
                   >
                     写远端剪贴板
                   </button>
+                  {(!canWriteLocal || !canReadLocal) && (
+                    <small>当前浏览器未开放部分剪贴板功能。</small>
+                  )}
                 </>
               )}
               {grant(Capability.Display) && state?.selected && (
@@ -894,11 +1054,14 @@ export function Workspace({
                         const { value } = await session.collaboration.request<{
                           token: number;
                           expires_ms: number;
+                          display: string;
+                          mode: DisplayMode;
                         }>({
                           kind: "apply",
                           display: state.selected,
                           mode,
                         });
+                        if (selectedDisplay.current !== value.display) return;
                         setPreview(value);
                         setMenuOpen(true);
                       });
@@ -939,7 +1102,16 @@ export function Workspace({
                           kind,
                           token: preview.token,
                         });
-                        setPreview(undefined);
+                        setPreview((active) =>
+                          active === preview ? undefined : active,
+                        );
+                        if (
+                          kind === "confirm" &&
+                          (value.display !== preview.display ||
+                            !sameMode(value.mode, preview.mode))
+                        ) {
+                          throw new Error("远端确认的显示模式与预览不一致。");
+                        }
                         if (
                           kind === "confirm" &&
                           rememberMode &&
@@ -985,14 +1157,8 @@ export function Workspace({
                     key={label}
                     aria-label={ariaLabel}
                     onClick={() => {
-                      session.send(ActionKind.Key, {
-                        code,
-                        down: true,
-                      });
-                      session.send(ActionKind.Key, {
-                        code,
-                        down: false,
-                      });
+                      if (session.send(ActionKind.Key, { code, down: true }))
+                        session.send(ActionKind.Key, { code, down: false });
                     }}
                   >
                     {label}
@@ -1005,7 +1171,9 @@ export function Workspace({
           )}
           {filePanel && (
             <div hidden={!filesVisible}>
-              <Files session={session} pendingCancels={pendingCancels} />
+              {credential && (
+                <FileTools desktop={session} credential={credential} />
+              )}
             </div>
           )}
         </div>

@@ -17,9 +17,9 @@ pub struct DisplayMode {
 
 impl DisplayMode {
     pub fn valid(self) -> bool {
-        (320..=4096).contains(&self.width)
-            && (200..=4096).contains(&self.height)
-            && self.width * self.height <= 4096 * 2304
+        (320..=8192).contains(&self.width)
+            && (200..=8192).contains(&self.height)
+            && self.width * self.height <= 8192 * 4320
             && self.refresh_millihz <= 500_000
     }
 }

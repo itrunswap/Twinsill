@@ -60,6 +60,7 @@ class SessionControlBar extends StatelessWidget {
     final available = session.displayAvailable;
     final previewing = modes.busy || modes.preview != null;
     final canInspect = available && session.collaboration != null;
+    final control = tools.controlButton(paused, onToggleControl);
     final canInput = session.canControl && !previewing;
     final clipboard =
         available && session.allows(CollaborationCapability.clipboard);
@@ -215,21 +216,15 @@ class SessionControlBar extends StatelessWidget {
                   onPressed: tools.hasTerminal ? tools.terminal : null,
                 ),
                 NdIconButton(
-                  tooltip: !session.info.canInput && canInspect
-                      ? '申请控制'
-                      : paused
-                      ? '恢复控制'
-                      : '仅观看',
+                  tooltip: control.action == SessionControlAction.view
+                      ? control.hint ?? control.action.label
+                      : control.action.label,
                   glyph: paused || !session.info.canInput
                       ? NdGlyph.eye
                       : NdGlyph.mouse,
                   size: NdButtonSize.sm,
-                  active: paused,
-                  onPressed: available && session.info.canInput
-                      ? onToggleControl
-                      : canInspect
-                      ? tools.requestControl
-                      : null,
+                  active: paused && session.info.canInput,
+                  onPressed: control.onPressed,
                 ),
                 NdMenu(
                   width: 200,
@@ -288,8 +283,10 @@ class SessionControlBar extends StatelessWidget {
               _action(
                 compact: compact,
                 glyph: NdGlyph.folder,
-                label: '传文件',
-                onPressed: tools.hasFiles ? onFiles ?? tools.files : null,
+                label: '文件传输',
+                onPressed: tools.canOpenFileManager
+                    ? onFiles ?? tools.files
+                    : null,
               ),
               NdIconButton(
                 tooltip: fullscreen ? '退出全屏' : '全屏',

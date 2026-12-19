@@ -18,6 +18,7 @@ struct NexDeskVTEncoder {
     uint32_t fps;
     uint32_t average;
     bool full_range;
+    bool hardware;
 };
 
 // The completion block owns this object independently of the encoder and the
@@ -42,8 +43,8 @@ static OSType pixel_format(bool full_range) {
 }
 
 static bool valid_size(uint32_t w, uint32_t h) {
-    return w >= 2 && h >= 2 && w <= 4096 && h <= 4096 &&
-           ((w | h) & 1) == 0 && w * h <= 4096 * 2304;
+    return w >= 2 && h >= 2 && w <= 8192 && h <= 8192 &&
+           ((w | h) & 1) == 0 && w * h <= 8192 * 4320;
 }
 
 bool nexdesk_vt_encode_rate(NexDeskVTEncoder *encoder, uint32_t mean, uint32_t peak) {
@@ -54,6 +55,17 @@ bool nexdesk_vt_encode_rate(NexDeskVTEncoder *encoder, uint32_t mean, uint32_t p
         NSArray *limits = @[@((peak + 7) / 8), @1];
         const CFStringRef average_key = kVTCompressionPropertyKey_AverageBitRate;
         const CFStringRef peak_key = kVTCompressionPropertyKey_DataRateLimits;
+        if (!encoder->hardware) {
+            // Some software codecs expose AverageBitRate but no peak control.
+            // The transport independently enforces the session budget.
+            if (VTSessionSetProperty(encoder->session, average_key,
+                                     (__bridge CFNumberRef)average) != noErr) return false;
+            OSStatus limit = VTSessionSetProperty(encoder->session, peak_key,
+                                                  (__bridge CFArrayRef)limits);
+            if (limit != noErr && limit != kVTPropertyNotSupportedErr) return false;
+            encoder->average = mean;
+            return true;
+        }
         const bool raise_ceiling = mean > encoder->average;
         OSStatus first = raise_ceiling
             ? VTSessionSetProperty(encoder->session, peak_key, (__bridge CFArrayRef)limits)
@@ -67,10 +79,10 @@ bool nexdesk_vt_encode_rate(NexDeskVTEncoder *encoder, uint32_t mean, uint32_t p
     }
 }
 
-NexDeskVTEncoder *nexdesk_vt_encode_open(uint32_t codec, uint32_t w, uint32_t h,
+static NexDeskVTEncoder *open_session(bool hardware, uint32_t codec, uint32_t w, uint32_t h,
                                         uint32_t fps, bool full_range, uint32_t mean,
                                         uint32_t peak) {
-    if ((codec != 1 && codec != 2) || !valid_size(w, h) || !fps || fps > 240) return NULL;
+    if ((codec != 1 && codec != 2) || !valid_size(w, h) || !fps || fps > 120) return NULL;
     @autoreleasepool {
         NexDeskVTEncoder *encoder = calloc(1, sizeof(*encoder));
         if (!encoder) return NULL;
@@ -79,8 +91,12 @@ NexDeskVTEncoder *nexdesk_vt_encode_open(uint32_t codec, uint32_t w, uint32_t h,
         encoder->height = h;
         encoder->fps = fps;
         encoder->full_range = full_range;
-        NSDictionary *spec = @{
+        // Both choices are explicit. A successful retry cannot be hardware.
+        encoder->hardware = hardware;
+        NSDictionary *spec = hardware ? @{
             (__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @YES,
+        } : @{
+            (__bridge NSString *)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @NO,
         };
         NSDictionary *input = @{
             (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(pixel_format(full_range)),
@@ -120,6 +136,17 @@ NexDeskVTEncoder *nexdesk_vt_encode_open(uint32_t codec, uint32_t w, uint32_t h,
         }
         return encoder;
     }
+}
+
+NexDeskVTEncoder *nexdesk_vt_encode_open(uint32_t codec, uint32_t w, uint32_t h,
+                                       uint32_t fps, bool full_range, uint32_t mean,
+                                       uint32_t peak) {
+    NexDeskVTEncoder *encoder = open_session(true, codec, w, h, fps, full_range, mean, peak);
+    return encoder ?: open_session(false, codec, w, h, fps, full_range, mean, peak);
+}
+
+bool nexdesk_vt_encode_hardware(const NexDeskVTEncoder *encoder) {
+    return encoder && encoder->hardware;
 }
 
 bool nexdesk_vt_encode_probe(uint32_t codec) {

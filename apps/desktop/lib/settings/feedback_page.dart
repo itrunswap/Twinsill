@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import '../connection/desktop_maintenance.dart';
 import '../connection/desktop_version.dart';
+import '../devices/device_history.dart';
 import '../lan/host_controller.dart';
 import '../lan/media_diagnostics.dart';
 import '../lan/receiver_diagnostics.dart';
@@ -28,7 +29,10 @@ Map<String, Object?> sanitizedDesktopDiagnostics({
   required bool receiverReady,
   required String? directoryStatus,
   required Object? history,
+  Object? transferHistoryFailures,
+  DeviceHistory? devices,
   String? receiverExitStatus,
+  DesktopBuildInfo? build,
   Iterable<ReceiverStage> receiverStages = const [],
   Iterable<SessionMediaReport> media = const [],
 }) {
@@ -36,6 +40,8 @@ Map<String, Object?> sanitizedDesktopDiagnostics({
     'connected',
     'ended',
     'declined',
+    'approval_unknown',
+    'approval_timeout',
     'unreachable',
     'credentials',
     'identity',
@@ -43,6 +49,9 @@ Map<String, Object?> sanitizedDesktopDiagnostics({
     'revoked',
     'busy',
     'device_offline',
+    'directory_not_ready',
+    'forward_unavailable',
+    'directory_limited',
     'directory_unavailable',
     'relay_unavailable',
     'device_authorization_unavailable',
@@ -50,6 +59,9 @@ Map<String, Object?> sanitizedDesktopDiagnostics({
   };
   return {
     'app': 'Twinsill',
+    'build': ?build?.number,
+    'architecture': ?build?.architecture,
+    'core': ?build?.core,
     if (version != null &&
         RegExp(r'^v?[0-9]+\.[0-9]+\.[0-9]+(?:[-+.][a-zA-Z0-9.-]+)?$')
             .hasMatch(version))
@@ -57,6 +69,20 @@ Map<String, Object?> sanitizedDesktopDiagnostics({
     'platform': const {'windows', 'macos', 'linux'}.contains(platform)
         ? platform
         : 'unknown',
+    if (transferHistoryFailures is Map)
+      'transfer_history_failures': {
+        for (final key in const [
+          'runtime',
+          'open',
+          'busy',
+          'read_only',
+          'invalid',
+          'write',
+        ])
+          if (transferHistoryFailures[key] case final int count when count > 0)
+            key: count,
+      },
+    'presence': ?devices?.presenceDiagnostics(),
     'local_receiver': receiverReady ? 'ready' : 'unavailable',
     if (receiverExitStatus != null &&
         _validReceiverStatus(platform, receiverExitStatus))
@@ -64,7 +90,17 @@ Map<String, Object?> sanitizedDesktopDiagnostics({
     if (receiverStages.isNotEmpty)
       'receiver_stages': [for (final stage in receiverStages) stage.toJson()],
     'directory': switch (directoryStatus) {
-      'online' || 'offline' || 'connecting' || 'revoked' => directoryStatus,
+      'online' ||
+      'offline' ||
+      'connecting' ||
+      'revoked' ||
+      'incompatible' ||
+      'directory_unavailable' ||
+      'enrollment_interrupted' ||
+      'enrollment_limited' ||
+      'enrollment_retry' ||
+      'enrollment_required' ||
+      'enrollment_invalid' => directoryStatus,
       _ => 'unconfigured',
     },
     'session_events': [
@@ -87,9 +123,15 @@ Map<String, Object?> sanitizedDesktopDiagnostics({
 }
 
 class FeedbackPage extends StatefulWidget {
-  const FeedbackPage({super.key, required this.host, this.mediaReports});
+  const FeedbackPage({
+    super.key,
+    required this.host,
+    this.mediaReports,
+    this.devices,
+  });
 
   final HostController? host;
+  final DeviceHistory? devices;
   final Iterable<SessionMediaReport> Function()? mediaReports;
 
   @override
@@ -99,6 +141,7 @@ class FeedbackPage extends StatefulWidget {
 class _FeedbackPageState extends State<FeedbackPage> {
   final _description = TextEditingController();
   bool _working = false;
+  late final _buildInfo = DesktopBuildInfo.load(widget.host?.native.local);
   late Future<List<Map<String, Object?>>> _events = _readEvents();
 
   @override
@@ -109,17 +152,33 @@ class _FeedbackPageState extends State<FeedbackPage> {
 
   Future<String> _diagnostics() async {
     final host = widget.host;
-    final history = await host?.native.local({'operation': 'session_history'});
+    final build = await _buildInfo;
+    Object? history, failures;
+    try {
+      failures = await host?.native.local({
+        'operation': 'transfer_history_failures',
+      });
+    } on StateError {
+      // Previous libraries only support reading the session history.
+    }
+    try {
+      history = await host?.native.local({'operation': 'session_history'});
+    } on StateError {
+      // Storage may be unavailable. Still export the in-memory counters.
+    }
     return const JsonEncoder.withIndent('  ').convert(
       sanitizedDesktopDiagnostics(
         platform: Platform.operatingSystem,
-        version: await loadDesktopVersion(),
+        version: build.version,
+        build: build,
         receiverReady:
             host?.endpoint != null || host?.directoryStatus == 'online',
         directoryStatus: host?.directoryStatus,
         receiverExitStatus: host?.receiverExitStatus,
         receiverStages: host?.receiverStages ?? const [],
         history: history,
+        transferHistoryFailures: failures,
+        devices: widget.devices,
         media: widget.mediaReports?.call().toList() ?? const [],
       ),
     );
@@ -200,6 +259,13 @@ class _FeedbackPageState extends State<FeedbackPage> {
       'offline' => '目录离线',
       'connecting' => '正在连接目录',
       'revoked' => '目录授权已撤销',
+      'incompatible' => '无法确认目录注册结果，请检查服务版本',
+      'directory_unavailable' => '目录暂未就绪',
+      'enrollment_interrupted' => '正在确认注册结果',
+      'enrollment_limited' => '目录注册受限',
+      'enrollment_retry' => '需要重新输入注册密钥',
+      'enrollment_required' => '需要注册密钥',
+      'enrollment_invalid' => '注册密钥错误',
       _ => '目录未配置',
     };
     return WorkspacePage(
@@ -214,6 +280,11 @@ class _FeedbackPageState extends State<FeedbackPage> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         spacing: NdSpace.lg,
         children: [
+          FutureBuilder<DesktopBuildInfo>(
+            future: _buildInfo,
+            builder: (_, result) =>
+                Text('关于邻窗　${result.data?.summary ?? '正在读取版本信息…'}'),
+          ),
           LayoutBuilder(
             builder: (_, box) {
               final width = box.maxWidth >= 618

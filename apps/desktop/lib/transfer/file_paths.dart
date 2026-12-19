@@ -35,6 +35,7 @@ String formatRemoteFilePath(
   List<String> path, {
   required bool fullSystem,
   required Map<String, String> mounts,
+  Map<String, String> mountPaths = const {},
 }) {
   if (path.isEmpty) return '';
   if (!fullSystem) return path.join('/');
@@ -44,8 +45,49 @@ String formatRemoteFilePath(
     return formatLocalFilePath('${drive[1]!.toUpperCase()}:', rest);
   }
   if (first == 'filesystem') return formatLocalFilePath('/', rest);
+  final location = _shortcutLocation(first, mounts, mountPaths);
+  if (location != null) {
+    return formatRemoteFilePath(
+      [...location, ...rest],
+      fullSystem: true,
+      mounts: mounts,
+    );
+  }
   final slash = mounts.keys.any(_driveMount.hasMatch) ? '\\' : '/';
   return [mounts[first] ?? first, ...rest].join(slash);
+}
+
+/// At the top of a shortcut, translate its parent back to an advertised
+/// volume ID. Without that information the only safe parent is "Computer".
+List<String> parentRemoteFilePath(
+  List<String> path, {
+  required bool fullSystem,
+  required Map<String, String> mounts,
+  required Map<String, String> mountPaths,
+}) {
+  if (path.isEmpty) return const [];
+  final physical = fullSystem && path.length == 1
+      ? _shortcutLocation(path.first, mounts, mountPaths)
+      : null;
+  final parts = physical ?? path;
+  return parts.sublist(0, parts.length - 1);
+}
+
+List<String>? _shortcutLocation(
+  String id,
+  Map<String, String> mounts,
+  Map<String, String> mountPaths,
+) {
+  final absolute = mountPaths[id];
+  if (absolute == null ||
+      !fileShortcuts.containsKey(id) ||
+      !mounts.containsKey(id) ||
+      !(_drivePrefix.hasMatch(absolute) || absolute.startsWith('/')) ||
+      absolute.startsWith('//') ||
+      absolute.contains(RegExp(r'[\x00-\x1f]'))) {
+    return null;
+  }
+  return parseRemoteFilePath(absolute, fullSystem: true, mounts: mounts);
 }
 
 /// Translate a displayed path into protocol mount IDs and relative segments.

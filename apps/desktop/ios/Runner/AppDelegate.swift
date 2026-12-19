@@ -84,6 +84,7 @@ private final class NexDeskWebView: NSObject, FlutterPlatformView, WKNavigationD
   private let retryButton = UIButton(type: .system)
   private let errorPanel = UIStackView()
   private let origin: URL?
+  private let exporter: DocumentExport
   private let events: FlutterMethodChannel
   private var foreground = true
   private var observingLoad = false
@@ -94,10 +95,15 @@ private final class NexDeskWebView: NSObject, FlutterPlatformView, WKNavigationD
   init(frame: CGRect, id: Int64, origin: URL?, messenger: FlutterBinaryMessenger) {
     self.origin = origin
     self.container = UIView(frame: frame)
+    let exporter = DocumentExport(origin: origin)
+    self.exporter = exporter
     let settings = WKWebViewConfiguration()
     settings.allowsInlineMediaPlayback = true
     settings.mediaTypesRequiringUserActionForPlayback = .audio
     settings.preferences.javaScriptCanOpenWindowsAutomatically = false
+    settings.userContentController.addScriptMessageHandler(
+      exporter, contentWorld: .page, name: "twinsillSave"
+    )
     self.web = WKWebView(frame: .zero, configuration: settings)
     self.events = FlutterMethodChannel(
       name: "dev.nexdesk/mobile_web/\(id)", binaryMessenger: messenger
@@ -204,6 +210,7 @@ private final class NexDeskWebView: NSObject, FlutterPlatformView, WKNavigationD
   }
 
   private func showError(_ text: String) {
+    exporter.reset()
     loadingNavigation = nil
     setProgress(nil)
     web.isHidden = true
@@ -249,6 +256,7 @@ private final class NexDeskWebView: NSObject, FlutterPlatformView, WKNavigationD
   }
 
   func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+    exporter.reset()
     guard errorPanel.isHidden else { return }
     loadingNavigation = navigation
     setProgress(0)
@@ -288,9 +296,116 @@ private final class NexDeskWebView: NSObject, FlutterPlatformView, WKNavigationD
   }
 
   deinit {
+    exporter.reset()
     progressObservation?.invalidate()
     events.setMethodCallHandler(nil)
     web.navigationDelegate = nil
     web.stopLoading()
+  }
+}
+
+// The message handler never returns a path and only accepts a verified file
+// from the configured main frame. iOS always asks for a destination.
+private final class DocumentExport: NSObject, WKScriptMessageHandlerWithReply, UIDocumentPickerDelegate {
+  private let origin: URL?
+  private var folder: URL?
+  private var file: URL?
+  private var writer: FileHandle?
+  private var remaining = 0
+  private var result: ((Any?, String?) -> Void)?
+  private weak var picker: UIDocumentPickerViewController?
+
+  init(origin: URL?) {
+    self.origin = origin
+    super.init()
+  }
+
+  func reset() {
+    let reply = result
+    result = nil
+    picker?.delegate = nil
+    picker?.dismiss(animated: false)
+    picker = nil
+    try? writer?.close()
+    writer = nil
+    if let folder { try? FileManager.default.removeItem(at: folder) }
+    folder = nil
+    file = nil
+    remaining = 0
+    reply?("canceled", nil)
+  }
+
+  func userContentController(
+    _ userContentController: WKUserContentController, didReceive message: WKScriptMessage,
+    replyHandler: @escaping (Any?, String?) -> Void
+  ) {
+    let sender = message.frameInfo.securityOrigin
+    guard let origin, message.name == "twinsillSave", message.frameInfo.isMainFrame,
+      sender.protocol == "https", sender.host.lowercased() == origin.host?.lowercased(),
+      (sender.port == 0 ? 443 : sender.port) == (origin.port ?? 443),
+      let request = message.body as? [String: Any], result == nil
+    else { replyHandler("failed", nil); return }
+
+    do {
+      if let name = request["start"] as? String, let size = request["size"] as? Int {
+        reset()
+        guard (0 ... 64 * 1024 * 1024).contains(size), !name.isEmpty, name != ".", name != "..",
+          name.utf8.count <= 255, !name.contains("/"), !name.contains("\\"), !name.contains(":"),
+          name.rangeOfCharacter(from: .controlCharacters) == nil
+        else { replyHandler("failed", nil); return }
+        let manager = FileManager.default
+        let folder = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+        self.folder = folder
+        let file = folder.appendingPathComponent(name, isDirectory: false)
+        try Data().write(to: file, options: .withoutOverwriting)
+        self.file = file
+        writer = try FileHandle(forWritingTo: file)
+        remaining = size
+      } else if let text = request["chunk"] as? String, let writer,
+        text.utf8.count <= 65_536, let bytes = Data(base64Encoded: text),
+        !bytes.isEmpty, bytes.count <= remaining
+      {
+        try writer.write(contentsOf: bytes)
+        remaining -= bytes.count
+      } else if request["finish"] as? Bool == true, remaining == 0, let writer, let file,
+        let presenter = message.webView?.window?.rootViewController,
+        presenter.presentedViewController == nil
+      {
+        try writer.close()
+        self.writer = nil
+        let picker = UIDocumentPickerViewController(forExporting: [file], asCopy: true)
+        picker.delegate = self
+        self.picker = picker
+        result = replyHandler
+        presenter.present(picker, animated: true)
+        return
+      } else if request["cancel"] as? Bool == true {
+        reset()
+      } else {
+        reset()
+        replyHandler("failed", nil)
+        return
+      }
+      replyHandler("ok", nil)
+    } catch {
+      reset()
+      replyHandler("failed", nil)
+    }
+  }
+
+  func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+    guard picker === controller else { return }
+    let reply = result
+    result = nil
+    picker = nil
+    reset()
+    reply?(urls.isEmpty ? "canceled" : "ok", nil)
+  }
+
+  func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+    guard picker === controller else { return }
+    picker = nil
+    reset()
   }
 }

@@ -8,6 +8,9 @@
 mod native;
 
 mod audio;
+#[allow(unsafe_code)]
+mod privacy;
+pub use privacy::{PrivacyCapabilities, PrivacyError, PrivacyGuard, run_mute_helper};
 mod clipboard;
 #[cfg_attr(target_os = "windows", path = "cursor_windows.rs")]
 #[cfg_attr(target_os = "macos", path = "cursor_macos.rs")]
@@ -15,11 +18,19 @@ mod clipboard;
 #[allow(unsafe_code)]
 mod cursor;
 mod display;
+#[allow(unsafe_code)]
+mod virtual_display;
+pub use virtual_display::{
+    VirtualDisplayHandle, VirtualDisplaySpec, VirtualDisplayStatus, probe_virtual_display,
+};
+#[cfg(any(target_os = "macos", test))]
+mod macos_keyboard;
 mod remote_devices;
 pub use cursor::SystemCursor;
 #[cfg(target_os = "macos")]
 pub use cursor::{prepare_agent_app, run_agent_loop, stop_agent_loop};
 pub mod network;
+pub use network::{primary_mac_addresses, send_wol};
 mod system_info;
 
 pub use audio::{
@@ -30,14 +41,19 @@ pub use display::{DisplayMode, Monitor};
 pub use remote_devices::{RemoteDevices, probe_devices};
 pub use system_info::{SystemInfo, host_name, system_info, system_name};
 
+#[cfg(windows)]
+pub use native::sync_input_desktop;
 pub use native::{
     NativeInput, initialize, lock_screen, request_permissions, restart_computer, screen_region,
     set_keep_display_awake, set_prevent_sleep, shutdown_computer,
 };
 #[cfg(target_os = "macos")]
-pub use native::{capture_display_ids, screen_recording_allowed};
+pub use native::{
+    accessibility_allowed, capture_display_ids, exclude_from_backup, request_accessibility,
+    request_screen_recording, screen_recording_allowed,
+};
 #[cfg(target_os = "windows")]
-pub use native::{file_volumes, prepare_managed_receiver};
+pub use native::{downloads_directory, file_volumes, move_file, prepare_managed_receiver};
 
 #[cfg(not(target_os = "windows"))]
 pub fn file_volumes() -> Vec<std::path::PathBuf> {

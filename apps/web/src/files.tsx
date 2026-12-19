@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ChangeEvent, DragEvent } from "react";
-import { browserCore, Capability, type RemoteSession } from "./protocol";
+import { embeddedClient, saveOnDevice } from "./mobile-save";
+import {
+  browserCore,
+  Capability,
+  type Purpose,
+  type RemoteSession,
+} from "./protocol";
 
 type Stamp = { size: number; sha256: number[] };
 type Entry = { name: string; kind: "directory" | "file"; size: number };
@@ -38,7 +44,7 @@ function permittedName(name: string): string {
     name === ".." ||
     new TextEncoder().encode(name).length > 255 ||
     /[ .]$/u.test(name) ||
-    /[<>:"/\\|?*\u0000-\u001f\u007f]/u.test(name)
+    /[<>:"/\\|?*\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(name)
   )
     throw new Error("文件名不适用于远端文件协议。");
   return name;
@@ -94,6 +100,30 @@ async function uploadFolder(
   await visit(initial, destination);
 }
 
+// File System Access handles use "open or create", not exclusive creation.
+// An earlier directory listing cannot protect against a new local file, or
+// the filesystem treating two Unicode spellings as the same name. Probe at
+// the moment of creation and stop on a collision instead of opening it.
+async function requireUnusedName(
+  parent: FileSystemDirectoryHandle,
+  name: string,
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  try {
+    await parent.getFileHandle(name, { create: false });
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof DOMException && error.name === "NotFoundError") return;
+    // getFileHandle also rejects a directory with the requested name.
+    if (!(error instanceof DOMException && error.name === "TypeMismatchError"))
+      throw error;
+  }
+  throw new Error("保存位置已出现同名项目，已停止下载，请重新选择目录。");
+}
+
+const localNameKey = (name: string) => name.normalize("NFC").toLowerCase();
+
 async function downloadFolder(
   session: RemoteSession,
   source: string[],
@@ -106,10 +136,11 @@ async function downloadFolder(
   const occupied = new Set<string>();
   for await (const child of selected.values()) {
     signal.throwIfAborted();
-    occupied.add(child.name.toLowerCase());
+    occupied.add(localNameKey(child.name));
     if (occupied.size >= 100_000) throw new Error("请选择项目较少的保存目录。");
   }
   const name = distinctName(permittedName(source.at(-1) ?? ""), occupied);
+  await requireUnusedName(selected, name, signal);
   signal.throwIfAborted();
   const root = await selected.getDirectoryHandle(name, { create: true });
   result.createdDirs++;
@@ -132,13 +163,14 @@ async function downloadFolder(
       );
       const { entries, next } = response.value.page;
       signal.throwIfAborted();
-      if (after === null) result.omitted += response.value.page.omitted ?? 0;
+      result.omitted += response.value.page.omitted ?? 0;
       for (const entry of entries) {
         signal.throwIfAborted();
         const name = permittedName(entry.name);
         const localName = distinctName(name, occupied);
         const nextPath = [...path, name];
         if (entry.kind === "directory") {
+          await requireUnusedName(folder, localName, signal);
           signal.throwIfAborted();
           const child = await folder.getDirectoryHandle(localName, {
             create: true,
@@ -155,9 +187,15 @@ async function downloadFolder(
               session,
               nextPath,
               async () => {
+                await requireUnusedName(folder, localName, signal);
+                signal.throwIfAborted();
                 const file = await folder.getFileHandle(localName, {
                   create: true,
                 });
+                // The API has no create-new flag. Never truncate an existing
+                // nonempty file if another writer won the race after the probe.
+                if ((await file.getFile()).size !== 0)
+                  throw new Error("同名文件已有内容，已停止下载。");
                 opened = true;
                 return file;
               },
@@ -196,10 +234,10 @@ function distinctName(original: string, occupied: Set<string>) {
   const stem = dot > 0 ? original.slice(0, dot) : original;
   const extension = dot > 0 ? original.slice(dot) : "";
   let name = original;
-  for (let copy = 2; occupied.has(name.toLowerCase()); copy++) {
+  for (let copy = 2; occupied.has(localNameKey(name)); copy++) {
     name = permittedName(`${stem} (${copy})${extension}`);
   }
-  occupied.add(name.toLowerCase());
+  occupied.add(localNameKey(name));
   return name;
 }
 
@@ -226,7 +264,7 @@ async function* fileBlocks(
   start: number,
   size: number,
   signal: AbortSignal,
-  message: (offset: number) => object,
+  message: (offset: number) => { kind: string; offset: number },
   source?: File,
 ) {
   const controller = new AbortController();
@@ -312,11 +350,17 @@ async function flushPendingCancels(
   session: RemoteSession,
   pendingCancels: Set<number>,
   signal: AbortSignal,
+  resuming?: number,
 ) {
   for (const id of pendingCancels) {
+    // Only a delivery replay uses the same authenticated batch and writer
+    // ID. Canceling that writer would delete the resumable partial file.
+    if (id === resuming) continue;
     await cancelWriter(session, pendingCancels, id, signal);
   }
 }
+
+class UploadMayHaveCommitted extends Error {}
 
 async function pushFile(
   session: RemoteSession,
@@ -325,11 +369,12 @@ async function pushFile(
   file: File,
   signal: AbortSignal,
   report: (bytes: number) => void,
+  deliveryId?: number,
 ) {
+  const id = deliveryId ?? ++serial;
   if (file.size > streamLimit) throw new Error("文件超过传输上限。");
-  const id = ++serial;
   const fingerprint = await stamp(file, signal);
-  await flushPendingCancels(session, pendingCancels, signal);
+  await flushPendingCancels(session, pendingCancels, signal, deliveryId);
   signal.throwIfAborted();
   // Register before dispatch. A restored panel can mount before this one
   // finishes unwinding its rejected request.
@@ -383,9 +428,11 @@ async function pushFile(
       () => undefined,
     );
     if (outcome === "complete")
-      throw new Error("文件已保存到远端，请刷新目录核对。");
+      throw new UploadMayHaveCommitted("文件已保存到远端，请刷新目录核对。");
     if (committing && !(outcome === "canceled" && session.cancelReportsCommit))
-      throw new Error("上传结果尚未确认，请核对远端目录后再重试。");
+      throw new UploadMayHaveCommitted(
+        "上传结果尚未确认，请核对远端目录后再重试。",
+      );
     throw error;
   }
 }
@@ -398,7 +445,10 @@ async function pullFile(
   report: (bytes: number, total: number) => void,
 ) {
   signal.throwIfAborted();
+  let canceled = false;
   const cancel = () => {
+    if (canceled) return;
+    canceled = true;
     void session.files
       .request({ kind: "cancel", id: 0 })
       .catch(() => undefined);
@@ -406,6 +456,11 @@ async function pullFile(
   signal.addEventListener("abort", cancel, { once: true });
   try {
     return await receiveFile(session, path, handle, signal, report);
+  } catch (error) {
+    // A failed local write, rejected size or invalid block is just as final
+    // as pressing Cancel. Retire the host's reader and progress notification.
+    cancel();
+    throw error;
   } finally {
     signal.removeEventListener("abort", cancel);
   }
@@ -509,9 +564,205 @@ function announceError(error: unknown) {
   };
   if (error instanceof DOMException && error.name === "AbortError")
     return "已取消。";
-  return error instanceof Error
-    ? (names[error.message] ?? error.message)
-    : "文件操作失败。";
+  if (error instanceof DOMException)
+    return "无法访问这个文件，请检查权限或重新选择。";
+  if (error instanceof Error) {
+    if (Object.hasOwn(names, error.message)) return names[error.message]!;
+    if (/[\u4e00-\u9fff]/u.test(error.message)) return error.message;
+  }
+  return "文件操作失败，请检查文件是否仍可访问后重试。";
+}
+
+export type FileIntent = {
+  purpose: Exclude<Purpose, { kind: "desktop" }>;
+  input: false;
+  capabilities: number;
+  batch?: DeliveryBatch;
+};
+
+type DeliveryBatch = {
+  entries: { file: File; id: number }[];
+  completed: number;
+  stopped: boolean;
+};
+
+export function fileIntent(
+  kind: "deliver" | "browse",
+  files: File[],
+  write: boolean,
+): FileIntent {
+  if (kind === "browse")
+    return {
+      purpose: { kind },
+      input: false,
+      capabilities: Capability.FileRead | (write ? Capability.FileWrite : 0),
+    };
+  if (!files.length || files.length > 32)
+    throw new Error("每次可发送 1 至 32 个文件，请重新选择。");
+  const entries = files.map((file) => ({ file, id: ++serial }));
+  return {
+    purpose: {
+      kind,
+      manifest: entries.map(({ file }) => [
+        permittedName(file.name),
+        file.size,
+      ]),
+    },
+    input: false,
+    capabilities: Capability.Delivery,
+    batch: { entries, completed: 0, stopped: false },
+  };
+}
+
+// Delivery has no list or read operations. File objects and writer IDs are
+// retained only by this attempt so a restored connection can replay the same
+// claims, with the same manifest and content hashes.
+function Delivery({
+  session,
+  batch,
+  pendingCancels,
+}: {
+  session: RemoteSession;
+  batch: DeliveryBatch;
+  pendingCancels: Set<number>;
+}) {
+  const [message, setMessage] = useState("正在连接对方接收文件夹…");
+  const [running, setRunning] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const [retryable, setRetryable] = useState(false);
+  const task = useRef<AbortController | undefined>(undefined);
+  useEffect(() => {
+    let active = true;
+    const controller = new AbortController();
+    task.current = controller;
+    const signal = controller.signal;
+    const show = (text: string) => {
+      if (active) setMessage(text);
+    };
+    const send = async () => {
+      if (batch.stopped) {
+        show("传输已停止，请核对已接收文件。");
+        return;
+      }
+      if (
+        session.purpose.kind !== "deliver" ||
+        session.capabilities !== Capability.Delivery ||
+        batch.entries.length !== session.purpose.manifest.length ||
+        session.purpose.manifest.some(([name, size], i) => {
+          const file = batch.entries[i]?.file;
+          return !file || name !== file.name || size !== file.size;
+        })
+      ) {
+        batch.stopped = true;
+        show("文件清单与本次授权不一致，已停止。");
+        return;
+      }
+      setRetryable(false);
+      setRunning(true);
+      try {
+        while (batch.completed < batch.entries.length) {
+          signal.throwIfAborted();
+          const item = batch.entries[batch.completed]!;
+          const label =
+            batch.completed +
+            1 +
+            " / " +
+            batch.entries.length +
+            " · " +
+            item.file.name;
+          show(label + " · 正在校验");
+          await pushFile(
+            session,
+            pendingCancels,
+            [item.file.name],
+            item.file,
+            signal,
+            (done) =>
+              show(label + " · " + done + " / " + item.file.size + " B"),
+            item.id,
+          );
+          batch.completed++;
+        }
+        show("已发送 " + batch.completed + " 个文件，文件校验通过。");
+      } catch (error) {
+        if (!active) return;
+        const msg = announceError(error);
+        if (signal.aborted || error instanceof UploadMayHaveCommitted)
+          batch.stopped = true;
+        else setRetryable(true);
+        show(
+          "已完成 " +
+            batch.completed +
+            " / " +
+            batch.entries.length +
+            "。" +
+            msg,
+        );
+      } finally {
+        if (active) setRunning(false);
+      }
+    };
+    const unlisten = session.files.onOpen(() => {
+      if (active) void send();
+    });
+    return () => {
+      active = false;
+      unlisten();
+      controller.abort();
+      task.current = undefined;
+    };
+  }, [session, batch, pendingCancels, retry]);
+  return (
+    <section className="settings delivery">
+      <h3>发送到对方接收文件夹</h3>
+      <div className="bar">
+        <output role="status">{message}</output>
+        {running ? (
+          <button
+            onClick={() => {
+              batch.stopped = true;
+              task.current?.abort();
+            }}
+          >
+            取消传输
+          </button>
+        ) : (
+          retryable && (
+            <button onClick={() => setRetry((v) => v + 1)}>重试未完成项</button>
+          )
+        )}
+      </div>
+    </section>
+  );
+}
+
+export function FileContent({
+  session,
+  pendingCancels,
+  batch,
+}: {
+  session: RemoteSession;
+  pendingCancels: Set<number>;
+  batch?: DeliveryBatch;
+}) {
+  const [ready, setReady] = useState<RemoteSession>();
+  useEffect(() => session.files.onOpen(() => setReady(session)), [session]);
+  if (ready !== session)
+    return <output role="status">正在打开文件连接…</output>;
+  if (session.purpose.kind === "deliver" && batch)
+    return (
+      <Delivery
+        session={session}
+        pendingCancels={pendingCancels}
+        batch={batch}
+      />
+    );
+  if (
+    session.purpose.kind === "browse" &&
+    session.capabilities & Capability.FileRead
+  )
+    return <Files session={session} pendingCancels={pendingCancels} />;
+  return <output role="status">这次连接没有获得文件权限。</output>;
 }
 
 export function Files({
@@ -537,7 +788,11 @@ export function Files({
   >([]);
   const [pending, setPending] = useState(false);
   const [message, setMessage] = useState("");
-  const [download, setDownload] = useState<{ name: string; url: string }>();
+  const [download, setDownload] = useState<{
+    name: string;
+    url: string;
+    blob: Blob;
+  }>();
   const task = useRef<AbortController | undefined>(undefined);
   const listRevision = useRef(0);
   const localRevision = useRef(0);
@@ -607,7 +862,7 @@ export function Files({
 
   useEffect(() => {
     return () => {
-      if (download) URL.revokeObjectURL(download.url);
+      if (download?.url) URL.revokeObjectURL(download.url);
     };
   }, [download]);
 
@@ -715,10 +970,12 @@ export function Files({
 
   const retrieve = (entry: Entry) => {
     void start(async (signal) => {
+      setDownload(undefined);
       const name = permittedName(entry.name);
-      const handle = pickers.showSaveFilePicker
-        ? await pickers.showSaveFilePicker({ suggestedName: name })
-        : undefined;
+      const handle =
+        !embeddedClient && pickers.showSaveFilePicker
+          ? await pickers.showSaveFilePicker({ suggestedName: name })
+          : undefined;
       const result = await pullFile(
         session,
         [...path, name],
@@ -728,7 +985,11 @@ export function Files({
       );
       if (result.kind === "saved") return "文件已保存，SHA-256 已校验。";
       signal.throwIfAborted();
-      setDownload({ name, url: URL.createObjectURL(result.blob) });
+      setDownload({
+        name,
+        url: embeddedClient ? "" : URL.createObjectURL(result.blob),
+        blob: result.blob,
+      });
       return "文件已校验，可点击保存。";
     });
   };
@@ -779,6 +1040,14 @@ export function Files({
 
   function drop(event: DragEvent) {
     event.preventDefault();
+    if (
+      [...event.dataTransfer.items].some(
+        (item) => item.webkitGetAsEntry?.()?.isDirectory,
+      )
+    ) {
+      setMessage("拖入文件夹暂不可用，请选择本机目录或分批上传文件。");
+      return;
+    }
     if (write && !blocked) upload(Array.from(event.dataTransfer.files));
   }
 
@@ -788,79 +1057,84 @@ export function Files({
       onDragOver={(event) => event.preventDefault()}
       onDrop={drop}
     >
-      <section>
-        <h3>本机文件</h3>
-        <div className="bar">
-          {write && (
-            <label>
-              选文件上传{" "}
-              <input
-                key={location?.revision}
-                type="file"
-                multiple
-                onClick={() => {
-                  selection.current = location?.revision;
-                }}
-                onChange={selectFiles}
-                disabled={blocked}
-              />
-            </label>
-          )}
-          {write && pickers.showDirectoryPicker && (
-            <button disabled={blocked} onClick={() => void browseLocal()}>
-              选本机目录
-            </button>
-          )}
-        </div>
-        {picked.length > 1 && (
-          <button
-            disabled={blocked}
-            onClick={() => void browseLocal(picked.slice(0, -1))}
-          >
-            上一级
-          </button>
-        )}
-        {picked.length > 0 && (
+      {write && (
+        <section>
+          <h3>本机文件</h3>
           <div className="bar">
-            <p>{picked.map(({ name }) => name).join(" / ")}</p>
-            <button
-              disabled={blocked || browsingLocal}
-              onClick={() => {
-                const folder = picked.at(-1);
-                if (folder) transferFolder(folder);
-              }}
-            >
-              上传此目录
-            </button>
+            {write && (
+              <label>
+                选文件上传{" "}
+                <input
+                  key={location?.revision}
+                  type="file"
+                  multiple
+                  onClick={() => {
+                    selection.current = location?.revision;
+                  }}
+                  onChange={selectFiles}
+                  disabled={blocked}
+                />
+              </label>
+            )}
+            {write && pickers.showDirectoryPicker && (
+              <button disabled={blocked} onClick={() => void browseLocal()}>
+                选本机目录
+              </button>
+            )}
           </div>
-        )}
-        {local.map((item) => (
-          <div className="entry" key={item.name}>
-            <span>{item.name}</span>
+          {picked.length > 1 && (
             <button
-              disabled={blocked || (browsingLocal && item.kind === "file")}
-              onClick={() => {
-                if (item.kind === "directory") {
-                  void browseLocal([...picked, item as Folder]);
-                  return;
-                }
-                const revision = localRevision.current;
-                void (item as FileSystemFileHandle).getFile().then(
-                  (file) => {
-                    if (revision === localRevision.current) upload([file]);
-                  },
-                  (error: unknown) => {
-                    if (revision === localRevision.current)
-                      setMessage(announceError(error));
-                  },
-                );
-              }}
+              disabled={blocked}
+              onClick={() => void browseLocal(picked.slice(0, -1))}
             >
-              {item.kind === "directory" ? "打开" : "上传"}
+              上一级
             </button>
-          </div>
-        ))}
-      </section>
+          )}
+          {picked.length > 0 && (
+            <div className="bar">
+              <p>{picked.map(({ name }) => name).join(" / ")}</p>
+              <button
+                disabled={blocked || browsingLocal}
+                onClick={() => {
+                  const folder = picked.at(-1);
+                  if (folder) transferFolder(folder);
+                }}
+              >
+                上传此目录
+              </button>
+            </div>
+          )}
+          {local.map((item) => (
+            <div className="entry" key={item.name}>
+              <span>{item.name}</span>
+              <button
+                disabled={blocked || (browsingLocal && item.kind === "file")}
+                onClick={() => {
+                  if (item.kind === "directory") {
+                    void browseLocal([...picked, item as Folder]);
+                    return;
+                  }
+                  const revision = localRevision.current;
+                  void (item as FileSystemFileHandle).getFile().then(
+                    (file) => {
+                      if (revision === localRevision.current) upload([file]);
+                    },
+                    (error: unknown) => {
+                      if (revision === localRevision.current)
+                        setMessage(announceError(error));
+                    },
+                  );
+                }}
+              >
+                {item.kind === "directory" ? "打开" : "上传"}
+              </button>
+            </div>
+          ))}
+          {!pickers.showDirectoryPicker && (
+            <small>当前环境支持选择文件，暂不支持上传整个文件夹。</small>
+          )}
+        </section>
+      )}
       <section aria-busy={navigating}>
         <h3>远端共享目录</h3>
         <div className="bar">
@@ -875,11 +1149,28 @@ export function Files({
           </button>
           <span>{path.length === 0 ? "/" : path.join(" / ")}</span>
         </div>
+        {!pickers.showDirectoryPicker && (
+          <small>可逐个下载文件，当前环境暂不支持保存整个文件夹。</small>
+        )}
         {download && (
           <p>
-            <a href={download.url} download={download.name}>
-              下载 {download.name}
-            </a>
+            {embeddedClient ? (
+              <button
+                disabled={blocked}
+                onClick={() =>
+                  void start(async (signal) => {
+                    setMessage("正在准备保存，请在系统窗口选择位置…");
+                    return saveOnDevice(download.name, download.blob, signal);
+                  })
+                }
+              >
+                保存 {download.name}
+              </button>
+            ) : (
+              <a href={download.url} download={download.name}>
+                下载 {download.name}
+              </a>
+            )}
           </p>
         )}
         {page?.entries.map((entry) => (

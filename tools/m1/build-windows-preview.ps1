@@ -46,7 +46,7 @@ $previousFlutterRoot = $env:FLUTTER_ROOT
 Push-Location -LiteralPath $root
 try {
     if (-not $SkipCargo) {
-        $cargoArgs = @('build','--locked','-p','nexdesk-ffi','-p','nexdesk-agent')
+        $cargoArgs = @('build','--locked','-p','nexdesk-ffi','-p','nexdesk-agent','-p','nexdesk-service')
         if ($Configuration -eq 'Release') { $cargoArgs += '--release' }
         if ($NativeOnly) { $cargoArgs += '--no-default-features' }
         cargo @cargoArgs
@@ -56,6 +56,7 @@ try {
     $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }
     $native = (Resolve-Path -LiteralPath (Join-Path $targetRoot "$profile\nexdesk_ffi.dll")).Path
     $agent = (Resolve-Path -LiteralPath (Join-Path $targetRoot "$profile\twinsill-agent.exe")).Path
+    $service = (Resolve-Path -LiteralPath (Join-Path $targetRoot "$profile\twinsill-service.exe")).Path
     $desktopDefines = @()
     if ($DartTarget -ne 'lib/main.dart') {
         $desktopDefines += "NEXDESK_CORE_LIBRARY=$native"
@@ -110,7 +111,7 @@ try {
     }
     Copy-Item -LiteralPath (Join-Path $engine 'icudtl.dat') -Destination $data -Force
     Copy-Item -LiteralPath (Join-Path $engine 'flutter_windows.dll') -Destination $preview -Force
-    Copy-Item -LiteralPath $native,$agent -Destination $preview -Force
+    Copy-Item -LiteralPath $native,$agent,$service -Destination $preview -Force
 
     Set-Location -LiteralPath $runner
     $resource = Join-Path $objects 'runner.res'
@@ -151,7 +152,7 @@ try {
         Get-Command signtool.exe -ErrorAction Stop | Out-Null
         $signArgs = @('sign', '/sha1', $SigningThumbprint, '/fd', 'SHA256')
         if ($TimestampUrl) { $signArgs += @('/tr', $TimestampUrl, '/td', 'SHA256') }
-        foreach ($signedFile in @($exe, (Join-Path $preview 'twinsill-agent.exe'), (Join-Path $preview 'nexdesk_ffi.dll'))) {
+        foreach ($signedFile in @($exe, (Join-Path $preview 'twinsill-agent.exe'), (Join-Path $preview 'twinsill-service.exe'), (Join-Path $preview 'nexdesk_ffi.dll'))) {
             & signtool.exe @signArgs $signedFile
             Check-NativeExit 'Authenticode signing'
             & signtool.exe verify /pa /v $signedFile

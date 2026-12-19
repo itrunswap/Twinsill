@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 pub use crate::envelope::{decode, encode};
-pub use nexdesk_media::{Codec, EncodingPreference, Quality, ResolutionLimit};
+pub use crate::preferences::{
+    Capabilities, Codec, EncodingPreference, Quality, QuickFiles, ResolutionLimit,
+};
 
 pub const TEXT_LIMIT: usize = 4096;
 /// Per authorized session. Each individual message still uses TEXT_LIMIT.
@@ -18,61 +20,30 @@ pub const CLIPBOARD_PNG_LIMIT: usize = 8 * 1024 * 1024;
 pub const CLIPBOARD_PNG_CHUNK: usize = 9 * 1024;
 pub const CLIPBOARD_PNG_WINDOW: usize = 5;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
-#[serde(transparent)]
-pub struct Capabilities(u32);
-
-impl<'de> Deserialize<'de> for Capabilities {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Self::from_bits(u32::deserialize(deserializer)?)
-            .ok_or_else(|| serde::de::Error::custom("unknown desktop capability"))
-    }
-}
-
-impl Capabilities {
-    pub const fn bits(self) -> u32 {
-        self.0
-    }
-
-    pub const AUDIO: Self = Self(1);
-    pub const CLIPBOARD: Self = Self(2);
-    pub const FILE_READ: Self = Self(4);
-    pub const FILE_WRITE: Self = Self(8);
-    pub const DISPLAY: Self = Self(16);
-    pub const TEXT: Self = Self(32);
-    pub const SHELL: Self = Self(64);
-    pub const ALL: Self = Self(127);
-
-    pub fn from_bits(value: u32) -> Option<Self> {
-        (value & !Self::ALL.0 == 0).then_some(Self(value))
-    }
-
-    pub fn intersection(self, other: Self) -> Self {
-        Self(self.0 & other.0)
-    }
-    pub fn without(self, other: Self) -> Self {
-        Self(self.0 & !other.0)
-    }
-    pub fn with(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-    pub fn includes(self, other: Self) -> bool {
-        self.intersection(other) == other
-    }
-    pub fn any_files(self) -> bool {
-        self.0 & (Self::FILE_READ.0 | Self::FILE_WRITE.0) != 0
-    }
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    AskQuickFiles,
+    WakeLan {
+        mac: String,
+    },
     Quality {
         quality: Quality,
     },
     Diagnostics {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         include_devices: bool,
+    },
+    CreateVirtualDisplay {
+        width: u32,
+        height: u32,
+        fps: u32,
+        scale_percent: u32,
+    },
+    RemoveVirtualDisplay,
+    SetPrivacyControl {
+        feature: PrivacyFeature,
+        enabled: bool,
     },
     SetLockOnDisconnect {
         enabled: bool,
@@ -123,6 +94,10 @@ pub enum Request {
     },
     Modes {
         display: String,
+        /// Only send to a host advertising display_mode_hint. This is a
+        /// selection hint, never authorization to apply a mode.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preferred: Option<DisplayMode>,
     },
     Apply {
         display: String,
@@ -156,6 +131,15 @@ impl Request {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[repr(u32)]
+pub enum PrivacyFeature {
+    PrivacyScreen = 1,
+    BlockLocalInput = 2,
+    LocalMute = 4,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PowerAction {
     Lock,
     Restart,
@@ -174,6 +158,9 @@ pub enum Reply {
         // Extend the MediaStats object so they can still read the old fields.
         media: Box<MediaStats>,
         audio: AudioStatus,
+    },
+    PrivacyControl {
+        active: u32,
     },
     LockOnDisconnect {
         enabled: bool,

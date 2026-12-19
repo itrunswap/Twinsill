@@ -72,6 +72,21 @@ abstract final class FileTransferWindow {
   ]);
   static Future<bool> ready() => _operation('deckReady');
 
+  static Future<bool> openSender(int tab, int viewer) async {
+    try {
+      return await _remote.invokeMethod<bool>('fileTransfer', [
+            tab,
+            viewer,
+            'send',
+          ]) ??
+          false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
   static Future<int?> fromRemote(
     int tab,
     int viewer,
@@ -98,6 +113,7 @@ abstract final class FileTransferWindow {
     )?
     quickConnect,
     Future<int?> Function(int tab, int viewer, List<String> paths)? fromRemote,
+    Future<bool> Function(int tab, int viewer)? openSender,
   }) {
     _channel.setMethodCallHandler(
       closed == null
@@ -117,6 +133,8 @@ abstract final class FileTransferWindow {
                 ):
                   if (quickConnect == null) return false;
                   return quickConnect(viewer, address, port, origin);
+                case ('fromRemote', [final int tab, final int viewer, 'send']):
+                  return openSender?.call(tab, viewer) ?? false;
                 case (
                   'fromRemote',
                   [final int tab, final int viewer, final List paths],

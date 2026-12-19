@@ -62,7 +62,6 @@ final class AddDeviceSelection {
         'address': target.address,
         'port': int.parse(target.port),
         'code': target.code,
-        'security': target.security,
         'remember': target.remember,
         if (group != null) 'group': group,
       },
@@ -82,17 +81,20 @@ final class RecentDeviceChoice {
     required this.device,
     this.online,
     this.disabledReason,
+    this.inDeck = false,
   });
 
   final RecentDevice device;
   final bool? online;
   final String? disabledReason;
+  final bool inDeck;
 }
 
 List<RecentDeviceChoice> recentDeviceChoices(
   DeviceHistory history, {
   required Set<SessionTarget> opened,
   String disabledReason = '标签已开',
+  Set<SessionTarget> deck = const {},
 }) {
   final seen = <SessionTarget>{};
   return [
@@ -100,16 +102,13 @@ List<RecentDeviceChoice> recentDeviceChoices(
       if (seen.add(recentTarget(device)))
         RecentDeviceChoice(
           device: device,
+          inDeck: deck.contains(recentTarget(device)),
           disabledReason: opened.contains(recentTarget(device))
               ? disabledReason
               : null,
           online: opened.contains(recentTarget(device))
               ? true
-              : switch (history.presence(device)) {
-                  '上次查询在线' => true,
-                  '上次查询离线' => false,
-                  _ => null,
-                },
+              : history.presence(device),
         ),
   ];
 }
@@ -217,12 +216,17 @@ Future<List<Map<String, Object?>>?> prepareDeviceRequests(
   ConnectionAttempt? attempt,
   bool allowRemember = true,
   WindowPasswordPolicy? passwordPolicy,
+  bool Function(SessionTarget)? alreadyConnected,
 }) async {
   bool canRemember() => allowRemember && (passwordPolicy?.value ?? true);
   await passwordPolicy?.refresh();
   if (!context.mounted || attempt?.active == false) return null;
   final requests = selection.toRequests();
   for (final (index, device) in selection.recent.indexed) {
+    if (alreadyConnected?.call(recentTarget(device)) == true) {
+      requests[index]['reuseOnly'] = true;
+      continue;
+    }
     if (device.remembered && canRemember()) continue;
     if (!context.mounted || attempt?.active == false) return null;
     final credential = await askConnectionPassword(
@@ -237,7 +241,6 @@ Future<List<Map<String, Object?>>?> prepareDeviceRequests(
     if (credential == null) return null;
     requests[index].addAll({
       'code': credential.code,
-      'security': credential.security,
       'remember': credential.remember,
     });
   }

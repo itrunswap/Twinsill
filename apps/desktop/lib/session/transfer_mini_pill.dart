@@ -119,7 +119,8 @@ class TransferMiniPill extends StatelessWidget {
                                 NdIconButton(
                                   size: NdButtonSize.sm,
                                   glyph: NdGlyph.close,
-                                  tooltip: '取消下载 ${task.name}',
+                                  tooltip:
+                                      '${task.downloading ? "取消下载" : "取消上传"} ${task.name}',
                                   onPressed: task.canceling
                                       ? null
                                       : () async {

@@ -5,6 +5,51 @@ import 'package:twinsill_desktop/lan/native_collaboration.dart';
 import 'package:twinsill_desktop/transfer/transfer_center.dart';
 
 void main() {
+  testWidgets('capacity counts only new paths on reusable authorized viewers', (
+    tester,
+  ) async {
+    final center = TransferCenter.withTransport(
+      (_, _) async => {
+        'ok': {'task': 1},
+      },
+      (_) => const {},
+    );
+    addTearDown(center.dispose);
+    final targets = [
+      for (var i = 1; i <= 5; i++) (viewer: i, label: 'device $i'),
+    ];
+    center.setSessions(center, targets);
+    var allowed = true;
+    center.uploadPaths(['/a'], [targets.first], authorized: () => allowed);
+    expect(center.planUploads(['/a', '/a', '/b'], [1, 1, null, null]), (
+      added: 5,
+      available: 127,
+    ));
+    allowed = false;
+    expect(center.planUploads(['/a', '/b'], [1]), (added: 2, available: 127));
+    final paths = List.generate(32, (i) => '/batch/$i');
+    expect(center.planUploads(paths, [null, null, null]), (
+      added: 96,
+      available: 127,
+    ));
+    center.uploadPaths(paths, targets.take(3));
+    // Another sender used the advertised capacity during approval.
+    expect(center.planUploads(paths, [null]), (added: 32, available: 31));
+    expect(
+      () => center.uploadPaths(paths, [targets.last]),
+      throwsA(
+        isA<CollaborationIssue>().having(
+          (error) => error.code,
+          'code',
+          'limit',
+        ),
+      ),
+    );
+    expect(center.tasksFor(targets.last.viewer), isEmpty);
+    center.setSessions(center, const []);
+    await tester.pump();
+  });
+
   testWidgets(
     'pane path confirmations preserve unrelated names and explicit center policy',
     (tester) async {
@@ -410,6 +455,55 @@ void main() {
     expect(formatTransferEta(19), '19 秒');
     expect(formatTransferEta(64), '1 分 4 秒');
     expect(formatTransferEta(3600), '1 小时 0 分');
+  });
+
+  test('file windows share only recent navigation hints bound to a verified peer and origin', () async {
+    var now = Duration.zero;
+    TransferCenter window(bool workspace) => TransferCenter.withTransport(
+      (_, _) async => const {},
+      (_) => const {},
+      workspace: workspace,
+      elapsed: () => now,
+    );
+    const key = (identity: 'peer-key', origin: 'service');
+    final main = window(true);
+    final first = window(false);
+    final reopened = window(false);
+    try {
+      first.setSessions(first, [(viewer: 1, label: 'Mac')]);
+      first.rememberRemoteDirectory(1, key, ['filesystem', 'private']);
+      expect(await first.lastRemoteDirectory(1, key), [
+        'filesystem',
+        'private',
+      ]);
+      first.setSessions(first, []);
+      expect(await first.lastRemoteDirectory(1, key), isNull);
+      reopened.setSessions(reopened, [(viewer: 2, label: 'Mac')]);
+      expect(
+        await reopened.lastRemoteDirectory(2, (
+          identity: 'other-key',
+          origin: 'service',
+        )),
+        isNull,
+      );
+      expect(
+        await reopened.lastRemoteDirectory(2, (
+          identity: key.identity,
+          origin: null,
+        )),
+        isNull,
+      );
+      expect(await reopened.lastRemoteDirectory(2, key), [
+        'filesystem',
+        'private',
+      ]);
+      now += const Duration(minutes: 30);
+      expect(await reopened.lastRemoteDirectory(2, key), isNull);
+    } finally {
+      reopened.dispose();
+      first.dispose();
+      main.dispose();
+    }
   });
 
   test(

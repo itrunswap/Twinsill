@@ -1,11 +1,20 @@
 import 'dart:async';
-import 'dart:io' show OSError, Platform;
+import 'dart:io'
+    show
+        OSError,
+        Platform,
+        FileSystemException,
+        FileSystemEntity,
+        FileSystemEntityType,
+        File;
 
 import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../assist/assist_page.dart';
+import '../assist/mac_permission_panel.dart';
+import '../assist/enrollment_dialog.dart';
 import '../assist/temporary_password_dialog.dart';
 import '../connection/add_device_dialogs.dart';
 import '../connection/desktop_settings.dart';
@@ -26,8 +35,8 @@ import '../lan/connection_password.dart';
 import '../lan/host_controller.dart';
 import '../lan/native_collaboration.dart';
 import '../lan/native_desktop.dart';
+import '../lan/session_status.dart';
 import '../lan/session_window.dart';
-import '../lan/session_tools.dart';
 import '../session/session_file_overlay.dart';
 import '../session/session_display_controller.dart';
 import '../settings/feedback_page.dart';
@@ -44,12 +53,14 @@ import '../wall/wall_page.dart';
 import '../wall/wall_session.dart';
 import '../wall/wall_window.dart';
 import 'components/nd_components.dart';
+import 'host_file_access_bar.dart';
 import 'theme/nd_theme_controller.dart';
 import 'window_title_bar.dart';
 import 'workspace_sidebar.dart';
 
 part 'workspace_commands.dart';
 part 'workspace_connections.dart';
+part 'workspace_handoff.dart';
 
 class AppShell extends StatefulWidget {
   const AppShell({
@@ -74,12 +85,19 @@ enum _SessionReuse {
   opened,
   focused,
   pending,
+  unsupportedHandoff,
   failed;
 
   bool get succeeded => this == opened || this == focused;
+
+  String get issue => switch (this) {
+    pending => '正在打开屏幕墙，请稍后重试。',
+    unsupportedHandoff => '当前核心不支持跨窗口交接，请在原屏幕墙中操作或升级客户端和核心库。',
+    _ => '未能打开已有会话，请重试。',
+  };
 }
 
-class _AppShellState extends State<AppShell> {
+class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   late final _version = loadDesktopVersion();
   final _location = ValueNotifier(WorkspaceDestination.assist);
   WorkspaceDestination get _page => _location.value;
@@ -109,34 +127,20 @@ class _AppShellState extends State<AppShell> {
   late final _wall = WallController(
     widget.desktop,
     onEnded: _sessionEnded,
+    onDeckChanged: _publishDeck,
+    onConnectionLost: _endViewer,
     appearance: () => _appearance.value,
   );
-  final _externalWall =
-      ValueNotifier<
-        ({int count, Map<SessionTarget, SessionWindowLaunch> targets})
-      >((count: 0, targets: const {}));
-  Map<SessionTarget, SessionWindowLaunch> get _externalWallTargets =>
-      _externalWall.value.targets;
-  final _joiningWall = <SessionTarget, int>{};
-  int get _wallMonitorCount => _externalWall.value.count + _wall.wallCount;
-  bool get _desktopFull =>
-      _externalWall.value.count +
-          _wall.count +
-          _joiningWall.keys
-              .where(
-                (target) =>
-                    !_externalWallTargets.containsKey(target) &&
-                    !_wall.contains(target),
-              )
-              .length >=
-      WallController.maxSessions;
+  final _joiningWall = <int>{};
+  int get _wallMonitorCount => _wall.sessions.where((s) => s.inWall).length;
+  bool get _desktopFull => _wall.isFull;
   late final _transfers = TransferCenter(widget.desktop, workspace: true);
   late final _files = FileSessionManager(
     widget.desktop,
     _transfers,
     onEnded: _sessionEnded,
     localIdentity: () {
-      final device = _host?.directoryDevice;
+      final device = _host?.shareableDirectoryDevice;
       String name;
       try {
         name = Platform.localHostname;
@@ -147,6 +151,8 @@ class _AppShellState extends State<AppShell> {
     },
   );
   Timer? _devicePresenceTimer;
+  bool _presenceVisible = false;
+  String? _presenceOrigin;
   final _liveIdentities = ValueNotifier(<SessionTarget, LiveDeviceIdentity>{});
   Timer? _metadataReload, _windowIdentityPoll;
   bool _saving = false;
@@ -155,6 +161,7 @@ class _AppShellState extends State<AppShell> {
   bool _quickConnectOpen = false;
   int _wallGeneration = 0;
   bool _fileCenterVisited = false;
+  final _fileRecipient = ValueNotifier<FileRecipientRequest?>(null);
   late final OnKeyEventCallback _globalCommandHandler = _commandKey;
   ({bool id, bool lan})? _receiverModes;
   ({String origin, Completer<bool> result})? _directoryRequest;
@@ -165,8 +172,8 @@ class _AppShellState extends State<AppShell> {
     _history,
     _discovery,
     _wall,
-    _externalWall,
     _files,
+    _fileRecipient,
     _connecting,
   ]);
   late final _sidebarUpdates = Listenable.merge([
@@ -191,10 +198,14 @@ class _AppShellState extends State<AppShell> {
       connectTargets: _connectWallTargets,
       requestConnect: () => _quickConnect(mode: DeviceConnectionMode.wall),
       popOutSession: _popOutFromWall,
+      focusDeckTab: (id) async =>
+          _wall.byViewer(id)?.inDeck == true && await SessionWindow.focus(id),
       requestFiles: _requestFiles,
+      openSender: _openLocalSender,
       sessionEnded: _sessionEnded,
       closed: () {
         _wallGeneration++;
+        _joiningWall.clear();
         _updateExternalWall(0, const []);
         unawaited(_loadRecent());
       },
@@ -204,25 +215,15 @@ class _AppShellState extends State<AppShell> {
         closed: _files.windowClosed,
         quickConnect: _quickConnectFromFileDeck,
         fromRemote: _requestFiles,
+        openSender: _openSender,
       );
       SessionWindow.onClosed(
-        _wall.windowClosed,
-        acceptDock: _acceptDock,
-        onDocked: (window, viewer, controlPaused, syncClipboard) {
-          if (_joiningWall.containsValue(viewer) ||
-              _externalWallTargets.values.any(
-                (item) => item.viewer == viewer,
-              )) {
-            return;
-          }
-          _wall.windowClosed(
-            window,
-            returnedViewer: viewer,
-            controlPaused: controlPaused,
-            syncClipboard: syncClipboard,
-            onDocked: (launch) => unawaited(_joinWall(launch)),
-          );
+        (viewer) {
+          _wall.windowClosed(viewer);
+          _publishDeck();
         },
+        viewerEnded: _endViewer,
+        pinToWall: _pinToWall,
         displayPreferences: _sessionDisplayPreferences,
         onQuickConnect: _quickConnectFromDeck,
         onQuickConnectTarget: _connectDeckTarget,
@@ -236,8 +237,9 @@ class _AppShellState extends State<AppShell> {
       _host = host;
       host.addListener(_hostChanged);
       _history.addListener(_syncPresenceTimer);
+      _presenceVisible = _visible(WidgetsBinding.instance.lifecycleState);
+      WidgetsBinding.instance.addObserver(this);
       _wall.addListener(_syncLiveIdentities);
-      _externalWall.addListener(_syncLiveIdentities);
       _files.addListener(_syncLiveIdentities);
       unawaited(_loadRecent(hostReady: host.initialize()));
       unawaited(_loadPreferences(desktop));
@@ -250,19 +252,19 @@ class _AppShellState extends State<AppShell> {
   void dispose() {
     FocusManager.instance.removeEarlyKeyEventHandler(_globalCommandHandler);
     _directoryRequest?.result.complete(false);
+    WidgetsBinding.instance.removeObserver(this);
     _history.dispose();
     _discovery.dispose();
     _devicePresenceTimer?.cancel();
     _metadataReload?.cancel();
     _windowIdentityPoll?.cancel();
     _wall.removeListener(_syncLiveIdentities);
-    _externalWall.removeListener(_syncLiveIdentities);
     _files.removeListener(_syncLiveIdentities);
     _liveIdentities.dispose();
+    _fileRecipient.dispose();
     _files.dispose();
     _transfers.dispose();
     WallWindow.onHomeEvents();
-    _externalWall.dispose();
     _wall.dispose();
     if (widget.desktop != null) {
       SessionWindow.onClosed(null);
@@ -310,18 +312,27 @@ class _AppShellState extends State<AppShell> {
     // snapshots here, without binding any additional textures.
     final windows = {
       for (final session in _wall.sessions)
-        if (session.inWindow) session.target: session.viewer,
-      for (final entry in _externalWallTargets.entries)
-        entry.key: entry.value.viewer,
+        if (session.inDeck || session.externalWall)
+          session.target: session.viewer,
     };
     if (windows.isEmpty) {
       _windowIdentityPoll?.cancel();
       _windowIdentityPoll = null;
     } else {
-      _windowIdentityPoll ??= Timer.periodic(
-        const Duration(seconds: 1),
-        (_) => _syncLiveIdentities(),
-      );
+      _windowIdentityPoll ??= Timer.periodic(const Duration(seconds: 1), (_) {
+        // Also cover an engine that missed a terminal viewer notification.
+        for (final session in _wall.sessions.toList()) {
+          if ((session.inDeck || session.externalWall) &&
+              WallController.sessionIssue(
+                    desktop.preview.inspect(session.viewer).status,
+                    session,
+                  ) !=
+                  null) {
+            _endViewer(session.viewer);
+          }
+        }
+        _syncLiveIdentities();
+      });
       windows.forEach(
         (target, viewer) => observe(target, desktop.inspect(viewer)),
       );
@@ -368,8 +379,12 @@ class _AppShellState extends State<AppShell> {
   void _hostChanged() {
     if (!mounted) return;
     _updateDiscovery();
-    _syncPresenceTimer();
     final host = _host;
+    if (_presenceOrigin != host?.directoryOrigin) {
+      _presenceOrigin = host?.directoryOrigin;
+      _history.cancelChecks(clear: true);
+    }
+    _syncPresenceTimer();
     if (host case final receiver?) {
       final path = receiver.settings.downloadRoot;
       if (_transfers.downloadRoot.value != path) {
@@ -384,13 +399,38 @@ class _AppShellState extends State<AppShell> {
       _consentRequest = null;
       if (current.isActive) navigator.removeRoute(current);
     }
+    if (host != null &&
+        request == null &&
+        !host.enrollmentDialogVisible &&
+        (host.shouldShowPermissionGuide || host.shouldPromptEnrollment)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        if (!mounted || host.request != null || host.enrollmentDialogVisible) {
+          return;
+        }
+        if (host.shouldShowPermissionGuide) {
+          await showMacPermissionGuide(context, host);
+        } else if (host.shouldPromptEnrollment) {
+          await showEnrollmentDialog(context, host);
+        } else {
+          return;
+        }
+        if (mounted) _hostChanged();
+      });
+      WidgetsBinding.instance.ensureVisualUpdate();
+    }
     if (request == null || host == null || _consentDialog != null) return;
     var decided = false;
+    String? saveTo;
+    var quickFiles = QuickFiles.off;
     final dialog = NdModal.route<void>(
       context,
       barrierDismissible: false,
       builder: (_) => ConnectionApprovalDialog(
         request: request,
+        simple: host.settings.approvalPolicy == ApprovalPolicy.manual,
+        allowFileChanges: host.settings.permissions.allowFileChanges,
+        onSaveTo: (path) => saveTo = path,
+        onQuickFiles: (mode) => quickFiles = mode,
         onDecision: (decision, capabilities, remember) {
           if (decided || !identical(_consentRequest, request)) return;
           decided = true;
@@ -399,6 +439,8 @@ class _AppShellState extends State<AppShell> {
             decision,
             capabilities: capabilities,
             rememberController: remember,
+            saveTo: saveTo,
+            quickFiles: quickFiles,
           );
           final route = _consentDialog;
           if (route?.isCurrent == true) {
@@ -451,6 +493,7 @@ class _AppShellState extends State<AppShell> {
     RecentDevice? recent,
     AssistTarget? input,
     bool openFileWindow = true,
+    FileCenterBatch? batch,
     String? group,
   }) async {
     if (_connecting.value || (recent == null && input == null)) return null;
@@ -462,6 +505,7 @@ class _AppShellState extends State<AppShell> {
         mode,
         openFileWindow,
         group: group,
+        batch: batch,
       );
     } finally {
       if (mounted) _connecting.value = false;
@@ -473,11 +517,46 @@ class _AppShellState extends State<AppShell> {
     AssistTarget? input,
     DeviceConnectionMode mode,
     bool openFileWindow, {
+    FileCenterBatch? batch,
     String? group,
     WindowConnection? source,
   }) async {
     final notice = source?.report ?? _notice;
     final fileOnly = mode == DeviceConnectionMode.files;
+    final sending = batch != null;
+    final delivery = <(String, int?)>[];
+    if (sending) {
+      if (!fileOnly ||
+          openFileWindow ||
+          batch.paths.isEmpty ||
+          batch.paths.length > TransferCenter.maxFiles) {
+        notice('请选择要发送的文件或文件夹。');
+        return null;
+      }
+      try {
+        for (final item in batch.paths.entries) {
+          final type = await FileSystemEntity.type(
+            item.key,
+            followLinks: false,
+          );
+          if (type !=
+              (item.value
+                  ? FileSystemEntityType.directory
+                  : FileSystemEntityType.file)) {
+            notice('文件已变化或不可访问，请重新选择。');
+            return null;
+          }
+          delivery.add((
+            fileName(item.key),
+            item.value ? null : await File(item.key).length(),
+          ));
+        }
+      } on FileSystemException {
+        notice('无法读取待发送文件，请检查文件和权限。');
+        return null;
+      }
+      if (!mounted) return null;
+    }
     final byIp = input?.lan ?? (recent?.origin == null);
     final host = _host;
     final validator = widget.validator;
@@ -487,12 +566,20 @@ class _AppShellState extends State<AppShell> {
       return null;
     }
     final recentKey = recent == null ? null : recentTarget(recent);
-    if (recentKey != null) {
+    if (recentKey != null && !sending) {
       if (fileOnly) {
-        final file = await _reuseFileSession(recentKey, source: source);
+        final (:session, :issue) = await _reuseFileSession(
+          recentKey,
+          source: source,
+          identity: recent?.identity,
+        );
         if (!mounted || source?.active() == false) return null;
-        if (file != null) {
-          return _useFileSession(file, openFileWindow, source: source);
+        if (issue != null) {
+          notice(issue);
+          return null;
+        }
+        if (session != null) {
+          return _useFileSession(session, openFileWindow, source: source);
         }
       } else if (source == null &&
           await _useExistingDesktop(recentKey, mode, group)) {
@@ -546,17 +633,44 @@ class _AppShellState extends State<AppShell> {
     }
     final port = byIp ? int.parse(portText) : 0;
     final target = sessionTarget(origin, address, port);
-    if (fileOnly) {
-      final file = await _reuseFileSession(
+    if (sending) {
+      final remote = _wall.sessionFor(target);
+      final launch = remote?.launch;
+      if (launch != null) {
+        final viewer = remote?.viewer ?? launch.viewer;
+        final expected = _deliveryIdentity(target, recent?.identity);
+        if (batch.conflict == 'keep_both') {
+          final borrowed = _files.quickDelivery(launch, viewer, expected);
+          if (borrowed != null) return borrowed;
+        }
+        final info = desktop.inspect(viewer);
+        if (desktop.preview.inspect(viewer).status != 2 ||
+            info.identity == null ||
+            info.identity!.isEmpty ||
+            expected != null && info.identity != expected ||
+            launch.identity != null && launch.identity != info.identity) {
+          notice('设备身份已变化，请重新核对接收设备。');
+          return null;
+        }
+      }
+    }
+    if (fileOnly && !sending) {
+      final (:session, :issue) = await _reuseFileSession(
         target,
         source: source,
+        identity: recent?.identity,
         tryCompanion: target != recentKey,
       );
       if (!mounted || source?.active() == false) return null;
-      if (file != null) {
-        return _useFileSession(file, openFileWindow, source: source);
+      if (issue != null) {
+        notice(issue);
+        return null;
       }
-    } else if (source == null &&
+      if (session != null) {
+        return _useFileSession(session, openFileWindow, source: source);
+      }
+    } else if (!fileOnly &&
+        source == null &&
         await _useExistingDesktop(target, mode, group)) {
       return null;
     }
@@ -575,7 +689,11 @@ class _AppShellState extends State<AppShell> {
         ? LanTarget(address, portText).endpoint
         : address;
     final settings = host?.settings ?? const DesktopSettings();
-    final permissions = _outgoingPermissions(settings.permissions, mode: mode);
+    final permissions = _outgoingPermissions(
+      settings.permissions,
+      mode: mode,
+      delivery: sending,
+    );
     final collaboration = desktop.collaboration != null;
     if (fileOnly && !collaboration) {
       notice('当前构建缺少文件传输功能。');
@@ -591,7 +709,6 @@ class _AppShellState extends State<AppShell> {
         permissions: permissions,
         offersCollaboration: collaboration,
         code: input?.code ?? '',
-        security: input?.security ?? false,
         remember: _preferences.savePasswords && (input?.remember ?? true),
         stored: !supplied && saved,
       );
@@ -622,6 +739,7 @@ class _AppShellState extends State<AppShell> {
       return null;
     }
     final dialog = ConnectDialog(
+      delivery: delivery,
       native: desktop,
       address: address,
       port: port,
@@ -648,7 +766,7 @@ class _AppShellState extends State<AppShell> {
       return null;
     }
     if (fileOnly) {
-      final file = await _files.add(launch);
+      final file = await _files.add(launch, delivery: sending);
       if (!mounted) return null;
       if (file == null) {
         notice(_files.isFull ? '文件连接数已达上限，请先断开一项。' : '被控端尚未授权文件传输。');
@@ -661,8 +779,9 @@ class _AppShellState extends State<AppShell> {
       if (!await _joinWall(launch, source: source)) return null;
     } else if (source != null) {
       await _openInDeck(launch, source);
-    } else if (_wall.add(launch, activate: false) case final session?) {
-      final result = await _openDeviceSession(session, mode, joined: true);
+    } else if (_wall.add(launch, activate: false, inWall: false)
+        case final session?) {
+      final result = await _openDeviceSession(session, mode);
       if (!result.succeeded) return null;
     } else {
       if (_wall.isFull) notice('已打开 16 路会话，请先断开一项。');
@@ -680,180 +799,75 @@ class _AppShellState extends State<AppShell> {
     return null;
   }
 
-  void _updateExternalWall(int count, List<SessionWindowLaunch> targets) {
-    _externalWall.value = (
-      count: count,
-      targets: {
-        for (final launch in targets)
-          sessionTarget(launch.origin, launch.address, launch.port): launch,
-      },
-    );
-  }
-
-  Future<bool> _acceptDock(
-    int tab,
-    int viewer,
-    bool paused,
-    bool syncClipboard,
-    RemoteImeMode? ime,
-  ) async {
-    if (!mounted) return false;
-    final tracked = _wall.windowSessions
-        .where((entry) => entry.viewer == tab)
-        .firstOrNull;
-    if (tracked == null) {
-      return _externalWallTargets.values.any((item) => item.viewer == viewer);
-    }
-    if (tracked.handoff ||
-        _joiningWall.containsKey(tracked.target) ||
-        _wall.sessions.any((s) => s != tracked && s.viewer == viewer) ||
-        WallController.sessionIssue(
-              tracked.native.preview.inspect(viewer).status,
-              tracked,
-            ) !=
-            null) {
-      return false;
-    }
-    // Keep the routing record until the destination owns the viewer. Neither
-    // rejection nor timeout may stop the source's live session.
-    tracked.imeModeOverride = ime;
-    tracked.clipboard.setEnabled(syncClipboard);
-    final launch = tracked.windowLaunch(
-      returnedViewer: viewer,
-      paused: paused,
-      workspace: _preferences,
-      theme: _appearance.value,
-    );
-    final accepted = await _sendToWall(launch, docking: true);
-    if (accepted == true) {
-      if (mounted) _wall.untrackWindow(tracked);
-      return true;
-    }
-    if (!mounted ||
-        accepted == false ||
-        _wall.sessionFor(tracked.target) != tracked) {
-      return false;
-    }
-    // A missing wall plugin uses the existing local slot, including at capacity.
-    if (!_wall.reclaimWindow(tracked, viewer, paused)) return false;
-    _selectPage(WorkspaceDestination.wall, keepFocus: true);
-    return true;
-  }
-
-  Future<bool?> _sendToWall(
-    SessionWindowLaunch launch, {
-    bool docking = false,
-  }) async {
-    final target = sessionTarget(launch.origin, launch.address, launch.port);
-    if (_joiningWall.containsKey(target)) return false;
-    _joiningWall[target] = launch.viewer;
-    final before = _externalWall.value;
-    final bool? added;
-    try {
-      added = await WallWindow.addSession(launch, docking: docking);
-    } finally {
-      if (_joiningWall[target] == launch.viewer) _joiningWall.remove(target);
-    }
-    if (added == true) {
-      // The first snapshot can arrive before the native acknowledgement.
-      if (mounted &&
-          _externalWall.value == before &&
-          !before.targets.containsKey(target)) {
-        _externalWall.value = (
-          count: before.count + 1,
-          targets: {...before.targets, target: launch},
-        );
-      }
-      return true;
-    }
-    if (mounted && _externalWallTargets[target]?.viewer == launch.viewer) {
-      return true;
-    }
-    return added;
-  }
-
-  Future<bool> _joinWall(
-    SessionWindowLaunch launch, {
-    WindowConnection? source,
-  }) async {
-    final desktop = widget.desktop;
-    final target = sessionTarget(launch.origin, launch.address, launch.port);
-    if (_joiningWall[target] == launch.viewer) return false;
-    final added = await _sendToWall(launch);
-    if (added == true) return true;
-    if (!mounted || added == false || _desktopFull || source != null) {
-      if (mounted) {
-        (source?.report ?? _notice)(
-          added == false || source != null
-              ? '屏幕墙未接收该会话。'
-              : '已打开 16 路会话，请先断开一项。',
-        );
-      }
-      await desktop?.preview.stop(launch.viewer);
-      return false;
-    }
-    final session = _wall.add(launch);
-    if (session == null) {
-      await desktop?.preview.stop(launch.viewer);
-      return false;
-    }
-    final result = await _openDeviceSession(
-      session,
-      DeviceConnectionMode.wall,
-      joined: true,
-    );
-    return result.succeeded;
-  }
-
-  Future<bool> _popOutFromWall(SessionWindowLaunch launch) async {
-    final target = sessionTarget(launch.origin, launch.address, launch.port);
-    if (_externalWallTargets[target]?.viewer != launch.viewer) return false;
-    final tracked = _wall.trackWindow(launch);
-    if (tracked == null) return false;
-    final opened = await SessionWindow.open(
-      launch,
-      '邻窗 Twinsill · ${launch.label}',
-      multiTab: _preferences.multiTabWindow,
-    );
-    if (!opened) {
-      _wall.untrackWindow(tracked);
-    } else if (mounted &&
-        _externalWallTargets[target]?.viewer == launch.viewer) {
-      final remaining = Map.of(_externalWallTargets)..remove(target);
-      _externalWall.value = (count: remaining.length, targets: remaining);
-    }
-    return opened;
-  }
-
-  Future<FileSession?> _reuseFileSession(
+  Future<CompanionConnectResult> _reuseFileSession(
     SessionTarget target, {
     WindowConnection? source,
+    String? identity,
     bool tryCompanion = true,
   }) async {
-    var session = _files.sessionFor(target);
+    final remote = _wall.sessionFor(target);
+    final launch = remote?.launch;
+    final viewer = remote?.viewer ?? launch?.viewer;
+    final connected =
+        viewer != null && widget.desktop?.preview.inspect(viewer).status == 2;
+    final live = connected ? widget.desktop?.inspect(viewer).identity : null;
+    // An endpoint may now belong to another machine. Only the authenticated
+    // peer and its matching history entry can identify a reusable manager.
+    final expected =
+        identity ??
+        _history.devices
+            .where((device) => recentTarget(device) == target)
+            .firstOrNull
+            ?.identity;
+    if (connected &&
+        (live == null ||
+            live.isEmpty ||
+            expected != null && live != expected ||
+            launch?.identity != null && launch?.identity != live)) {
+      return (session: null, issue: '设备身份已变化，请核对设备后重连。');
+    }
+    // A discovered address may have no history yet. Opening its already-live
+    // file tab still requires the same pinned and currently verified identity.
+    final current = launch == null ? _files.sessionFor(target)?.identity : null;
+    final session = _files.reusableSessionFor(
+      target,
+      identity: live ?? expected ?? current,
+    );
     // Reuse a pending companion even at capacity. Otherwise report the
     // limit once in _connectTarget, before prompting for a password.
     if (session == null &&
         tryCompanion &&
         (_files.isConnecting(target) ||
             !_files.isFull && widget.desktop?.viewerPoolFull != true)) {
-      final remote = _wall.sessionFor(target);
-      final launch = remote?.launch ?? _externalWallTargets[target];
+      // Passive reuse must never request new permissions. Without an existing
+      // grant the caller continues through its regular file-only connection.
       if (launch != null &&
-          widget.desktop?.preview
-                  .inspect(remote?.viewer ?? launch.viewer)
-                  .status ==
-              2) {
-        session = await _files.companion(
+          connected &&
+          (expected == null || expected == live) &&
+          (_files.isConnecting(target) ||
+              _desktopFiles(viewer) != 0 ||
+              hasManagerLink(
+                widget.desktop?.collaboration?.toolbarState(viewer).grant ?? 0,
+              ))) {
+        final result = await _files.companionResult(
           launch,
-          remote?.viewer ?? launch.viewer,
+          viewer,
           notify: false,
           active: source?.active,
         );
+        // A rejected or expired linked request must not be retried as an
+        // independent file connection in the same user action.
+        return result.session == null && result.issue == null
+            ? (session: null, issue: '远控会话已变化，请重新打开文件传输。')
+            : result;
       }
     }
-    return mounted ? session : null;
+    return (session: session, issue: null);
   }
+
+  int _desktopFiles(int viewer) =>
+      (widget.desktop?.collaboration?.toolbarState(viewer).grant ?? 0) &
+      _fileCapabilities;
 
   Future<FileSession?> _useFileSession(
     FileSession session,
@@ -881,31 +895,10 @@ class _AppShellState extends State<AppShell> {
     if (result.succeeded) {
       await _saveConnectionGroup(target, group, _notice);
     } else {
-      _notice(
-        result == _SessionReuse.pending ? '会话正在移交，请稍后重试。' : '未能打开已有会话，请重试。',
-      );
+      _notice(result.issue);
     }
     // An existing session still owns its target when activation fails.
     return true;
-  }
-
-  Future<_SessionReuse> _reuseDesktopSession(
-    SessionTarget target,
-    DeviceConnectionMode mode,
-  ) async {
-    if (_joiningWall.containsKey(target)) return _SessionReuse.pending;
-    if (_externalWallTargets[target] case final launch?) {
-      final selected = await WallWindow.selectSession(
-        launch.viewer,
-        viewOnly: mode == DeviceConnectionMode.wall
-            ? null
-            : mode == DeviceConnectionMode.view,
-      );
-      return selected ? _SessionReuse.focused : _SessionReuse.failed;
-    }
-    final session = _wall.sessionFor(target);
-    if (session == null) return _SessionReuse.absent;
-    return _openDeviceSession(session, mode);
   }
 
   static final _fileCapabilities =
@@ -917,10 +910,11 @@ class _AppShellState extends State<AppShell> {
   DesktopPermissions _outgoingPermissions(
     DesktopPermissions settings, {
     required DeviceConnectionMode mode,
+    bool delivery = false,
   }) {
     final clipboard = _preferences.get<bool>('clipboard');
     final bit = CollaborationCapability.clipboard.bit;
-    final capabilities = settings.outgoing.capabilities;
+    final capabilities = settings.outgoing.desktopCapabilities;
     final configured = switch (clipboard) {
       true => capabilities | bit,
       false => capabilities & ~bit,
@@ -937,7 +931,9 @@ class _AppShellState extends State<AppShell> {
       ),
       DeviceConnectionMode.files => SessionPermissions(
         control: false,
-        capabilities: _fileCapabilities,
+        capabilities: delivery
+            ? CollaborationCapability.fileDrop.bit
+            : _fileCapabilities,
       ),
       DeviceConnectionMode.wall => SessionPermissions(
         control: settings.outgoing.control,
@@ -947,63 +943,31 @@ class _AppShellState extends State<AppShell> {
     return DesktopPermissions(
       deviceAuthorization: settings.deviceAuthorization,
       incoming: settings.incoming,
+      allowFileChanges: settings.allowFileChanges,
       outgoing: outgoing,
     );
   }
 
-  Future<_SessionReuse> _openDeviceSession(
-    WallSession session,
-    DeviceConnectionMode mode, {
-    bool joined = false,
-  }) async {
-    if (session.handoff) return _SessionReuse.pending;
-    if (mode == DeviceConnectionMode.files) return _SessionReuse.failed;
-    if (session.inWindow) {
-      if (mode == DeviceConnectionMode.wall) {
-        _notice('可在独立远控窗中选择「移入屏幕墙监看」。');
-      }
-      return await _focusSession(session.target)
-          ? _SessionReuse.focused
-          : _SessionReuse.failed;
-    }
-    if (mode == DeviceConnectionMode.wall) {
-      _wall.back();
-      _wall.select(session);
-      _selectPage(WorkspaceDestination.wall, keepFocus: true);
-      return _wall.sessionFor(session.target) == session
-          ? _SessionReuse.focused
-          : _SessionReuse.failed;
-    }
-    session.poll(inspectHidden: true);
-    session.setControlPaused(mode == DeviceConnectionMode.view);
-    if (mode == DeviceConnectionMode.control &&
-        !joined &&
-        !session.info.canInput) {
-      await SessionToolActions(context, session).requestControl();
-    }
-    if (!mounted || _wall.sessionFor(session.target) != session) {
-      return _SessionReuse.failed;
-    }
-    final opened = await _wall.popOut(session);
-    if (opened) return _SessionReuse.opened;
-    if (mounted &&
-        _wall.sessionFor(session.target) == session &&
-        await _focusSession(session.target)) {
-      return _SessionReuse.focused;
-    }
-    return _SessionReuse.failed;
-  }
-
-  Future<bool> _focusSession(SessionTarget target) async {
-    final session = _wall.sessionFor(target);
-    if (session == null || session.handoff) return false;
-    if (session.inWindow) return SessionWindow.focus(session.viewer);
-    _wall.focus(session);
-    _selectPage(WorkspaceDestination.wall, keepFocus: true);
-    return true;
-  }
-
   Future<void> _quickConnectFromDeck(int tab) => _quickConnect(forDeck: tab);
+
+  String? _deliveryIdentity(SessionTarget target, String? identity) =>
+      identity ??
+      _history.devices
+          .where((device) => recentTarget(device) == target)
+          .firstOrNull
+          ?.identity;
+
+  int? _quickDeliveryViewer(RecentDevice device) {
+    final target = recentTarget(device);
+    final session = _wall.sessionFor(target);
+    if (session == null) return null;
+    final info = _files.quickDeliveryInfo(
+      session.launch,
+      session.viewer,
+      _deliveryIdentity(target, device.identity),
+    );
+    return info == null ? null : session.viewer;
+  }
 
   List<FileCenterDevice> _fileCenterDevices() {
     final nearby = {
@@ -1019,7 +983,6 @@ class _AppShellState extends State<AppShell> {
     for (final launch in [
       ..._files.sessions.map((session) => session.launch),
       ..._wall.sessions.map((session) => session.launch),
-      ..._externalWallTargets.values,
     ]) {
       final key = sessionTarget(launch.origin, launch.address, launch.port);
       devices.putIfAbsent(
@@ -1052,77 +1015,11 @@ class _AppShellState extends State<AppShell> {
     required bool discovered,
   }) {
     final file = _files.sessionFor(target);
-    final remote = _wall.sessionFor(target);
     return FileCenterDevice(
       _withMetadata(device),
       online: _deviceOnline(device, discovered: discovered),
       connected: file != null,
-      writable: file == null
-          ? (remote?.allows(CollaborationCapability.fileWrite) == true
-                ? true
-                : null)
-          : canWriteFiles(file.capabilities),
-    );
-  }
-
-  Future<FileSession?> _connectFileAddress(String text) async {
-    final validator = widget.validator;
-    if (validator == null) {
-      _notice('当前构建未加载远控核心。');
-      return null;
-    }
-    final value = text.trim();
-    final id = value.replaceAll(RegExp(r'\s+'), '');
-    final isId = RegExp(r'^\d{9}$').hasMatch(id);
-    final endpoint = LanTarget.fromInput(value, validator.defaultLanPort);
-    final isLan =
-        !isId && validator.checkLan(endpoint.address, endpoint.port) == null;
-    final origin = isId ? _host?.directoryOrigin : null;
-    final port = isLan ? int.parse(endpoint.port) : 0;
-    final address = isId ? id : endpoint.address;
-    final target = sessionTarget(origin, address, port);
-    final name = value.toLowerCase();
-    final matching = _fileCenterDevices()
-        .where((item) {
-          if (isId || isLan) return item.target == target;
-          final display = item.display;
-          return display.title.toLowerCase() == name ||
-              display.hostName?.toLowerCase() == name;
-        })
-        .take(2)
-        .toList();
-    if (matching.length > 1) {
-      _notice('有多台设备使用这个名称，请输入设备代码或局域网地址。');
-      return null;
-    }
-    final device = matching.firstOrNull?.device;
-    if (device != null) {
-      return _connect(
-        recent: device,
-        mode: DeviceConnectionMode.files,
-        openFileWindow: false,
-      );
-    }
-    if (!isId && !isLan) {
-      _notice('请输入 9 位设备代码、已知电脑名、别名或局域网地址。');
-      return null;
-    }
-    if ((isId && origin != null && id == _host?.directoryDevice) ||
-        (isLan && endpoint.endpoint == _host?.endpoint)) {
-      _notice('请选择要接收文件的其他设备。');
-      return null;
-    }
-    return _connect(
-      input: (
-        lan: isLan,
-        address: address,
-        port: '$port',
-        code: '',
-        security: false,
-        remember: null,
-      ),
-      mode: DeviceConnectionMode.files,
-      openFileWindow: false,
+      // A read-only manager grant says nothing about one-batch deliveries.
     );
   }
 
@@ -1150,49 +1047,72 @@ class _AppShellState extends State<AppShell> {
       device: _withMetadata(device),
       online:
           session?.ready == true ||
-              _externalWallTargets.containsKey(target) ||
+              session?.inWall == true ||
+              session?.inDeck == true ||
               _files.sessionFor(target) != null ||
               discovered
           ? true
-          : switch (_devicePresence(device)) {
-              '上次查询在线' => true,
-              '上次查询离线' => false,
-              _ => null,
-            },
-      disabledReason: session?.inWindow == true
-          ? '独立窗运行中'
-          : _externalWallTargets.containsKey(target) || session != null
-          ? '已在屏幕墙'
-          : null,
+          : _devicePresence(device),
+      inDeck: session?.inDeck == true,
+      disabledReason: session?.inWall == true ? '已在屏幕墙' : null,
     );
+  }
+
+  Future<void> _wakeDevice(RecentDevice device) async {
+    final desktop = widget.desktop;
+    final mac = device.macAddress;
+    if (desktop == null || mac == null) return;
+    final relays = <int, String>{
+      for (final session in _wall.sessions)
+        if (session.target != recentTarget(device) &&
+            desktop.preview.inspect(session.viewer).status == 2 &&
+            desktop.inspect(session.viewer).wolRelay)
+          session.viewer: session.label,
+    };
+    final route = await showWakeDialog(context, device, relays);
+    if (!mounted || route == null) return;
+    try {
+      final response = await desktop.local({
+        'operation': 'wake_lan',
+        'mac': mac,
+        if (route != 0) 'relay_viewer': route,
+      });
+      if (!mounted) return;
+      _notice(switch (response) {
+        {'ok': 'ok'} || {'ok': {'kind': 'ok'}} => '已发送唤醒包。设备上线可能需要一些时间。',
+        {'error': 'busy'} => '跳板设备忙或发送过于频繁，请稍后再试。',
+        _ => '未能发送唤醒包，请检查局域网和跳板连接。',
+      });
+    } on StateError {
+      if (mounted) _notice('无法发送唤醒包。');
+    }
   }
 
   Future<void> _editRecent(RecentDevice device, RecentAction action) async {
     switch (action) {
+      case RecentAction.wake:
+        await _wakeDevice(device);
+        return;
       case RecentAction.presence:
         await _history.checkPresence(device);
         return;
       case RecentAction.disconnect:
         final target = recentTarget(device);
-        if (_externalWallTargets[target] case final launch?) {
-          await WallWindow.disconnect(launch.viewer);
-          return;
-        }
-        for (final session in _wall.sessions) {
-          if (session.target == target) {
-            await _wall.disconnect(session);
-            break;
-          }
+        if (_wall.sessionFor(target) case final session?) {
+          _endViewer(session.viewer);
         }
         return;
+      case RecentAction.mac:
       case RecentAction.rename:
       case RecentAction.group:
       case RecentAction.forget:
       case RecentAction.remove:
         break;
     }
+    if (!mounted) return;
     final display = DeviceDisplayInfo.resolve(_withMetadata(device));
     final value = switch (action) {
+      RecentAction.mac => await editDeviceMac(context, device.macAddress),
       RecentAction.rename => await _editLabel(
         '编辑别名',
         display.manualAlias ?? display.hostName ?? '',
@@ -1209,7 +1129,8 @@ class _AppShellState extends State<AppShell> {
     if (!mounted ||
         (action == RecentAction.rename &&
             (value == null || value.trim().isEmpty)) ||
-        (action == RecentAction.group && value == null)) {
+        ((action == RecentAction.group || action == RecentAction.mac) &&
+            value == null)) {
       return;
     }
     if (action == RecentAction.remove) {
@@ -1314,6 +1235,7 @@ class _AppShellState extends State<AppShell> {
         _host?.syncTransportEngine(_preferences.transportEngine);
         if (reloadProxy) {
           _host?.reloadDirectoryProxy();
+          _history.cancelChecks(clear: true);
           unawaited(_history.refresh());
         }
       }
@@ -1455,9 +1377,31 @@ class _AppShellState extends State<AppShell> {
     FocusManager.instance.primaryFocus?.unfocus();
     if (page != WorkspaceDestination.settings) _finishDirectoryRequest(false);
     if (page == WorkspaceDestination.transfer) _fileCenterVisited = true;
+    _history.cancelChecks();
     _location.value = page;
     _wall.show(page == WorkspaceDestination.wall);
     _trackVisibleDevices();
+  }
+
+  static bool _visible(AppLifecycleState? state) => switch (state) {
+    AppLifecycleState.hidden ||
+    AppLifecycleState.paused ||
+    AppLifecycleState.detached => false,
+    _ => true,
+  };
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final visible = _visible(state);
+    if (_presenceVisible == visible || !mounted) return;
+    _presenceVisible = visible;
+    if (visible) {
+      _trackVisibleDevices();
+      return;
+    }
+    _devicePresenceTimer?.cancel();
+    _devicePresenceTimer = null;
+    _history.cancelChecks();
   }
 
   void _trackVisibleDevices() {
@@ -1471,18 +1415,17 @@ class _AppShellState extends State<AppShell> {
       device.origin != null && device.origin == _host?.directoryOrigin;
 
   void _refreshVisibleDevices() {
+    if (!_presenceVisible) return;
     if (_showsDevices) {
       unawaited(_history.refresh());
       return;
     }
-    for (final device in _recent.where(_inCurrentDirectory)) {
-      unawaited(_history.checkPresence(device));
-    }
+    _history.refreshRecent(_recent.where(_inCurrentDirectory));
   }
 
   void _syncPresenceTimer() {
     final visible = _showsDevices ? _history.devices : _recent;
-    if (!visible.any(_inCurrentDirectory)) {
+    if (!_presenceVisible || !visible.any(_inCurrentDirectory)) {
       _devicePresenceTimer?.cancel();
       _devicePresenceTimer = null;
       return;
@@ -1549,31 +1492,69 @@ class _AppShellState extends State<AppShell> {
   Future<int?> _requestLocalFiles(int viewer, List<String> paths) =>
       _requestFiles(viewer, viewer, paths);
 
-  Future<int?> _requestFiles(int tab, int viewer, List<String> paths) async {
+  SessionWindowLaunch? _fileSource(int tab, int viewer) {
     final remote = _wall.sessions
         .where((item) => item.viewer == tab)
         .firstOrNull;
-    final launch =
-        remote?.launch ??
-        _externalWallTargets.values
-            .where((item) => item.viewer == tab && tab == viewer)
-            .firstOrNull;
-    if (launch == null) return null;
-    bool active() =>
-        mounted &&
-        (_wall.sessions.any((item) => item.viewer == tab) ||
-            _externalWallTargets.values.any(
-              (item) => item.viewer == tab && tab == viewer,
-            ));
+    // A reconnected tab can have a new viewer handle. It must still
+    // identify the original authenticated device.
+    if (tab != viewer) {
+      final pinned =
+          remote?.launch.identity ?? widget.desktop?.inspect(tab).identity;
+      if (pinned == null ||
+          pinned.isEmpty ||
+          widget.desktop?.inspect(viewer).identity != pinned) {
+        return null;
+      }
+    }
+    return remote?.launch;
+  }
+
+  Future<bool> _openLocalSender(int viewer) => _openSender(viewer, viewer);
+
+  Future<bool> _openSender(int tab, int viewer) async {
+    if (!mounted) return false;
+    final launch = _fileSource(tab, viewer);
+    if (launch == null || !launch.videoEnabled) return false;
+    // Resolve the peer locally. A child window cannot supply a new destination.
+    final target = sessionTarget(launch.origin, launch.address, launch.port);
+    if (!_fileCenterDevices().any((d) => d.target == target && d.canSelect)) {
+      return false;
+    }
+    _fileRecipient.value = FileRecipientRequest(target);
+    _selectPage(WorkspaceDestination.transfer);
+    return true;
+  }
+
+  Future<int?> _requestFiles(int tab, int viewer, List<String> paths) async {
+    final launch = _fileSource(tab, viewer);
+    if (launch == null || !launch.videoEnabled) return null;
+    final granted = _desktopFiles(viewer);
+    if (paths.isNotEmpty && !canWriteFiles(granted)) {
+      throw PlatformException(code: 'denied', message: '本次远控未授权上传，请使用文件中心。');
+    }
+    final initial = widget.desktop?.inspect(viewer);
+    bool active() {
+      if (!mounted ||
+          _fileSource(tab, viewer) == null ||
+          widget.desktop?.preview.inspect(viewer).status != 2) {
+        return false;
+      }
+      final info = widget.desktop?.inspect(viewer);
+      return initial?.identity == info?.identity &&
+          initial?.generation == info?.generation;
+    }
+
     final result = await _files.companionResult(
       launch,
       viewer,
       notify: false,
+      requestAccess: paths.isEmpty && granted == 0,
       active: active,
     );
     if (!active()) return null;
     final file = result.session;
-    if (file == null) {
+    if (file == null || file.capabilities & _fileCapabilities == 0) {
       throw PlatformException(
         code: 'file_connect',
         message: result.issue ?? fileConnectionFailure,
@@ -1599,24 +1580,17 @@ class _AppShellState extends State<AppShell> {
     _selectPage(WorkspaceDestination.settings);
   }
 
-  bool _isOpen(RecentDevice device) =>
-      _wall.contains(recentTarget(device)) ||
-      _externalWallTargets.containsKey(recentTarget(device));
-  String? _devicePresence(RecentDevice device) => _history.presence(device);
+  bool _isOpen(RecentDevice device) => _wall.contains(recentTarget(device));
+  bool? _devicePresence(RecentDevice device) => _history.presence(device);
   bool? _deviceOnline(RecentDevice device, {bool? discovered}) {
     final target = recentTarget(device);
     if (_files.sessionFor(target) != null ||
-        _externalWallTargets.containsKey(target) ||
-        _wall.sessionFor(target)?.ready == true ||
+        _wall.contains(target) ||
         (discovered ??
             _discovery.devices.any((item) => item.target == target))) {
       return true;
     }
-    return switch (_devicePresence(device)) {
-      '上次查询在线' => true,
-      '上次查询离线' => false,
-      _ => null,
-    };
+    return _devicePresence(device);
   }
 
   bool get _online =>
@@ -1626,7 +1600,7 @@ class _AppShellState extends State<AppShell> {
       {
         for (final device in _discovery.devices) device.target,
         for (final device in _history.devices)
-          if (_isOpen(device) || _devicePresence(device) == '上次查询在线')
+          if (_isOpen(device) || _devicePresence(device) == true)
             recentTarget(device),
       }.length;
 
@@ -1636,6 +1610,16 @@ class _AppShellState extends State<AppShell> {
     HostController host when host.peer != null => '本机正在共享',
     HostController host when host.directoryStatus == 'online' =>
       '本机可被控 · ID 在线',
+    HostController host when host.needsEnrollment => '本机 ID 需要注册密钥',
+    HostController host when host.directoryStatus == 'revoked' => '设备已被撤销',
+    HostController host when host.directoryStatus == 'incompatible' =>
+      '请检查 ID 服务版本',
+    HostController host when host.directoryStatus == 'enrollment_limited' =>
+      'ID 注册受限，稍后重试',
+    HostController host when host.directoryStatus == 'enrollment_interrupted' =>
+      '正在确认 ID 注册结果',
+    HostController host when host.directoryStatus == 'directory_unavailable' =>
+      'ID 服务暂未就绪',
     HostController host when host.endpoint != null =>
       '本机可被控 · ${LanTarget.fromInput(host.endpoint!, host.settings.port).port}',
     HostController host when host.loading => '正在准备本机接收',
@@ -1762,7 +1746,8 @@ class _AppShellState extends State<AppShell> {
                         compact: compactSidebar(),
                         online: _online,
                         status: _status,
-                        identity: _host?.directoryDevice ?? _host?.endpoint,
+                        identity:
+                            _host?.shareableDirectoryDevice ?? _host?.endpoint,
                         receiverEnabled: _receiverEnabled,
                         onReceiverChanged: _canToggleReceiver
                             ? _toggleReceiver
@@ -1775,9 +1760,18 @@ class _AppShellState extends State<AppShell> {
                       ),
                     ),
                     Expanded(
-                      child: ListenableBuilder(
-                        listenable: _location,
-                        builder: (_, _) => _workspace(version.data),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          if (_host case final host?)
+                            HostFileAccessBar(host: host),
+                          Expanded(
+                            child: ListenableBuilder(
+                              listenable: _location,
+                              builder: (_, _) => _workspace(version.data),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ],
@@ -1828,6 +1822,7 @@ class _AppShellState extends State<AppShell> {
                 connecting: _connecting.value,
                 recentDevices: _recentDevices(),
                 recentOnline: _deviceOnline,
+                recentConnected: _isOpen,
                 onConnectRecent: (device, mode) =>
                     _connect(recent: device, mode: mode),
                 onViewAllDevices: () =>
@@ -1837,6 +1832,7 @@ class _AppShellState extends State<AppShell> {
                 canRequestFiles: _canRequestFiles,
                 onReceiverChanged: _changeReceiver,
                 onSettings: () => _settings(SettingsCategory.network),
+                onSecurity: () => _settings(SettingsCategory.security),
               ),
             ),
           ),
@@ -1849,17 +1845,23 @@ class _AppShellState extends State<AppShell> {
               child: ListenableBuilder(
                 listenable: _devicesUpdates,
                 builder: (_, _) => TransferPage(
+                  recipient: _fileRecipient.value,
                   files: _files,
                   transfers: _transfers,
                   devices: _fileCenterDevices(),
+                  quickViewer: _quickDeliveryViewer,
                   active: _page == WorkspaceDestination.transfer,
                   connecting: _connecting.value,
-                  connectDevice: (device, {required openWindow}) => _connect(
-                    recent: device,
-                    mode: DeviceConnectionMode.files,
-                    openFileWindow: openWindow,
-                  ),
-                  connectAddress: _connectFileAddress,
+                  connectDevice: (device, {required openWindow, batch}) =>
+                      _connect(
+                        recent: device,
+                        batch: batch,
+                        mode: DeviceConnectionMode.files,
+                        openFileWindow: openWindow,
+                      ),
+                  validator: widget.validator,
+                  directoryOrigin: _host?.directoryOrigin,
+                  isLocalDevice: _host?.isLocalDevice,
                 ),
               ),
             ),
@@ -1876,9 +1878,11 @@ class _AppShellState extends State<AppShell> {
                 liveIdentities: _liveIdentities.value,
                 discovered: _discovery.devices,
                 presence: _devicePresence,
+                presenceDetail: _history.presenceDetail,
                 sessionFor: (device) => _wall.sessionFor(recentTarget(device)),
                 onExternalWall: (device) =>
-                    _externalWallTargets.containsKey(recentTarget(device)),
+                    _wall.sessionFor(recentTarget(device))?.externalWall ==
+                    true,
                 fileConnected: (device) =>
                     _files.sessionFor(recentTarget(device)) != null,
                 canRequestFiles: _canRequestFiles,
@@ -1919,11 +1923,15 @@ class _AppShellState extends State<AppShell> {
             ),
             WorkspaceDestination.feedback => ListenableBuilder(
               listenable: _feedbackUpdates,
-              builder: (context, _) =>
-                  FeedbackPage(host: _host, mediaReports: _wall.mediaReports),
+              builder: (context, _) => FeedbackPage(
+                host: _host,
+                mediaReports: _wall.mediaReports,
+                devices: _history,
+              ),
             ),
             WorkspaceDestination.wall => RemoteFileTransferScope(
               request: _requestLocalFiles,
+              openSender: _openLocalSender,
               child: WallPage(
                 wall: _wall,
                 onConnect: (entry) => _quickConnect(

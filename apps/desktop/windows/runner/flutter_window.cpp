@@ -16,6 +16,7 @@
 
 #include "flutter/generated_plugin_registrant.h"
 #include "resource.h"
+#include "windows_file_offer.h"
 
 // The preview build invokes MSVC directly, without the CMake link list.
 #pragma comment(lib, "imm32.lib")
@@ -152,29 +153,6 @@ std::wstring SessionTitle(const std::string& text) {
                       output.data(), count);
   return output;
 }
-
-bool FitSessionFrame(HWND window, const flutter::EncodableValue* arguments) {
-  const auto* dims = arguments ? std::get_if<flutter::EncodableList>(arguments) : nullptr;
-  if (!dims || dims->size() != 2) return false;
-  const auto w = SessionId(&(*dims)[0]), h = SessionId(&(*dims)[1]);
-  if (w < 1 || w > 8192 || h < 1 || h > 8192) return false;
-  MONITORINFO monitor = {sizeof(MONITORINFO)};
-  if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
-  if (IsZoomed(window)) ShowWindow(window, SW_RESTORE);
-  RECT outer{}, client{};
-  if (!GetWindowRect(window, &outer) || !GetClientRect(window, &client)) return false;
-  const auto& work = monitor.rcWork;
-  const LONG border_x = outer.right - outer.left - client.right;
-  const LONG border_y = outer.bottom - outer.top - client.bottom;
-  const double scale = (std::min)({1.0, (work.right-work.left-border_x) / static_cast<double>(w),
-                                   (work.bottom-work.top-border_y) / static_cast<double>(h)});
-  if (scale <= 0) return false;
-  const LONG width = border_x + static_cast<LONG>(w * scale);
-  const LONG height = border_y + static_cast<LONG>(h * scale);
-  const LONG x = std::clamp(outer.left, work.left, work.right-width);
-  const LONG y = std::clamp(outer.top, work.top, work.bottom-height);
-  return SetWindowPos(window, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE) != 0;
-}
 }  // namespace
 
 class HostNoticeWindow final : public Win32Window {
@@ -229,7 +207,7 @@ class HostNoticeWindow final : public Win32Window {
         const auto revision = SessionId(Field(call.arguments(), "revision"));
         const auto height = SessionId(Field(call.arguments(), "height"));
         if (visible_ && revision > 0 && revision <= revision_ &&
-            revision >= last_sized_revision_ && height > 0 && height <= 4096) {
+            revision >= last_sized_revision_ && height > 0 && height <= 8192) {
           last_sized_revision_ = revision;
           height_ = static_cast<int>(height);
           Layout();
@@ -393,7 +371,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
-  engine_lifetime_.reset();
+  file_offer_.reset();
   remote_ime_requested_ = false;
   SetRemoteImeSuppressed(false);
   if (!home_) ConfigureTray(false);
@@ -475,6 +453,8 @@ void FlutterWindow::SetRemoteImeSuppressed(bool suppressed) {
 }
 
 void FlutterWindow::RegisterWindowChannel() {
+  file_offer_ = std::make_unique<WindowsFileOffer>(
+      GetHandle(), flutter_controller_->engine()->messenger());
   maximized_ = IsZoomed(GetHandle()) != 0;
   window_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
       flutter_controller_->engine()->messenger(), "dev.nexdesk/window",
@@ -579,11 +559,12 @@ void FlutterWindow::RegisterWallChannel() {
       } else if (method == "addSession") {
         const auto* launch = args ? std::get_if<std::string>(args) : nullptr;
         if (launch && launch->size() <= 16384 && OpenWall(*launch, {})) {
-          // Ownership transfers only when the wall isolate accepts the viewer.
           wall_window_->SendDeckCall(method, copy(), std::move(result));
           return;
         }
-      } else if (method == "selectSession" || method == "disconnect" || method == "close") {
+      } else if (method == "selectSession" || method == "snapshotSession" ||
+                 method == "removeSession" ||
+                 method == "deckState" || method == "close") {
         if (!wall_window_ || !wall_window_->GetHandle() || wall_window_->closing_wall_) {
           result->Success(Value(false));
           return;
@@ -606,11 +587,11 @@ void FlutterWindow::RegisterWallChannel() {
       success = closing_wall_ || (handle && PostMessageW(handle, kCloseEmptyDeck, 0, 0) != 0);
       closing_wall_ = success;
     } else if (method == "wallCountChanged" || method == "requestConnect" ||
-               method == "connectTargets" ||
-               method == "popOutSession" || method == "requestFiles" ||
+               method == "connectTargets" || method == "focusDeckTab" ||
+               method == "popOutSession" || method == "requestFiles" || method == "openSender" ||
                method == "sessionEnded") {
       if (home_->wall_channel_ && home_->GetHandle()) {
-        if (method == "requestConnect") ActivateWindow(home_->GetHandle());
+        if (method == "requestConnect" || method == "openSender") ActivateWindow(home_->GetHandle());
         home_->wall_channel_->InvokeMethod(method, copy(), std::move(result));
         return;
       }
@@ -667,6 +648,10 @@ void FlutterWindow::RegisterSessionChannel() {
       }
     } else if (!home_ && (method == "focus" || method == "requestClose")) {
       success = FocusSession(SessionId(call.arguments()), method == "requestClose");
+    } else if (!home_ && method == "removeTab") {
+      const auto id = SessionId(call.arguments());
+      auto* deck = SessionFor(id);
+      success = deck && deck->SendDeckCall(method, std::make_unique<flutter::EncodableValue>(id));
     } else if (!home_ && method == "imeSettings") {
       if (call.arguments() && std::get_if<flutter::EncodableMap>(call.arguments())) {
         BroadcastSessionSetting(method, *call.arguments());
@@ -687,8 +672,6 @@ void FlutterWindow::RegisterSessionChannel() {
         BroadcastSessionSetting(method, flutter::EncodableValue(theme_mode_));
         success = true;
       }
-    } else if (home_ && method == "fitFrame") {
-      success = FitSessionFrame(GetHandle(), call.arguments());
     } else if (home_ && method == "minimize") {
       ShowWindow(GetHandle(), SW_MINIMIZE);
       success = true;
@@ -700,6 +683,10 @@ void FlutterWindow::RegisterSessionChannel() {
           !home_->file_channel_) {
         result->Success();
         return;
+      }
+      if (const auto* action = std::get_if<std::string>(&args->back());
+          action && *action == "send" && home_->GetHandle()) {
+        ActivateWindow(home_->GetHandle());
       }
       std::shared_ptr<flutter::MethodResult<Value>> reply(std::move(result));
       home_->file_channel_->InvokeMethod("fromRemote", std::make_unique<Value>(*call.arguments()),
@@ -727,9 +714,13 @@ void FlutterWindow::RegisterSessionChannel() {
     } else if (home_ && method == "deckReady") {
       FlushDeckCalls();
       success = true;
-    } else if (home_ && !file_deck_ && (method == "dockTab" || method == "dockStatus")) {
-      DockTab(call.arguments(), std::move(result), method == "dockStatus");
-      return;
+    } else if (home_ && !file_deck_ && (method == "pinToWall" || method == "viewerEnded")) {
+      const auto id = SessionId(call.arguments());
+      if (deck_tabs_.count(id) && home_->session_channel_ && home_->GetHandle()) {
+        home_->session_channel_->InvokeMethod(
+            method, std::make_unique<flutter::EncodableValue>(id), std::move(result));
+        return;
+      }
     } else if (home_ && method == "tabClosed") {
       success = EndTab(SessionId(call.arguments()));
     } else if (home_ && method == "quickConnect") {
@@ -894,54 +885,8 @@ bool FlutterWindow::SendDeckCall(
   return true;
 }
 
-void FlutterWindow::DockTab(const flutter::EncodableValue* arguments, Reply reply, bool query) {
-  using Value = flutter::EncodableValue;
-  const auto* args = arguments ? std::get_if<flutter::EncodableList>(arguments) : nullptr;
-  const auto id = args && !args->empty() ? SessionId(&args->front()) : 0;
-  if (!args || args->size() < 3 || args->size() > 5 || id <= 0 || !home_->session_channel_) {
-    reply->Success(Value(false));
-    return;
-  }
-  if (query && !docking_.count(id)) {
-    reply->Success(Value(!deck_tabs_.count(id)));
-    return;
-  }
-  if (!query && (!deck_tabs_.count(id) || docking_.count(id))) {
-    reply->Success(Value(false));
-    return;
-  }
-  const auto serial = ++next_dock_;
-  docking_[id] = serial;
-  // The window can be destroyed while another engine is starting. Keep the
-  // source tab registered until ownership is acknowledged by the wall.
-  std::weak_ptr<bool> lifetime = engine_lifetime_;
-  std::shared_ptr<flutter::MethodResult<Value>> result(std::move(reply));
-  auto finish = [this, lifetime, id, serial, result](bool accepted) {
-    if (lifetime.expired()) return;
-    const auto pending = docking_.find(id);
-    if (pending == docking_.end() || pending->second != serial) {
-      result->Success(Value(false));
-      return;
-    }
-    docking_.erase(pending);
-    if (accepted) {
-      deck_tabs_.erase(id);
-      if (deck_tabs_.empty()) PostMessageW(GetHandle(), kCloseEmptyDeck, 0, 0);
-    }
-    result->Success(Value(accepted));
-  };
-  home_->session_channel_->InvokeMethod(query ? "dockStatus" : "acceptDock", std::make_unique<Value>(*arguments),
-      std::make_unique<flutter::MethodResultFunctions<Value>>(
-          [finish](const Value* response) {
-            const auto* accepted = response ? std::get_if<bool>(response) : nullptr;
-            finish(accepted && *accepted);
-          },
-          [finish](const std::string&, const std::string&, const Value*) { finish(false); },
-          [finish]() { finish(false); }));
-}
-
 bool FlutterWindow::EndTab(int64_t id) {
-  if (!deck_tabs_.count(id) || docking_.count(id)) return false;
+  if (!deck_tabs_.count(id)) return false;
   // Reply while the engine is alive. A new tab can arrive before destruction.
   const HWND handle = GetHandle();
   if (deck_tabs_.size() == 1 && (!handle || !PostMessageW(handle, kCloseEmptyDeck, 0, 0))) {
@@ -1060,8 +1005,13 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (message == remote_paste::kOfferEvent) {
+    if (file_offer_) file_offer_->HandleEvent();
+    return 0;
+  }
   if (message == WM_ACTIVATE) {
     // Window activation can precede Dart's lifecycle notification.
+    if (file_offer_) file_offer_->ActivationChanged(LOWORD(wparam) != WA_INACTIVE);
     SetRemoteImeSuppressed(remote_ime_requested_ && LOWORD(wparam) != WA_INACTIVE &&
                            !HIWORD(wparam));
   } else if (message == WM_DESTROY) {

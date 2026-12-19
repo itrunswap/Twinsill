@@ -10,8 +10,8 @@ use nexdesk_directory::ServerOrigin;
 use nexdesk_session::{
     DesktopRequest,
     collaboration::Capabilities,
-    connect_routed,
-    pairing::{AccessCode, HostIdentity},
+    connect_routed_with_fallback,
+    pairing::{ConnectionSecret, HostIdentity},
 };
 use zeroize::Zeroizing;
 
@@ -32,7 +32,9 @@ Usage:
   twinsill-cli check-lan IP PORT
   twinsill-cli view DIRECTORY DEVICE_ID [--control] [--audio]
                   [--render auto|ansi|kitty|sixel] [--pin FINGERPRINT]
-  twinsill-cli shell DIRECTORY DEVICE_ID [--pin FINGERPRINT]
+                  [--engine auto|native|webrtc]
+  twinsill-cli shell DIRECTORY DEVICE_ID [--pin FINGERPRINT] [--engine auto|native|webrtc]
+  twinsill-cli bridge DIRECTORY DEVICE_ID [--control] [--engine auto|native|webrtc]
 
 The password prompt has no echo. Desktop viewing starts muted.
 Use Ctrl+G to enter the local command prompt and Ctrl+Q to disconnect.
@@ -76,7 +78,21 @@ async fn main() -> ExitCode {
     }
 }
 
+fn engine(value: &str) -> io::Result<Option<TransportPreference>> {
+    match value {
+        "auto" => Ok(None),
+        "native" if TransportPreference::NATIVE_SUPPORTED => {
+            Ok(Some(TransportPreference::NativeUdp))
+        }
+        "native" => Err(invalid("native transport is unavailable on this platform")),
+        "webrtc" if cfg!(feature = "webrtc") => Ok(Some(TransportPreference::WebRtc)),
+        "webrtc" => Err(invalid("this build does not include WebRTC")),
+        _ => Err(invalid("expected --engine auto|native|webrtc")),
+    }
+}
+
 struct Target {
+    engine: Option<TransportPreference>,
     origin: ServerOrigin,
     device: DeviceId,
     pin: Option<HostIdentity>,
@@ -88,30 +104,32 @@ struct Target {
 impl Target {
     async fn connect(
         self,
-        code: AccessCode,
+        code: ConnectionSecret,
         confirm: impl AsyncFnOnce(HostIdentity) -> bool,
         waiting: impl FnOnce(),
     ) -> Result<nexdesk_session::ConnectedDesktop> {
         let pin = self.pin;
-        let desktop = connect_routed(
-            self.origin,
-            self.device,
+        let desktop = connect_routed_with_fallback(
+            (self.origin, self.device),
             code,
             pin,
             DesktopRequest {
+                file_parent: None,
                 input: self.input,
                 resume: None,
                 capabilities: Some(self.capabilities),
                 controller: None,
                 force_relay: false,
                 system_cursor: false,
-                transport_engine: TransportPreference::default(),
+                transport_engine: self.engine.unwrap_or_default(),
                 prefer_hardware_decode: true,
                 start_chroma_444: self.start_chroma_444,
                 native_diagnostics: None,
                 file_transfer_peer: None,
+                delivery: &[],
                 video_enabled: true,
             },
+            self.engine.is_none(),
             async move |identity| pin.is_some() || confirm(identity).await,
             waiting,
         )
@@ -122,6 +140,7 @@ impl Target {
 
 async fn run(command: &str, server: &str, device: &str, flags: &[String]) -> Result<()> {
     let mut target = Target {
+        engine: None,
         origin: server.parse()?,
         device: device.parse()?,
         pin: None,
@@ -133,10 +152,19 @@ async fn run(command: &str, server: &str, device: &str, flags: &[String]) -> Res
         input: false,
         start_chroma_444: false,
     };
+    let mut engine_set = false;
     let mut backend = None;
     let mut flags = flags.iter().map(String::as_str);
     while let Some(flag) = flags.next() {
         match flag {
+            "--engine" if !engine_set => {
+                target.engine = engine(
+                    flags
+                        .next()
+                        .ok_or_else(|| invalid("missing transport engine"))?,
+                )?;
+                engine_set = true;
+            }
             "--pin" if target.pin.is_none() && command != "bridge" => {
                 target.pin = Some(
                     flags
@@ -170,8 +198,8 @@ async fn run(command: &str, server: &str, device: &str, flags: &[String]) -> Res
     let backend = backend.unwrap_or_else(render::Backend::detect);
     target.start_chroma_444 = command == "view" && backend != render::Backend::Ansi;
     let code = tokio::task::spawn_blocking(|| {
-        let temporary = Zeroizing::new(rpassword::prompt_password("Connection password: ")?);
-        AccessCode::parse(temporary.as_bytes()).map_err(|_| invalid("enter six letters or digits"))
+        let input = Zeroizing::new(rpassword::prompt_password("Connection password: ")?);
+        parse_password(&input)
     })
     .await??;
     let connected = target
@@ -197,6 +225,11 @@ async fn run(command: &str, server: &str, device: &str, flags: &[String]) -> Res
     }
 }
 
+fn parse_password(input: &str) -> io::Result<ConnectionSecret> {
+    ConnectionSecret::entered(input.as_bytes())
+        .map_err(|_| invalid("enter 6 to 24 printable ASCII characters without spaces"))
+}
+
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
@@ -215,6 +248,42 @@ fn report<T: Display>(result: std::result::Result<T, TargetError>) -> ExitCode {
         Err(error) => {
             eprintln!("{error}");
             ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_is_distinct_from_forcing_the_platform_default() {
+        assert_eq!(engine("auto").unwrap(), None);
+        assert_eq!(
+            engine("native").is_ok(),
+            TransportPreference::NATIVE_SUPPORTED
+        );
+        assert_eq!(engine("webrtc").is_ok(), cfg!(feature = "webrtc"));
+        assert!(engine("unexpected").is_err());
+    }
+
+    #[tokio::test]
+    async fn all_clients_reject_duplicate_or_invalid_engines_before_prompting() {
+        for command in ["view", "shell", "bridge"] {
+            for flags in [
+                vec!["--engine"],
+                vec!["--engine", "other"],
+                vec!["--engine", "auto", "--engine", "auto"],
+            ] {
+                let flags = flags.into_iter().map(String::from).collect::<Vec<_>>();
+                let issue = run(command, "http://127.0.0.1:18080", "123456789", &flags)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    issue.to_string().contains("engine")
+                        || issue.to_string().contains("unsupported option")
+                );
+            }
         }
     }
 }

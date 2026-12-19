@@ -147,6 +147,39 @@ mod tests {
     }
 
     #[test]
+    fn read_only_and_lock_contention_are_distinct_and_retry_never_duplicates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Duration;
+        let dir = tempfile::tempdir()?;
+        let writer = Store::open_in(dir.path())?;
+        let holder = Store::open_in(dir.path())?;
+        writer.db.pragma_update(None, "query_only", true)?;
+        assert!(
+            writer
+                .append_transfer_history(&record())
+                .unwrap_err()
+                .is_read_only()
+        );
+        writer.db.pragma_update(None, "query_only", false)?;
+        let lease = holder.db.unchecked_transaction()?;
+        lease.execute("DELETE FROM transfer_history", [])?;
+        writer.db.busy_timeout(Duration::from_millis(10))?;
+        assert!(
+            writer
+                .append_transfer_history(&record())
+                .unwrap_err()
+                .is_busy()
+        );
+        writer.db.busy_timeout(Duration::from_secs(2))?;
+        let worker = std::thread::spawn(move || writer.append_transfer_history(&record()));
+        std::thread::sleep(Duration::from_millis(80));
+        lease.commit()?;
+        worker.join().unwrap()?;
+        assert_eq!(holder.transfer_history_count()?, 1);
+        Ok(())
+    }
+
+    #[test]
     fn history_distinguishes_conflict_outcomes() -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let store = Store::open_in(directory.path())?;

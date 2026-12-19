@@ -8,16 +8,18 @@ import '../connection/desktop_settings.dart';
 import '../connection/device_id.dart';
 import '../connection/password_policy.dart';
 import '../connection/target_validator.dart';
+import '../devices/device_history.dart' show recentTarget;
 import '../devices/device_identity.dart';
 import '../devices/devices_page.dart' show DeviceConnectionMode;
-import '../lan/connection_password.dart';
 import '../lan/host_controller.dart';
+import '../lan/native_collaboration.dart' show canReadFiles, canWriteFiles;
 import '../lan/native_desktop.dart' show RecentDevice;
 import '../settings/workspace_preferences.dart';
 import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
 import '../ui/workspace_widgets.dart';
 import 'connection_mode_menu.dart';
+import 'mac_permission_panel.dart';
 
 part 'assist_components.dart';
 
@@ -31,7 +33,6 @@ typedef AssistTarget = ({
   String address,
   String port,
   String code,
-  bool security,
   bool? remember,
 });
 
@@ -49,11 +50,13 @@ class AssistPage extends StatefulWidget {
     this.layout = AssistLayout.stacked,
     this.recentDevices = const [],
     this.recentOnline,
+    this.recentConnected,
     this.onConnectRecent,
     this.onViewAllDevices,
     this.canRequestFiles = false,
     required this.onReceiverChanged,
     required this.onSettings,
+    this.onSecurity,
     this.rememberPasswords = true,
   });
 
@@ -64,11 +67,13 @@ class AssistPage extends StatefulWidget {
   final Future<void> Function(AssistTarget, DeviceConnectionMode) onConnect;
   final List<RecentDevice> recentDevices;
   final bool? Function(RecentDevice)? recentOnline;
+  final bool Function(RecentDevice)? recentConnected;
   final void Function(RecentDevice, DeviceConnectionMode)? onConnectRecent;
   final VoidCallback? onViewAllDevices;
   final bool canRequestFiles;
   final Future<void> Function(DesktopSettings) onReceiverChanged;
   final VoidCallback onSettings;
+  final VoidCallback? onSecurity;
 
   @override
   State<AssistPage> createState() => _AssistPageState();
@@ -87,7 +92,6 @@ class _AssistPageState extends State<AssistPage> {
   bool _localAddressVisible = false;
   bool _localPasswordVisible = false;
   bool _remotePasswordVisible = false;
-  bool _remoteSecurity = false;
   bool _rotating = false;
   bool _rememberPassword = true;
 
@@ -109,7 +113,6 @@ class _AssistPageState extends State<AssistPage> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.active && !widget.active) {
       _password.clear();
-      _remoteSecurity = false;
       _localAddressVisible = _localPasswordVisible = _remotePasswordVisible =
           false;
     }
@@ -134,7 +137,6 @@ class _AssistPageState extends State<AssistPage> {
       address: _lan ? lan.address : _id.text.replaceAll(RegExp(r'\s'), ''),
       port: _lan ? lan.port : '',
       code: _password.text,
-      security: _remoteSecurity,
       remember: widget.rememberPasswords && _rememberPassword,
     );
   }
@@ -143,7 +145,7 @@ class _AssistPageState extends State<AssistPage> {
     final validator = widget.validator;
     if (validator == null ||
         widget.connecting ||
-        !isSecurityPassword(_password.text)) {
+        !isConnectionPassword(_password.text)) {
       return false;
     }
     final target = _target;
@@ -160,7 +162,6 @@ class _AssistPageState extends State<AssistPage> {
     setState(() {
       _mode = mode;
       _password.clear();
-      _remoteSecurity = false;
       _localAddressVisible = _localPasswordVisible = _remotePasswordVisible =
           false;
     });
@@ -193,7 +194,6 @@ class _AssistPageState extends State<AssistPage> {
     final target = _target;
     setState(() {
       _password.clear();
-      _remoteSecurity = false;
       _remotePasswordVisible = false;
     });
     await widget.onConnect(target, mode);
@@ -284,6 +284,15 @@ class _AssistPageState extends State<AssistPage> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               spacing: gap,
               children: [
+                if (widget.host case final host? when host.showAccessReview)
+                  _AccessReview(
+                    settings: host.settings,
+                    onSecurity: widget.onSecurity,
+                    onDismiss: () async {
+                      final saved = await host.acknowledgeAccessReview();
+                      if (mounted && !saved) _notice('未能保存，请重试。');
+                    },
+                  ),
                 if (sideBySide)
                   IntrinsicHeight(
                     child: Row(
@@ -319,8 +328,10 @@ class _AssistPageState extends State<AssistPage> {
         .take(AssistPage.recentLimitFor(widget.layout))
         .toList(growable: false);
     Widget card(RecentDevice device) => _RecentDeviceCard(
+      key: ValueKey(recentTarget(device)),
       device: device,
       online: widget.recentOnline?.call(device),
+      connected: widget.recentConnected?.call(device) == true,
       canRequestFiles: widget.canRequestFiles,
       connect: widget.connecting ? null : widget.onConnectRecent,
     );
@@ -364,6 +375,7 @@ class _AssistPageState extends State<AssistPage> {
         settings != null &&
         (_lan ? settings.lanAllowed : !settings.idReceiveDisabled);
     final endpoint = _lan ? host?.endpoint : host?.directoryDevice;
+    final shareable = _lan ? host?.endpoint : host?.shareableDirectoryDevice;
     final securityOnly =
         host?.passwordMode(!_lan) == ConnectionPasswordMode.security;
     final code = enabled && !securityOnly
@@ -393,7 +405,7 @@ class _AssistPageState extends State<AssistPage> {
         _credentialAction(
           NdGlyph.copy,
           '复制$label',
-          endpoint == null ? null : () => _copy(endpoint, label),
+          shareable == null ? null : () => _copy(shareable, label),
         ),
         _credentialAction(
           _localAddressVisible ? NdGlyph.eyeOff : NdGlyph.eye,
@@ -406,18 +418,17 @@ class _AssistPageState extends State<AssistPage> {
         ),
       ],
     );
-    final passwordBox = _CredentialBox(
-      stackActions: stackActions,
-      label: ConnectionModeMenu(host: host, directory: !_lan),
-      valueStyle: securityOnly ? NdTextStyle.body : valueStyle,
-      value: securityOnly
-          ? '仅支持安全密码连接'
-          : code == null
-          ? '—'
-          : (_localPasswordVisible ? code : '••••••'),
-      actions: securityOnly
-          ? const []
-          : [
+    final modeMenu = ConnectionModeMenu(host: host, directory: !_lan);
+    final passwordBox = securityOnly
+        ? Align(alignment: AlignmentDirectional.centerStart, child: modeMenu)
+        : _CredentialBox(
+            stackActions: stackActions,
+            label: modeMenu,
+            valueStyle: valueStyle,
+            value: code == null
+                ? '—'
+                : (_localPasswordVisible ? code : '••••••'),
+            actions: [
               _credentialAction(
                 NdGlyph.copy,
                 '复制临时密码',
@@ -440,7 +451,7 @@ class _AssistPageState extends State<AssistPage> {
                       ),
               ),
             ],
-    );
+          );
     final confirming = host?.confirmingSettings == true;
     final issue = confirming
         ? host?.issue
@@ -449,6 +460,7 @@ class _AssistPageState extends State<AssistPage> {
         : _lan
         ? host?.lanIssue ?? host?.issue
         : host?.issue ??
+              host?.registrationIssue ??
               (host != null && host.directoryOrigin == null
                   ? '尚未配置 ID 服务'
                   : null);
@@ -461,27 +473,42 @@ class _AssistPageState extends State<AssistPage> {
       lan: _lan,
       sideBySide: sideBySide,
       inlineCredentials: width >= 568,
-      status: NdBadge(
-        confirming
-            ? '确认中'
-            : ready
-            ? '可连接'
-            : host != null && !enabled
-            ? '已关闭'
-            : '未就绪',
-        tone: ready ? NdBadgeTone.green : NdBadgeTone.neutral,
-        dot: true,
-      ),
+      status: ready && host != null && host.needsPermissionSetup
+          ? Tooltip(
+              message: host.settings.permissions.incoming.control
+                  ? '点击开启 Mac 屏幕录制与辅助功能权限'
+                  : '点击开启 Mac 屏幕录制权限',
+              child: NdButton(
+                key: const ValueKey('assist-mac-permissions'),
+                variant: NdButtonVariant.ghost,
+                size: NdButtonSize.sm,
+                height: 22,
+                padding: EdgeInsets.zero,
+                onPressed: () => showMacPermissionGuide(context, host),
+                child: const NdBadge('待授权', tone: NdBadgeTone.amber, dot: true),
+              ),
+            )
+          : NdBadge(
+              confirming
+                  ? '确认中'
+                  : ready
+                  ? '可连接'
+                  : host != null && !enabled
+                  ? '已关闭'
+                  : '未就绪',
+              tone: ready ? NdBadgeTone.green : NdBadgeTone.neutral,
+              dot: true,
+            ),
       copy: NdButton(
         key: const ValueKey('assist-copy'),
         size: NdButtonSize.sm,
         variant: sideBySide ? NdButtonVariant.secondary : NdButtonVariant.ghost,
         glyph: NdGlyph.copy,
-        onPressed: endpoint == null || !securityOnly && code == null
+        onPressed: shareable == null || !securityOnly && code == null
             ? null
             : () => securityOnly
-                  ? _copy(endpoint, label)
-                  : _copy('$endpoint\n$code', '$label和密码'),
+                  ? _copy(shareable, label)
+                  : _copy('$shareable\n$code', '$label和密码'),
         child: const Text('复制邀请信息'),
       ),
       settings: host != null && (_lan || host.directoryOrigin == null)
@@ -541,7 +568,7 @@ class _AssistPageState extends State<AssistPage> {
       fieldKey: const ValueKey('assist-password'),
       label: '连接密码',
       height: buttonHeight,
-      hint: '输入临时密码或安全密码',
+      hint: '请输入连接密码',
       controller: _password,
       focusNode: _passwordFocus,
       enabled: !widget.connecting,
@@ -573,15 +600,6 @@ class _AssistPageState extends State<AssistPage> {
     final fontSize = NdTextStyle.button.fontSize!;
     final scale = MediaQuery.textScalerOf(context).scale(fontSize) / fontSize;
     final actionWidth = width / math.max(1.0, scale);
-    final inlineChoice = !sideBySide && actionWidth >= 568;
-    final securityChoice = isTemporaryPassword(_password.text)
-        ? SecurityPasswordChoice(
-            value: _remoteSecurity,
-            onChanged: widget.connecting
-                ? null
-                : (value) => setState(() => _remoteSecurity = value),
-          )
-        : null;
     return _RemoteCard(
       sideBySide: sideBySide,
       children: [
@@ -598,17 +616,10 @@ class _AssistPageState extends State<AssistPage> {
           target,
           password,
         ],
-        if (!inlineChoice && securityChoice != null) securityChoice,
         if (!sideBySide && actionWidth >= 440)
           Row(
             spacing: NdSpace.sm,
-            children: [
-              remember,
-              if (inlineChoice && securityChoice != null) securityChoice,
-              const Spacer(),
-              files,
-              connect,
-            ],
+            children: [remember, const Spacer(), files, connect],
           )
         else
           Wrap(

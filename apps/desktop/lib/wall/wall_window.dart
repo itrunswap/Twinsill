@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart' show ThemeMode, VoidCallback;
 import 'package:flutter/services.dart';
 
 import '../connection/window_connection.dart';
+import '../devices/device_history.dart';
 import '../lan/session_window.dart';
 import '../settings/workspace_preferences.dart';
 
@@ -65,24 +67,13 @@ abstract final class WallWindow {
   /// Only a missing channel permits the caller to host the viewer locally.
   static Future<bool?> addSession(
     SessionWindowLaunch session, {
-    bool docking = false,
+    bool inDeck = false,
   }) async {
     try {
-      // Expire cold-start messages at the destination before allowing the
-      // source to reattach. Leave time for the reply or the wall snapshot.
-      final deadline = docking
-          ? DateTime.now().millisecondsSinceEpoch + 12000
-          : null;
-      final reply = _channel.invokeMethod<bool>(
-        'addSession',
-        session.encode(dockDeadlineMs: deadline),
-      );
-      return await (docking
-              ? reply.timeout(
-                  const Duration(seconds: 15),
-                  onTimeout: () => false,
-                )
-              : reply) ??
+      return await _channel.invokeMethod<bool>(
+            'addSession',
+            session.encode(inDeck: inDeck),
+          ) ??
           false;
     } on MissingPluginException {
       return null;
@@ -91,12 +82,21 @@ abstract final class WallWindow {
     }
   }
 
+  static Future<bool> focusDeckTab(int viewer) =>
+      _operation('focusDeckTab', viewer);
+  static Future<bool> updateDeck(Iterable<SessionWindowLaunch> tabs) =>
+      _operation('deckState', [
+        for (final tab in tabs) [tab.origin, tab.address, tab.port, tab.viewer],
+      ]);
+
   static Future<bool> close() => _operation('close');
   static Future<bool> ready() => _operation('wallReady');
   static Future<String?> connectTargets(List<Map<String, Object?>> requests) =>
       sendConnectionRequest(_channel, 'connectTargets', requests);
 
   static Future<bool> requestConnect() => _operation('requestConnect');
+  static Future<bool> openSender(int viewer) =>
+      _operation('openSender', viewer);
   static Future<bool> popOutSession(SessionWindowLaunch session) =>
       _operation('popOutSession', session.encode());
   static Future<bool> sessionEnded(String? issue) =>
@@ -109,8 +109,36 @@ abstract final class WallWindow {
 
   static Future<bool> selectSession(int viewer, {bool? viewOnly}) =>
       _operation('selectSession', {'viewer': viewer, 'viewOnly': ?viewOnly});
-  static Future<bool> disconnect(int viewer) =>
-      _operation('disconnect', viewer);
+  // Use the existing native forwarding path. A closed or outdated window
+  // cannot supply a current launch, so never reuse the initial addSession JSON.
+  static Future<SessionWindowLaunch?> snapshot(
+    int viewer, {
+    required bool viewOnly,
+  }) async {
+    try {
+      final data = await _channel
+          .invokeMethod<Object>('snapshotSession', {
+            'viewer': viewer,
+            'viewOnly': viewOnly,
+          })
+          .timeout(const Duration(seconds: 3));
+      if (data is String) return SessionWindowLaunch.decode(data);
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    } on TimeoutException {
+      return null;
+    } on FormatException {
+      return null;
+    } on TypeError {
+      return null;
+    }
+    return null;
+  }
+
+  static Future<bool> removeSession(int viewer) =>
+      _operation('removeSession', viewer);
 
   static Future<int?> requestFiles(
     int tab,
@@ -130,10 +158,12 @@ abstract final class WallWindow {
 
   static void onEvents({
     ConnectionPrompt? prompt,
-    bool Function(SessionWindowLaunch)? addSession,
+    bool Function(SessionWindowLaunch, bool)? addSession,
+    void Function(Map<SessionTarget, int>)? deckState,
     Future<bool> Function(bool exiting)? requestClose,
     Future<bool> Function(int, bool?)? selectSession,
-    Future<void> Function(int)? disconnect,
+    SessionWindowLaunch? Function(int, bool)? snapshot,
+    Future<void> Function(int)? removeSession,
     void Function(bool)? tabShowDeviceCode,
     void Function(WorkspacePreferences)? onImeSettings,
     void Function(bool)? onSavePasswords,
@@ -148,21 +178,36 @@ abstract final class WallWindow {
                   return dispatchConnectionPrompt(prompt, data);
                 case ('addSession', final String json):
                   final data = jsonDecode(json) as Map<String, Object?>;
-                  final deadline = data['dock_deadline_ms'];
-                  if (deadline is int &&
-                      DateTime.now().millisecondsSinceEpoch >= deadline) {
-                    return false;
+                  return addSession(
+                    SessionWindowLaunch.fromJson(data),
+                    data['in_deck'] == true,
+                  );
+                case ('deckState', final List tabs):
+                  final active = <SessionTarget, int>{};
+                  for (final tab in tabs) {
+                    if (tab case [
+                      final String? origin,
+                      final String address,
+                      final int port,
+                      final int viewer,
+                    ]) {
+                      active[sessionTarget(origin, address, port)] = viewer;
+                    }
                   }
-                  return addSession(SessionWindowLaunch.fromJson(data));
+                  deckState?.call(active);
                 case ('requestCloseWindow', _):
                   return requestClose?.call(call.arguments == true);
+                case ('snapshotSession', {'viewer': final int viewer}):
+                  return snapshot
+                      ?.call(viewer, call.arguments['viewOnly'] == true)
+                      ?.encode();
                 case ('selectSession', {'viewer': final int viewer}):
                   return selectSession?.call(
                     viewer,
                     call.arguments['viewOnly'] as bool?,
                   );
-                case ('disconnect', final int viewer):
-                  await disconnect?.call(viewer);
+                case ('removeSession', final int viewer):
+                  await removeSession?.call(viewer);
                 case ('themeMode', final String name):
                   SessionWindow.receiveThemeMode(name);
                 case ('tabShowDeviceCode', final bool value):
@@ -188,7 +233,9 @@ abstract final class WallWindow {
     Future<void> Function()? requestConnect,
     Future<String?> Function(List<Map<String, Object?>>)? connectTargets,
     Future<bool> Function(SessionWindowLaunch)? popOutSession,
+    Future<bool> Function(int)? focusDeckTab,
     Future<int?> Function(int, int, List<String>)? requestFiles,
+    Future<bool> Function(int viewer)? openSender,
     void Function(String?)? sessionEnded,
     VoidCallback? closed,
   }) {
@@ -216,6 +263,10 @@ abstract final class WallWindow {
                   ]);
                 case ('requestConnect', _):
                   await requestConnect?.call();
+                case ('openSender', final int viewer):
+                  return openSender?.call(viewer) ?? false;
+                case ('focusDeckTab', final int viewer):
+                  return focusDeckTab?.call(viewer) ?? false;
                 case ('popOutSession', final String json):
                   return popOutSession?.call(SessionWindowLaunch.decode(json));
                 case (

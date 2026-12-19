@@ -5,6 +5,15 @@
 #import <CoreVideo/CVPixelBufferIOSurface.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <math.h>
+#import <stdatomic.h>
+
+static atomic_bool preferFiltered;
+static atomic_uint streams, filteredStreams;
+void nexdesk_prefer_private_capture(int enabled) { atomic_store(&preferFiltered, enabled != 0); }
+int nexdesk_private_capture_ready(void) {
+  unsigned count = atomic_load(&streams);
+  return count != 0 && count == atomic_load(&filteredStreams);
+}
 
 API_AVAILABLE(macos(12.3))
 @interface NexDeskStreamOutput : NSObject <SCStreamOutput, SCStreamDelegate> {
@@ -17,11 +26,14 @@ API_AVAILABLE(macos(12.3))
   uint32_t displayID;
   NSTimeInterval nextModeCheck;
   BOOL nativePixels;
+  BOOL filtered;
   size_t sourceWidth, sourceHeight, maxWidth, maxHeight;
   NexDeskMacDesktopFrame latestFrame;
 }
 @property(nonatomic, strong) NSCondition *condition;
 @property(nonatomic, strong) SCStream *stream;
+@property(nonatomic, strong) SCContentFilter *filter;
+@property(nonatomic) BOOL showsCursor;
 @property(nonatomic, strong) SCStreamConfiguration *config;
 @property(nonatomic, strong) dispatch_queue_t queue;
 - (BOOL)updateSize:(SCStream *)stream;
@@ -35,11 +47,11 @@ static BOOL validSize(size_t w, size_t h) {
 static void fitNative(size_t *width, size_t *height, size_t maxWidth, size_t maxHeight) {
   size_t w = *width, h = *height;
   if (!maxWidth || !maxHeight) {
-    if (w <= 4096 && h <= 4096 && w * h <= 4096 * 2304) {
+    if (w <= 8192 && h <= 8192 && w * h <= 8192 * 4320) {
       *width = w & ~(size_t)1; *height = h & ~(size_t)1;
       return;
     }
-    maxWidth = 4096; maxHeight = 2304;
+    maxWidth = 8192; maxHeight = 4320;
   }
   if (h > w) {
     size_t swap = maxWidth;
@@ -161,11 +173,11 @@ static void fitNative(size_t *width, size_t *height, size_t maxWidth, size_t max
 }
 @end
 
-static SCShareableContent *shareableContent(void) API_AVAILABLE(macos(12.3));
-static SCShareableContent *shareableContent(void) {
+static SCShareableContent *shareableContent(BOOL onScreenOnly) API_AVAILABLE(macos(12.3));
+static SCShareableContent *shareableContent(BOOL onScreenOnly) {
   dispatch_semaphore_t ready = dispatch_semaphore_create(0);
   __block SCShareableContent *content;
-  [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *result, NSError *error) {
+  [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:onScreenOnly completionHandler:^(SCShareableContent *result, NSError *error) {
     content = result; dispatch_semaphore_signal(ready);
   }];
   if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 2*NSEC_PER_SEC))) return nil;
@@ -177,7 +189,9 @@ static void *openStream(uint32_t kind, uint64_t id, BOOL cursor, OSType format,
 static void *openStream(uint32_t kind, uint64_t id, BOOL cursor, OSType format,
                         size_t maxWidth, size_t maxHeight) {
   if (id > UINT32_MAX || kind > 1) return NULL;
-  SCShareableContent *content = shareableContent();
+  // A background Agent need not have any visible windows before opt-in.
+  BOOL excludeAgent = kind == 0 && atomic_load(&preferFiltered);
+  SCShareableContent *content = shareableContent(!excludeAgent);
   if (!content) return NULL;
   SCContentFilter *filter = nil;
   NexDeskStreamOutput *output = [NexDeskStreamOutput new];
@@ -188,7 +202,19 @@ static void *openStream(uint32_t kind, uint64_t id, BOOL cursor, OSType format,
   size_t w = 0, h = 0;
   if (kind == 0) {
     for (SCDisplay *display in content.displays) if (display.displayID == id) {
-      filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
+      // NSWindowSharingNone alone is insufficient with ScreenCaptureKit.
+      // Exclude the Agent's own UI (including future notices) at stream creation.
+      if (excludeAgent) {
+        for (SCRunningApplication *application in content.applications) {
+          if (application.processID == NSProcessInfo.processInfo.processIdentifier) {
+            filter = [[SCContentFilter alloc] initWithDisplay:display
+                excludingApplications:@[application] exceptingWindows:@[]];
+            output->filtered = filter != nil;
+            break;
+          }
+        }
+      }
+      if (!filter) filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
       output->displayID = display.displayID; output->bounds = display.frame;
       CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display.displayID);
       if (mode) { w = CGDisplayModeGetPixelWidth(mode); h = CGDisplayModeGetPixelHeight(mode); CGDisplayModeRelease(mode); }
@@ -212,12 +238,14 @@ static void *openStream(uint32_t kind, uint64_t id, BOOL cursor, OSType format,
   SCStreamConfiguration *config = [SCStreamConfiguration new];
   config.width = w; config.height = h; config.pixelFormat = format;
   config.showsCursor = cursor; config.queueDepth = 3;
-  config.minimumFrameInterval = CMTimeMake(1, 120);
+  config.minimumFrameInterval = CMTimeMake(1, 60);
   config.colorSpaceName = kCGColorSpaceSRGB;
   if (output->nativePixels) {
     config.colorMatrix = format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         ? kCGDisplayStreamYCbCrMatrix_ITU_R_709_2 : kCGDisplayStreamYCbCrMatrix_ITU_R_601_4;
   }
+  output.filter = filter;
+  output.showsCursor = cursor;
   output.config = config;
   SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:output];
   if (![stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:output.queue error:NULL]) return NULL;
@@ -230,6 +258,8 @@ static void *openStream(uint32_t kind, uint64_t id, BOOL cursor, OSType format,
     return NULL;
   }
   output.stream = stream;
+  atomic_fetch_add(&streams, 1);
+  if (output->filtered) atomic_fetch_add(&filteredStreams, 1);
   return (__bridge_retained void *)output;
 }
 
@@ -286,6 +316,104 @@ void *nexdesk_macos_capture_open(uint32_t kind, uint64_t id, uint32_t cursor,
   return NULL;
 }
 
+// The worker holds the only long-lived strong reference. Cancelling or timing
+// out drops it, so a late system callback cannot touch the stream or Rust.
+@interface NexDeskSnapshot : NSObject
+@property(atomic, strong) NSData *pixels;
+@end
+@implementation NexDeskSnapshot
+@end
+
+static NSData *snapshotBGRA(CGImageRef image, size_t w, size_t h) {
+  if (CGImageGetWidth(image) != w || CGImageGetHeight(image) != h) return nil;
+  NSMutableData *pixels = [NSMutableData dataWithLength:w*h*4];
+  if (!pixels) return nil;
+  CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+  if (!space) return nil;
+  CGContextRef context = CGBitmapContextCreate(pixels.mutableBytes, w, h, 8, w*4, space,
+      kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+  CGColorSpaceRelease(space);
+  if (!context) return nil;
+  CGContextSetBlendMode(context, kCGBlendModeCopy);
+  CGContextDrawImage(context, CGRectMake(0, 0, w, h), image);
+  CGContextRelease(context);
+  return pixels;
+}
+
+void *nexdesk_macos_snapshot_begin(void *handle, uint32_t w, uint32_t h) {
+  if (!handle || !validSize(w, h)) return NULL;
+  @autoreleasepool {
+    if (@available(macOS 14.0, *)) {
+      NexDeskStreamOutput *s = (__bridge NexDeskStreamOutput *)handle;
+      SCStreamConfiguration *config = [SCStreamConfiguration new];
+      config.width = w; config.height = h;
+      config.pixelFormat = kCVPixelFormatType_32BGRA;
+      config.colorSpaceName = kCGColorSpaceSRGB;
+      config.showsCursor = s.showsCursor;
+      NexDeskSnapshot *request = [NexDeskSnapshot new];
+      __weak NexDeskSnapshot *weak = request;
+      @try {
+        // Reuse the exact privacy exclusions and display/window selection.
+        [SCScreenshotManager captureImageWithFilter:s.filter configuration:config
+            completionHandler:^(CGImageRef image, NSError *error) {
+          if (!weak) return;
+          if (!image || error) { weak.pixels = [NSData data]; return; }
+          CGImageRef retained = CGImageRetain(image);
+          dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            @autoreleasepool {
+              @try {
+                if (weak) {
+                  NSData *result = snapshotBGRA(retained, w, h);
+                  weak.pixels = result ?: [NSData data];
+                }
+              } @catch (NSException *exception) {
+                weak.pixels = [NSData data];
+              } @finally {
+                CGImageRelease(retained);
+              }
+            }
+          });
+        }];
+      } @catch (NSException *exception) { return NULL; }
+      return (__bridge_retained void *)request;
+    }
+  }
+  return NULL;
+}
+
+// Published data is immutable and borrowed until the worker releases the ticket.
+int32_t nexdesk_macos_snapshot_poll(void *ticket, const uint8_t **bytes, size_t length) {
+  @autoreleasepool {
+    NexDeskSnapshot *request = (__bridge NexDeskSnapshot *)ticket;
+    NSData *pixels = request.pixels;
+    if (!pixels) return 0;
+    if (pixels.length != length) return -1;
+    *bytes = pixels.bytes;
+    return 1;
+  }
+}
+
+void nexdesk_macos_snapshot_close(void *ticket) {
+  if (ticket) CFRelease(ticket);
+}
+
+int32_t nexdesk_macos_low_power(void) {
+  @autoreleasepool {
+    if (@available(macOS 12.0, *)) return [NSProcessInfo.processInfo isLowPowerModeEnabled];
+    return 0;
+  }
+}
+
+void nexdesk_macos_capture_rate(void *handle, uint32_t fps) {
+  if (@available(macOS 12.3, *)) {
+    NexDeskStreamOutput *s = (__bridge NexDeskStreamOutput *)handle;
+    dispatch_async(s.queue, ^{
+      s.config.minimumFrameInterval = CMTimeMake(1, fps);
+      [s.stream updateConfiguration:s.config completionHandler:nil];
+    });
+  }
+}
+
 void nexdesk_macos_capture_limit(void *handle, uint32_t max_width, uint32_t max_height) {
   if (!handle) return;
   if (@available(macOS 12.3, *)) {
@@ -315,7 +443,7 @@ int32_t nexdesk_macos_capture_sources(uint32_t kind, NexDeskMacCaptureSource cal
   @autoreleasepool {
     @try {
       if (@available(macOS 12.3, *)) {
-        SCShareableContent *content = shareableContent();
+        SCShareableContent *content = shareableContent(YES);
         if (!content || !callback || kind > 1) return 0;
         if (!kind) {
           for (SCDisplay *display in content.displays) callback(context, display.displayID, NULL);
@@ -335,6 +463,8 @@ void nexdesk_capture_close(void *handle) {
     if (@available(macOS 12.3, *)) {
       NexDeskStreamOutput *output = (__bridge_transfer NexDeskStreamOutput *)handle;
       SCStream *stream = output.stream;
+      if (output->filtered) atomic_fetch_sub(&filteredStreams, 1);
+      atomic_fetch_sub(&streams, 1);
       output.stream = nil;
       [stream removeStreamOutput:output type:SCStreamOutputTypeScreen error:NULL];
       [stream stopCaptureWithCompletionHandler:nil];

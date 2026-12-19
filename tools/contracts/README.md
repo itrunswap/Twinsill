@@ -1,0 +1,29 @@
+# 跨端协议样例
+
+Rust、Web 和 Dart 共享 [protocol.json](protocol.json)。在仓库根目录运行第一条命令，进入桌面应用目录后运行第二组。需要 Node 24、Flutter SDK 和已恢复的桌面依赖。检查无需网络、设备或本地动态库。
+
+```sh
+cargo test --locked -p nexdesk-ffi --lib contract_tests
+node --experimental-transform-types tools/contracts/check.mjs
+cd apps/desktop
+flutter test --no-pub ../../tools/contracts/desktop_test.dart
+```
+
+| 范围 | 检查内容 |
+| --- | --- |
+| 能力位 | 读取 Rust 常量，运行 Web `checkTarget` 和 Dart 权限判定。Web 将 `fileDrop` 命名为 `Delivery`。两端均不在桌面权限枚举中声明 Shell |
+| 输入 | 比对 Rust、Web 与 Dart 编号。零值为协议占位符。桌面关闭和心跳由原生端处理 |
+| 文件 | 读取 Rust FFI 的任务阶段和终态声明，用 Dart 真实任务快照检查全部阶段。Web 使用文件通道，只对照取消时的 `complete` 和 `canceled` 回应 |
+| 登记 | 比对 Rust 回复及 Agent 状态名称，用桌面控制器检查提示、重试与未知值。中断、重试和旧版本兼容提示属于本地状态。Web 不承担被控端登记 |
+
+变更协议时先核对新旧版本的行为，再更新样例。Rust 测试对输入执行实际打包与解包，检查越界、未知能力、旧版可选字段、注册与业务回复序列化。Web 还会在分派前校验响应和请求是否匹配。
+
+## 跨版本 FFI 验证
+
+分别在两个版本中恢复桌面依赖并构建动态库，将两份库保存在不同路径。使用当前版本的脚本，以两个版本各自的 Flutter 包配置启动四个进程。每个进程都校验加载路径，在独立临时用户目录中加载预览、协作与设置，读写偏好并读取近期设备。
+
+```sh
+python tools/contracts/ffi_matrix.py <previous-checkout> <previous-library> <current-library>
+```
+
+该测试验证公共本地接口，网络协商、显示驱动和跨平台打包另行验证。

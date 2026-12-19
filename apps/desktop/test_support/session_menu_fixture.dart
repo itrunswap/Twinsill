@@ -41,6 +41,9 @@ const menuRemoteSystem = {
 
 class MenuDesktopFixture extends Fake implements NativeDesktop {
   @override
+  int? infoRevision(int viewer) => null;
+
+  @override
   bool get viewerPoolFull => false;
 
   MenuDesktopFixture({
@@ -57,6 +60,7 @@ class MenuDesktopFixture extends Fake implements NativeDesktop {
          powerActionsSupported: powerActionsSupported,
          selected: 'first',
          generation: 1,
+         connectionAttempt: 1,
          sourceWidth: 1920,
          sourceHeight: 1080,
          displays: const [
@@ -127,6 +131,34 @@ class MenuPreviewFixture extends Fake implements NativePreview {
   final attached = <int>[];
   final detached = <int>[];
   final stopped = <int>[];
+  final retained = <int>[], released = <int>[], forced = <int>[];
+  final refs = <int, int>{};
+
+  @override
+  bool retain(int viewer) {
+    retained.add(viewer);
+    refs[viewer] = (refs[viewer] ?? 1) + 1;
+    return true;
+  }
+
+  @override
+  bool release(int viewer) {
+    released.add(viewer);
+    final count = refs[viewer] ?? 1;
+    if (count == 0) return false;
+    refs[viewer] = count - 1;
+    if (count == 1) stopped.add(viewer);
+    return count == 1;
+  }
+
+  @override
+  void forceDisconnect(int viewer) {
+    if (refs[viewer] == 0) return;
+    forced.add(viewer);
+    refs[viewer] = 0;
+    stopped.add(viewer);
+  }
+
   void Function(int)? textureFallback;
   @override
   bool setSharpness(int viewer, int percent) {
@@ -198,6 +230,8 @@ class MenuCollaborationFixture extends Fake implements NativeCollaboration {
   Map<String, Object?> inspect(int viewer) => mediaSample;
   final calls = <String>[];
   final lockRequests = <(int, bool, bool)>[];
+  final virtualRequests = <(String, Map<String, Object?>)>[];
+  final privacyRequests = <(int, String, bool)>[];
   final powerRequests = <(int, String)>[];
   final textRequests = <(int, int, String)>[];
   final lockOnDisconnect = <int, bool>{};
@@ -231,6 +265,9 @@ class MenuCollaborationFixture extends Fake implements NativeCollaboration {
       pendingRollback;
   Completer<VideoQuality>? pendingQuality;
   bool remembered = false;
+  bool failVirtual = false;
+  int busyModes = 0;
+  PhysicalDisplayMode? savedMode;
   @override
   ToolbarState toolbarState(int viewer) => (grant: grant, volume: volume);
   @override
@@ -280,6 +317,23 @@ class MenuCollaborationFixture extends Fake implements NativeCollaboration {
             },
           },
         };
+      case 'create_virtual_display':
+      case 'remove_virtual_display':
+        virtualRequests.add((kind, fields));
+        if (failVirtual) throw const CollaborationIssue('busy');
+        return const {
+          'ok': {'kind': 'ok'},
+        };
+      case 'set_privacy_control':
+        final feature = fields['feature'] as String;
+        final enabled = fields['enabled'] as bool;
+        privacyRequests.add((viewer, feature, enabled));
+        final bit = PrivacyFeature.values
+            .singleWhere((f) => f.key == feature)
+            .bit;
+        return {
+          'ok': {'kind': 'privacy_control', 'active': enabled ? bit : 0},
+        };
       case 'set_lock_on_disconnect':
         final enabled = fields['enabled'] as bool;
         final onlyIfUnset = fields['only_if_unset'] == true;
@@ -296,7 +350,12 @@ class MenuCollaborationFixture extends Fake implements NativeCollaboration {
           },
         };
       case 'modes':
+        if (busyModes > 0) {
+          busyModes--;
+          throw const CollaborationIssue('busy');
+        }
         return {
+          'remembered': ?savedMode?.toJson(),
           'ok': {
             'current': slowMode.toJson(),
             'choices': [

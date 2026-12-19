@@ -13,6 +13,10 @@ struct RemoteTexture {
   decltype(&nexdesk_m1_release_frame) release;
   decltype(&nexdesk_m1_frame_sequence) sequence;
   decltype(&nexdesk_m1_set_frame_callback) set_callback;
+  decltype(&nexdesk_m1_subscribe_frames) subscribe_frames;
+  decltype(&nexdesk_m1_unsubscribe_frames) unsubscribe_frames;
+  decltype(&nexdesk_m2_subscription_visible) subscription_visible;
+  uint64_t subscription_id;
   FlTextureRegistrar* registrar;  // Main thread only; cleared before unregister.
   gint posted;
   const void* lease;
@@ -174,6 +178,27 @@ class Bridge {
       }
       return;
     }
+    if (g_strcmp0(method, "setSubscriptionVisible") == 0) {
+      bool updated = false;
+      if (args && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+        const auto id = fl_value_lookup_string(args, "textureId");
+        const auto visible = fl_value_lookup_string(args, "visible");
+        if (id && fl_value_get_type(id) == FL_VALUE_TYPE_INT &&
+            visible && fl_value_get_type(visible) == FL_VALUE_TYPE_BOOL) {
+          for (const auto& entry : textures_) {
+            auto* texture = entry.second.texture;
+            if (fl_texture_get_id(FL_TEXTURE(texture)) != fl_value_get_int(id)) continue;
+            updated = texture->subscription_id && texture->subscription_visible &&
+                texture->subscription_visible(texture->viewer, texture->subscription_id,
+                                              fl_value_get_bool(visible));
+            break;
+          }
+        }
+      }
+      g_autoptr(FlValue) result = fl_value_new_bool(updated);
+      fl_method_call_respond_success(call, result, nullptr);
+      return;
+    }
     if (g_strcmp0(method, "detach") == 0) {
       if (args && fl_value_get_type(args) == FL_VALUE_TYPE_INT &&
           fl_value_get_int(args) > 0) Detach(fl_value_get_int(args));
@@ -217,6 +242,12 @@ class Bridge {
     if (candidate->library) {
       candidate->set_callback = reinterpret_cast<decltype(candidate->set_callback)>(
           dlsym(candidate->library, "nexdesk_m1_set_frame_callback"));
+      candidate->subscribe_frames = reinterpret_cast<decltype(candidate->subscribe_frames)>(
+          dlsym(candidate->library, "nexdesk_m1_subscribe_frames"));
+      candidate->unsubscribe_frames = reinterpret_cast<decltype(candidate->unsubscribe_frames)>(
+          dlsym(candidate->library, "nexdesk_m1_unsubscribe_frames"));
+      candidate->subscription_visible = reinterpret_cast<decltype(candidate->subscription_visible)>(
+          dlsym(candidate->library, "nexdesk_m2_subscription_visible"));
       candidate->acquire = reinterpret_cast<decltype(candidate->acquire)>(dlsym(candidate->library, "nexdesk_m1_acquire_frame"));
       candidate->release = reinterpret_cast<decltype(candidate->release)>(dlsym(candidate->library, "nexdesk_m1_release_frame"));
       candidate->sequence = reinterpret_cast<decltype(candidate->sequence)>(dlsym(candidate->library, "nexdesk_m1_frame_sequence"));
@@ -227,10 +258,20 @@ class Bridge {
       fl_method_call_respond_error(call, "texture_registration_failed", nullptr, nullptr, nullptr);
       return;
     }
-    textures_.emplace(id, Entry{candidate, 0});
-    if (candidate->set_callback) {
+    const bool can_subscribe = candidate->subscribe_frames && candidate->unsubscribe_frames;
+    if (can_subscribe || candidate->set_callback) {
       candidate->registrar = registrar_;
-      candidate->set_callback(id, wake_frame, candidate);
+      if (can_subscribe) {
+        candidate->subscription_id = candidate->subscribe_frames(id, wake_frame, candidate);
+        if (!candidate->subscription_id) {
+          fl_texture_registrar_unregister_texture(registrar_, FL_TEXTURE(candidate));
+          g_object_unref(candidate);
+          fl_method_call_respond_error(call, "texture_registration_failed", nullptr, nullptr, nullptr);
+          return;
+        }
+      } else {
+        candidate->set_callback(id, wake_frame, candidate);
+      }
       if (candidate->sequence(id) != 0) wake_frame(id, candidate);
     } else if (!timer_) {
       timer_ = g_timeout_add(16, [](gpointer context) -> gboolean {
@@ -238,6 +279,7 @@ class Bridge {
         return G_SOURCE_CONTINUE;
       }, this);
     }
+    textures_.emplace(id, Entry{candidate, 0});
     g_autoptr(FlValue) result = fl_value_new_int(fl_texture_get_id(FL_TEXTURE(candidate)));
     fl_method_call_respond_success(call, result, nullptr);
   }
@@ -252,11 +294,16 @@ class Bridge {
     const auto item = textures_.find(id);
     if (item == textures_.end()) return;
     auto* texture = item->second.texture;
-    if (texture->set_callback) texture->set_callback(id, nullptr, nullptr);
+    if (texture->subscription_id) {
+      texture->unsubscribe_frames(id, texture->subscription_id);
+      texture->subscription_id = 0;
+    } else if (texture->set_callback) {
+      texture->set_callback(id, nullptr, nullptr);
+    }
     texture->registrar = nullptr;
     textures_.erase(item);
     if (timer_ && std::none_of(textures_.begin(), textures_.end(),
-        [](const auto& entry) { return !entry.second.texture->set_callback; })) {
+        [](const auto& entry) { return !entry.second.texture->registrar; })) {
       g_source_remove(timer_);
       timer_ = 0;
     }
@@ -271,7 +318,7 @@ class Bridge {
   void Advance() {
     for (auto& item : textures_) {
       auto& entry = item.second;
-      if (entry.texture->set_callback) continue;
+      if (entry.texture->registrar) continue;
       const auto current = entry.texture->sequence(item.first);
       if (current != 0 && current != entry.sequence) {
         entry.sequence = current;

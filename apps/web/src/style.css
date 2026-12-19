@@ -173,6 +173,55 @@ h3 {
   gap: 9px;
 }
 
+.connection-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1.3fr;
+  gap: 3px;
+  border-radius: 9px;
+  background: var(--field);
+  padding: 4px;
+}
+.connection-actions button {
+  padding-inline: 3px;
+  min-width: 0;
+  background: transparent;
+  border-color: transparent;
+}
+.connection-actions button[aria-pressed="true"],
+.settings button[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--panel);
+  border-color: var(--edge);
+}
+.file-view .session-heading {
+  padding-bottom: 12px;
+}
+.file-view .files section:only-of-type {
+  grid-column: 1/-1;
+}
+.file-request,
+.file-request label,
+.files section,
+.file-view {
+  min-width: 0;
+}
+.file-request output,
+.delivery output {
+  overflow-wrap: anywhere;
+}
+.files small {
+  display: block;
+  margin-block: 8px;
+  color: var(--muted);
+}
+.shell > .file-view .files section {
+  max-height: 68dvh;
+}
+.file-request label:not(.check) {
+  display: grid;
+  gap: 4px;
+}
+
 .permission-options {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(138px, 1fr));

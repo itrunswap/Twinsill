@@ -1,0 +1,164 @@
+{
+  "capabilities": {
+    "audio": 1,
+    "clipboard": 2,
+    "fileRead": 4,
+    "fileWrite": 8,
+    "display": 16,
+    "text": 32,
+    "shell": 64,
+    "fileDrop": 128
+  },
+  "actions": {
+    "unspecified": 0,
+    "move": 1,
+    "button": 2,
+    "wheel": 3,
+    "key": 4,
+    "release": 5,
+    "select": 6,
+    "close": 7,
+    "heartbeat": 8
+  },
+  "terminal": [
+    "complete",
+    "skipped",
+    "failed",
+    "canceled"
+  ],
+  "active": [
+    "queued",
+    "scanning",
+    "transferring",
+    "paused",
+    "reconnecting"
+  ],
+  "registration": {
+    "Registered": "online",
+    "EnrollmentRequired": "enrollment_required",
+    "EnrollmentInvalid": "enrollment_invalid",
+    "EnrollmentLimited": "enrollment_limited",
+    "EnrollmentUnavailable": "directory_unavailable",
+    "Revoked": "revoked"
+  },
+  "localStatuses": [
+    "enrollment_retry",
+    "enrollment_interrupted",
+    "incompatible"
+  ],
+  "prompts": [
+    "enrollment_required",
+    "enrollment_invalid",
+    "enrollment_retry"
+  ],
+  "grants": [
+    {
+      "bits": 4,
+      "files": true
+    },
+    {
+      "bits": 12,
+      "files": true
+    },
+    {
+      "bits": 128,
+      "files": true
+    },
+    {
+      "bits": 132,
+      "files": false
+    },
+    {
+      "bits": 256,
+      "files": null
+    }
+  ],
+  "input": [
+    {
+      "kind": 1,
+      "generation": 3,
+      "x": 65535,
+      "y": 0,
+      "code": 0,
+      "down": false,
+      "display": ""
+    },
+    {
+      "kind": 8,
+      "generation": 0,
+      "x": 0,
+      "y": 0,
+      "code": 0,
+      "down": false,
+      "display": "",
+      "video_visible": false
+    }
+  ],
+  "registrations": [
+    {
+      "type": "registered",
+      "device": "123456789"
+    },
+    {
+      "type": "enrollment_required"
+    },
+    {
+      "type": "enrollment_invalid"
+    },
+    {
+      "type": "enrollment_limited"
+    },
+    {
+      "type": "enrollment_unavailable"
+    },
+    {
+      "type": "revoked"
+    }
+  ],
+  "responses": [
+    {
+      "request": "cancel",
+      "reply": {
+        "Ok": {
+          "kind": "canceled"
+        }
+      }
+    },
+    {
+      "request": "cancel",
+      "reply": {
+        "Ok": {
+          "kind": "complete",
+          "name": null
+        }
+      }
+    },
+    {
+      "request": "list",
+      "reply": {
+        "Ok": {
+          "kind": "page",
+          "page": {
+            "entries": [],
+            "next": null
+          }
+        }
+      }
+    },
+    {
+      "request": "write_block",
+      "reply": {
+        "Err": "denied"
+      }
+    },
+    {
+      "request": "clipboard_read",
+      "reply": {
+        "Ok": {
+          "kind": "clipboard",
+          "text": "example"
+        }
+      }
+    }
+  ]
+}

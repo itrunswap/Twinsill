@@ -17,7 +17,7 @@ use nexdesk_session::collaboration::{
 use tokio::sync::watch;
 
 use crate::{
-    desktop_session::{Choice, MonitorLookup, RemoteDesktop},
+    desktop_session::{Choice, MonitorLookup, RemoteDesktop, virtual_display},
     resolution::{Resolution, ResolutionWorker},
 };
 
@@ -27,6 +27,7 @@ const DIAGNOSTICS_TIMEOUT: Duration = Duration::from_millis(350);
 const POWER_ACK_DELAY: Duration = Duration::from_millis(100);
 
 mod clipboard;
+mod quality;
 
 #[derive(Clone)]
 pub(crate) struct SessionAlive {
@@ -66,7 +67,31 @@ impl SessionAlive {
     }
 }
 
+#[derive(Default)]
+struct WakeRelay {
+    enabled: bool,
+    sent: VecDeque<Instant>,
+}
+
+impl WakeRelay {
+    fn accept(&mut self, mac: &str, now: Instant) -> Result<nexdesk_core::MacAddress, Problem> {
+        if !self.enabled {
+            return Err(Problem::Denied);
+        }
+        let mac = mac.parse().map_err(|_| Problem::Invalid)?;
+        self.sent
+            .retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+        if self.sent.len() >= 5 {
+            return Err(Problem::Busy);
+        }
+        self.sent.push_back(now);
+        Ok(mac)
+    }
+}
+
 pub(crate) struct Collaboration {
+    wake: WakeRelay,
+    pub quick: Option<Arc<crate::quick_files::QuickSession>>,
     pipe: Option<ControlPipe>,
     pending: VecDeque<(Vec<u8>, Instant)>,
     capabilities: Capabilities,
@@ -76,7 +101,7 @@ pub(crate) struct Collaboration {
     clipboard: Arc<Mutex<Option<clipboard::ClipboardSession>>>,
     jobs: FuturesUnordered<BoxFuture<'static, Completed>>,
     display_busy: bool,
-    quality_busy: bool,
+    quality: quality::DisplayQuality,
     clipboard_busy: bool,
     clipboard_queue: VecDeque<(u64, Request, Instant)>,
     alive: SessionAlive,
@@ -98,6 +123,7 @@ enum Update {
     None,
     Quality,
     Clipboard,
+    Virtual(Option<virtual_display::Change>),
     Display(Option<(Choice, &'static str)>),
     Text(Option<InputLease<NativeInput>>),
 }
@@ -121,18 +147,25 @@ impl Collaboration {
         Self {
             pipe,
             pending: VecDeque::new(),
+            wake: WakeRelay::default(),
             capabilities,
             clipboard_media,
+            quick: None,
             file_root,
             resolution: Arc::default(),
             clipboard: Arc::new(Mutex::new(None)),
             jobs: FuturesUnordered::new(),
             display_busy: false,
-            quality_busy: false,
+            quality: quality::DisplayQuality::default(),
             clipboard_busy: false,
             clipboard_queue: VecDeque::new(),
             alive,
         }
+    }
+
+    pub fn configure_wake(&mut self, video: bool, grant: nexdesk_session::control::Grant) -> bool {
+        self.wake.enabled = video && grant == nexdesk_session::control::Grant::Control;
+        self.wake.enabled
     }
 
     pub async fn next(&mut self) -> Event {
@@ -156,6 +189,17 @@ impl Collaboration {
         {
             clipboard.expire();
         }
+        if desktop.refresh_virtual(self.pipe.is_some())
+            && !self.display_busy
+            && self.alive.check().is_ok()
+        {
+            self.virtual_display(
+                None,
+                virtual_display::Work::Remove { force: true },
+                peer,
+                desktop,
+            );
+        }
         if !self.display_busy && self.resolution.expired() && self.alive.check().is_ok() {
             self.display(
                 None,
@@ -165,6 +209,50 @@ impl Collaboration {
                 desktop,
             );
         }
+        self.refresh_quality(peer, desktop);
+    }
+
+    fn refresh_quality(&mut self, peer: &Arc<HostPeer>, desktop: &RemoteDesktop) {
+        let now = Instant::now();
+        if let Some(id) = self.quality.expire(now) {
+            self.reply(id, Err(Problem::Expired));
+        }
+        if self.display_busy || self.jobs.len() >= MAX_JOBS {
+            return;
+        }
+        let Some(probe) = self.quality.start(now) else {
+            return;
+        };
+        let id = probe.id;
+        let work = probe.run(
+            desktop.refresh_source(),
+            self.resolution.clone(),
+            peer.clone(),
+            self.alive.clone(),
+        );
+        self.jobs.push(
+            async move {
+                Completed {
+                    id,
+                    reply: work.await,
+                    update: Update::Quality,
+                }
+            }
+            .boxed(),
+        );
+    }
+
+    pub fn recover_virtual(&mut self, peer: &Arc<HostPeer>, desktop: &mut RemoteDesktop) -> bool {
+        if self.display_busy || !desktop.can_recover_virtual() || self.alive.check().is_err() {
+            return false;
+        }
+        self.virtual_display(
+            None,
+            virtual_display::Work::Remove { force: true },
+            peer,
+            desktop,
+        );
+        true
     }
 
     pub fn display_busy(&self) -> bool {
@@ -202,16 +290,33 @@ impl Collaboration {
             Event::Complete(Completed { id, reply, update }) => {
                 match update {
                     Update::None => {}
-                    Update::Quality => self.quality_busy = false,
+                    Update::Quality => {
+                        let current = self.quality.finish(reply.is_ok(), Instant::now());
+                        self.refresh_quality(peer, desktop);
+                        if !current {
+                            return;
+                        }
+                        if let (Some(requested), Ok(Reply::Quality { quality })) =
+                            (self.quality.requested, &reply)
+                        {
+                            desktop.report_display_rate(requested.fps, quality.fps);
+                        }
+                    }
                     Update::Clipboard => {
                         self.clipboard_busy = false;
                         if let Some((id, request, deadline)) = self.clipboard_queue.pop_front() {
                             self.start_clipboard(id, request, Arc::downgrade(peer), deadline);
                         }
                     }
+                    Update::Virtual(change) => {
+                        self.display_busy = false;
+                        desktop.finish_virtual(change);
+                        self.refresh_quality(peer, desktop);
+                    }
                     Update::Display(selected) => {
                         self.display_busy = false;
                         desktop.end_mode_change(selected, reply.is_ok());
+                        self.refresh_quality(peer, desktop);
                     }
                     Update::Text(input) => desktop.return_text_input(input, || {
                         !matches!(reply, Err(Problem::Disconnected))
@@ -224,6 +329,7 @@ impl Collaboration {
                 }
             }
             Event::Closed => {
+                desktop.privacy.stop();
                 self.pipe = None;
                 self.pending.clear();
                 self.clipboard_queue.clear();
@@ -254,31 +360,27 @@ impl Collaboration {
             return Err(Problem::Busy);
         }
         match request {
-            Request::Quality { quality } => {
-                if !quality.valid() {
-                    return Err(Problem::Invalid);
-                }
-                if self.quality_busy {
-                    return Err(Problem::Busy);
-                }
-                self.quality_busy = true;
-                let target = desktop.refresh_source();
+            Request::WakeLan { mac } => {
+                self.alive.check()?;
+                let mac = self.wake.accept(&mac, Instant::now())?;
                 let alive = self.alive.clone();
-                let peer = peer.clone();
                 self.job(
                     id,
-                    Update::Quality,
+                    Update::None,
                     blocking(move || {
-                        let rate = (quality.fps == 0 || quality.fps > 60)
-                            .then(|| target.refresh_rate())
-                            .flatten();
                         alive.check()?;
-                        let quality = peer
-                            .set_quality_for_display(quality, rate)
-                            .map_err(|_| Problem::Unavailable)?;
-                        Ok(Reply::Quality { quality })
+                        nexdesk_platform::send_wol(mac, None).map_err(|_| Problem::Unavailable)?;
+                        Ok(Reply::Ok)
                     }),
                 );
+            }
+            Request::AskQuickFiles => {
+                self.quick.as_ref().ok_or(Problem::Denied)?.ask()?;
+                self.reply(id, Ok(Reply::Ok));
+            }
+            Request::Quality { quality } => {
+                self.quality.request(id, quality, Instant::now())?;
+                self.refresh_quality(peer, desktop);
             }
             Request::Diagnostics { include_devices } => {
                 let peer = peer.clone();
@@ -318,6 +420,11 @@ impl Collaboration {
                         audio: peer.sound(),
                     })
                 });
+            }
+            Request::SetPrivacyControl { feature, enabled } => {
+                desktop
+                    .privacy
+                    .request(id, feature, enabled, desktop.can_input())?;
             }
             Request::SetLockOnDisconnect {
                 enabled,
@@ -389,7 +496,27 @@ impl Collaboration {
                     .boxed(),
                 );
             }
-            Request::Modes { display } => {
+            Request::CreateVirtualDisplay {
+                width,
+                height,
+                fps,
+                scale_percent,
+            } => {
+                self.require_display()?;
+                let work = desktop.virtual_work(Some(nexdesk_platform::VirtualDisplaySpec {
+                    width,
+                    height,
+                    fps,
+                    scale_percent,
+                }))?;
+                self.virtual_display(Some(id), work, peer, desktop);
+            }
+            Request::RemoveVirtualDisplay => {
+                self.require_display()?;
+                let work = desktop.virtual_work(None)?;
+                self.virtual_display(Some(id), work, peer, desktop);
+            }
+            Request::Modes { display, preferred } => {
                 self.require(Capabilities::DISPLAY)?;
                 if self.display_busy {
                     return Err(Problem::Busy);
@@ -401,7 +528,7 @@ impl Collaboration {
                     id,
                     Update::None,
                     blocking(move || {
-                        Resolution::modes(display.locate().ok_or(Problem::Unavailable)?)
+                        Resolution::modes(display.locate().ok_or(Problem::Unavailable)?, preferred)
                     }),
                 );
             }
@@ -460,6 +587,40 @@ impl Collaboration {
         );
     }
 
+    fn virtual_display(
+        &mut self,
+        id: Option<u64>,
+        work: virtual_display::Work,
+        peer: &Arc<HostPeer>,
+        desktop: &mut RemoteDesktop,
+    ) {
+        self.display_busy = true;
+        self.quality.invalidate();
+        desktop.begin_mode_change();
+        let peer = peer.clone();
+        let worker = self.resolution.clone();
+        let alive = self.alive.clone();
+        self.jobs.push(
+            async move {
+                let result = worker
+                    .run(move |resolution| work.run(resolution, &peer, || alive.check()))
+                    .await
+                    .and_then(|result| result);
+                let (reply, change) = match result {
+                    Ok(change) if change.failed => (Err(Problem::Unavailable), Some(change)),
+                    Ok(change) => (Ok(Reply::Ok), Some(change)),
+                    Err(error) => (Err(error), None),
+                };
+                Completed {
+                    id,
+                    reply,
+                    update: Update::Virtual(change),
+                }
+            }
+            .boxed(),
+        );
+    }
+
     fn display(
         &mut self,
         id: Option<u64>,
@@ -470,6 +631,7 @@ impl Collaboration {
     ) {
         self.display_busy = true;
         if !matches!(work, DisplayWork::Confirm(..)) {
+            self.quality.invalidate();
             desktop.begin_mode_change();
         }
         let peer = peer.clone();
@@ -501,7 +663,7 @@ impl Collaboration {
         }
     }
 
-    fn reply(&mut self, id: u64, reply: Result<Reply, Problem>) {
+    pub(crate) fn reply(&mut self, id: u64, reply: Result<Reply, Problem>) {
         let Some(pipe) = &self.pipe else { return };
         let Some(packet) = encode(id, &reply, Vec::new()).or_else(|| {
             encode(
@@ -546,7 +708,9 @@ impl Collaboration {
         if request.clipboard_media() && !self.clipboard_media {
             return Err(Problem::Denied);
         }
-        if matches!(request, Request::ClipboardFiles { .. }) {
+        if matches!(request, Request::ClipboardFiles { .. })
+            && !self.quick.as_ref().is_some_and(|q| q.can_export())
+        {
             self.require(Capabilities::FILE_READ)?;
             if self.file_root.is_none() {
                 return Err(Problem::Denied);
@@ -579,6 +743,7 @@ impl Collaboration {
         self.clipboard_busy = true;
         let session = self.clipboard.clone();
         let file_root = self.file_root.clone();
+        let quick = self.quick.clone();
         let alive = self.alive.clone();
         self.job(
             id,
@@ -592,7 +757,9 @@ impl Collaboration {
                         // No revision was ever issued on this attachment.
                         return Err(Problem::Changed);
                     }
-                    *active = Some(clipboard::ClipboardSession::open(file_root)?);
+                    let mut session = clipboard::ClipboardSession::open(file_root)?;
+                    session.quick = quick;
+                    *active = Some(session);
                 }
                 let clipboard = active.as_mut().ok_or(Problem::Unavailable)?;
                 clipboard.execute(request, || {
@@ -616,6 +783,15 @@ impl Collaboration {
     }
 }
 
+// A physical capture can report its native size or the even-padded size
+// published in DesktopState. A smaller frame is never evidence of the mode.
+fn matches_preview(mode: DisplayMode, source: nexdesk_media::FrameSize) -> bool {
+    let matches = |physical: u32, captured: u32| {
+        captured == physical || physical % 2 == 1 && captured == physical.saturating_add(1)
+    };
+    matches(mode.width, source.width) && matches(mode.height, source.height)
+}
+
 impl DisplayWork {
     fn run(
         self,
@@ -633,10 +809,10 @@ impl DisplayWork {
             Self::Confirm(token, visible) => {
                 let mode = resolution.pending(token).ok_or(Problem::Expired)?;
                 if !visible
-                    || !peer.status().source_size().is_some_and(|source| {
-                        source.width.abs_diff(mode.width) <= 1
-                            && source.height.abs_diff(mode.height) <= 1
-                    })
+                    || !peer
+                        .status()
+                        .source_size()
+                        .is_some_and(|source| matches_preview(mode, source))
                 {
                     return Err(Problem::Busy);
                 }
@@ -710,6 +886,31 @@ fn execute_power_action(action: PowerAction) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_only_allows_native_or_even_padded_frames() {
+        for (width, height) in [(1366, 768), (1365, 768), (1366, 767), (1365, 767)] {
+            let mode = DisplayMode {
+                width,
+                height,
+                refresh_millihz: 60_000,
+            };
+            for actual_width in width - 2..=width + 2 {
+                for actual_height in height - 2..=height + 2 {
+                    let source = nexdesk_media::FrameSize {
+                        width: actual_width,
+                        height: actual_height,
+                    };
+                    assert_eq!(
+                        matches_preview(mode, source),
+                        [width, 1366].contains(&actual_width)
+                            && [height, 768].contains(&actual_height),
+                        "{mode:?} {source:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn clipboard_requires_grant_and_serializes_os_access() {
@@ -897,6 +1098,44 @@ mod tests {
         .unwrap();
         drop(session);
         assert!(result.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn wake_requires_control_and_limits_each_rolling_minute() {
+        use nexdesk_session::control::Grant;
+        let (_revoke, revoked) = watch::channel(0);
+        let (_stop, shutdown) = watch::channel(false);
+        let mut handler = Collaboration::new(
+            None,
+            Capabilities::default(),
+            false,
+            None,
+            SessionAlive::new(revoked, shutdown, None),
+        );
+        let now = Instant::now();
+        let mac = "02:11:22:33:44:55";
+        for (video, grant) in [(true, Grant::View), (false, Grant::Control)] {
+            assert!(!handler.configure_wake(video, grant));
+            assert_eq!(handler.wake.accept(mac, now), Err(Problem::Denied));
+        }
+        assert!(handler.configure_wake(true, Grant::Control));
+        assert_eq!(
+            handler.wake.accept("ff:ff:ff:ff:ff:ff", now),
+            Err(Problem::Invalid)
+        );
+        for _ in 0..5 {
+            assert!(handler.wake.accept(mac, now).is_ok());
+        }
+        assert_eq!(
+            handler.wake.accept(mac, now + Duration::from_secs(59)),
+            Err(Problem::Busy)
+        );
+        assert!(
+            handler
+                .wake
+                .accept(mac, now + Duration::from_secs(60))
+                .is_ok()
+        );
     }
 
     #[tokio::test]

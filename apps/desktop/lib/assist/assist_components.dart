@@ -3,6 +3,80 @@ part of 'assist_page.dart';
 Widget _heading(String title) =>
     Semantics(header: true, child: Text(title, style: NdTextStyle.heading));
 
+class _AccessReview extends StatelessWidget {
+  const _AccessReview({
+    required this.settings,
+    required this.onSecurity,
+    required this.onDismiss,
+  });
+
+  final DesktopSettings settings;
+  final VoidCallback? onSecurity;
+  final VoidCallback onDismiss;
+
+  String get _fileAccess {
+    final incoming = settings.permissions.incoming.effectiveCapabilities;
+    final actions = [
+      if (canReadFiles(incoming)) '浏览和下载',
+      if (canWriteFiles(incoming)) '上传',
+      if (settings.permissions.allowFileChanges) '覆盖、改名和删除',
+    ];
+    if (actions.isEmpty) return '文件管理已关闭。';
+    final scope = switch (settings.fileAccessScope) {
+      FileAccessScope.fullSystem => '本机账号可访问的全部目录',
+      FileAccessScope.shareRoot when settings.shareRoot.trim().isNotEmpty =>
+        '指定文件夹',
+      _ => '每次由本机选择的文件夹',
+    };
+    return '文件管理范围为$scope，可${actions.join('、')}文件。';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final policy = settings.approvalPolicy == ApprovalPolicy.passwordAccess
+        ? '密码正确即可连接，无需本机再次同意。'
+        : settings.approvalPolicy.description;
+    final control = settings.permissions.incoming.control
+        ? '允许控制键鼠'
+        : '不允许控制键鼠';
+    final shell = settings.allowShell ? '远程终端每次需本机同意' : '远程终端已关闭';
+    return NdCard(
+      header: _heading('首次接收连接，请核对来访权限'),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: NdSpace.sm,
+        children: [
+          Text('$policy$control。$_fileAccess$shell。'),
+          Text(
+            '临时协助可改为每次同意并限制文件夹。固定设备可在授权后仅允许可信设备连接。',
+            style: NdTextStyle.caption.copyWith(
+              color: context.nd.textSecondary,
+            ),
+          ),
+          Wrap(
+            spacing: NdSpace.sm,
+            runSpacing: NdSpace.xs,
+            children: [
+              if (onSecurity != null)
+                NdButton(
+                  onPressed: onSecurity,
+                  size: NdButtonSize.sm,
+                  child: const Text('调整来访权限'),
+                ),
+              NdButton(
+                onPressed: onDismiss,
+                variant: NdButtonVariant.ghost,
+                size: NdButtonSize.sm,
+                child: const Text('知道了'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _LocalCard extends StatelessWidget {
   const _LocalCard({
     required this.lan,
@@ -199,15 +273,17 @@ class _RemoteCard extends StatelessWidget {
 
 class _RecentDeviceCard extends StatefulWidget {
   const _RecentDeviceCard({
+    super.key,
     required this.device,
     required this.online,
+    required this.connected,
     required this.canRequestFiles,
     required this.connect,
   });
 
   final RecentDevice device;
   final bool? online;
-  final bool canRequestFiles;
+  final bool canRequestFiles, connected;
   final void Function(RecentDevice, DeviceConnectionMode)? connect;
 
   @override
@@ -225,37 +301,46 @@ class _RecentDeviceCardState extends State<_RecentDeviceCard> {
     final display = DeviceDisplayInfo.resolve(device);
     final group = device.group;
     final online = widget.online;
+    final control = connect == null
+        ? null
+        : () => connect(device, DeviceConnectionMode.control);
     return MouseRegion(
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
-      child: NdDeviceCard(
-        display: display,
-        hovered: _hovered,
-        compact: compact,
-        fallback: group.isEmpty
-            ? display.channel
-            : '${display.channel} · $group',
-        cover: NdDeviceCover(
-          os: display.os,
-          isLan: display.isLan,
-          online: online,
-          height: compact ? 54 : 62,
-          statusLabel: switch (online) {
-            true => '在线',
-            false => '离线',
-            null => '未知',
-          },
-          statusTone: online == true ? NdBadgeTone.green : NdBadgeTone.neutral,
-          topTrailing: display.isLan ? const NdDeviceTag('局域网') : null,
-        ),
-        actions: NdQuickConnectCapsule(
+      child: NdDeviceActivation(
+        onActivate: control,
+        child: NdDeviceCard(
+          display: display,
+          hovered: _hovered,
           compact: compact,
-          onControl: connect == null
-              ? null
-              : () => connect(device, DeviceConnectionMode.control),
-          onFiles: connect == null || !widget.canRequestFiles
-              ? null
-              : () => connect(device, DeviceConnectionMode.files),
+          fallback: group.isEmpty
+              ? display.channel
+              : '${display.channel} · $group',
+          cover: NdDeviceCover(
+            os: display.os,
+            isLan: display.isLan,
+            online: online,
+            height: compact ? 54 : 62,
+            statusLabel: switch (online) {
+              true => '在线',
+              false => '离线',
+              null => '未知',
+            },
+            statusTone: online == true
+                ? NdBadgeTone.green
+                : NdBadgeTone.neutral,
+            topTrailing: display.isLan ? const NdDeviceTag('局域网') : null,
+          ),
+          actions: NdDeviceActivation.shortcut(
+            NdQuickConnectCapsule(
+              compact: compact,
+              returnToSession: widget.connected,
+              onControl: control,
+              onFiles: connect == null || !widget.canRequestFiles
+                  ? null
+                  : () => connect(device, DeviceConnectionMode.files),
+            ),
+          ),
         ),
       ),
     );

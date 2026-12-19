@@ -180,12 +180,10 @@ class WindowConnection {
     });
     if (response case {
       'code': final String code,
-      'security': final bool security,
       'remember': final bool remember,
     }) {
       return ConnectionPassword.request(
         code: code,
-        security: security,
         remember: allowRemember && remember && (savePasswords?.call() ?? true),
         permissions: permissions,
         offersCollaboration: collaboration,
@@ -253,7 +251,6 @@ Future<Object?> showConnectionPrompt(
   if (password == null) return null;
   return {
     'code': password.code,
-    'security': password.security,
     'remember': password.remember && (passwordPolicy?.value ?? true),
   };
 }

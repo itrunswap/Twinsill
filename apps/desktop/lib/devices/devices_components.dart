@@ -178,26 +178,29 @@ class _DeviceListItemState extends State<_DeviceListItem> {
         children: [
           ConstrainedBox(
             constraints: const BoxConstraints(minHeight: 48),
-            child: NdTappable(
-              selected: widget.selected,
-              onPressed: widget.onSelect,
-              builder: (context, states) => DecoratedBox(
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(NdRadius.md),
-                  color: fill,
-                  border: Border.all(
-                    color: states.contains(WidgetState.focused)
-                        ? p.borderFocus
-                        : NexDeskPalette.clear,
-                    strokeAlign: BorderSide.strokeAlignOutside,
+            child: NdDeviceActivation(
+              onActivate: widget.onQuickConnect,
+              child: NdTappable(
+                selected: widget.selected,
+                onPressed: widget.onSelect,
+                builder: (context, states) => DecoratedBox(
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(NdRadius.md),
+                    color: fill,
+                    border: Border.all(
+                      color: states.contains(WidgetState.focused)
+                          ? p.borderFocus
+                          : NexDeskPalette.clear,
+                      strokeAlign: BorderSide.strokeAlignOutside,
+                    ),
                   ),
-                ),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: NdSpace.sm,
-                    vertical: NdSpace.xs,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: NdSpace.sm,
+                      vertical: NdSpace.xs,
+                    ),
+                    child: row,
                   ),
-                  child: row,
                 ),
               ),
             ),
@@ -208,7 +211,7 @@ class _DeviceListItemState extends State<_DeviceListItem> {
               child: NdIconButton(
                 glyph: NdGlyph.mouse,
                 size: NdButtonSize.sm,
-                tooltip: '快速远控',
+                tooltip: widget.sessionBadge == null ? '快速远控' : '返回会话',
                 onPressed: quick,
               ),
             ),
@@ -339,6 +342,7 @@ class _WorkbenchDevice extends StatelessWidget {
     required this.fileConnected,
     required this.open,
     required this.control,
+    required this.view,
     required this.files,
   });
 
@@ -347,14 +351,33 @@ class _WorkbenchDevice extends StatelessWidget {
   final String status;
   final NdBadge? sessionBadge;
   final VoidCallback open;
-  final VoidCallback? control, files;
+  final VoidCallback? control, view, files;
 
   // A disabled shortcut must not pass a tap to the surrounding card or row.
-  Widget _shortcuts(Widget child) =>
-      GestureDetector(excludeFromSemantics: true, onTap: () {}, child: child);
+  Widget _shortcuts(Widget child) => NdDeviceActivation.shortcut(
+    GestureDetector(excludeFromSemantics: true, onTap: () {}, child: child),
+  );
+
+  Widget _more() => NdMenu(
+    width: 190,
+    anchor: (menu) => NdIconButton(
+      glyph: NdGlyph.more,
+      size: NdButtonSize.sm,
+      tooltip: '设备详情与更多操作',
+      onPressed: menu.toggle,
+    ),
+    items: [
+      NdMenuItem('设备详情', glyph: NdGlyph.info, onPressed: open),
+      if (view != null)
+        _viewOnlyItem(onPressed: view!, onWall: sessionBadge != null),
+    ],
+  );
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) =>
+      NdDeviceActivation(onActivate: control, child: _body(context));
+
+  Widget _body(BuildContext context) {
     final p = context.nd;
     final display = entry.display;
     final online = status == '在线';
@@ -387,19 +410,14 @@ class _WorkbenchDevice extends StatelessWidget {
                 size: NdButtonSize.sm,
                 glyph: NdGlyph.play,
                 onPressed: control,
-                child: const Text('远控'),
+                child: Text(sessionBadge == null ? '远控' : '返回会话'),
               ),
               NdButton(
                 size: NdButtonSize.sm,
                 onPressed: files,
                 child: const Text('文件'),
               ),
-              NdButton(
-                size: NdButtonSize.sm,
-                variant: NdButtonVariant.ghost,
-                onPressed: open,
-                child: const Text('详情'),
-              ),
+              _more(),
             ],
           ),
         ),
@@ -425,17 +443,13 @@ class _WorkbenchDevice extends StatelessWidget {
               color: p.bgCard.withValues(alpha: .84),
               borderRadius: BorderRadius.circular(NdRadius.sm),
             ),
-            child: NdIconButton(
-              glyph: NdGlyph.more,
-              size: NdButtonSize.sm,
-              tooltip: '设备详情与更多操作',
-              onPressed: open,
-            ),
+            child: NdDeviceActivation.shortcut(_more()),
           ),
         ),
         actions: _shortcuts(
           NdQuickConnectCapsule(
             compact: MediaQuery.sizeOf(context).height < 640,
+            returnToSession: sessionBadge != null,
             onControl: control,
             onFiles: files,
           ),
@@ -671,16 +685,26 @@ double _buttonScale(BuildContext context) {
   return math.max(1, MediaQuery.textScalerOf(context).scale(size) / size);
 }
 
+NdMenuItem _viewOnlyItem({
+  required VoidCallback? onPressed,
+  required bool onWall,
+}) => NdMenuItem(
+  '仅观看',
+  glyph: NdGlyph.eye,
+  hint: onWall ? '打开现有画面并暂停本机操作' : '只申请观看画面，不请求键鼠控制',
+  onPressed: onPressed,
+);
+
 class _DeviceConnections extends StatelessWidget {
   const _DeviceConnections({
-    required this.inWindow,
+    required this.inDeck,
     required this.onWall,
     required this.idle,
     required this.canRequestFiles,
     required this.onConnect,
   });
 
-  final bool inWindow, onWall, idle, canRequestFiles;
+  final bool inDeck, onWall, idle, canRequestFiles;
   final ValueChanged<DeviceConnectionMode> onConnect;
 
   @override
@@ -689,7 +713,7 @@ class _DeviceConnections extends StatelessWidget {
     spacing: NdSpace.sm,
     children: [
       Text(
-        '发起连接',
+        inDeck || onWall ? '会话操作' : '发起连接',
         style: NdTextStyle.caption.copyWith(color: context.nd.textSecondary),
       ),
       LayoutBuilder(builder: _actions),
@@ -701,16 +725,17 @@ class _DeviceConnections extends StatelessWidget {
     final scale = _buttonScale(context);
     final width = bounds.maxWidth / scale;
     final compact = width >= 360 && width < 430;
-    Widget button(DeviceConnectionMode mode, NdGlyph icon, String label) {
-      final primary = mode == DeviceConnectionMode.control;
-      final enabled = mode == DeviceConnectionMode.files
-          ? canRequestFiles
-          : idle;
+    Widget button(
+      NdGlyph icon,
+      String label,
+      VoidCallback? onPressed, {
+      bool primary = false,
+    }) {
       return NdButton(
         variant: primary ? NdButtonVariant.accent : NdButtonVariant.secondary,
         height: 40,
         padding: EdgeInsets.symmetric(horizontal: compact ? 0 : NdSpace.xs),
-        onPressed: enabled ? () => onConnect(mode) : null,
+        onPressed: onPressed,
         child: FittedBox(
           fit: BoxFit.scaleDown,
           child: Row(
@@ -738,21 +763,47 @@ class _DeviceConnections extends StatelessWidget {
       (
         14,
         button(
-          DeviceConnectionMode.control,
           NdGlyph.mouse,
-          inWindow || onWall ? '聚焦远控' : '远程控制',
+          inDeck ? '返回会话' : '远程控制',
+          idle ? () => onConnect(DeviceConnectionMode.control) : null,
+          primary: true,
         ),
       ),
-      (10, button(DeviceConnectionMode.files, NdGlyph.folder, '文件传输')),
       (
         10,
         button(
-          DeviceConnectionMode.wall,
-          NdGlyph.wall,
-          onWall ? '查看屏幕墙' : '加入屏幕墙',
+          NdGlyph.folder,
+          '文件传输',
+          canRequestFiles ? () => onConnect(DeviceConnectionMode.files) : null,
         ),
       ),
-      if (!inWindow) (9, button(DeviceConnectionMode.view, NdGlyph.eye, '仅观看')),
+      ...[
+        (
+          10,
+          button(
+            NdGlyph.wall,
+            onWall ? '查看屏幕墙' : '加入屏幕墙',
+            idle ? () => onConnect(DeviceConnectionMode.wall) : null,
+          ),
+        ),
+        if (!inDeck)
+          (
+            9,
+            NdMenu(
+              width: 190,
+              anchor: (menu) =>
+                  button(NdGlyph.more, '更多', idle ? menu.toggle : null),
+              items: [
+                _viewOnlyItem(
+                  onPressed: idle
+                      ? () => onConnect(DeviceConnectionMode.view)
+                      : null,
+                  onWall: onWall,
+                ),
+              ],
+            ),
+          ),
+      ],
     ];
     if (width >= 360) {
       return Row(

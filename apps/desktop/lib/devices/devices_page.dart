@@ -9,6 +9,7 @@ import '../connection/password_policy.dart';
 import '../lan/host_controller.dart';
 import '../lan/native_desktop.dart';
 import '../lan/session_tools.dart';
+import '../session/cascading_menu.dart';
 import '../settings/workspace_preferences.dart';
 import '../ui/components/nd_components.dart';
 import '../ui/theme/nd_theme.dart';
@@ -18,6 +19,7 @@ import 'device_identity.dart';
 import 'lan_discovery.dart';
 
 part 'devices_components.dart';
+part 'wake_dialogs.dart';
 part 'devices_workbench.dart';
 
 enum DeviceConnectionMode { control, view, wall, files }
@@ -37,6 +39,7 @@ class DevicesPage extends StatefulWidget {
     required this.host,
     required this.devices,
     required this.presence,
+    this.presenceDetail,
     required this.onAdd,
     required this.onConnect,
     required this.onAction,
@@ -55,7 +58,8 @@ class DevicesPage extends StatefulWidget {
   final List<RecentDevice> devices;
   final List<DiscoveredLanDevice> discovered;
   final Map<SessionTarget, LiveDeviceIdentity> liveIdentities;
-  final String? Function(RecentDevice) presence;
+  final bool? Function(RecentDevice) presence;
+  final String? Function(RecentDevice)? presenceDetail;
   final VoidCallback onAdd;
   final void Function(RecentDevice, DeviceConnectionMode) onConnect;
   final void Function(RecentDevice, RecentAction) onAction;
@@ -159,8 +163,8 @@ class _DevicesPageState extends State<DevicesPage> {
       widget.onExternalWall?.call(entry.device) == true;
 
   NdBadge? _sessionBadge(_DeviceEntry entry, WallSession? session) =>
-      switch (session?.inWindow) {
-        true => const NdBadge('远控中', tone: NdBadgeTone.green),
+      switch (session?.inDeck) {
+        true => const NdBadge('会话中', tone: NdBadgeTone.green),
         false => const NdBadge('屏幕墙', tone: NdBadgeTone.blue),
         null when _external(entry) => const NdBadge(
           '屏幕墙',
@@ -172,13 +176,14 @@ class _DevicesPageState extends State<DevicesPage> {
   String _status(_DeviceEntry entry, WallSession? session) {
     if (entry.nearby != null ||
         _external(entry) ||
+        session?.inDeck == true ||
         session?.ready == true ||
         _fileConnected(entry)) {
       return '在线';
     }
     return switch (widget.presence(entry.device)) {
-      '上次查询在线' => '在线',
-      '上次查询离线' => '离线',
+      true => '在线',
+      false => '离线',
       _ => '未知',
     };
   }
@@ -331,7 +336,8 @@ class _DevicesPageState extends State<DevicesPage> {
     List<_DeviceEntry> entries,
     _DeviceEntry? active,
   ) {
-    final localAddress = widget.host?.directoryDevice ?? widget.host?.endpoint;
+    final localAddress =
+        widget.host?.shareableDirectoryDevice ?? widget.host?.endpoint;
     final recent = <_DeviceEntry>[];
     final mine = <_DeviceEntry>[];
     for (final entry in entries) {
@@ -462,7 +468,7 @@ class _DevicesPageState extends State<DevicesPage> {
         online: _status(entry, session) == '在线',
         selected: active?.target == entry.target,
         onSelect: () => _select(entry.target),
-        onQuickConnect: widget.connecting || session?.handoff == true
+        onQuickConnect: widget.connecting
             ? null
             : () =>
                   widget.onConnect(entry.device, DeviceConnectionMode.control),
@@ -482,6 +488,7 @@ class _DevicesPageState extends State<DevicesPage> {
     final status = _status(entry, session);
     final sessionBadge = _sessionBadge(entry, session);
     final device = entry.device;
+    final idle = !widget.connecting;
     return _WorkbenchDevice(
       key: ValueKey(('devices-item', entry.target)),
       entry: entry,
@@ -491,9 +498,12 @@ class _DevicesPageState extends State<DevicesPage> {
       sessionBadge: sessionBadge,
       fileConnected: _fileConnected(entry),
       open: open,
-      control: widget.connecting || session?.handoff == true
-          ? null
-          : () => widget.onConnect(device, DeviceConnectionMode.control),
+      control: idle
+          ? () => widget.onConnect(device, DeviceConnectionMode.control)
+          : null,
+      view: idle && session?.inDeck != true
+          ? () => widget.onConnect(device, DeviceConnectionMode.view)
+          : null,
       files: widget.connecting || !widget.canRequestFiles
           ? null
           : () => widget.onConnect(device, DeviceConnectionMode.files),
@@ -502,10 +512,8 @@ class _DevicesPageState extends State<DevicesPage> {
 
   Widget _localDetails(String name, {bool compact = false}) {
     final host = widget.host;
-    final byId =
-        host?.settings.idReceiveDisabled == false &&
-        host?.directoryDevice != null;
-    final code = byId ? host?.directoryDevice : host?.endpoint;
+    final byId = host?.shareableDirectoryDevice != null;
+    final code = host?.shareableDirectoryDevice ?? host?.endpoint;
     final mode = host?.passwordMode(byId);
     final modeLabel = mode?.shortLabel ?? '待就绪';
     final temporary = mode == ConnectionPasswordMode.security
@@ -567,7 +575,7 @@ class _DevicesPageState extends State<DevicesPage> {
     if (compact) {
       return _LocalDeviceBanner(
         name: name,
-        code: formatted,
+        code: !byId && code != null ? '局域网地址 $formatted' : formatted,
         modeLabel: modeLabel,
         online: _localOnline,
         copyCode: copyCode,
@@ -614,8 +622,8 @@ class _DevicesPageState extends State<DevicesPage> {
         final terminal = session == null
             ? null
             : SessionToolActions(context, session);
-        final idle = !widget.connecting && session?.handoff != true;
-        final onWall = _external(entry) || session != null && !session.inWindow;
+        final idle = !widget.connecting;
+        final onWall = _external(entry) || session?.inWall == true;
         return _details([
           _DeviceHero(
             name: entry.name,
@@ -654,17 +662,40 @@ class _DevicesPageState extends State<DevicesPage> {
               ],
             ),
           ),
+          if (entry.recorded &&
+              device.macAddress != null &&
+              session == null &&
+              (status == '离线' || (status == '未知' && device.origin == null)))
+            Align(
+              alignment: Alignment.centerLeft,
+              child: NdButton(
+                variant: NdButtonVariant.accent,
+                onPressed: idle
+                    ? () => widget.onAction(device, RecentAction.wake)
+                    : null,
+                child: const Text('唤醒'),
+              ),
+            ),
           _DeviceConnections(
-            inWindow: session?.inWindow == true,
+            inDeck: session?.inDeck == true,
             onWall: onWall,
             idle: idle,
             canRequestFiles: !widget.connecting && widget.canRequestFiles,
             onConnect: (mode) => widget.onConnect(device, mode),
           ),
           _DeviceProperties([
+            if (widget.presenceDetail?.call(device) case final detail?)
+              _PropertyRow('目录查询', detail),
             if (entry.display.manualAlias != null &&
                 entry.display.hostName != null)
               _PropertyRow('主机名称', entry.display.hostName!),
+            _PropertyRow(
+              'MAC 地址',
+              device.macAddress ?? '未记录',
+              action: entry.recorded
+                  ? _manage(entry, RecentAction.mac, '编辑 MAC')
+                  : null,
+            ),
             _PropertyRow(
               '设备分组',
               device.group.isEmpty ? '未分组' : device.group,

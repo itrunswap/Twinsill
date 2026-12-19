@@ -41,6 +41,10 @@ impl<T> Default for Mux<T> {
 }
 
 impl<T> Mux<T> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.queues.iter().all(|queue| queue.is_empty())
+    }
+
     pub(crate) fn len(&self, priority: Priority) -> usize {
         self.queues[priority as usize].len()
     }

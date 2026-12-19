@@ -39,7 +39,7 @@ Future<List<LocalFileLocation>> fileLocations() async {
         final path = reported is String && reported.isNotEmpty
             ? reported
             : key == 'downloads'
-            ? await defaultDownloadDirectory()
+            ? await _systemDownloads()
             : home == null || home.isEmpty
             ? null
             : formatLocalFilePath(home, [
@@ -58,7 +58,7 @@ Future<List<LocalFileLocation>> fileLocations() async {
   ];
 }
 
-Future<String?> defaultDownloadDirectory() async {
+Future<String?> _systemDownloads() async {
   try {
     final native = await NativePreview.defaultDownloadDirectory();
     if (native != null && Directory(native).isAbsolute) return native;
@@ -69,8 +69,38 @@ Future<String?> defaultDownloadDirectory() async {
   }
   final home =
       Platform.environment[Platform.isWindows ? 'USERPROFILE' : 'HOME'];
-  if (home == null || home.isEmpty) return null;
-  return '$home${Platform.pathSeparator}Downloads';
+  if (home == null || home.isEmpty || !Directory(home).isAbsolute) return null;
+  return formatLocalFilePath(home, ['Downloads']);
+}
+
+/// Just displaying a path in Settings must not cause filesystem or privacy prompts.
+Future<String?> defaultDownloadDirectory() async {
+  final downloads = await _systemDownloads();
+  return downloads == null
+      ? null
+      : formatLocalFilePath(downloads, ['Twinsill']);
+}
+
+/// Only the "Open" action uses this. File transfers create and pin their own
+/// directory handles in the native receiver before writing any bytes.
+Future<bool> prepareInboxForOpening(String path) async {
+  if (path != await defaultDownloadDirectory()) return false;
+  final inbox = Directory(path);
+  try {
+    for (final directory in [inbox.parent, inbox]) {
+      if (await FileSystemEntity.type(directory.path, followLinks: false) ==
+          FileSystemEntityType.notFound) {
+        await directory.create();
+      }
+      if (await FileSystemEntity.type(directory.path, followLinks: false) !=
+          FileSystemEntityType.directory) {
+        return false;
+      }
+    }
+    return true;
+  } on FileSystemException {
+    return false;
+  }
 }
 
 Future<bool> openLocalDirectory(String path) async {
@@ -96,11 +126,22 @@ Future<void> openDownloadDirectory(
 }) async {
   final fallback = configured.isEmpty;
   final path = fallback ? await defaultDownloadDirectory() : configured;
-  final opened = path != null && await open(path);
+  // A supplied opener owns its filesystem. Create folders on this machine
+  // only for the built-in opener, and only at the resolved default.
+  final opened =
+      path != null &&
+      (!fallback ||
+          open != openLocalDirectory ||
+          await prepareInboxForOpening(path)) &&
+      await open(path);
   if (!context.mounted) return;
   if (!opened) {
-    NdToastOverlay.show(context, '无法打开接收文件夹。', tone: NdBadgeTone.danger);
+    NdToastOverlay.show(
+      context,
+      '无法打开接收文件夹，请在基本设置中更改接收位置。',
+      tone: NdBadgeTone.danger,
+    );
   } else if (fallback) {
-    NdToastOverlay.show(context, '已打开系统默认下载目录。');
+    NdToastOverlay.show(context, '已打开默认接收文件夹。');
   }
 }

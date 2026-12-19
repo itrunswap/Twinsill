@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 
 import '../connection/add_device_dialogs.dart';
-import '../lan/session_window.dart';
+import '../session/session_display_controller.dart';
 import '../session/session_file_overlay.dart';
 import '../ui/anchored_popover.dart';
 import '../ui/components/nd_components.dart';
@@ -43,17 +43,11 @@ class WallPage extends StatelessWidget {
       );
     }
     final tiles = wall.tiles;
-    final windows = wall.windowSessions;
     return FocusTraversalGroup(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _WallHeader(
-            wall: wall,
-            onConnect: onConnect,
-            onTransfer: onTransfer,
-            windows: windows,
-          ),
+          _WallHeader(wall: wall, onConnect: onConnect, onTransfer: onTransfer),
           Expanded(
             child: Padding(
               padding: const EdgeInsets.fromLTRB(
@@ -70,20 +64,20 @@ class WallPage extends StatelessWidget {
                         NdButton(
                           glyph: NdGlyph.list,
                           variant: NdButtonVariant.accent,
-                          onPressed: wall.isFull
+                          onPressed:
+                              wall.wallCount >= WallController.maxSessions
                               ? null
                               : () => onConnect(AddDeviceEntry.recent),
                           child: const Text('从近期连接添加'),
                         ),
                         NdButton(
                           glyph: NdGlyph.add,
-                          onPressed: wall.isFull
+                          onPressed:
+                              wall.wallCount >= WallController.maxSessions
                               ? null
                               : () => onConnect(AddDeviceEntry.id),
                           child: const Text('通过 ID / IP 添加'),
                         ),
-                        if (windows.isNotEmpty)
-                          _WindowSessionsButton(sessions: windows),
                       ],
                     )
                   : _WallGrid(wall: wall, tiles: tiles),
@@ -119,7 +113,10 @@ class _WallGrid extends StatelessWidget {
             session: session,
             preview: session.native.preview,
             active:
-                !session.handoff && ModalRoute.isCurrentOf(context) != false,
+                !session.inDeck &&
+                !session.canSendQuickFiles &&
+                !session.info.canRequestQuickFiles &&
+                ModalRoute.isCurrentOf(context) != false,
             acceptLegacyDrop: tiles.length == 1,
             child: child!,
           ),
@@ -173,13 +170,11 @@ class _WallHeader extends StatelessWidget {
     required this.wall,
     required this.onConnect,
     required this.onTransfer,
-    required this.windows,
   });
 
   final WallController wall;
   final ValueChanged<AddDeviceEntry> onConnect;
   final void Function(WallSession?)? onTransfer;
-  final List<WallSession> windows;
 
   @override
   Widget build(BuildContext context) => Padding(
@@ -231,33 +226,10 @@ class _WallHeader extends StatelessWidget {
                   actions,
               ],
             ),
-            if (wall.wallCount > 0 && windows.isNotEmpty)
-              Align(
-                alignment: AlignmentDirectional.centerEnd,
-                child: _WindowSessionsButton(sessions: windows),
-              ),
           ],
         );
       },
     ),
-  );
-}
-
-class _WindowSessionsButton extends StatelessWidget {
-  const _WindowSessionsButton({required this.sessions});
-
-  final List<WallSession> sessions;
-
-  @override
-  Widget build(BuildContext context) => NdButton(
-    glyph: NdGlyph.external,
-    size: NdButtonSize.sm,
-    onPressed: () async {
-      if (!await SessionWindow.focus(sessions.last.viewer) && context.mounted) {
-        NdToastOverlay.show(context, '无法聚焦独立远控窗口。');
-      }
-    },
-    child: Text('独立窗运行中 (${sessions.length})'),
   );
 }
 
@@ -362,7 +334,7 @@ class _SessionTab extends StatelessWidget {
             NdStatusDot(color: session.ready ? p.green : p.textMuted),
             Expanded(
               child: GestureDetector(
-                onDoubleTap: session.handoff ? null : _open,
+                onDoubleTap: _open,
                 child: Tooltip(
                   message: session.launch.tabTooltip,
                   child: NdButton(
@@ -370,12 +342,10 @@ class _SessionTab extends StatelessWidget {
                     size: NdButtonSize.sm,
                     alignment: AlignmentDirectional.centerStart,
                     padding: EdgeInsets.zero,
-                    onPressed: session.handoff
-                        ? null
-                        : () {
-                            onChoose?.call();
-                            wall.select(session);
-                          },
+                    onPressed: () {
+                      onChoose?.call();
+                      wall.select(session);
+                    },
                     child: Text(
                       session.launch.tabLabel(wall.showDeviceCode(session)),
                       maxLines: 1,
@@ -389,18 +359,18 @@ class _SessionTab extends StatelessWidget {
               size: NdButtonSize.sm,
               glyph: NdGlyph.fullscreen,
               tooltip: '专注 ${session.label}',
-              onPressed: session.handoff ? null : _open,
+              onPressed: _open,
             ),
             NdIconButton(
               size: NdButtonSize.sm,
               glyph: NdGlyph.close,
-              tooltip: '断开 ${session.label}',
-              onPressed: session.handoff
-                  ? null
-                  : () {
-                      onChoose?.call();
-                      wall.disconnect(session);
-                    },
+              tooltip: session.inDeck
+                  ? '从屏幕墙移除 ${session.label}'
+                  : '断开 ${session.label}',
+              onPressed: () {
+                onChoose?.call();
+                wall.disconnect(session);
+              },
             ),
           ],
         ),
@@ -429,16 +399,18 @@ class _WallActions extends StatelessWidget {
     listenable: selected ?? wall,
     builder: (context, _) {
       final session = selected;
-      final current = session != null && !session.inWindow && !session.handoff;
+      final current = session != null && !session.inDeck;
       final transfer = onTransfer != null
-          ? () => onTransfer!(current && session.canSendFiles ? session : null)
-          : current && session.canSendFiles
+          ? () => onTransfer!(
+              current && session.canOpenFileManager ? session : null,
+            )
+          : current && session.canOpenFileManager
           ? () => requestSessionFiles(context, session)
           : null;
       final actions = [
         AddDeviceDropdown(
           onSelected: onConnect,
-          disabled: wall.isFull,
+          disabled: wall.wallCount >= WallController.maxSessions,
           compact: compact && !wrap && wall.onPopOut == null,
         ),
         ColumnPickerPopover(wall: wall, compact: compact && !wrap),
@@ -447,7 +419,7 @@ class _WallActions extends StatelessWidget {
         wallIconButton(
           glyph: NdGlyph.external,
           label: '弹出独立窗口',
-          onPressed: current && session.ready
+          onPressed: session != null && session.ready
               ? () => popOutWallSession(context, wall, session)
               : null,
         ),
@@ -503,7 +475,7 @@ class _WallActions extends StatelessWidget {
             child: const Text('全部断开'),
           ),
         ],
-        child: const Text('当前嵌入的远程桌面会话将结束。'),
+        child: const Text('将移除全部监看格子。独立远控窗仍在使用的连接会保留。'),
       ),
     );
     if (context.mounted && confirmed == true) wall.disconnectAll();

@@ -130,8 +130,8 @@ int32_t nexdesk_vt_decode_open(uint32_t codec, uint32_t width, uint32_t height, 
     if (!output) return ND_VT_INVALID;
     *output = NULL;
     CMVideoCodecType type = codec_type(codec);
-    if (!type || width < 2 || height < 2 || width > 4096 || height > 4096 ||
-        ((width | height) & 1) || width * height > 4096u * 2304u)
+    if (!type || width < 2 || height < 2 || width > 8192 || height > 8192 ||
+        ((width | height) & 1) || width * height > 8192u * 4320u)
         return ND_VT_INVALID;
 
     CMVideoFormatDescriptionRef format = video_format(type, sets, count);

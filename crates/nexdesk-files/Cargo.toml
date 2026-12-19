@@ -4,12 +4,15 @@ description = "Directory-scoped file operations and cancellable transfer staging
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]
 cap-fs-ext = "=4.0.3"
 cap-std = "=4.0.3"
 directories = "6.0.0"
+nexdesk-core.workspace = true
+rusqlite = { version = "=0.37.0", features = ["bundled"] }
 ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -17,8 +20,12 @@ sha2.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+nexdesk-platform.workspace = true
 # Same handle-based path lookup used by cap-std on Windows.
 winx = "=0.36.4"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "=1.1.6", features = ["fs"] }
 
 [dev-dependencies]
 tempfile.workspace = true

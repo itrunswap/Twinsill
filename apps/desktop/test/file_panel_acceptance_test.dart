@@ -285,6 +285,10 @@ void main() {
             desktopViewer = null;
           }
         });
+        // The request only carries read/write bits. The live file session also
+        // reports the authenticated permission to modify existing files.
+        final grant = collaboration.toolbarState(viewer!).grant!;
+        expect(canChangeFiles(grant), isTrue);
         await tester.binding.setSurfaceSize(const Size(1120, 800));
         await tester.pumpWidget(
           MaterialApp(
@@ -292,7 +296,7 @@ void main() {
               body: FilePanel(
                 native: collaboration,
                 viewer: viewer!,
-                capabilities: capabilities,
+                capabilities: grant,
                 initialDirectory: local.path,
               ),
             ),
@@ -310,19 +314,25 @@ void main() {
             matching: inbox,
           ),
         );
-        final source = find.text(filename).first;
+        // Both panes contain the same name and finish listing independently.
+        // Wait for the actual conflict and drag only the local row.
+        final source = find.byKey(const ValueKey('file-row-false-$filename'));
         await _waitForWidget(tester, source);
+        await _waitForWidget(
+          tester,
+          find.byKey(const ValueKey('file-row-true-$filename')),
+        );
         final destination = tester.getCenter(find.text('被控端'));
         final origin = tester.getCenter(source);
         await tester.dragFrom(origin, destination - origin);
         await tester.pumpAndSettle();
         expect(find.text('上传到被控端'), findsOneWidget);
-        expect(find.textContaining('目标目录  /收件箱'), findsOneWidget);
+        expect(find.text('目标目录  被控端 · 收件箱'), findsOneWidget);
         await tester.tap(find.widgetWithText(NdSelect<String>, '保留两份'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('替换同名文件，合并同名目录'));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('开始传输'));
+        await tester.tap(find.text('确认替换并传输'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('传输任务'));
         await _waitForWidget(tester, find.text('已完成 · SHA-256 已校验'));

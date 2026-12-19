@@ -245,6 +245,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn directory_readiness_distinguishes_stale_and_legacy_services() {
+        for (code, expected) in [
+            (503, DirectoryHealth::NotReady),
+            (404, DirectoryHealth::Incompatible),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = format!("http://{}", listener.local_addr().unwrap())
+                .parse()
+                .unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = headers(&mut stream).await;
+                assert!(request.starts_with("GET /readyz HTTP/1.1"));
+                let response = format!("HTTP/1.1 {code} Error\r\nContent-Length: 0\r\n\r\n");
+                stream.write_all(response.as_bytes()).await.unwrap();
+            });
+            let result = DirectoryClient::new(target).unwrap().health().await;
+            assert_eq!(
+                serde_json::to_value(result).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn directory_health_uses_the_explicit_proxy() {
         timeout(Duration::from_secs(5), async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -253,7 +279,7 @@ mod tests {
             let relay = tokio::spawn(async move {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let request = headers(&mut stream).await;
-                assert!(request.starts_with("GET http://127.0.0.1:1/healthz HTTP/1.1\r\n"));
+                assert!(request.starts_with("GET http://127.0.0.1:1/readyz HTTP/1.1\r\n"));
                 let body = r#"{"ok":true,"protocol":1}"#;
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",

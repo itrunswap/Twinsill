@@ -2,9 +2,11 @@
   "name": "twinsill-web",
   "version": "1.0.3",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "scripts": {
     "build": "tsc --noEmit && vite build",
+    "test": "node --experimental-transform-types --test tests/*.test.mjs",
     "lint": "eslint src",
     "format": "prettier --check src index.html"
   },

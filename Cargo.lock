@@ -2080,8 +2080,10 @@ dependencies = [
  "nexdesk-files",
  "nexdesk-media",
  "nexdesk-platform",
+ "nexdesk-service",
  "nexdesk-session",
  "nexdesk-store",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -2096,7 +2098,11 @@ dependencies = [
  "cap-fs-ext",
  "cap-std",
  "directories",
+ "nexdesk-core",
+ "nexdesk-platform",
  "ring",
+ "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -2148,10 +2154,18 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror 2.0.21",
  "wasapi",
  "windows-sys 0.61.2",
  "x11rb",
+]
+
+[[package]]
+name = "nexdesk-service"
+version = "1.0.3"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2208,6 +2222,7 @@ version = "1.0.3"
 dependencies = [
  "directories",
  "keyring",
+ "libc",
  "nexdesk-core",
  "nexdesk-directory",
  "nexdesk-files",

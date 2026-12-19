@@ -162,18 +162,28 @@ class _SelfHostedSettingsState extends State<_SelfHostedSettings> {
   }
 
   Future<void> _editDirectory({bool enable = false}) async {
-    final initial = widget.host?.settingsDraft.directory ?? '';
-    final value = await NdModal.show<String>(
+    final host = widget.host!;
+    final initial = host.settingsDraft.directory;
+    final value = await NdModal.show<({String origin, String key})>(
       context,
       builder: (_) => _SelfHostedDialog(origin: initial),
     );
     if (!mounted || value == null) return;
     await _save(
       (settings) => settings.withLanListener(
-        directory: value,
+        directory: value.origin,
         useSelfHosted: enable ? true : null,
       ),
     );
+    if (!mounted || value.key.isEmpty) return;
+    if (host.directoryOrigin != value.origin || host.hasDeferredSettings) {
+      NdToastOverlay.show(context, '此地址尚未生效。启用后可在「注册密钥」中填写。');
+      return;
+    }
+    final issue = await host.enrollDirectory(value.origin, value.key);
+    if (mounted && issue != null) {
+      NdToastOverlay.show(context, issue, tone: NdBadgeTone.danger);
+    }
   }
 
   Future<void> _applySuggested(String origin) => _save((settings) {
@@ -198,7 +208,7 @@ class _SelfHostedSettingsState extends State<_SelfHostedSettings> {
       if (mounted && origin == _origin) {
         _testResult = (
           origin,
-          issue ?? '邻窗 Twinsill 目录可达，协议版本兼容。',
+          issue ?? '邻窗 Twinsill 目录已就绪，协议版本兼容。',
           issue == null,
         );
       }
@@ -244,6 +254,25 @@ class _SelfHostedSettingsState extends State<_SelfHostedSettings> {
             ],
           ),
         ),
+        if (widget.host case final host? when origin != null) ...[
+          Divider(height: 1, color: context.nd.border),
+          _SettingRow(
+            title: '注册密钥',
+            description:
+                host.registrationIssue ??
+                switch (host.directoryStatus) {
+                  'online' => '本机已注册，无需再次填写。',
+                  'enrollment_required' => '首次注册需要密钥，仅用于本次注册。',
+                  _ => '首次注册时按 ID 服务要求填写。',
+                },
+            control: NdButton(
+              onPressed: _enabled && host.needsEnrollment && !host.enrolling
+                  ? () => showEnrollmentDialog(context, host)
+                  : null,
+              child: const Text('填写密钥'),
+            ),
+          ),
+        ],
         if (_testResult case (final tested, final status, final ok)
             when tested == origin)
           Semantics(
@@ -272,6 +301,149 @@ class _SelfHostedSettingsState extends State<_SelfHostedSettings> {
   }
 }
 
+class _FileAccessSetting extends StatefulWidget {
+  const _FileAccessSetting({
+    required this.host,
+    required this.config,
+    required this.enabled,
+    required this.onChanged,
+  });
+
+  final HostController? host;
+  final DesktopSettings config;
+  final bool enabled;
+  final Future<void> Function(DesktopSettings) onChanged;
+
+  @override
+  State<_FileAccessSetting> createState() => _FileAccessSettingState();
+}
+
+class _FileAccessSettingState extends State<_FileAccessSetting> {
+  bool _choosingFolder = false;
+
+  @override
+  void didUpdateWidget(_FileAccessSetting oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.config.fileAccessScope != oldWidget.config.fileAccessScope ||
+        widget.config.shareRoot != oldWidget.config.shareRoot) {
+      _choosingFolder = false;
+    }
+  }
+
+  Future<void> _select(FileAccessScope scope) async {
+    final previous = widget.config;
+    if (scope == FileAccessScope.shareRoot) {
+      // Keep the current scope in effect until a non-empty path is saved.
+      setState(() => _choosingFolder = true);
+      return;
+    }
+    if (previous.fileAccessScope == scope) {
+      setState(() => _choosingFolder = false);
+      return;
+    }
+    final confirmed = await NdModal.show<bool>(
+      context,
+      builder: (context) => NdModal(
+        title: '允许浏览本机全部目录？',
+        actions: [
+          NdButton(
+            variant: NdButtonVariant.ghost,
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          NdButton(
+            variant: NdButtonVariant.danger,
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('开启全盘访问'),
+          ),
+        ],
+        child: Text(
+          previous.permissions.allowFileChanges
+              ? '获准的设备可访问本机账号可用的所有目录，也可覆盖、改名和删除文件。'
+              : '获准的设备可访问本机账号可用的所有目录。保留原有读写限制。',
+        ),
+      ),
+    );
+    if (!mounted || confirmed != true || !widget.enabled) return;
+    // Merge unrelated changes made while the modal was open, but never
+    // approve a different set of file rights with an outdated confirmation.
+    final latest = widget.host?.settingsDraft ?? widget.config;
+    if (latest.fileAccessScope != previous.fileAccessScope ||
+        latest.approvalPolicy != previous.approvalPolicy ||
+        latest.permissions.allowFileChanges !=
+            previous.permissions.allowFileChanges ||
+        (latest.permissions.incoming.capabilities ^
+                    previous.permissions.incoming.capabilities) &
+                HostRequest.transferMask !=
+            0) {
+      NdToastOverlay.show(context, '文件访问设置已变化，请重新确认。');
+      return;
+    }
+    await widget.onChanged(latest.withLanListener(fileAccessScope: scope));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final config = widget.config;
+    final folder = config.fileAccessScope == FileAccessScope.shareRoot;
+    final host = widget.host;
+    final issue = folder && host != null && !host.hasDeferredSettings
+        ? host.shareIssue
+        : null;
+    final pending = _choosingFolder && !folder;
+    final description = switch (config.fileAccessScope) {
+      FileAccessScope.askEachTime => '沿用旧设置，每次访问仍需本机同意。选择范围后生效。',
+      FileAccessScope.shareRoot when config.shareRoot.trim().isEmpty =>
+        '尚未设置共享目录，仍需逐次确认。',
+      FileAccessScope.shareRoot => '仅共享所选文件夹及其子目录。',
+      FileAccessScope.fullSystem => '可访问本机账号可用的目录。',
+    };
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _SettingRow(
+          title: '文件访问范围',
+          description: issue ?? description,
+          control: NdSegmented<FileAccessScope>(
+            key: const ValueKey('receiver-file-access-scope'),
+            value: pending ? FileAccessScope.shareRoot : config.fileAccessScope,
+            options: const {
+              FileAccessScope.fullSystem: '全部目录',
+              FileAccessScope.shareRoot: '指定文件夹',
+            },
+            onChanged: widget.enabled ? _select : null,
+          ),
+        ),
+        if (issue != null)
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: NdButton(
+              onPressed: widget.enabled ? () => widget.onChanged(config) : null,
+              child: const Text('重试共享'),
+            ),
+          ),
+        if (folder || pending)
+          _FolderSetting(
+            key: ValueKey(config.shareRoot),
+            initial: config.shareRoot,
+            label: '被控端文件共享目录',
+            description: pending
+                ? '保存目录后才会限制访问范围，保存前仍使用原设置。'
+                : '仅限制文件传输，不限制对方通过远程键鼠操作本机。',
+            enabled: widget.enabled,
+            pending: pending,
+            onSave: (path) => widget.onChanged(
+              config.withLanListener(
+                fileAccessScope: FileAccessScope.shareRoot,
+                shareRoot: path,
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
 class _FolderSetting extends StatefulWidget {
   const _FolderSetting({
     super.key,
@@ -279,11 +451,12 @@ class _FolderSetting extends StatefulWidget {
     required this.label,
     required this.description,
     required this.enabled,
+    required this.pending,
     required this.onSave,
   });
 
   final String initial, label, description;
-  final bool enabled;
+  final bool enabled, pending;
   final Future<void> Function(String) onSave;
 
   @override
@@ -344,12 +517,18 @@ class _FolderSettingState extends State<_FolderSetting> {
               onPressed: widget.enabled ? _browse : null,
               child: const Text('选择目录'),
             ),
-            NdButton(
-              variant: NdButtonVariant.accent,
-              onPressed: widget.enabled
-                  ? () => widget.onSave(_path.text.trim())
-                  : null,
-              child: const Text('保存目录'),
+            ValueListenableBuilder<TextEditingValue>(
+              valueListenable: _path,
+              builder: (_, value, _) => NdButton(
+                variant: NdButtonVariant.accent,
+                onPressed:
+                    widget.enabled &&
+                        value.text.trim().isNotEmpty &&
+                        (widget.pending || value.text.trim() != widget.initial)
+                    ? () => widget.onSave(value.text.trim())
+                    : null,
+                child: const Text('保存目录'),
+              ),
             ),
           ],
         ),
@@ -364,8 +543,22 @@ Future<bool> applyReceiverSettings(
   DesktopSettings settings,
 ) async {
   var afterSession = false;
-  if (settings.fileAccessScope == host.settings.fileAccessScope &&
-      host.affectsCurrentSession(settings)) {
+  final previous = host.settings;
+  final fileSettingsChanged =
+      (settings.approvalPolicy == ApprovalPolicy.passwordAccess) !=
+          (previous.approvalPolicy == ApprovalPolicy.passwordAccess) ||
+      settings.fileAccessScope != previous.fileAccessScope ||
+      settings.shareRoot != previous.shareRoot ||
+      settings.downloadRoot != previous.downloadRoot ||
+      settings.permissions.allowFileChanges !=
+          previous.permissions.allowFileChanges ||
+      (settings.permissions.incoming.capabilities ^
+                  previous.permissions.incoming.capabilities) &
+              HostRequest.transferMask !=
+          0;
+  // A file boundary change takes effect immediately. If an older draft also
+  // contains a disruptive listener change, still ask before applying both.
+  if (host.affectsCurrentSession(settings, ignoreFileAccess: true)) {
     final choice = await NdModal.show<bool>(
       context,
       builder: (context) => NdModal(
@@ -376,18 +569,23 @@ Future<bool> applyReceiverSettings(
             onPressed: () => Navigator.pop(context),
             child: const Text('取消'),
           ),
-          NdButton(
-            variant: NdButtonVariant.ghost,
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('会话结束后应用'),
-          ),
+          if (!fileSettingsChanged)
+            NdButton(
+              variant: NdButtonVariant.ghost,
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('会话结束后应用'),
+            ),
           NdButton(
             variant: NdButtonVariant.accent,
             onPressed: () => Navigator.pop(context, false),
             child: const Text('立即应用'),
           ),
         ],
-        child: const Text('立即应用将断开受影响的来访会话。也可以等待会话结束。'),
+        child: Text(
+          fileSettingsChanged
+              ? '文件管理和其他待生效设置将一起应用，会断开受影响的来访会话。'
+              : '立即应用将断开受影响的来访会话。也可以等待会话结束。',
+        ),
       ),
     );
     if (!context.mounted || choice == null) return false;
@@ -414,6 +612,7 @@ class _SelfHostedDialog extends StatefulWidget {
 }
 
 class _SelfHostedDialogState extends State<_SelfHostedDialog> {
+  final _key = TextEditingController();
   late final _uri = Uri.tryParse(widget.origin);
   late final _server = TextEditingController(text: _editableAddress(_uri));
   late final _port = TextEditingController(
@@ -433,7 +632,14 @@ class _SelfHostedDialogState extends State<_SelfHostedDialog> {
       setState(() => _error = '请输入有效的服务器地址和端口。');
       return;
     }
-    Navigator.pop(context, origin);
+    // Whitespace alone skips this optional field. Otherwise the directory
+    // verifies the original bytes, including leading and trailing spaces.
+    final key = _key.text;
+    _key.clear();
+    Navigator.pop(context, (
+      origin: origin,
+      key: key.trim().isEmpty ? '' : key,
+    ));
   }
 
   void _clearError(String _) {
@@ -442,6 +648,7 @@ class _SelfHostedDialogState extends State<_SelfHostedDialog> {
 
   @override
   void dispose() {
+    _key.dispose();
     _server.dispose();
     _port.dispose();
     super.dispose();
@@ -488,6 +695,14 @@ class _SelfHostedDialogState extends State<_SelfHostedDialog> {
             onChanged: _clearError,
             onSubmitted: (_) => _confirm(),
           ),
+          const SizedBox(height: NdSpace.md),
+          EnrollmentKeyField(
+            controller: _key,
+            optional: true,
+            onSubmit: _confirm,
+          ),
+          const SizedBox(height: NdSpace.xs),
+          const Text('仅在此地址生效且首次注册时使用，不会保存。', style: NdTextStyle.caption),
           if (_error case final error?) ...[
             const SizedBox(height: NdSpace.sm),
             Semantics(

@@ -202,6 +202,7 @@ class _FileTransferDeckScreenState extends State<FileTransferDeckScreen> {
         changes: Listenable.merge([_history, _tabsChanged]),
         choices: () => recentDeviceChoices(_history, opened: _opened),
       );
+      if (_adding == attempt) _history.cancelChecks();
       if (!mounted ||
           selected == null ||
           !active() ||
@@ -370,6 +371,14 @@ class _FileTransferDeckScreenState extends State<FileTransferDeckScreen> {
                                   localName: tab.localName,
                                   localDeviceCode: tab.localDeviceCode,
                                   remoteDeviceCode: tab.session.deviceCode,
+                                  remotePeer: switch (tab.session.identity) {
+                                    final identity? when identity.isNotEmpty =>
+                                      (
+                                        identity: identity,
+                                        origin: tab.session.origin,
+                                      ),
+                                    _ => null,
+                                  },
                                   onFileEvent: (event) =>
                                       _record(tab.session.label, event),
                                 ),

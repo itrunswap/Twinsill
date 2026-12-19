@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../connection/desktop_settings.dart';
+import '../connection/target_validator.dart';
 import '../devices/device_history.dart';
 import '../devices/device_identity.dart';
 import '../lan/native_collaboration.dart';
@@ -14,7 +16,6 @@ import '../ui/theme/nd_theme.dart';
 import 'file_session_manager.dart';
 import 'local_directories.dart';
 import 'transfer_center.dart';
-import 'transfer_conflicts.dart';
 import 'transfer_history.dart';
 import 'transfer_list.dart';
 import 'transfer_queue_drawer.dart';
@@ -55,12 +56,23 @@ final class FileCenterDevice {
   }
 }
 
+// Desktop quick transfers only support keep-both. Freeze the choice with the
+// paths so an explicit skip always uses a dedicated manifest-bound delivery.
+typedef FileCenterBatch = ({Map<String, bool> paths, String conflict});
+
 typedef FileCenterConnect = Future<FileSession?> Function(
   RecentDevice device, {
   required bool openWindow,
+  FileCenterBatch? batch,
 });
 
-enum _SendMode { devices, address }
+typedef FileCenterAddress = ({RecentDevice? device, String? issue});
+
+/// A fresh user action, including a second request for the same device.
+final class FileRecipientRequest {
+  FileRecipientRequest(this.target);
+  final SessionTarget target;
+}
 
 enum _DeviceFilter {
   all('全部'),
@@ -78,7 +90,11 @@ class TransferPage extends StatefulWidget {
     required this.transfers,
     required this.devices,
     required this.connectDevice,
-    required this.connectAddress,
+    this.quickViewer,
+    this.validator,
+    this.directoryOrigin,
+    this.isLocalDevice,
+    this.recipient,
     this.active = true,
     this.connecting = false,
   });
@@ -88,8 +104,81 @@ class TransferPage extends StatefulWidget {
   final TransferCenter transfers;
   final List<FileCenterDevice> devices;
   final FileCenterConnect connectDevice;
-  final Future<FileSession?> Function(String) connectAddress;
+  final int? Function(RecentDevice)? quickViewer;
+  final FileRecipientRequest? recipient;
+  final TargetValidator? validator;
+  final String? directoryOrigin;
+  final bool Function(RecentDevice)? isLocalDevice;
   final bool active, connecting;
+
+  // Resolve before asking any recipient for approval. A device ID belongs to
+  // the active directory, even if the same digits appear in another history.
+  FileCenterAddress resolveAddress(String text) {
+    final value = text.trim();
+    if (value.isEmpty) return (device: null, issue: null);
+    final core = validator;
+    if (core == null) return (device: null, issue: '当前构建未加载远控核心。');
+    final name = value.toLowerCase();
+    final key = name.replaceAll(RegExp(r'\s+'), '');
+    final RecentDevice device;
+    if (RegExp(r'^\d{9}$').hasMatch(key)) {
+      final origin = directoryOrigin;
+      if (origin == null) return (device: null, issue: '请先在设置中配置 ID 服务。');
+      if (core.checkDeviceId(key) != null) {
+        return (device: null, issue: '请核对对方识别码。');
+      }
+      device = _endpoint(sessionTarget(origin, key, 0));
+    } else {
+      final lan = LanTarget.fromInput(value, core.defaultLanPort);
+      if (core.checkLan(lan.address, lan.port) == null) {
+        device = _endpoint(
+          sessionTarget(null, lan.address, int.parse(lan.port)),
+        );
+      } else {
+        var matching = devices
+            .where((item) {
+              final display = item.display;
+              return display.manualAlias?.toLowerCase() == name ||
+                  display.hostName?.toLowerCase() == name;
+            })
+            .take(2)
+            .toList();
+        // Keep the spaced host-name shortcut without merging distinct aliases.
+        if (matching.isEmpty && key != name) {
+          matching = devices
+              .where((item) => item.hostName?.toLowerCase() == key)
+              .take(2)
+              .toList();
+        }
+        if (matching.isEmpty) {
+          return (device: null, issue: '请输入 9 位设备代码、已知电脑名、别名或局域网地址。');
+        }
+        if (matching.length > 1) {
+          return (device: null, issue: '有多台设备使用这个名称，请输入设备代码或局域网地址。');
+        }
+        device = matching.single.device;
+      }
+    }
+    if (isLocalDevice?.call(device) == true) {
+      return (device: null, issue: '请选择要接收文件的其他设备。');
+    }
+    return (device: device, issue: null);
+  }
+
+  RecentDevice _endpoint(SessionTarget target) {
+    for (final item in devices) {
+      if (item.target == target) return item.device;
+    }
+    final (origin, address, port) = target;
+    return RecentDevice(
+      endpoint: origin == null ? LanTarget(address, '$port').endpoint : address,
+      address: address,
+      port: port,
+      origin: origin,
+      label: '',
+      remembered: false,
+    );
+  }
 
   @override
   State<TransferPage> createState() => _TransferPageState();
@@ -101,25 +190,65 @@ class _TransferPageState extends State<TransferPage> {
   final _paths = <String, bool>{};
   final _selected = <SessionTarget>{};
   late final _history = TransferHistory(widget.files.native);
-  _SendMode _mode = _SendMode.devices;
   _DeviceFilter _filter = _DeviceFilter.all;
   bool _listView = false;
   bool _queueOpen = false;
   String _conflict = 'keep_both';
   bool _showHistory = false;
   bool _sending = false;
+  FileCenterAddress _resolved = (device: null, issue: null);
 
   bool get _busy => _sending || widget.connecting;
 
   @override
   void initState() {
     super.initState();
+    _applyRecipient();
     unawaited(_history.refresh());
+  }
+
+  void _applyRecipient() {
+    final target = widget.recipient?.target;
+    if (target == null) return;
+    final hasOtherDraft =
+        _paths.isNotEmpty &&
+        (_trimmedAddress.isNotEmpty || _selected.any((item) => item != target));
+    if (_busy || hasOtherDraft) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _notice(
+          hasOtherDraft
+              ? '已保留其他设备的待发项目，请先完成或清空后再切换接收设备。'
+              : '正在建立连接，请稍后再选择接收设备。',
+        );
+      });
+      return;
+    }
+    _address.clear();
+    _resolveAddress();
+    _filter = _DeviceFilter.all;
+    _queueOpen = false;
+    _showHistory = false;
+    _search.clear();
+    _selected.clear();
+    if (widget.devices.any((d) => d.target == target && d.canSelect)) {
+      _selected.add(target);
+    }
   }
 
   @override
   void didUpdateWidget(TransferPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.recipient != oldWidget.recipient) _applyRecipient();
+    // An ID service change or reassigned alias must never redirect a draft.
+    // Require a new edit before allowing a different target, even on retry.
+    if (_resolved.device case final previous?) {
+      final updated = widget.resolveAddress(_address.text);
+      final device = updated.device;
+      _resolved =
+          device != null && recentTarget(device) != recentTarget(previous)
+          ? (device: null, issue: '接收设备已变化，请重新输入地址。')
+          : updated;
+    }
     if (_selected.isNotEmpty) {
       _selected.retainAll(
         widget.devices
@@ -194,81 +323,167 @@ class _TransferPageState extends State<TransferPage> {
     }
   }
 
-  Iterable<FileCenterDevice> get _recipients =>
-      widget.devices.where((item) => _selected.contains(item.target));
+  Future<void> _pasteAddress() async {
+    final recipient = widget.recipient;
+    final origin = widget.directoryOrigin;
+    try {
+      final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text
+          ?.trim();
+      if (!mounted ||
+          _busy ||
+          widget.recipient != recipient ||
+          widget.directoryOrigin != origin ||
+          _address.text.isNotEmpty ||
+          text == null ||
+          text.isEmpty) {
+        return;
+      }
+      setState(() {
+        _address.value = TextEditingValue(
+          text: text,
+          selection: TextSelection.collapsed(offset: text.length),
+        );
+        _resolveAddress();
+      });
+    } on PlatformException {
+      _notice('无法读取剪贴板。');
+    }
+  }
+
+  String get _trimmedAddress => _address.text.trim();
+
+  void _resolveAddress() {
+    _resolved = widget.resolveAddress(_address.text);
+  }
+
+  SessionTarget? get _addressTarget {
+    final device = _resolved.device;
+    return device == null ? null : recentTarget(device);
+  }
+
+  Map<SessionTarget, RecentDevice> get _recipients => {
+    for (final item in widget.devices)
+      if (item.canSelect && _selected.contains(item.target))
+        item.target: item.device,
+    ?_addressTarget: ?_resolved.device,
+  };
+
+  ({int added, int available, int connections, int slots}) _plan(
+    Iterable<RecentDevice> devices,
+  ) {
+    // Only an authorized video viewer can bypass a new delivery session.
+    final viewers = [
+      for (final device in devices)
+        _paths.isNotEmpty && _conflict == 'keep_both'
+            ? widget.quickViewer?.call(device)
+            : null,
+    ];
+    final uploads = widget.transfers.planUploads(_paths.keys, viewers);
+    return (
+      added: uploads.added,
+      available: uploads.available,
+      connections: viewers.where((viewer) => viewer == null).length,
+      slots: widget.files.availableSessions,
+    );
+  }
 
   bool get _canSend =>
       !_busy &&
       widget.transfers.available &&
       _paths.isNotEmpty &&
-      (_mode == _SendMode.address
-          ? _address.text.trim().isNotEmpty
-          : _recipients.any((item) => item.canSelect));
+      _resolved.issue == null &&
+      (_selected.isNotEmpty || _resolved.device != null);
 
   Future<void> _send() async {
     if (!_canSend) return;
-    final deviceMode = _mode == _SendMode.devices;
-    final recipients = _recipients.where((item) => item.canSelect).toList();
-    final expected = deviceMode ? recipients.length : 1;
+    final recipients = _recipients;
+    final plan = _plan(recipients.values);
+    if (plan.added == 0) {
+      _notice('这些文件已在发送队列中，未重复添加。');
+      return;
+    }
+    if (plan.added > plan.available) {
+      _notice('预计新增 ${plan.added} 项，队列剩余 ${plan.available} 项。请减少文件或接收设备，分批发送。');
+      return;
+    }
+    if (plan.connections > plan.slots) {
+      _notice('需新建 ${plan.connections} 个文件连接，剩余 ${plan.slots} 个。请断开空闲连接或分批发送。');
+      return;
+    }
+    final addressTarget = _addressTarget;
+    final batch = (
+      paths: Map<String, bool>.unmodifiable(_paths),
+      conflict: _conflict,
+    );
+    final sessions = <FileSession>[];
+    final manager = widget.files;
     setState(() => _sending = true);
     try {
-      final sessions = <FileSession>[];
-      if (deviceMode) {
-        for (final item in recipients) {
-          final session = await widget.connectDevice(
-            item.device,
-            openWindow: false,
-          );
-          if (!mounted) return;
-          if (session != null) sessions.add(session);
+      for (final MapEntry(key: target, value: device) in recipients.entries) {
+        if (target == addressTarget && _resolved.issue != null) continue;
+        final session = await widget.connectDevice(
+          device,
+          openWindow: false,
+          batch: batch,
+        );
+        if (session != null) {
+          if (session.target == target) {
+            sessions.add(session);
+          } else {
+            manager.finishDispatch(session);
+            _notice('接收设备已变化，请重新选择。');
+          }
         }
-      } else {
-        final session = await widget.connectAddress(_address.text.trim());
         if (!mounted) return;
-        if (session != null) sessions.add(session);
       }
 
-      _selected.removeAll(
-        sessions
-            .where((session) => !canWriteFiles(session.capabilities))
-            .map((session) => session.target),
-      );
       final ready = sessions
           .where(
             (session) =>
-                widget.files.sessionFor(session.target) == session &&
+                manager.owns(session) &&
                 widget.transfers.tracks(session.viewer) &&
-                canWriteFiles(session.capabilities),
+                (session.quickAuthorization?.call() ??
+                    isFileDelivery(session.capabilities)),
           )
           .toList();
       if (ready.isEmpty) {
-        if (sessions.isNotEmpty) _notice('接收设备尚未授权写入文件。');
+        if (sessions.isNotEmpty) _notice('文件连接或接收权限已变化，未发送文件。');
         return;
       }
 
       widget.transfers.uploadPaths(
-        _paths.keys,
+        batch.paths.keys,
         ready.map((session) => session.transferTarget),
-        conflict: _conflict,
+        conflict: batch.conflict,
+        quickGuards: {
+          for (final session in ready)
+            session.viewer: ?session.quickAuthorization,
+        },
       );
+      // Presence refreshes can uncheck a recipient while approval is pending.
+      // Only the original batch can tell us whether every target is covered.
+      final delivered = ready.map((session) => session.target).toSet();
+      final remaining = recipients.length - delivered.length;
       setState(() {
-        if (deviceMode) {
-          _selected.removeAll(ready.map((session) => session.target));
-        } else {
+        _selected.removeAll(delivered);
+        if (delivered.contains(addressTarget)) {
           _address.clear();
+          _resolveAddress();
         }
-        if (!deviceMode || _selected.isEmpty) _paths.clear();
+        if (remaining == 0) _paths.clear();
       });
-      final remaining = expected - ready.length;
       _notice(
         remaining == 0
             ? '已向 ${ready.length} 台设备添加发送任务。'
-            : '已向 ${ready.length} 台设备添加任务，另有 $remaining 台未建立可写文件连接。',
+            : '已向 ${ready.length} 台设备添加任务，另有 $remaining 台未接收，已保留待发项目。',
         tone: remaining == 0 ? NdBadgeTone.green : NdBadgeTone.amber,
       );
     } on CollaborationIssue catch (error) {
       _notice(error.message, tone: NdBadgeTone.danger);
     } finally {
+      for (final session in sessions) {
+        manager.finishDispatch(session);
+      }
       if (mounted) setState(() => _sending = false);
     }
   }
@@ -414,13 +629,9 @@ class _TransferPageState extends State<TransferPage> {
       final width = size.maxWidth;
       final inset = fileCenterInset(width);
       final contentWidth = width - 2 * inset;
-      final targetCount = _mode == _SendMode.devices
-          ? _selected.length
-          : _address.text.trim().isEmpty
-          ? 0
-          : 1;
+      final targetCount = _recipients.length;
       return ListenableBuilder(
-        listenable: widget.transfers,
+        listenable: Listenable.merge([widget.transfers, widget.files]),
         child: Padding(
           padding: EdgeInsets.symmetric(horizontal: inset),
           child: _compose(contentWidth, size.maxHeight),
@@ -429,7 +640,7 @@ class _TransferPageState extends State<TransferPage> {
           final tasks = widget.transfers.tasks;
           final split = tasks.isNotEmpty
               ? contentWidth < 580
-              : contentWidth < 390 && targetCount > 0;
+              : contentWidth < 440 && targetCount > 0;
           final footerHeight = split ? TransferPage.maxFooterHeight : 64.0;
           final queueVisible = _queueOpen && tasks.isNotEmpty;
           return Stack(
@@ -481,53 +692,64 @@ class _TransferPageState extends State<TransferPage> {
             item.device.address,
           ].any((value) => value.toLowerCase().contains(query));
     }).toList();
-    final controls = [
-      WindowFileDrop(
-        key: const ValueKey('file-center-drop'),
-        enabled: widget.active && !_busy,
-        onDrop: (paths) => unawaited(_drop(paths)),
-        builder: (_, hovering) => _StagingBand(
-          hovering: hovering,
-          busy: _busy,
-          paths: _paths,
-          pick: _pick,
-          remove: (path) => setState(() => _paths.remove(path)),
-          clear: () => setState(_paths.clear),
-        ),
-      ),
-      _toolbar(),
-    ];
-    final gap = width >= 580 ? NdSpace.lg : NdSpace.md;
-    // Keep the search field mounted across empty/non-empty results. Very
-    // small windows use one scrollable instead of nesting two viewports.
-    final compact = height < (width < 560 ? 420 : 340) || width < 340;
-    final Widget content;
-    if (_mode == _SendMode.address) {
-      content = Align(
-        alignment: Alignment.topCenter,
-        child: NdCard(
-          child: NdInput(
-            controller: _address,
-            fieldKey: const ValueKey('file-center-target'),
-            label: '接收设备',
-            hint: '9 位设备代码、电脑名、别名或局域网地址',
-            enabled: !_busy,
-            autocorrect: false,
-            onChanged: (_) => setState(() {}),
-            onSubmitted: (_) => unawaited(_send()),
-          ),
-        ),
-      );
-    } else {
-      content = _recipientsView(devices, nested: compact);
+    if (widget.recipient case final request?) {
+      final index = devices.indexWhere((item) => item.target == request.target);
+      if (index > 0 && _selected.contains(request.target)) {
+        devices.insert(0, devices.removeAt(index));
+      }
     }
+    final gap = width >= 580 ? NdSpace.lg : NdSpace.md;
+    final drop = WindowFileDrop(
+      key: const ValueKey('file-center-drop'),
+      enabled: widget.active && !_busy,
+      onDrop: (paths) => unawaited(_drop(paths)),
+      builder: (_, hovering) => _StagingBand(
+        hovering: hovering,
+        busy: _busy,
+        paths: _paths,
+        pick: _pick,
+        remove: (path) => setState(() => _paths.remove(path)),
+        clear: () => setState(_paths.clear),
+      ),
+    );
+    final address = _QuickAddressCard(
+      controller: _address,
+      busy: _busy,
+      duplicate: _selected.contains(_addressTarget),
+      issue: _resolved.issue,
+      onChanged: () => setState(_resolveAddress),
+      onSubmitted: _send,
+      onPaste: _pasteAddress,
+    );
+    final wide = width >= 680;
+    final hero = wide
+        ? IntrinsicHeight(
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: gap,
+              children: [
+                Expanded(flex: 58, child: drop),
+                Expanded(flex: 42, child: address),
+              ],
+            ),
+          )
+        : Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: gap,
+            children: [drop, address],
+          );
+    // Let the whole workbench scroll when the cards leave little room for devices.
+    final scale = MediaQuery.textScalerOf(context).scale(1);
+    final compact = !wide || height < 440 + 180 * (scale - 1).clamp(0, 1);
+    final content = _recipientsView(devices, nested: compact);
     final body = Padding(
       padding: EdgeInsets.symmetric(vertical: gap),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         spacing: gap,
         children: [
-          ...controls,
+          hero,
+          _toolbar(),
           if (compact) content else Expanded(child: content),
         ],
       ),
@@ -535,48 +757,28 @@ class _TransferPageState extends State<TransferPage> {
     return compact ? SingleChildScrollView(child: body) : body;
   }
 
-  Widget _toolbar() {
-    final devices = _mode == _SendMode.devices;
-    return NdDeviceCollectionToolbar(
-      filters: [
-        for (final filter in _DeviceFilter.values)
-          NdFilterPill(
-            label: filter.label,
-            count: filter == _DeviceFilter.all ? widget.devices.length : null,
-            selected: devices && _filter == filter,
-            onPressed: _busy
-                ? null
-                : () => setState(() {
-                    _mode = _SendMode.devices;
-                    _filter = filter;
-                  }),
-          ),
+  Widget _toolbar() => NdDeviceCollectionToolbar(
+    filters: [
+      for (final filter in _DeviceFilter.values)
         NdFilterPill(
-          key: const ValueKey('file-center-mode-address'),
-          label: '按代码 / IP',
-          selected: !devices,
-          onPressed: _busy
-              ? null
-              : () => setState(() => _mode = _SendMode.address),
+          label: filter.label,
+          count: filter == _DeviceFilter.all ? widget.devices.length : null,
+          selected: _filter == filter,
+          onPressed: _busy ? null : () => setState(() => _filter = filter),
         ),
-      ],
-      search: devices
-          ? NdSearchInput(
-              controller: _search,
-              fieldKey: const ValueKey('file-center-device-search'),
-              hint: '搜索设备或代码',
-              onChanged: (_) => setState(() {}),
-            )
-          : null,
-      viewMode: devices
-          ? NdViewModeToggle(
-              keyPrefix: 'file-center-view',
-              listView: _listView,
-              onChanged: (list) => setState(() => _listView = list),
-            )
-          : null,
-    );
-  }
+    ],
+    search: NdSearchInput(
+      controller: _search,
+      fieldKey: const ValueKey('file-center-device-search'),
+      hint: '搜索设备或代码',
+      onChanged: (_) => setState(() {}),
+    ),
+    viewMode: NdViewModeToggle(
+      keyPrefix: 'file-center-view',
+      listView: _listView,
+      onChanged: (list) => setState(() => _listView = list),
+    ),
+  );
 
   Widget _recipientsView(
     List<FileCenterDevice> devices, {
@@ -586,7 +788,9 @@ class _TransferPageState extends State<TransferPage> {
     final empty = NdEmptyState(
       glyph: noDevices ? NdGlyph.desktop : NdGlyph.search,
       title: noDevices ? '暂无设备' : '没有匹配的设备',
-      description: noDevices ? '选择「按代码 / IP」可直接发送给其他设备。' : '试试其他设备名称、代码或筛选条件。',
+      description: noDevices
+          ? '可在上方直接输入 9 位设备代码或局域网 IP 发送。'
+          : '试试其他设备名称、代码或筛选条件。',
     );
     return NdDeviceCollection(
       itemCount: devices.length,
@@ -641,30 +845,48 @@ class _TransferPageState extends State<TransferPage> {
           );
     final showPolicyLabel = width >= (chip == null ? 500 : 700);
     final policy = Tooltip(
-      message: '遇到同名项目 · ${transferConflictChoices[_conflict]}',
+      message: '仅发送所选项目，不覆盖对方现有文件',
       child: NdSelect<String>(
         value: _conflict,
-        width: (width - 126).clamp(
-          86.0,
-          !split && chip != null && width < 680 ? 144.0 : 210.0,
-        ),
-        options: transferConflictChoices,
+        width: !split && !showPolicyLabel ? 144 : 210,
+        options: const {'keep_both': '保留两份', 'skip': '跳过'},
         onChanged: _busy
             ? null
             : (value) => setState(() => _conflict = value ?? 'keep_both'),
       ),
     );
+    final plan = _plan(_recipients.values);
+    final sessionsFull = plan.connections > plan.slots;
+    final full = plan.added > plan.available || sessionsFull;
     final summary = Align(
       alignment: Alignment.centerRight,
       child: targetCount == 0
           ? null
-          : Text(
-              '${_paths.length} 项 → $targetCount 台设备',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: NdTextStyle.caption
-                  .merge(NdTextStyle.tnum)
-                  .copyWith(color: p.textSecondary),
+          : FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Text(
+                    '${_paths.length} 项 → $targetCount 台设备',
+                    style: NdTextStyle.caption
+                        .merge(NdTextStyle.tnum)
+                        .copyWith(color: p.textSecondary),
+                  ),
+                  if (_paths.isNotEmpty)
+                    Text(
+                      sessionsFull && plan.added <= plan.available
+                          ? '需连接 ${plan.connections} · 剩余 ${plan.slots} · 请分批发送'
+                          : '新增 ${plan.added} · 剩余 ${plan.available}${full ? ' · 请分批发送' : ''}',
+                      style: NdTextStyle.caption
+                          .merge(NdTextStyle.tnum)
+                          .copyWith(
+                            color: full ? p.dangerText : p.textSecondary,
+                          ),
+                    ),
+                ],
+              ),
             ),
     );
     final send = NdButton(
@@ -723,7 +945,11 @@ class _TransferPageState extends State<TransferPage> {
                         ),
                         Row(
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [policy, send],
+                          spacing: NdSpace.sm,
+                          children: [
+                            Flexible(child: policy),
+                            send,
+                          ],
                         ),
                       ],
                     )

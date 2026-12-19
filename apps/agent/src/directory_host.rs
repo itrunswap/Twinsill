@@ -1,19 +1,25 @@
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    io,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use zeroize::{Zeroize, Zeroizing};
 
 use axum::http::StatusCode;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::{SinkExt, StreamExt};
 use nexdesk_core::{PAIRING_HEADER, SCOPED_PAIRING_VERSION};
 use nexdesk_directory::{
-    FromHost, PROTOCOL_VERSION, PairStep, Registration, RemoteIdentity, RoutedRequest,
-    SOCKET_LIMIT, ServerOrigin, ToHost, registration_message, token_bytes,
+    ENROLLMENT_HEADER, ENROLLMENT_VERSION, FromHost, PROTOCOL_VERSION, PairStep, Registration,
+    RemoteIdentity, RoutedRequest, SOCKET_LIMIT, ServerOrigin, ToHost, registration_message,
+    token_bytes,
 };
 use nexdesk_session::pairing::{LoginConfirmation, LoginRequest};
 use nexdesk_store::Store;
 use ring::signature::KeyPair;
 use serde_json::{Value, json};
 use tokio::{
-    sync::watch,
+    sync::{oneshot, watch},
     task::JoinSet,
     time::{Instant, sleep, timeout},
 };
@@ -36,14 +42,100 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 const LINK_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
+// Only a pending registration challenge can consume a key. Replacing the
+// directory receiver also drops its challenge, including on an origin change.
+#[derive(Default)]
+pub(crate) struct Enrollment(Mutex<Option<oneshot::Sender<Zeroizing<String>>>>);
+
+impl Enrollment {
+    pub(crate) fn prompt(&self) -> oneshot::Receiver<Zeroizing<String>> {
+        let (tx, rx) = oneshot::channel();
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        rx
+    }
+
+    pub(crate) fn submit(&self, key: Zeroizing<String>) -> bool {
+        !key.is_empty()
+            && key.len() <= 4096
+            && self
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .is_some_and(|tx| tx.send(key).is_ok())
+    }
+}
+
+struct ReceiverRegistration {
+    origin: ServerOrigin,
+    managed: Option<(u64, Arc<Enrollment>)>,
+    key: Option<Zeroizing<String>>,
+    // A drop before the reply is ambiguous. Probe with the device identity
+    // alone; never resend the key or prompt again until the registry asks.
+    submitted: bool,
+}
+
+impl ReceiverRegistration {
+    fn new(
+        origin: ServerOrigin,
+        managed: Option<(u64, Arc<Enrollment>)>,
+        environment_key: impl FnOnce() -> Option<String>,
+    ) -> Self {
+        // Only the standalone host has a fixed --directory. Managed receivers
+        // must obtain keys through a challenge scoped to their origin and generation.
+        let key = if managed.is_some() {
+            None
+        } else {
+            environment_key()
+                .filter(|value| !value.is_empty())
+                .map(Zeroizing::new)
+        };
+        Self {
+            origin,
+            managed,
+            key,
+            submitted: false,
+        }
+    }
+
+    fn status(&self, value: &str, device: Option<&str>) {
+        self.report(value, device, false);
+    }
+
+    fn report(&self, value: &str, device: Option<&str>, stopped: bool) {
+        report(json!({
+            "stopped":stopped,
+            "event":"directory",
+            "status":value,
+            "origin":self.origin.as_str(),
+            "generation":self.managed.as_ref().map(|(id, _)| *id),
+            "device":device,
+        }));
+    }
+
+    fn message(&mut self, identity: String, public: String, signature: String) -> FromHost {
+        self.submitted |= self.key.is_some();
+        FromHost::Register(Registration {
+            version: PROTOCOL_VERSION,
+            identity,
+            key: public,
+            signature,
+            enrollment: self.key.take().map(|mut key| std::mem::take(&mut *key)),
+        })
+    }
+}
+
 pub(crate) async fn run(
     host: Arc<Host>,
     origin: ServerOrigin,
     mut shutdown: watch::Receiver<bool>,
-    generation: Option<u64>,
+    managed: Option<(u64, Arc<Enrollment>)>,
 ) {
-    if generation.is_some() {
-        status(&origin, generation, "connecting", None);
+    let mut registration = ReceiverRegistration::new(origin, managed, || {
+        std::env::var("NEXDESK_ENROLLMENT_KEY").ok()
+    });
+    if registration.managed.is_some() {
+        registration.status("connecting", None);
     }
     let mut delay = Duration::from_secs(1);
     let mut proxy_revision = host.proxy_revision.subscribe();
@@ -53,61 +145,110 @@ pub(crate) async fn run(
             _ = shutdown.wait_for(|value| *value) => return,
             _ = proxy_revision.changed() => {
                 host.clear_challenges(true);
-                status(&origin, generation, "connecting", None);
+                registration.status("connecting", None);
                 delay = Duration::from_secs(1);
                 continue;
             },
             result = async {
                 crate::desktop_host::events::ready().await;
-                connect(&host, &origin, generation).await
+                connect(&host, &mut registration).await
             } => result,
         };
-        match outcome {
-            Ok(LinkExit::Revoked) => {
+        let status = match outcome {
+            Ok(LinkExit::Enroll(reason)) => {
+                host.clear_challenges(true);
+                let Some((_, prompt)) = &registration.managed else {
+                    registration.report(reason, None, true);
+                    return;
+                };
+                let response = prompt.prompt();
+                registration.status(reason, None);
+                registration.key = tokio::select! {
+                    _ = shutdown.wait_for(|value| *value) => return,
+                    result = response => result.ok(),
+                };
+                registration.status("connecting", None);
+                delay = Duration::from_secs(1);
+                continue;
+            }
+            Ok(reason @ (LinkExit::Revoked | LinkExit::Incompatible)) => {
                 host.clear_challenges(true);
                 if let Some(desktop) = &host.desktop {
                     desktop.revoke_mode(true);
                 }
-                status(&origin, generation, "revoked", None);
+                let status = if matches!(reason, LinkExit::Revoked) {
+                    "revoked"
+                } else {
+                    "incompatible"
+                };
+                registration.report(status, None, true);
                 return;
             }
-            Ok(LinkExit::Disconnected) => delay = Duration::from_secs(1),
-            Err(_) => {}
-        }
-        status(&origin, generation, "offline", None);
+            Ok(LinkExit::Limited) => {
+                delay = delay.max(Duration::from_secs(30));
+                "enrollment_limited"
+            }
+            Ok(LinkExit::Unavailable) => "directory_unavailable",
+            Ok(LinkExit::Disconnected) => {
+                delay = Duration::from_secs(1);
+                "offline"
+            }
+            Err(_) if registration.submitted => "enrollment_interrupted",
+            Err(_) => "offline",
+        };
+        registration.status(status, None);
         tokio::select! {
             _ = shutdown.wait_for(|value| *value) => return,
             _ = proxy_revision.changed() => {
-                status(&origin, generation, "connecting", None);
+                registration.status("connecting", None);
                 delay = Duration::from_secs(1);
                 continue;
             },
             _ = sleep(delay) => {}
         }
-        delay = (delay * 2).min(Duration::from_secs(20));
+        delay = (delay * 2).min(Duration::from_secs(30));
     }
 }
 
-fn status(origin: &ServerOrigin, generation: Option<u64>, value: &str, device: Option<&str>) {
-    report(json!({
-        "event":"directory",
-        "status":value,
-        "origin":origin.as_str(),
-        "generation":generation,
-        "device":device,
-    }));
-}
-
+#[derive(Debug, PartialEq)]
 enum LinkExit {
+    Limited,
+    Unavailable,
+    Incompatible,
+    Enroll(&'static str),
     Disconnected,
     Revoked,
 }
 
-async fn connect(
-    host: &Arc<Host>,
-    origin: &ServerOrigin,
-    generation: Option<u64>,
-) -> Result<LinkExit> {
+#[derive(Debug, PartialEq)]
+enum RegistrationReply {
+    Online(nexdesk_core::DeviceId),
+    Exit(LinkExit),
+}
+
+fn registration_reply(
+    response: ToHost,
+    detailed: bool,
+    submitted: bool,
+) -> Result<RegistrationReply> {
+    let reason = match response {
+        ToHost::Registered { device } => return Ok(RegistrationReply::Online(device.parse()?)),
+        ToHost::EnrollmentRequired if submitted => LinkExit::Enroll("enrollment_retry"),
+        ToHost::EnrollmentRequired => LinkExit::Enroll("enrollment_required"),
+        ToHost::EnrollmentInvalid => LinkExit::Enroll("enrollment_invalid"),
+        ToHost::EnrollmentLimited => LinkExit::Limited,
+        ToHost::EnrollmentUnavailable => LinkExit::Unavailable,
+        // Legacy v1 servers also use Revoked for missing keys and full
+        // registries. Refuse access in both cases, without claiming a cause.
+        ToHost::Revoked if !detailed => LinkExit::Incompatible,
+        ToHost::Revoked => LinkExit::Revoked,
+        _ => return Err(io::Error::other("invalid directory registration").into()),
+    };
+    Ok(RegistrationReply::Exit(reason))
+}
+
+async fn connect(host: &Arc<Host>, registration: &mut ReceiverRegistration) -> Result<LinkExit> {
+    let origin = &registration.origin;
     let config = WebSocketConfig::default()
         .max_message_size(Some(SOCKET_LIMIT))
         .max_frame_size(Some(SOCKET_LIMIT));
@@ -115,8 +256,11 @@ async fn connect(
     request
         .headers_mut()
         .insert(PAIRING_HEADER, SCOPED_PAIRING_VERSION.to_string().parse()?);
-    let (mut socket, _) = timeout(Duration::from_secs(10), async {
-        let proxy = tokio::task::spawn_blocking(|| Store::open()?.directory_proxy()).await??;
+    request
+        .headers_mut()
+        .insert(ENROLLMENT_HEADER, ENROLLMENT_VERSION.parse()?);
+    let upgrade = timeout(Duration::from_secs(10), async {
+        let proxy = tokio::task::spawn_blocking(|| Store::shared()?.directory_proxy()).await??;
         if let Some(proxy) = proxy {
             let stream = proxy.tunnel(origin).await?;
             stream.set_nodelay(true)?;
@@ -127,7 +271,27 @@ async fn connect(
             Ok(connect_async_with_config(request, Some(config), true).await?)
         }
     })
-    .await??;
+    .await?;
+    let (mut socket, response) = match upgrade {
+        Ok(connection) => connection,
+        Err(error) => {
+            if let Some(tokio_tungstenite::tungstenite::Error::Http(response)) =
+                error.downcast_ref::<tokio_tungstenite::tungstenite::Error>()
+            {
+                match response.status() {
+                    StatusCode::TOO_MANY_REQUESTS => return Ok(LinkExit::Limited),
+                    StatusCode::SERVICE_UNAVAILABLE => return Ok(LinkExit::Unavailable),
+                    StatusCode::UPGRADE_REQUIRED => return Ok(LinkExit::Incompatible),
+                    _ => {}
+                }
+            }
+            return Err(error);
+        }
+    };
+    let detailed = response
+        .headers()
+        .get(ENROLLMENT_HEADER)
+        .is_some_and(|value| value == ENROLLMENT_VERSION);
     let ToHost::Challenge { nonce } = read_registration(&mut socket).await? else {
         return Err(io::Error::other("invalid directory challenge").into());
     };
@@ -141,24 +305,20 @@ async fn connect(
     let signature = key.sign(&registration_message(origin, &nonce, &public, &identity));
     write(
         &mut socket,
-        FromHost::Register(Registration {
-            version: PROTOCOL_VERSION,
-            identity,
-            key: public,
-            signature: URL_SAFE_NO_PAD.encode(signature.as_ref()),
-            enrollment: std::env::var("NEXDESK_ENROLLMENT_KEY")
-                .ok()
-                .filter(|key| !key.is_empty()),
-        }),
+        registration.message(identity, public, URL_SAFE_NO_PAD.encode(signature.as_ref())),
     )
     .await?;
-    let device = match read_registration(&mut socket).await? {
-        ToHost::Registered { device } => device.parse()?,
-        ToHost::Revoked => return Ok(LinkExit::Revoked),
-        _ => return Err(io::Error::other("invalid directory registration").into()),
+    let device = match registration_reply(
+        read_registration(&mut socket).await?,
+        detailed,
+        registration.submitted,
+    )? {
+        RegistrationReply::Online(device) => device,
+        RegistrationReply::Exit(reason) => return Ok(reason),
     };
-    let identity = RemoteIdentity::new(origin, &device);
-    status(origin, generation, "online", Some(&identity.device));
+    registration.submitted = false;
+    let identity = RemoteIdentity::new(&registration.origin, &device);
+    registration.status("online", Some(&identity.device));
     serve(socket, host, identity).await
 }
 
@@ -170,8 +330,12 @@ async fn read_registration(socket: &mut Socket) -> Result<ToHost> {
     Ok(serde_json::from_str(&text)?)
 }
 
-async fn write(socket: &mut Socket, message: FromHost) -> Result<()> {
-    let json = serde_json::to_string(&message)?;
+async fn write(socket: &mut Socket, mut message: FromHost) -> Result<()> {
+    let json = serde_json::to_string(&message);
+    if let FromHost::Register(proof) = &mut message {
+        proof.enrollment.zeroize();
+    }
+    let json = json?;
     if json.len() > SOCKET_LIMIT {
         return Err(io::Error::other("directory message exceeds limit").into());
     }
@@ -201,7 +365,9 @@ async fn serve(mut socket: Socket, host: &Arc<Host>, identity: RemoteIdentity) -
                             calls.spawn(handle(host.clone(), identity.clone(), protection.clone(), request));
                         }
                         ToHost::Request(request) => {
-                            write(&mut socket, reply(request.call, StatusCode::SERVICE_UNAVAILABLE, Value::Null)).await?;
+                            // The route is already open. This is the same host-side
+                            // capacity limit as an exhausted pairing slot.
+                            write(&mut socket, reply(request.call, StatusCode::TOO_MANY_REQUESTS, Value::Null)).await?;
                         }
                         _ => break LinkExit::Disconnected,
                     },
@@ -229,7 +395,12 @@ async fn handle(
     request: RoutedRequest,
 ) -> FromHost {
     let call = request.call;
-    let result = if token_bytes::<32>(&request.flow).is_none() || !request.ice.valid() {
+    let result = if token_bytes::<32>(&request.flow).is_none()
+        || !identity
+            .origin
+            .parse::<ServerOrigin>()
+            .is_ok_and(|origin| request.ice.valid_for(&origin))
+    {
         Err(StatusCode::BAD_REQUEST)
     } else {
         handle_pair(host, identity, closed, request).await
@@ -250,22 +421,30 @@ async fn handle_pair(
         PairStep::Start | PairStep::StartScoped => {
             let message: LoginRequest =
                 serde_json::from_value(request.body).map_err(|_| StatusCode::BAD_REQUEST)?;
-            let challenge = host.start_challenge(
-                request.source,
-                LoginRoute::Directory(request.flow),
-                message,
-                matches!(request.step, PairStep::StartScoped),
-            )?;
+            let challenge = tokio::task::spawn_blocking(move || {
+                host.start_challenge(
+                    request.source,
+                    LoginRoute::Directory(request.flow),
+                    message,
+                    matches!(request.step, PairStep::StartScoped),
+                )
+            })
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
             serde_json::to_value(challenge)
         }
         PairStep::Authenticate => {
             let proof =
                 serde_json::from_value(request.body).map_err(|_| StatusCode::BAD_REQUEST)?;
-            host.authenticate_directory(
-                request.source,
-                &LoginRoute::Directory(request.flow),
-                proof,
-            )?;
+            tokio::task::spawn_blocking(move || {
+                host.authenticate_directory(
+                    request.source,
+                    &LoginRoute::Directory(request.flow),
+                    proof,
+                )
+            })
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
             Ok(Value::Null)
         }
         PairStep::Finish | PairStep::FinishScoped => {
@@ -298,5 +477,132 @@ fn reply(call: u64, status: StatusCode, body: Value) -> FromHost {
         call,
         status: status.as_u16(),
         body,
+    }
+}
+
+#[cfg(test)]
+mod enrollment_tests {
+    use super::*;
+
+    fn submitted(registration: &mut ReceiverRegistration) -> Option<String> {
+        let message = registration.message("device".into(), "public".into(), "proof".into());
+        let FromHost::Register(proof) = message else {
+            panic!("expected a registration")
+        };
+        proof.enrollment
+    }
+
+    #[test]
+    fn managed_rebuilds_and_reconnects_never_use_the_environment() {
+        for (generation, origin) in [
+            (1, "https://a.test"),
+            (2, "https://a.test"),
+            (3, "https://b.test"),
+        ] {
+            let prompt = Arc::new(Enrollment::default());
+            let mut read = false;
+            let mut registration = ReceiverRegistration::new(
+                origin.parse().unwrap(),
+                Some((generation, prompt.clone())),
+                || {
+                    read = true;
+                    Some("environment-marker".into())
+                },
+            );
+            assert!(submitted(&mut registration).is_none());
+            assert!(!read);
+            let mut response = prompt.prompt();
+            assert!(prompt.submit(Zeroizing::new("prompt-marker".into())));
+            registration.key = response.try_recv().ok();
+            assert_eq!(
+                submitted(&mut registration).as_deref(),
+                Some("prompt-marker")
+            );
+            // A proxy change or a reconnect after registration reuses this receiver.
+            assert!(submitted(&mut registration).is_none());
+        }
+    }
+
+    #[test]
+    fn mixed_directory_versions_refuse_ambiguous_denials_without_false_revocation() {
+        for detailed in [false, true] {
+            let reply = |message| registration_reply(message, detailed, false).unwrap();
+            assert!(matches!(
+                reply(ToHost::Registered {
+                    device: "123456789".into()
+                }),
+                RegistrationReply::Online(_)
+            ));
+            assert_eq!(
+                reply(ToHost::Revoked),
+                RegistrationReply::Exit(if detailed {
+                    LinkExit::Revoked
+                } else {
+                    LinkExit::Incompatible
+                })
+            );
+            assert_eq!(
+                reply(ToHost::EnrollmentRequired),
+                RegistrationReply::Exit(LinkExit::Enroll("enrollment_required"))
+            );
+            assert_eq!(
+                reply(ToHost::EnrollmentInvalid),
+                RegistrationReply::Exit(LinkExit::Enroll("enrollment_invalid"))
+            );
+        }
+    }
+
+    #[test]
+    fn interrupted_enrollment_never_replays_the_key_and_reprobes_only_the_identity() {
+        let mut registration =
+            ReceiverRegistration::new("https://a.test".parse().unwrap(), None, || {
+                Some("one-shot".into())
+            });
+        // Disconnect before challenge keeps the unsubmitted value.
+        assert!(!registration.submitted && registration.key.is_some());
+        // Dropping the constructed packet before the socket write is as
+        // ambiguous as losing the acknowledgment after committing to SQLite.
+        drop(registration.message("device".into(), "public".into(), "proof".into()));
+        assert!(registration.submitted);
+        for (reply, reason) in [
+            (ToHost::EnrollmentLimited, LinkExit::Limited),
+            (ToHost::EnrollmentUnavailable, LinkExit::Unavailable),
+            (
+                ToHost::EnrollmentRequired,
+                LinkExit::Enroll("enrollment_retry"),
+            ),
+        ] {
+            assert!(submitted(&mut registration).is_none());
+            assert_eq!(
+                registration_reply(reply, true, registration.submitted).unwrap(),
+                RegistrationReply::Exit(reason)
+            );
+        }
+        assert!(matches!(
+            registration_reply(
+                ToHost::Registered {
+                    device: "123456789".into()
+                },
+                true,
+                registration.submitted
+            )
+            .unwrap(),
+            RegistrationReply::Online(_)
+        ));
+    }
+
+    #[test]
+    fn command_line_enrollment_is_optional_and_consumed_once() {
+        for value in [None, Some(""), Some("command-line-marker")] {
+            let mut registration =
+                ReceiverRegistration::new("https://a.test".parse().unwrap(), None, || {
+                    value.map(str::to_owned)
+                });
+            assert_eq!(
+                submitted(&mut registration).as_deref(),
+                value.filter(|s| !s.is_empty())
+            );
+            assert!(submitted(&mut registration).is_none());
+        }
     }
 }

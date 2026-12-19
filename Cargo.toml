@@ -2,6 +2,7 @@
 members = [
     "apps/agent",
     "apps/cli",
+    "apps/service",
     "apps/signaling",
     "apps/web/wasm",
     "crates/nexdesk-core",
@@ -21,6 +22,7 @@ resolver = "3"
 version = "1.0.3"
 edition = "2024"
 rust-version = "1.96"
+license = "Apache-2.0"
 publish = false
 
 [workspace.dependencies]
@@ -30,6 +32,7 @@ nexdesk-files = { path = "crates/nexdesk-files" }
 nexdesk-media = { path = "crates/nexdesk-media", default-features = false }
 nexdesk-platform = { path = "crates/nexdesk-platform" }
 nexdesk-session = { path = "crates/nexdesk-session", default-features = false }
+nexdesk-service = { path = "apps/service" }
 nexdesk-store = { path = "crates/nexdesk-store" }
 nexdesk-transport = { path = "crates/nexdesk-transport" }
 argon2 = "0.5.3"

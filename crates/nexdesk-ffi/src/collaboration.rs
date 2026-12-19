@@ -3,13 +3,14 @@ use std::{
     ptr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
 
 use nexdesk_files::{Conflict, FileError, RelativePath};
 use nexdesk_media::{DesktopPipes, MediaStats, Quality, SoundStatus};
+use nexdesk_platform::DisplayMode;
 use nexdesk_session::{
     collaboration::{Capabilities, Problem, Reply, Request},
     control::SessionSecurity,
@@ -25,8 +26,8 @@ use tokio::{
 
 use crate::{
     cursor::{Post, post_integer},
-    desktop::{DesktopContext, Target, viewer_context, write_json},
-    file_transfer::{Control, Files, METADATA_REQUEST, PIPELINE_DEPTH, TransferSpec},
+    desktop::{Target, viewer_context, write_json},
+    file_transfer::{Control, Files, METADATA_REQUEST, TransferSpec},
     json_snapshot::JsonSnapshot,
     rpc::{CallError, Rpc},
 };
@@ -50,25 +51,33 @@ pub(crate) struct Context {
     pub files: Files,
     pub volume: Arc<AtomicU8>,
     pub ended: AtomicBool,
-    pub upgrade: AtomicBool,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct FileFeatures {
+    pub file_changes: bool,
+    pub manager: bool,
     pub stat_and_suspend: bool,
     pub cancel_reports_commit: bool,
+    pub mode: nexdesk_files::TransferMode,
 }
 
 #[derive(Clone)]
 pub(crate) struct Link {
     pub capabilities: Capabilities,
+    pub quick_files: Arc<AtomicU8>,
+    quick_requestable: Arc<AtomicBool>,
     pub files: Option<Rpc>,
     pub file_features: FileFeatures,
     pub remote_upload: Arc<Mutex<Option<RelativePath>>>,
     remote: Rpc,
     identity: HostIdentity,
     session_security: Arc<AtomicBool>,
+    wol_relay: Arc<AtomicBool>,
     power_actions: Arc<AtomicBool>,
+    virtual_display: Arc<AtomicBool>,
+    display_mode_hint: Arc<AtomicBool>,
+    privacy: Arc<AtomicU32>,
     clipboard_sync: Arc<AtomicBool>,
     clipboard_media: Arc<AtomicBool>,
     clipboard_text_variant: Arc<AtomicBool>,
@@ -76,6 +85,10 @@ pub(crate) struct Link {
 }
 
 impl Link {
+    fn mode_hint(&self, remembered: Option<DisplayMode>) -> Option<DisplayMode> {
+        remembered.filter(|mode| self.display_mode_hint.load(Relaxed) && mode.valid())
+    }
+
     /// Only queried when the viewer stops receiving pictures. Missing stats
     /// cannot establish that a static desktop is still reachable.
     pub async fn sender_frames(&self, id: u64) -> Option<u32> {
@@ -99,11 +112,28 @@ impl Link {
     }
 }
 
+// A request belongs to a particular viewing connection. Never let a queued
+// command from a former connection close its replacement.
+#[derive(Default)]
+enum ControlUpgrade {
+    #[default]
+    Disabled,
+    Available {
+        first_id: u64,
+    },
+    Pending,
+    Reconnecting,
+}
+
 #[derive(Default, Serialize)]
 struct Info {
     recovery: VecDeque<RecoveryEvent>,
     #[serde(skip)]
+    control_upgrade: ControlUpgrade,
+    #[serde(skip)]
     restore_quality: Option<Quality>,
+    #[serde(skip)]
+    file_hints: u64,
     capabilities: Option<Capabilities>,
     quality: Option<Quality>,
     media: Option<MediaStats>,
@@ -136,6 +166,7 @@ struct RecoveryEvent {
 
 #[derive(Default, Serialize)]
 pub(crate) struct DesktopMetrics {
+    can_request_control: bool,
     route: Option<&'static str>,
     rtt_ms: Option<f64>,
     decode_fps: Option<f64>,
@@ -157,6 +188,8 @@ pub(crate) enum Operation {
     },
     LocalRoot {
         path: String,
+        #[serde(default)]
+        default_inbox: bool,
     },
     List {
         remote: bool,
@@ -188,6 +221,7 @@ pub(crate) enum Operation {
         path: RelativePath,
     },
     Transfer {
+        stage: Option<String>,
         transfer: TransferSpec,
     },
     UploadPath {
@@ -221,11 +255,16 @@ pub(crate) struct Command {
 }
 
 impl Context {
+    fn changed(&self) {
+        self.files.revision.changed();
+    }
+
     pub fn record_recovery(&self, stage: RecoveryStage) {
         if let Ok(mut info) = self.info.lock() {
             if info.recovery.len() >= 32 {
                 info.recovery.pop_front();
             }
+            self.changed();
             info.recovery.push_back(RecoveryEvent {
                 at_ms: self.started.elapsed().as_millis() as u64,
                 stage,
@@ -239,6 +278,7 @@ impl Context {
         };
         let ice = info.media.as_ref().and_then(|media| media.ice.as_ref());
         DesktopMetrics {
+            can_request_control: matches!(info.control_upgrade, ControlUpgrade::Available { .. }),
             route: ice.map(|path| if path.relayed { "relay" } else { "direct" }),
             rtt_ms: ice
                 .map(|path| path.rtt_ms)
@@ -281,7 +321,6 @@ impl Context {
                 files: Files::new(target),
                 volume: Arc::new(AtomicU8::new(0)),
                 ended: AtomicBool::new(false),
-                upgrade: AtomicBool::new(false),
             }),
             commands,
         )
@@ -299,8 +338,15 @@ impl Context {
         self.transport.subscribe()
     }
 
+    fn replace_link(&self, next: Option<Link>) {
+        if let Some(previous) = self.transport.send_replace(next) {
+            previous.quick_files.store(0, Relaxed);
+            self.files.retire_revoked_quick(&previous);
+        }
+    }
+
     fn install_link(self: &Arc<Self>, link: Link) {
-        self.transport.send_replace(Some(link));
+        self.replace_link(Some(link));
         self.files.schedule_pending_cancel_flush(self);
     }
 
@@ -319,8 +365,11 @@ impl Context {
         self.install_link(Link {
             capabilities,
             file_features: FileFeatures {
+                file_changes: true,
+                manager: false,
                 stat_and_suspend: file_ops_v2,
                 cancel_reports_commit: file_ops_v2,
+                mode: files.mode,
             },
             files: Some(files.clone()),
             remote_upload: Arc::default(),
@@ -329,8 +378,14 @@ impl Context {
                 .parse()
                 .expect("valid test host identity"),
             session_security: Arc::new(AtomicBool::new(false)),
+            wol_relay: Arc::new(AtomicBool::new(false)),
             power_actions: Arc::new(AtomicBool::new(false)),
+            virtual_display: Arc::default(),
+            display_mode_hint: Arc::default(),
+            privacy: Arc::default(),
             clipboard_sync: Arc::new(AtomicBool::new(false)),
+            quick_files: Arc::default(),
+            quick_requestable: Arc::default(),
             clipboard_media: Arc::default(),
             clipboard_text_variant: Arc::default(),
             clipboard_png: Arc::default(),
@@ -338,8 +393,51 @@ impl Context {
     }
 
     pub fn note_session_security(&self, security: Option<SessionSecurity>) {
-        if let Some(link) = self.transport.borrow().as_ref() {
+        if let Some(link) = self.link() {
+            let security = security.as_ref();
+            link.virtual_display.store(
+                security.and_then(|s| s.virtual_display_supported) == Some(true),
+                Relaxed,
+            );
+            link.display_mode_hint.store(
+                security.and_then(|s| s.display_mode_hint) == Some(true),
+                Relaxed,
+            );
+            let quick = match security.and_then(|s| s.quick_files) {
+                Some(1) if !link.capabilities.any_files() && link.files.is_some() => 1,
+                Some(3)
+                    if !link.capabilities.any_files()
+                        && link.files.is_some()
+                        && link.capabilities.includes(Capabilities::CLIPBOARD)
+                        && security.is_some_and(|s| {
+                            s.clipboard_sync == Some(true) && s.clipboard_media == Some(true)
+                        }) =>
+                {
+                    3
+                }
+                _ => 0,
+            };
+            // Absence on a legacy peer or a terminated grant must not
+            // be interpreted as an invitation to request file access.
+            link.quick_requestable.store(
+                security.and_then(|s| s.quick_files) == Some(0)
+                    && !link.capabilities.any_files()
+                    && link.files.is_some(),
+                Relaxed,
+            );
+            let previous = link.quick_files.swap(quick, Relaxed);
+            if previous & !quick != 0 {
+                self.files.retire_revoked_quick(&link);
+            }
             link.session_security.store(security.is_some(), Relaxed);
+            link.privacy.store(
+                security
+                    .and_then(|s| s.privacy_capabilities)
+                    .unwrap_or_default(),
+                Relaxed,
+            );
+            link.wol_relay
+                .store(security.and_then(|s| s.wol_relay) == Some(true), Relaxed);
             link.power_actions.store(
                 security.and_then(|value| value.power_actions) == Some(true),
                 Relaxed,
@@ -356,6 +454,30 @@ impl Context {
                 security.and_then(|value| value.clipboard_text_variant) == Some(true),
                 Relaxed,
             );
+        }
+    }
+
+    fn request_control(&self, id: u64, deadline: tokio::time::Instant) -> Value {
+        if tokio::time::Instant::now() >= deadline {
+            return json!({"error":"timeout"});
+        }
+        if self.link().is_none() {
+            return json!({"error":"disconnected"});
+        }
+        if self.files.busy() {
+            return json!({"error":"busy"});
+        }
+        let Ok(mut info) = self.info.lock() else {
+            return json!({"error":"unavailable"});
+        };
+        match info.control_upgrade {
+            ControlUpgrade::Available { first_id } if id >= first_id => {
+                self.changed();
+                info.control_upgrade = ControlUpgrade::Pending;
+                json!({"ok":null})
+            }
+            ControlUpgrade::Pending | ControlUpgrade::Reconnecting => json!({"error":"busy"}),
+            _ => json!({"error":"denied"}),
         }
     }
 
@@ -410,8 +532,10 @@ impl Context {
                                     context.complete(id, notify, reply);
                                 });
                             }
-                            Operation::Volume { .. } | Operation::Task { .. } | Operation::ClearFinished { .. }
-                                | Operation::RequestControl => {
+                            Operation::RequestControl => {
+                                context.complete(id, notify, context.request_control(id, deadline));
+                            }
+                            Operation::Volume { .. } | Operation::Task { .. } | Operation::ClearFinished { .. } => {
                                 context.complete(id, notify, context.operation(operation).await);
                             }
                             _ => {
@@ -462,7 +586,12 @@ impl Context {
                         (client, vec![task])
                     };
                     let files = pipes.files.take().map(|pipe| {
-                        let (client, worker) = Rpc::pipelined(pipe, PIPELINE_DEPTH);
+                        let (client, worker) = Rpc::files(
+                            pipe,
+                            crate::file_transfer::window(file_features.mode),
+                            file_features.mode,
+                            identity.to_string(),
+                        );
                         tasks.push(worker);
                         client
                     });
@@ -496,14 +625,25 @@ impl Context {
                         remote,
                         identity,
                         session_security: Arc::new(AtomicBool::new(false)),
+                        wol_relay: Arc::new(AtomicBool::new(false)),
                         power_actions: Arc::new(AtomicBool::new(false)),
+                        virtual_display: Arc::default(),
+                        display_mode_hint: Arc::default(),
+                        privacy: Arc::default(),
                         clipboard_sync: Arc::new(AtomicBool::new(false)),
+                        quick_files: Arc::default(),
+                        quick_requestable: Arc::default(),
                         clipboard_media: Arc::default(),
                         clipboard_text_variant: Arc::default(),
                         clipboard_png: Arc::default(),
                     });
                     if let Ok(mut info) = self.info.lock() {
+                        self.changed();
                         info.capabilities = Some(capabilities);
+                        // Local toolbar hints above the 8-bit wire mask. Never
+                        // sent back as capabilities or used to authorize requests.
+                        info.file_hints = (u64::from(file_features.file_changes) << 8)
+                            | (u64::from(file_features.manager) << 9);
                     }
                     Attachment {
                         context: self.clone(),
@@ -516,13 +656,25 @@ impl Context {
 
     async fn operation(self: &Arc<Self>, operation: Operation) -> Value {
         let reply = match operation {
-            Operation::Remote { .. } => return json!({"error":"invalid"}),
+            Operation::Remote { .. } | Operation::RequestControl => {
+                return json!({"error":"invalid"});
+            }
             Operation::Volume { level } if level <= 100 => {
-                self.volume.store(level, Relaxed);
+                if self.volume.swap(level, Relaxed) != level {
+                    self.changed();
+                }
                 Ok(Value::Null)
             }
             Operation::Volume { .. } => Err(FileError::Invalid),
-            Operation::LocalRoot { path } => self.files.set_root(path).await.map(|_| Value::Null),
+            Operation::LocalRoot {
+                path,
+                default_inbox,
+            } => if default_inbox {
+                self.files.set_inbox_root(path).await
+            } else {
+                self.files.set_root(path).await
+            }
+            .map(|_| Value::Null),
             Operation::List {
                 remote,
                 path,
@@ -573,7 +725,18 @@ impl Context {
                 .modify_local(self.clone(), nexdesk_files::FileRequest::Delete { path })
                 .await
                 .map(|()| Value::Null),
-            Operation::Transfer { transfer } => self
+            Operation::Transfer {
+                transfer,
+                stage: Some(path),
+            } => self
+                .files
+                .stage_download(self.clone(), transfer, path)
+                .await
+                .map(|task| json!({"task":task})),
+            Operation::Transfer {
+                transfer,
+                stage: None,
+            } => self
                 .files
                 .start(self.clone(), transfer)
                 .map(|task| json!({"task":task})),
@@ -602,13 +765,6 @@ impl Context {
                 .files
                 .clear_finished(complete_only)
                 .map(|_| Value::Null),
-            Operation::RequestControl => {
-                if self.link().is_none() || self.files.busy() {
-                    return json!({"error":"busy"});
-                }
-                self.upgrade.store(true, Relaxed);
-                Ok(Value::Null)
-            }
         };
         match reply {
             Ok(value) => json!({"ok":value}),
@@ -616,16 +772,54 @@ impl Context {
         }
     }
 
+    pub async fn wake_lan(&self, mac: nexdesk_core::MacAddress) -> Value {
+        let Some(link) = self.link() else {
+            return json!({"error":Problem::Disconnected});
+        };
+        self.remote(
+            self.next(),
+            link,
+            Request::WakeLan {
+                mac: mac.to_string(),
+            },
+            false,
+            0,
+        )
+        .await
+    }
+
     async fn remote(
         &self,
         id: u64,
         link: Link,
-        request: Request,
+        mut request: Request,
         remember: bool,
         epoch: u64,
     ) -> Value {
         if let Request::Quality { quality } = request {
             return self.send_quality(&link.remote, id, epoch, quality).await;
+        }
+        if matches!(request, Request::WakeLan { .. }) && !link.wol_relay.load(Relaxed) {
+            return json!({"error":Problem::Unsupported});
+        }
+        if matches!(request, Request::AskQuickFiles) && !link.quick_requestable.load(Relaxed) {
+            return json!({"error":Problem::Unsupported});
+        }
+        if matches!(
+            request,
+            Request::CreateVirtualDisplay { .. } | Request::RemoveVirtualDisplay
+        ) {
+            if !link.virtual_display.load(Relaxed) {
+                return json!({"error": Problem::Unsupported});
+            }
+            if !link.capabilities.includes(Capabilities::DISPLAY) {
+                return json!({"error": Problem::Denied});
+            }
+        }
+        if let Request::SetPrivacyControl { feature, .. } = request
+            && link.privacy.load(Relaxed) & feature as u32 == 0
+        {
+            return json!({"error":Problem::Unsupported});
         }
         if matches!(request, Request::PowerAction { .. }) && !link.power_actions.load(Relaxed) {
             return json!({"error":Problem::Unsupported});
@@ -635,7 +829,9 @@ impl Context {
                 return json!({"error":Problem::Denied});
             }
             if matches!(request, Request::ClipboardFiles { .. })
-                && (!link.capabilities.includes(Capabilities::FILE_READ) || link.files.is_none())
+                && ((!link.capabilities.includes(Capabilities::FILE_READ)
+                    && link.quick_files.load(Relaxed) != 3)
+                    || link.files.is_none())
             {
                 return json!({"error":Problem::Denied});
             }
@@ -679,6 +875,29 @@ impl Context {
         if needs_session_security && !link.session_security.load(Relaxed) {
             return json!({"error":"unsupported"});
         }
+        let remembered = if let Request::Modes { display, preferred } = &mut request {
+            if !link.capabilities.includes(Capabilities::DISPLAY) {
+                return json!({"error": Problem::Denied});
+            }
+            // Resolve the hint locally for this authenticated host. Never
+            // forward a field from the UI to an unadvertised legacy peer.
+            let identity = link.identity;
+            let key = display.clone();
+            let saved = tokio::task::spawn_blocking(move || {
+                Store::open()
+                    .ok()?
+                    .display_mode(identity, &key)
+                    .ok()
+                    .flatten()
+            })
+            .await
+            .ok()
+            .flatten();
+            *preferred = link.mode_hint(saved);
+            saved
+        } else {
+            None
+        };
         let deadline = match request {
             Request::Diagnostics {
                 include_devices: false,
@@ -737,18 +956,10 @@ impl Context {
                     Reply::Modes {
                         display, choices, ..
                     } => {
-                        let display = display.clone();
-                        let remembered = tokio::task::spawn_blocking(move || {
-                            Store::open()
-                                .ok()?
-                                .display_mode(link.identity, &display)
-                                .ok()
-                                .flatten()
-                        })
-                        .await
-                        .ok()
-                        .flatten()
-                        .filter(|mode| choices.contains(mode));
+                        let remembered = remembered.filter(|mode| {
+                            matches!(&request, Request::Modes { display: asked, .. } if asked == display)
+                                && choices.contains(mode)
+                        });
                         return json!({"ok":reply, "remembered":remembered});
                     }
                     _ => {}
@@ -780,6 +991,9 @@ impl Context {
                 if let Ok(mut info) = self.info.lock() {
                     if self.quality_epoch.load(Relaxed) != epoch {
                         return json!({"error":"changed"});
+                    }
+                    if info.quality != Some(quality) {
+                        self.changed();
                     }
                     info.quality = Some(quality);
                     info.restore_quality = Some(requested);
@@ -814,9 +1028,36 @@ pub(crate) struct Attachment {
 }
 
 impl Attachment {
+    pub fn allow_control_request(&self, allowed: bool) {
+        if let Ok(mut info) = self.context.info.lock() {
+            if !allowed && !matches!(info.control_upgrade, ControlUpgrade::Disabled) {
+                self.context.changed();
+                info.control_upgrade = ControlUpgrade::Disabled;
+            } else if allowed && matches!(info.control_upgrade, ControlUpgrade::Disabled) {
+                self.context.changed();
+                info.control_upgrade = ControlUpgrade::Available {
+                    first_id: self.context.ids.load(Relaxed),
+                };
+            }
+        }
+    }
+
+    pub fn take_control_request(&self) -> bool {
+        if let Ok(mut info) = self.context.info.lock()
+            && matches!(info.control_upgrade, ControlUpgrade::Pending)
+        {
+            info.control_upgrade = ControlUpgrade::Reconnecting;
+            return true;
+        }
+        false
+    }
+
     pub fn reset_rates(&mut self) {
         self.previous = None;
         if let Ok(mut info) = self.context.info.lock() {
+            if info.frames_per_second.is_some() || info.kilobits_per_second.is_some() {
+                self.context.changed();
+            }
             info.frames_per_second = None;
             info.kilobits_per_second = None;
         }
@@ -824,6 +1065,11 @@ impl Attachment {
 
     pub fn update_sample(&mut self, now: Instant, sample: Option<MediaStats>, sound: SoundStatus) {
         if let Ok(mut info) = self.context.info.lock() {
+            let previous_rates = (info.frames_per_second, info.kilobits_per_second);
+            let changed = info.sound != sound
+                || sample
+                    .as_ref()
+                    .is_some_and(|stats| info.media.as_ref() != Some(stats));
             info.sound = sound;
             if let Some(stats) = sample {
                 if let Some((then, frames, bytes)) = self.previous {
@@ -836,18 +1082,22 @@ impl Attachment {
                 self.previous = Some((now, stats.video_frames, stats.video_bytes));
                 info.media = Some(stats);
             }
+            if changed || previous_rates != (info.frames_per_second, info.kilobits_per_second) {
+                self.context.changed();
+            }
         }
     }
 }
 
 impl Drop for Attachment {
     fn drop(&mut self) {
-        self.context.transport.send_replace(None);
+        self.context.replace_link(None);
         self.context.quality_epoch.fetch_add(1, Relaxed);
         for task in &self.tasks {
             task.abort();
         }
         if let Ok(mut info) = self.context.info.lock() {
+            self.context.changed();
             *info = Info {
                 recovery: std::mem::take(&mut info.recovery),
                 restore_quality: info.restore_quality,
@@ -987,47 +1237,70 @@ unsafe fn poll_reply(id: u64, request: u64, output: *mut u8, capacity: usize, hi
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nexdesk_m3_info(id: u64, output: *mut u8, capacity: usize) -> usize {
     crate::ffi_guard(0, || {
-        let Some(fields) = info_snapshot(id) else {
-            return 0;
-        };
-        // SAFETY: The caller exclusively owns the output buffer for the serialization.
-        unsafe { write_json(&fields, output, capacity) }
+        info_snapshot(id, |fields| {
+            // SAFETY: the caller owns the output buffer for this call.
+            unsafe { write_json(fields, output, capacity) }
+        })
+        .unwrap_or(0)
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nexdesk_m3_info_snapshot(id: u64) -> *mut JsonSnapshot {
     crate::ffi_guard(ptr::null_mut(), || {
-        info_snapshot(id).map_or(ptr::null_mut(), |value| JsonSnapshot::new(&value))
+        info_snapshot(id, |fields| JsonSnapshot::new(fields)).unwrap_or(ptr::null_mut())
     })
 }
 
-fn info_snapshot(id: u64) -> Option<Value> {
+#[derive(Serialize)]
+struct FrameDimensions {
+    width: u32,
+    height: u32,
+}
+
+#[derive(Serialize)]
+struct CollaborationSnapshot<'a> {
+    session: &'a Info,
+    system: &'static nexdesk_platform::SystemInfo,
+    transport_engine: Option<nexdesk_media::TransportEngine>,
+    native_fallback_reason: Option<nexdesk_session::transport::NativeFallbackReason>,
+    native_diagnostic: Option<nexdesk_session::native_ice::NativeDiagnostic>,
+    render_backend: Option<&'static str>,
+    timings: crate::desktop::SessionTimings,
+    decoded_frame: FrameDimensions,
+    tasks: Vec<crate::file_transfer::Progress>,
+    local_root: Option<String>,
+    volume: u8,
+}
+
+fn info_snapshot<T>(id: u64, read: impl FnOnce(&CollaborationSnapshot<'_>) -> T) -> Option<T> {
+    let viewer = crate::preview::lookup(id)?;
+    let desktop = viewer.desktop.as_ref()?;
     let context = viewer_context(id)?;
-    let frame_size = crate::preview::nexdesk_m1_frame_size(id);
-    let viewer = crate::preview::lookup(id);
-    let (transport_engine, native_fallback_reason, native_diagnostic) = viewer
-        .as_ref()
-        .and_then(|viewer| viewer.desktop.as_ref())
-        .map_or((None, None, None), DesktopContext::transport_status);
-    let mut session = json!(&*context.info.lock().ok()?);
-    let (render_backend, render_ms) = viewer.map_or((None, None), |viewer| viewer.render_metrics());
-    if let Some(media) = session.get_mut("media").and_then(Value::as_object_mut)
-        && let Some(ms) = render_ms
-    {
-        media.insert("render_ms".into(), json!(ms));
-    }
-    Some(json!({
-        "session": session,
-        "system": nexdesk_platform::system_info(),
-        "transport_engine": transport_engine,
-        "native_fallback_reason": native_fallback_reason,
-        "native_diagnostic": native_diagnostic,
-        "render_backend": render_backend,
-        "decoded_frame": {"width": frame_size >> 32, "height": frame_size as u32},
-        "tasks": context.files.snapshot(),
-        "local_root": context.files.root_label(),
-        "volume": context.volume.load(Relaxed),
+    let size = crate::preview::nexdesk_m1_frame_size(id);
+    let timings = desktop.timings();
+    let (transport_engine, native_fallback_reason, native_diagnostic) = desktop.transport_status();
+    let (render_backend, _) = viewer.render_metrics();
+    // system_info is backed by the platform's process-wide OnceLock.
+    let system = nexdesk_platform::system_info();
+    let tasks = context.files.snapshot();
+    let local_root = context.files.root_label();
+    let session = context.info.lock().ok()?;
+    Some(read(&CollaborationSnapshot {
+        session: &session,
+        system,
+        transport_engine,
+        native_fallback_reason,
+        native_diagnostic,
+        render_backend,
+        timings,
+        decoded_frame: FrameDimensions {
+            width: (size >> 32) as u32,
+            height: size as u32,
+        },
+        tasks,
+        local_root,
+        volume: context.volume.load(Relaxed),
     }))
 }
 
@@ -1041,9 +1314,9 @@ pub extern "C" fn nexdesk_m3_toolbar_state(id: u64) -> u64 {
         let Ok(info) = context.info.lock() else {
             return 0;
         };
-        let grant = info
-            .capabilities
-            .map_or(0, |capabilities| u64::from(capabilities.bits()) + 1);
+        let grant = info.capabilities.map_or(0, |capabilities| {
+            (u64::from(capabilities.bits()) | info.file_hints) + 1
+        });
         (grant << 8) | u64::from(context.volume.load(Relaxed))
     })
 }
@@ -1051,6 +1324,112 @@ pub extern "C" fn nexdesk_m3_toolbar_state(id: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn control_requests_belong_to_the_current_view_and_are_consumed_once() {
+        let (context, _commands) = Context::new(None);
+        let request =
+            |id| context.request_control(id, tokio::time::Instant::now() + METADATA_REQUEST);
+        let attach = || {
+            let (rpc, _peer) = crate::rpc::test_pipe::pair(1);
+            context.set_test_files(rpc, Capabilities::FILE_READ);
+            Attachment {
+                context: context.clone(),
+                tasks: Vec::new(),
+                previous: None,
+            }
+        };
+        assert_eq!(request(context.next())["error"], "disconnected");
+        let first = attach();
+        assert!(!context.desktop_metrics().can_request_control);
+        assert_eq!(request(context.next())["error"], "denied");
+
+        first.allow_control_request(true);
+        assert!(context.desktop_metrics().can_request_control);
+        assert_eq!(
+            context.request_control(context.next(), tokio::time::Instant::now())["error"],
+            "timeout"
+        );
+        assert_eq!(request(context.next()), json!({"ok":null}));
+        assert!(!context.desktop_metrics().can_request_control);
+        assert_eq!(request(context.next())["error"], "busy");
+        first.allow_control_request(false);
+        assert!(!first.take_control_request());
+
+        first.allow_control_request(true);
+        assert_eq!(request(context.next()), json!({"ok":null}));
+        let delayed = context.next();
+        drop(first);
+        assert!(!context.desktop_metrics().can_request_control);
+        let second = attach();
+        second.allow_control_request(true);
+        assert!(!second.take_control_request());
+        assert_eq!(request(delayed)["error"], "denied");
+        assert_eq!(request(context.next()), json!({"ok":null}));
+        second.allow_control_request(true);
+        assert!(second.take_control_request());
+        assert!(!second.take_control_request());
+        assert_eq!(request(context.next())["error"], "busy");
+    }
+
+    #[tokio::test]
+    async fn wake_only_uses_the_advertised_link_and_sends_no_destination() {
+        let (context, _commands) = Context::new(None);
+        let (rpc, mut peer) = crate::rpc::test_pipe::pair(1);
+        context.set_test_files(rpc, Capabilities::default());
+        let mac = "02-00-00-00-00-AA".parse().unwrap();
+        for wol_relay in [None, Some(false)] {
+            context.note_session_security(Some(SessionSecurity {
+                wol_relay,
+                ..Default::default()
+            }));
+            assert_eq!(context.wake_lan(mac).await, json!({"error":"unsupported"}));
+            assert!(peer.requests.try_recv().is_err());
+        }
+        context.note_session_security(Some(SessionSecurity {
+            wol_relay: Some(true),
+            ..Default::default()
+        }));
+        let (reply, ()) = tokio::join!(context.wake_lan(mac), async {
+            let (id, request, body) = peer.request::<Request>().await;
+            assert!(matches!(request, Request::WakeLan { mac } if mac=="02:00:00:00:00:AA"));
+            assert!(body.is_empty());
+            peer.respond(id, &Ok::<_, Problem>(Reply::Ok), Vec::new())
+                .await;
+        });
+        assert_eq!(reply["ok"]["kind"], "ok");
+    }
+
+    #[tokio::test]
+    async fn quick_requests_require_an_explicit_invitation_on_the_current_video_link() {
+        let (context, _commands) = Context::new(None);
+        for caps in [
+            Capabilities::CLIPBOARD,
+            Capabilities::FILE_READ,
+            Capabilities::FILE_DROP,
+        ] {
+            let (rpc, mut peer) = crate::rpc::test_pipe::pair(1);
+            context.set_test_files(rpc, caps);
+            for quick_files in [None, Some(0), Some(1), Some(3), Some(9), None] {
+                context.note_session_security(Some(SessionSecurity {
+                    quick_files,
+                    ..Default::default()
+                }));
+                let link = context.link().unwrap();
+                if quick_files == Some(0) && !caps.any_files() {
+                    assert!(link.quick_requestable.load(Relaxed));
+                    continue;
+                }
+                assert_eq!(
+                    context
+                        .remote(context.next(), link, Request::AskQuickFiles, false, 0)
+                        .await,
+                    json!({"error":"unsupported"})
+                );
+                assert!(peer.requests.try_recv().is_err());
+            }
+        }
+    }
 
     #[tokio::test]
     async fn clipboard_files_require_both_grants_and_validate_returned_relative_names() {
@@ -1113,6 +1492,163 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn only_advertised_mode_queries_include_the_preset() {
+        let (context, _commands) = Context::new(None);
+        let (rpc, _peer) = crate::rpc::test_pipe::pair(1);
+        context.set_test_files(rpc, Capabilities::DISPLAY);
+        let saved = DisplayMode {
+            width: 1920,
+            height: 1080,
+            refresh_millihz: 60_000,
+        };
+        for bit in [None, Some(false), Some(true), None] {
+            context.note_session_security(Some(SessionSecurity {
+                display_mode_hint: bit,
+                ..Default::default()
+            }));
+            let link = context.link().unwrap();
+            let request = Request::Modes {
+                display: "screen".into(),
+                preferred: link.mode_hint(Some(saved)),
+            };
+            let wire = json!(request);
+            if bit == Some(true) {
+                assert_eq!(wire["preferred"], json!(saved));
+            } else {
+                assert_eq!(wire, json!({"kind":"modes","display":"screen"}));
+            }
+            assert!(
+                link.mode_hint(Some(DisplayMode { width: 1, ..saved }))
+                    .is_none()
+            );
+            assert!(matches!(
+                serde_json::from_value::<Request>(wire),
+                Ok(Request::Modes { .. })
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn virtual_display_advertisement_cannot_override_the_display_grant() {
+        let (context, _commands) = Context::new(None);
+        let (rpc, mut peer) = crate::rpc::test_pipe::pair(1);
+        context.set_test_files(rpc, Capabilities::default());
+        context.note_session_security(Some(SessionSecurity {
+            virtual_display_supported: Some(true),
+            ..Default::default()
+        }));
+        let result = context
+            .remote(
+                context.next(),
+                context.link().unwrap(),
+                Request::CreateVirtualDisplay {
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    scale_percent: 100,
+                },
+                false,
+                0,
+            )
+            .await;
+        assert_eq!(result, json!({"error":"denied"}));
+        assert!(peer.requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn virtual_display_requires_an_explicit_capability_and_roundtrips() {
+        let (context, _commands) = Context::new(None);
+        let (rpc, mut peer) = crate::rpc::test_pipe::pair(1);
+        context.set_test_files(rpc, Capabilities::DISPLAY);
+        for request in [
+            Request::CreateVirtualDisplay {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                scale_percent: 100,
+            },
+            Request::RemoveVirtualDisplay,
+        ] {
+            let call = || {
+                context.remote(
+                    context.next(),
+                    context.link().unwrap(),
+                    request.clone(),
+                    false,
+                    0,
+                )
+            };
+            for bit in [None, Some(false)] {
+                context.note_session_security(Some(SessionSecurity {
+                    virtual_display_supported: bit,
+                    ..Default::default()
+                }));
+                assert_eq!(call().await, json!({"error":"unsupported"}));
+                assert!(peer.requests.try_recv().is_err());
+            }
+            context.note_session_security(Some(SessionSecurity {
+                virtual_display_supported: Some(true),
+                ..Default::default()
+            }));
+            let (reply, ()) = tokio::join!(call(), async {
+                let (id, req, _) = peer.request::<Request>().await;
+                assert_eq!(json!(req), json!(request));
+                peer.respond(id, &Ok::<_, Problem>(Reply::Ok), Vec::new())
+                    .await;
+            });
+            assert_eq!(reply["ok"]["kind"], "ok");
+        }
+    }
+
+    #[tokio::test]
+    async fn privacy_requires_the_specific_advertised_bit() {
+        use nexdesk_session::collaboration::PrivacyFeature;
+        let (context, _commands) = Context::new(None);
+        let (rpc, mut peer) = crate::rpc::test_pipe::pair(1);
+        context.set_test_files(rpc, Capabilities::default());
+        let mute = || {
+            context.remote(
+                context.next(),
+                context.link().unwrap(),
+                Request::SetPrivacyControl {
+                    feature: PrivacyFeature::LocalMute,
+                    enabled: true,
+                },
+                false,
+                0,
+            )
+        };
+        for bits in [None, Some(0), Some(3), Some(128)] {
+            context.note_session_security(Some(SessionSecurity {
+                privacy_capabilities: bits,
+                ..Default::default()
+            }));
+            assert_eq!(mute().await, json!({"error":"unsupported"}));
+            assert!(peer.requests.try_recv().is_err());
+        }
+        context.note_session_security(Some(SessionSecurity {
+            privacy_capabilities: Some(4),
+            ..Default::default()
+        }));
+        let (reply, ()) = tokio::join!(mute(), async {
+            let (id, req, _) = peer.request::<Request>().await;
+            assert!(matches!(
+                req,
+                Request::SetPrivacyControl {
+                    feature: PrivacyFeature::LocalMute,
+                    enabled: true
+                }
+            ));
+            let reply = Ok::<_, Problem>(Reply::PrivacyControl { active: 4 });
+            peer.respond(id, &reply, Vec::new()).await;
+        });
+        assert_eq!(reply["ok"]["active"], 4);
+        context.note_session_security(None);
+        assert_eq!(mute().await, json!({"error":"unsupported"}));
+        assert!(peer.requests.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -1266,6 +1802,36 @@ mod tests {
         assert_eq!(info.recovery.len(), 32);
         assert!(info.quality.is_none());
         assert_eq!(info.restore_quality, Some(quality));
+    }
+
+    #[test]
+    fn revisions_change_only_when_sample_values_change() {
+        let (context, _commands) = Context::new(None);
+        let mut attachment = Attachment {
+            context: context.clone(),
+            tasks: Vec::new(),
+            previous: None,
+        };
+        let revision = &context.files.revision;
+        let initial = revision.read();
+        let now = Instant::now();
+        attachment.update_sample(now, None, SoundStatus::default());
+        assert_eq!(revision.read(), initial);
+        attachment.update_sample(now, Some(MediaStats::default()), SoundStatus::default());
+        assert!(revision.read() > initial);
+        let sample = |seconds| now + Duration::from_secs(seconds);
+        attachment.update_sample(
+            sample(1),
+            Some(MediaStats::default()),
+            SoundStatus::default(),
+        );
+        let steady = revision.read();
+        attachment.update_sample(
+            sample(2),
+            Some(MediaStats::default()),
+            SoundStatus::default(),
+        );
+        assert_eq!(revision.read(), steady);
     }
 
     #[test]

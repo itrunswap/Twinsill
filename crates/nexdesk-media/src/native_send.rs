@@ -27,6 +27,8 @@ pub(crate) struct NativeEncoderOutput {
     pub(crate) bt709_full: bool,
     pub(crate) relayed: bool,
     #[cfg(target_os = "macos")]
+    pub(crate) vt_software: AtomicBool,
+    #[cfg(target_os = "macos")]
     pub(crate) diagnostics: nexdesk_transport::NativeDiagnostics,
     #[cfg(target_os = "macos")]
     pub(crate) started: std::time::Instant,
@@ -50,6 +52,8 @@ impl NativeEncoderOutput {
             force_h264: AtomicBool::new(false),
             bt709_full: link.bt709_full,
             relayed: link.path.relayed,
+            #[cfg(target_os = "macos")]
+            vt_software: AtomicBool::new(false),
             #[cfg(target_os = "macos")]
             diagnostics: link.diagnostics.clone(),
             #[cfg(target_os = "macos")]

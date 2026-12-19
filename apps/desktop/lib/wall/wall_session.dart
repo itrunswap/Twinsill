@@ -16,6 +16,7 @@ import '../session/session_clipboard.dart';
 import '../session/session_controller.dart';
 import '../session/session_display_controller.dart';
 import '../session/session_display_modes.dart';
+import '../session/virtual_display.dart';
 
 enum WallPresentation { hidden, synchronized, thumbnail, full }
 
@@ -46,9 +47,8 @@ final class WallSession extends ChangeNotifier
   final NativeDesktop native;
   @override
   final SessionWindowLaunch launch;
-  late int _viewer = launch.viewer;
   @override
-  int get viewer => _viewer;
+  int get viewer => launch.viewer;
   String get label => launch.label;
   SessionTarget get target =>
       sessionTarget(launch.origin, launch.address, launch.port);
@@ -78,7 +78,12 @@ final class WallSession extends ChangeNotifier
   DesktopInfo get info => _session.info;
   set info(DesktopInfo value) => _session.info = value;
   late final _session = SessionController(native, byId: launch.origin != null)
-    ..attach(viewer, connectedAt: launch.connectedAt);
+    ..attach(
+      viewer,
+      connectedAt: launch.connectedAt,
+      virtualStartup: launch.virtualStartup,
+      connectionAttempt: launch.connectionAttempt,
+    );
   @override
   VideoQuality preferredQuality;
   @override
@@ -90,10 +95,7 @@ final class WallSession extends ChangeNotifier
   bool _initializedSharpness = false;
   @override
   bool setSharpness(int percent) =>
-      !_disposed &&
-      !handoff &&
-      !inWindow &&
-      native.preview.setSharpness(viewer, percent);
+      !_disposed && !inDeck && native.preview.setSharpness(viewer, percent);
   @override
   int? zoomPercent;
   @override
@@ -103,15 +105,35 @@ final class WallSession extends ChangeNotifier
   int? get grant => _session.toolbar.grant;
   set grant(int? value) => _session.toolbar = (grant: value, volume: volume);
   @override
-  int get volume => _session.toolbar.volume;
+  int get volume => inDeck ? 0 : _session.toolbar.volume;
   @override
   int get lastAudibleVolume => _session.lastAudibleVolume;
   int _lastVolume = 100;
   bool _volumeInitialized = false;
   bool _disposed = false;
-  Completer<void>? _textureChange;
-  bool handoff = false, inWindow = false;
-  bool _closedDuringHandoff = false;
+  bool _changingTexture = false;
+  bool inDeck = false;
+  bool inWall = true;
+  bool externalWall = false;
+  bool get localTile => inWall && !externalWall;
+
+  void setDeck(bool active) {
+    if (_disposed || inDeck == active) return;
+    if (active && localTile) {
+      release();
+      clipboard.cancelManual();
+    }
+    inDeck = active;
+    _session.quality.invalidate();
+    _sentQuality = null;
+    appliedQuality = null;
+    if (!active && localTile) {
+      poll(inspectHidden: true);
+      _syncQuality();
+    }
+    notifyListeners();
+  }
+
   String? textureIssue;
   WallPresentation _presentation = WallPresentation.hidden;
   bool _visible = true;
@@ -119,6 +141,37 @@ final class WallSession extends ChangeNotifier
   int _manualQualityRequests = 0;
   @override
   bool get changingQuality => _manualQualityRequests != 0;
+  bool get canHandOff =>
+      ready &&
+      !switchingDisplay &&
+      _session.virtualStartup != VirtualStartup.creating;
+
+  // A reconnect can reuse both the viewer and the source generation.
+  // Read the shared native viewer even when the other window owns polling.
+  DesktopInfo? get liveWallInfo {
+    if (!externalWall || native.preview.inspect(viewer).status != 2) {
+      return null;
+    }
+    return native.inspect(viewer);
+  }
+
+  bool matchesSnapshot(SessionWindowLaunch snapshot) {
+    if (viewer != snapshot.viewer ||
+        target !=
+            sessionTarget(snapshot.origin, snapshot.address, snapshot.port) ||
+        snapshot.connectedAt == null ||
+        snapshot.virtualStartup == null ||
+        snapshot.virtualStartup == VirtualStartup.creating) {
+      return false;
+    }
+    final current = liveWallInfo;
+    return current != null &&
+        (current.connectionAttempt ?? 0) > 0 &&
+        current.connectionAttempt == snapshot.connectionAttempt &&
+        current.generation == snapshot.sourceGeneration;
+  }
+
+  bool get deferPhysicalPreset => _session.deferPhysicalPreset;
   SessionDisplayModes? _displayModes;
   SessionDisplayModes get displayModes =>
       _displayModes ??= SessionDisplayModes(this);
@@ -164,7 +217,7 @@ final class WallSession extends ChangeNotifier
 
   @override
   bool get displayAvailable =>
-      launch.videoEnabled && !_disposed && ready && !handoff && !inWindow;
+      launch.videoEnabled && !_disposed && ready && !inDeck;
 
   @override
   void setLiftShadows(bool value) {
@@ -178,26 +231,16 @@ final class WallSession extends ChangeNotifier
   bool get switchingDisplay => _session.switchingDisplay;
   @override
   bool get canControl =>
-      launch.videoEnabled &&
-      ready &&
+      localTile &&
+      !inDeck &&
+      controlAvailable &&
       info.canInput &&
-      !info.mediaInterrupted &&
-      !controlPaused &&
-      !handoff &&
-      !inWindow &&
-      !switchingDisplay;
+      !controlPaused;
   bool get acceptsWallInput =>
       canControl && _presentation != WallPresentation.hidden;
-  bool get canSendFiles =>
-      ready &&
-      collaboration != null &&
-      ((grant ?? 0) &
-              (CollaborationCapability.fileRead.bit |
-                  CollaborationCapability.fileWrite.bit) !=
-          0);
   @override
   bool allows(CollaborationCapability capability) =>
-      ready && (grant ?? 0) & capability.bit != 0;
+      !inDeck && ready && (grant ?? 0) & capability.bit != 0;
   String get routeLabel => switch (info.route) {
     'relay' => '中继',
     'direct' => '直连',
@@ -212,27 +255,35 @@ final class WallSession extends ChangeNotifier
   String? get issue => _session.issue;
 
   void poll({bool inspectHidden = false}) {
-    if (inWindow || handoff || _disposed) return;
+    if (!localTile || _disposed) return;
     final visible = _presentation != WallPresentation.hidden;
     final update = _session.refresh(
       details: visible || inspectHidden,
+      autoVirtualDisplay:
+          !inDeck &&
+          !controlPaused &&
+          launch.videoEnabled &&
+          preferences.autoVirtualDisplay,
       enableDefaultLock:
-          launch.videoEnabled && preferences.lockRemoteOnDisconnect,
+          !inDeck && launch.videoEnabled && preferences.lockRemoteOnDisconnect,
     );
+    if (update.reconnecting) _displayModes?.newConnection();
     if (update.lostReady) {
       _session.quality.invalidate();
       _sentQuality = null;
       appliedQuality = null;
     }
+    if (update.releaseInput) release();
     if (!visible) {
       if (update.changed) notifyListeners();
       return;
     }
-    if (update.releaseInput) release();
-    if (ready && grant != null) {
+    if (!inDeck && ready && grant != null) {
       final sourceChanged =
           _presentation == WallPresentation.full &&
           update.sourceChanged &&
+          // Legacy hosts only re-evaluate the ceiling on an explicit request.
+          info.displayRate == null &&
           (preferredQuality.fps == 0 || preferredQuality.fps > 60);
       if (update.gainedGrant || sourceChanged) {
         _session.quality.invalidate();
@@ -260,7 +311,7 @@ final class WallSession extends ChangeNotifier
   }
 
   void present(WallPresentation mode) {
-    if (_disposed || handoff || inWindow) return;
+    if (_disposed || !localTile) return;
     if (_presentation == mode &&
         _visible == (mode != WallPresentation.hidden)) {
       return;
@@ -289,17 +340,18 @@ final class WallSession extends ChangeNotifier
     native.preview.setVideoVisible(viewer, visible);
   }
 
+  // Keep the subscription while hidden so a false vote is not lost on detach.
   bool get _wantsTexture =>
       !_disposed &&
-      !inWindow &&
-      !handoff &&
-      (_presentation == WallPresentation.thumbnail ||
-          _presentation == WallPresentation.full) &&
-      textureIssue == null;
+      localTile &&
+      textureIssue == null &&
+      (texture != null ||
+          _presentation == WallPresentation.thumbnail ||
+          _presentation == WallPresentation.full);
 
   Future<void> _syncTexture() async {
-    if (_textureChange != null) return;
-    final change = _textureChange = Completer<void>();
+    if (_changingTexture) return;
+    _changingTexture = true;
     try {
       while (_wantsTexture != (texture != null)) {
         if (_wantsTexture) {
@@ -334,21 +386,17 @@ final class WallSession extends ChangeNotifier
         }
       }
     } finally {
-      _textureChange = null;
-      change.complete();
+      _changingTexture = false;
       if (!_disposed) notifyListeners();
     }
   }
 
   @override
   Future<bool> setRenderingAcceleration(bool enabled) async {
-    if (_disposed ||
-        !_wantsTexture ||
-        texture == null ||
-        _textureChange != null) {
+    if (_disposed || !_wantsTexture || texture == null || _changingTexture) {
       return false;
     }
-    final change = _textureChange = Completer<void>();
+    _changingTexture = true;
     try {
       final replacement = await native.preview.setRenderingAcceleration(
         viewer,
@@ -358,8 +406,7 @@ final class WallSession extends ChangeNotifier
       texture = replacement;
       return true;
     } finally {
-      _textureChange = null;
-      change.complete();
+      _changingTexture = false;
       if (!_disposed) {
         notifyListeners();
         unawaited(_syncTexture());
@@ -379,8 +426,7 @@ final class WallSession extends ChangeNotifier
         grant == null ||
         !ready ||
         _presentation == WallPresentation.hidden ||
-        handoff ||
-        inWindow) {
+        inDeck) {
       return;
     }
     _qualitySyncPending = true;
@@ -388,8 +434,7 @@ final class WallSession extends ChangeNotifier
       _session.quality.run(() async {
         _qualitySyncPending = false;
         if (_disposed ||
-            handoff ||
-            inWindow ||
+            inDeck ||
             !ready ||
             _presentation == WallPresentation.hidden) {
           return;
@@ -407,8 +452,7 @@ final class WallSession extends ChangeNotifier
         } on CollaborationIssue catch (error) {
           if (_disposed || revision != _session.quality.revision) return;
           _sentQuality = null;
-          if (!handoff &&
-              !inWindow &&
+          if (!inDeck &&
               _presentation != WallPresentation.hidden &&
               error.transient) {
             _session.quality.retry(_syncQuality);
@@ -434,12 +478,12 @@ final class WallSession extends ChangeNotifier
     notifyListeners();
     return _session.quality
         .run(() async {
-          if (_disposed || !ready || handoff || inWindow) {
+          if (_disposed || !ready || inDeck) {
             throw const CollaborationIssue('disconnected');
           }
           final revision = _session.quality.revision;
           final applied = await _requestQuality(requested);
-          if (!_disposed && !inWindow) {
+          if (!_disposed && !inDeck) {
             _session.quality.resetRetry();
             preferredQuality = requested;
             if (ready &&
@@ -465,10 +509,15 @@ final class WallSession extends ChangeNotifier
   @override
   Future<void> setVolume(int level, {bool remember = true}) async {
     final backend = collaboration;
-    if (backend == null || !allows(CollaborationCapability.audio)) return;
+    if (inDeck ||
+        _disposed ||
+        backend == null ||
+        !allows(CollaborationCapability.audio)) {
+      return;
+    }
     if (volume > 0) _lastVolume = volume;
     await backend.request(viewer, {'operation': 'volume', 'level': level});
-    if (_disposed || inWindow) return;
+    if (_disposed || inDeck) return;
     updateVolume(level, remember: remember);
   }
 
@@ -483,19 +532,23 @@ final class WallSession extends ChangeNotifier
 
   @override
   void release() {
-    if (launch.videoEnabled) _session.release();
+    if (launch.videoEnabled && localTile && !inDeck) _session.release();
   }
 
   @override
   void selectDisplay(String id) {
-    if (_disposed || handoff || inWindow) return;
+    if (_disposed || inDeck) return;
     _session.selectDisplay(id, notifyListeners);
   }
 
   void toggleControl() => setControlPaused(!controlPaused);
 
   void setControlPaused(bool paused) {
-    if (controlPaused == paused) return;
+    if (controlPaused == paused || _disposed || inDeck) return;
+    if (!paused) {
+      poll(inspectHidden: true);
+      if (!controlAvailable || !info.canInput) return;
+    }
     release();
     controlPaused = paused;
     notifyListeners();
@@ -503,7 +556,7 @@ final class WallSession extends ChangeNotifier
 
   @override
   void setScale(SurfaceScale value, {int? percent}) {
-    if (_disposed || handoff || inWindow) return;
+    if (_disposed || inDeck) return;
     release();
     scale = value;
     zoomPercent = percent;
@@ -517,7 +570,7 @@ final class WallSession extends ChangeNotifier
     zoomPercent: zoomPercent,
     liftShadows: liftShadows,
     quality: preferredQuality,
-    volume: _volumeInitialized ? volume : launch.preset.volume,
+    volume: _volumeInitialized && !inDeck ? volume : launch.preset.volume,
   );
 
   void remember() {
@@ -529,56 +582,7 @@ final class WallSession extends ChangeNotifier
         .onError<StateError>((_, _) {});
   }
 
-  Future<bool> openWindow({
-    ThemeMode Function()? appearance,
-    WorkspacePreferences? Function()? workspace,
-    Future<bool> Function(SessionWindowLaunch)? open,
-  }) async {
-    if (!launch.videoEnabled || _disposed || !ready || inWindow || handoff) {
-      return false;
-    }
-    handoff = true;
-    _session.quality.resetRetry();
-    _closedDuringHandoff = false;
-    release();
-    notifyListeners();
-    await _session.quality.settled;
-    // A viewer has one native frame callback. Deregister the wall texture
-    // before the other engine attaches its texture to the same viewer.
-    while (_textureChange != null) {
-      await _textureChange!.future;
-    }
-    await _syncTexture();
-    if (_disposed) return false;
-    _setVisible(true);
-    final detached = windowLaunch(
-      theme: appearance?.call(),
-      workspace: workspace?.call(),
-    );
-    final opened = open != null
-        ? await open(detached)
-        : await SessionWindow.open(
-            detached,
-            '邻窗 Twinsill · $label',
-            multiTab: detached.preferences.multiTabWindow,
-          );
-    if (_disposed) return opened;
-    handoff = false;
-    inWindow = opened && !_closedDuringHandoff;
-    _sentQuality = null;
-    if (inWindow) {
-      _presentation = WallPresentation.hidden;
-    } else {
-      _setVisible(_presentation != WallPresentation.hidden);
-      unawaited(_syncTexture());
-      _syncQuality();
-    }
-    notifyListeners();
-    return inWindow;
-  }
-
   SessionWindowLaunch windowLaunch({
-    int? returnedViewer,
     bool? paused,
     ThemeMode? theme,
     WorkspacePreferences? workspace,
@@ -604,7 +608,7 @@ final class WallSession extends ChangeNotifier
       windowPreferences = windowPreferences.withThemeMode(theme);
     }
     return SessionWindowLaunch(
-      viewer: returnedViewer ?? viewer,
+      viewer: viewer,
       address: launch.address,
       port: launch.port,
       origin: launch.origin,
@@ -615,37 +619,27 @@ final class WallSession extends ChangeNotifier
       identity: launch.identity ?? info.identity,
       displayName: label,
       preset: _preset,
-      fromWall: true,
+      fromWall: inWall,
       controlPaused: paused ?? controlPaused,
       syncClipboard: clipboard.enabled,
       imeModeOverride: imeModeOverride,
       connectedAt: connectedAt,
+      virtualStartup: _session.virtualStartup,
+      sourceGeneration: info.generation,
+      connectionAttempt: info.connectionAttempt,
     );
   }
 
-  void reclaimWindow({int? returnedViewer, bool? paused}) {
-    if (returnedViewer != null && returnedViewer != viewer) {
-      // The independent window may have started a new viewer after a disconnect.
-      _displayModes?.dispose();
-      _displayModes = null;
-      _viewer = returnedViewer;
-      _session.attach(viewer);
-      _initializedSharpness = false;
-      _volumeInitialized = false;
-      appliedQuality = null;
-      textureIssue = null;
-    }
-    if (paused != null) controlPaused = paused;
-    if (handoff) {
-      _closedDuringHandoff = true;
-      return;
-    }
-    handoff = false;
-    inWindow = false;
+  void removeTile() {
+    if (!localTile) return;
+    release();
+    inWall = false;
     _presentation = WallPresentation.hidden;
-    _sentQuality = null;
-    _setVisible(false);
-    notifyListeners();
+    _visible = true;
+    textureIssue = null;
+    texture = null;
+    native.preview.release(viewer);
+    _stopping = native.preview.detachTexture(viewer);
   }
 
   Future<void>? _stopping;
@@ -656,10 +650,7 @@ final class WallSession extends ChangeNotifier
     clipboard.dispose();
     _disposed = true;
     _displayModes?.dispose();
-    if (!inWindow) {
-      release();
-      _stopping = native.preview.stop(viewer);
-    }
+    removeTile();
     _session.clear();
     super.dispose();
   }

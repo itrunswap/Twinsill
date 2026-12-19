@@ -15,7 +15,7 @@ use serde_json::json;
 use tokio::{net::TcpListener, sync::watch};
 
 use crate::{
-    desktop_host::{DesktopHost, probe_capture_target, report},
+    desktop_host::{DesktopHost, FilePolicy, probe_capture_target, report},
     directory_host,
     server::{Host, serve_http},
 };
@@ -64,9 +64,24 @@ struct DirectoryReceiver {
     origin: ServerOrigin,
     allow_shell: bool,
     generation: u64,
+    enrollment: Arc<directory_host::Enrollment>,
 }
 
 impl ManagedReceivers {
+    pub(crate) fn enroll(
+        &self,
+        generation: u64,
+        origin: &str,
+        key: zeroize::Zeroizing<String>,
+    ) -> bool {
+        self.directory.as_ref().is_some_and(|receiver| {
+            let link = &receiver.value;
+            link.generation == generation
+                && link.origin.as_str() == origin
+                && link.enrollment.submit(key)
+        })
+    }
+
     pub(crate) async fn refresh_source(
         &mut self,
         desktop: &DesktopHost,
@@ -179,30 +194,21 @@ impl ManagedReceivers {
             },
         );
         let replace_share = self.share.as_ref() != Some(&share);
-        let narrowing_share = scope == FileAccessScope::ShareRoot
-            && self
-                .share
-                .as_ref()
-                .is_some_and(|(scope, _)| *scope == FileAccessScope::FullSystem);
+        let narrowing_share = scope == FileAccessScope::ShareRoot && replace_share;
         let source = request.source;
         let new_source = (self.source.as_ref() != Some(&source)).then(|| source.clone());
         let (settings, probe, share, share_issue) = tokio::task::spawn_blocking(move || {
             let target = new_source.as_deref().map(probe_capture_target);
             let mut warning = None;
             let share = if replace_share {
-                let root = match scope {
-                    FileAccessScope::ShareRoot => open_share(&share.1),
-                    FileAccessScope::FullSystem => {
-                        Root::full_system(nexdesk_platform::file_volumes())
-                            .map(|root| Some(Arc::new(root)))
-                            .map_err(|_| "file_access_scope")
-                    }
-                };
+                // A missing configured folder is never equivalent to a blank
+                // legacy preference. Mounts are opened only after approval.
+                let root = FilePolicy::managed(scope, share.1);
                 match root {
                     Ok(root) => Some(root),
                     Err(error) if !save || narrowing_share => {
                         warning = Some(error);
-                        Some(None)
+                        Some(FilePolicy::Unavailable)
                     }
                     Err(error) => return Err(error),
                 }
@@ -211,12 +217,13 @@ impl ManagedReceivers {
             };
             if save {
                 let store = Store::open().map_err(|_| "storage")?;
-                if !narrowing_share
-                    || store
-                        .desktop_preferences()
-                        .map_err(|_| "storage")?
-                        .download_root
-                        != settings.download_root
+                // An offline inbox cannot block revoking an unrelated file
+                // manager permission or changing the shared folder.
+                if store
+                    .desktop_preferences()
+                    .map_err(|_| "storage")?
+                    .download_root
+                    != settings.download_root
                 {
                     open_share(&settings.download_root).map_err(|_| "download_root")?;
                 }
@@ -248,8 +255,18 @@ impl ManagedReceivers {
                 )
             });
         }
-        desktop.configure_shared(target, share);
+        desktop.configure_shared(target, None);
+        if let Some(policy) = share {
+            desktop.configure_files(policy);
+        }
+        desktop.configure_inbox(&settings.download_root);
         desktop.configure_permissions(settings.permissions);
+        #[cfg(any(windows, target_os = "macos"))]
+        nexdesk_media::prefer_private_capture(settings.privacy_allowed & 1 != 0);
+        desktop
+            .virtual_display
+            .send_replace(settings.allow_virtual_display);
+        desktop.privacy.send_replace(settings.privacy_allowed);
         desktop.configure_approval(settings.approval_policy);
         desktop.configure_encoding(settings.video.encoding);
         if self.discovery.is_none()
@@ -292,7 +309,9 @@ impl ManagedReceivers {
             let advertised = active_lan
                 .filter(|_| !settings.lan_discovery_disabled)
                 .and_then(|lan| match lan.value {
-                    SocketAddr::V4(address) if address.ip().is_private() => Some(address),
+                    SocketAddr::V4(address) if nexdesk_core::local_ipv4(*address.ip()) => {
+                        Some(address)
+                    }
                     _ => None,
                 });
             sender.send_if_modified(|target| {
@@ -322,17 +341,19 @@ impl ManagedReceivers {
             if let Some(origin) = origin {
                 let (close, closed) = watch::channel(false);
                 let generation = request.request;
+                let enrollment = Arc::new(directory_host::Enrollment::default());
                 tokio::spawn(directory_host::run(
                     host.clone(),
                     origin.clone(),
                     closed,
-                    Some(generation),
+                    Some((generation, enrollment.clone())),
                 ));
                 self.directory = Some(Receiver {
                     value: DirectoryReceiver {
                         origin,
                         allow_shell,
                         generation,
+                        enrollment,
                     },
                     close,
                 });
@@ -414,5 +435,34 @@ mod tests {
         assert!(state["endpoint"].is_null());
         assert_eq!(state["lan_issue"], "listen");
         assert_eq!(state["generation"], 3);
+    }
+}
+
+#[cfg(test)]
+mod enrollment_tests {
+    use super::*;
+
+    #[test]
+    fn enrollment_is_one_shot_and_bound_to_active_directory() {
+        let prompt = Arc::new(directory_host::Enrollment::default());
+        let origin: ServerOrigin = "https://example.test".parse().unwrap();
+        let mut state = ManagedReceivers::default();
+        state.directory.replace(Receiver {
+            value: DirectoryReceiver {
+                origin: origin.clone(),
+                generation: 7,
+                allow_shell: false,
+                enrollment: prompt.clone(),
+            },
+            close: watch::channel(false).0,
+        });
+        let input = || zeroize::Zeroizing::new("temporary".to_string());
+        assert!(!state.enroll(7, origin.as_str(), input()));
+        let mut response = prompt.prompt();
+        assert!(!state.enroll(6, origin.as_str(), input()));
+        assert!(!state.enroll(7, "https://other.test", input()));
+        assert!(state.enroll(7, origin.as_str(), input()));
+        assert!(!state.enroll(7, origin.as_str(), input()));
+        assert_eq!(response.try_recv().unwrap().as_str(), "temporary");
     }
 }

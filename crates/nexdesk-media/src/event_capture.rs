@@ -37,6 +37,17 @@ struct RawFrame {
     backend: u32,
 }
 
+pub fn prefer_private_capture(enabled: bool) {
+    // SAFETY: This only sets a process-local atomic flag for future streams.
+    unsafe { nexdesk_prefer_private_capture(enabled.into()) }
+}
+
+#[cfg(target_os = "macos")]
+pub fn private_capture_ready() -> bool {
+    // SAFETY: Read-only query of the active stream counters.
+    unsafe { nexdesk_private_capture_ready() == 1 }
+}
+
 #[cfg(any(target_os = "windows", feature = "webrtc"))]
 impl RawFrame {
     fn capture_backend(self) -> Option<&'static str> {
@@ -50,6 +61,9 @@ impl RawFrame {
     }
 }
 unsafe extern "C" {
+    fn nexdesk_prefer_private_capture(enabled: i32);
+    #[cfg(target_os = "macos")]
+    fn nexdesk_private_capture_ready() -> i32;
     #[cfg(any(target_os = "windows", feature = "webrtc"))]
     fn nexdesk_capture_open(kind: u32, id: u64, cursor: u32) -> *mut c_void;
     #[cfg(any(target_os = "windows", feature = "webrtc"))]
@@ -260,6 +274,8 @@ fn run_visible(
     let mut clock = FrameClock::new(Instant::now());
     let mut revision = settings.revision.load(Relaxed);
     let mut startup = Instant::now();
+    #[cfg(target_os = "macos")]
+    let mut rate = macos_capture::StreamRate::new(startup);
     loop {
         // Cap active motion at the requested frame rate. After idle this wait is zero.
         let fixed_fps = settings.fixed_fps.load(Relaxed);
@@ -267,6 +283,9 @@ fn run_visible(
             return None;
         }
         let now = Instant::now();
+        let fps = settings.fps.load(Relaxed);
+        #[cfg(target_os = "macos")]
+        let fps = rate.update(capture.0, fps, now);
         let timeout_ms = if cached.is_some() && fixed_fps {
             // The pacing wait above already reached the next frame slot.
             // Check for a new native frame without waiting past that slot.
@@ -331,7 +350,7 @@ fn run_visible(
             deliver(Ok(frame));
         }
         revision = next_revision;
-        clock.submitted(now, changed, settings.fps.load(Relaxed), fixed_fps);
+        clock.submitted(now, changed, fps, fixed_fps);
     }
 }
 
@@ -376,7 +395,7 @@ mod tests {
     fn late_wakeups_do_not_reduce_fixed_rate_or_replay_missed_slots() {
         let start = Instant::now();
         let mut clock = FrameClock::new(start);
-        for fps in [60, 100] {
+        for fps in [60, 100, 120] {
             let start = clock.next;
             let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
             clock.submitted(start, true, fps, true);

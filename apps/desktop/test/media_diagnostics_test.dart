@@ -21,6 +21,63 @@ import '../test_support/session_menu_fixture.dart'
     show menuLocalSystem, menuRemoteSystem;
 
 void main() {
+  test('native ICE stages export only the allowed category', () {
+    for (final entry in const {
+      'local_gather_failed': 'ice_gather',
+      'ice_failed': 'ice_connect',
+      'ice_receive_closed': 'ice_transport',
+      'ice_send_closed': 'ice_transport',
+      'ice_failed private': null,
+      'unknown': null,
+    }.entries) {
+      final report = SessionMediaReport.fromNative({
+        'native_diagnostic': {'code': entry.key, 'detail': 'private'},
+        'session': {
+          'media': {'reliable_unacked_ms': 15},
+        },
+      }, ended: true);
+      expect(report?.toJson(), {
+        'ended': true,
+        'reliable_unacked_ms': 15,
+        'failure_stage': ?entry.value,
+      });
+    }
+  });
+
+  test('timings and failure stages do not disclose native details', () {
+    final report = SessionMediaReport.fromNative({
+      'timings': {
+        'first_frame_ms': 920,
+        'source_switch_ms': 33,
+        'display': 'private',
+      },
+      'native_diagnostic': {
+        'code': 'actor_reliable_timeout',
+        'detail': 'private',
+      },
+      'session': {
+        'media': {'reliable_unacked_ms': 1200},
+      },
+    }, ended: true);
+    expect(report?.toJson(), {
+      'ended': true,
+      'first_frame_ms': 920,
+      'source_switch_ms': 33,
+      'failure_stage': 'transport',
+      'reliable_unacked_ms': 1200,
+    });
+    expect(
+      SessionMediaReport.fromNative({
+        'timings': {'first_frame_ms': -1, 'source_switch_ms': 3600001},
+        'native_diagnostic': {'code': 'private'},
+        'session': {
+          'media': {'reliable_unacked_ms': 30001},
+        },
+      }, ended: false),
+      isNull,
+    );
+  });
+
   test('exports the transport engine from session media', () {
     final report = SessionMediaReport.fromNative({
       'transport_engine': 'webrtc',
@@ -280,6 +337,33 @@ void main() {
     },
   );
 
+  test('native control availability is distinct from the granted controls', () {
+    final allowed = DesktopInfo.fromJson({'can_request_control': true});
+    final blocked = DesktopInfo.fromJson({'can_request_control': false});
+    expect(allowed.canInput, isFalse);
+    expect(allowed.canRequestControl, isTrue);
+    expect(allowed.matches(blocked), isFalse);
+    expect(blocked.inputRestriction, isNotNull);
+    for (final reason in [
+      'input_disabled',
+      'input_view_only',
+      'input_unavailable',
+      'input_requires_screen',
+    ]) {
+      final session = _DiagnosticSession(canInput: false)
+        ..info = DesktopInfo.fromJson({
+          'desktop': {'notice': reason},
+        });
+      expect(session.controlAction(true), SessionControlAction.view);
+      expect(session.canRequestControl, isFalse);
+    }
+    final session = _DiagnosticSession(canInput: false)..info = allowed;
+    expect(session.controlAction(true), SessionControlAction.request);
+    expect(session.canRequestControl, isTrue);
+    session.switchingDisplay = true;
+    expect(session.canRequestControl, isFalse);
+  });
+
   testWidgets('security reflects active grants and uses real session actions', (
     tester,
   ) async {
@@ -299,18 +383,17 @@ void main() {
         findsOneWidget,
       );
     }
-    Finder toggle(String label) => find.byWidgetPredicate(
-      (widget) => widget is NdSwitch && widget.label == label,
-    );
-    await tester.tap(toggle('允许键鼠控制'));
-    await tester.pumpAndSettle();
-    expect(tester.widget<NdSwitch>(toggle('允许键鼠控制')).value, isFalse);
+    await _tap(tester, '暂停操作');
+    expect(find.text('键鼠控制 · 操作已暂停'), findsOneWidget);
+    await _tap(tester, '恢复操作');
+    expect(find.text('键鼠控制 · 可控制'), findsOneWidget);
+    expect(session.collaboration.controlRequests, 0);
     await _tap(tester, '已外放');
     expect(session.volume, 0);
     await _tap(tester, '已静音');
     expect(session.volume, 45);
     expect(find.text('真彩 4:4:4'), findsNothing);
-    expect(find.text('移入屏幕墙监看'), findsNothing);
+    expect(find.text('在屏幕墙中显示'), findsNothing);
     expect(find.byTooltip('被控端版本不支持会话锁屏。'), findsOneWidget);
     expect(session.collaboration.diagnosticCalls, 0);
     expect(tester.takeException(), isNull);
@@ -327,14 +410,50 @@ void main() {
     await _showPopovers(tester, session);
     await _tap(tester, '打开安全状态');
     expect(find.text('DTLS / SRTP 已加密'), findsOneWidget);
-    expect(find.text('移入屏幕墙监看'), findsNothing);
+    expect(find.text('在屏幕墙中显示'), findsNothing);
     expect(find.byTooltip('需要被控端授予键鼠控制权限。'), findsOneWidget);
     final lock = tester.widget<NdSwitch>(
       find.byKey(const ValueKey('session-lock-on-disconnect')),
     );
     expect(lock.onChanged, isNull);
     await _tap(tester, '申请控制');
+    expect(find.textContaining('画面会暂时中断'), findsOneWidget);
+    expect(session.collaboration.controlRequests, 0);
+    await _tap(tester, '继续观看');
+    expect(session.collaboration.controlRequests, 0);
+    await _tap(tester, '申请控制');
+    await _tap(tester, '确认申请');
     expect(session.collaboration.controlRequests, 1);
+  });
+
+  testWidgets('approval changes while confirming invalidate control requests', (
+    tester,
+  ) async {
+    final session = _DiagnosticSession(canInput: false);
+    await _showPopovers(tester, session);
+    await _tap(tester, '打开安全状态');
+    await _tap(tester, '申请控制');
+    session.info = const DesktopInfo(
+      canRequestControl: false,
+      notice: 'input_disabled',
+    );
+    await _tap(tester, '确认申请');
+    expect(session.collaboration.controlRequests, 0);
+  });
+
+  testWidgets('restricted sessions show the reason without a control action', (
+    tester,
+  ) async {
+    final session = _DiagnosticSession(canInput: false)
+      ..info = const DesktopInfo(
+        canRequestControl: false,
+        notice: 'input_unavailable',
+      );
+    await _showPopovers(tester, session);
+    await _tap(tester, '打开安全状态');
+    expect(find.text('对方电脑暂时无法接受键鼠操作'), findsOneWidget);
+    expect(find.text('申请控制'), findsNothing);
+    expect(find.text('恢复操作'), findsNothing);
   });
 
   testWidgets('network diagnostics updates the Native UDP FEC count', (
@@ -468,6 +587,8 @@ class _DiagnosticSession extends Fake implements SessionDisplayController {
   final ready = true;
   @override
   final displayAvailable = true;
+  @override
+  bool switchingDisplay = false;
   @override
   final measurements = SurfaceMeasurements();
   @override

@@ -4,12 +4,14 @@ description = "Twinsill LAN session establishment, authentication and signaling"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [features]
 default = ["native", "webrtc"]
 webrtc = ["native", "nexdesk-media/webrtc"]
-native = ["dep:log", "dep:nexdesk-directory", "dep:nexdesk-media", "dep:nexdesk-platform", "dep:nexdesk-transport", "dep:reqwest", "dep:tokio", "dep:webrtc-ice", "dep:webrtc-util"]
+preferences = ["dep:nexdesk-media"]
+native = ["preferences", "dep:log", "dep:nexdesk-directory", "dep:nexdesk-platform", "dep:nexdesk-transport", "dep:reqwest", "dep:tokio", "dep:webrtc-ice", "dep:webrtc-util"]
 browser = ["ring/wasm32_unknown_unknown_js"]
 
 [dependencies]

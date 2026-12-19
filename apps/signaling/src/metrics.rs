@@ -83,11 +83,17 @@ pub(crate) async fn start(service: Arc<Service>) -> io::Result<Option<SocketAddr
     }
     let listener = tokio::net::TcpListener::bind(listen).await?;
     let address = listener.local_addr()?;
+    let mut shutdown = service.shutdown.subscribe();
     let app = Router::new()
         .route("/metrics", get(scrape))
         .with_state(service);
     tokio::spawn(async move {
-        if let Err(error) = axum::serve(listener, app).await {
+        if let Err(error) = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown.wait_for(|stop| *stop).await;
+            })
+            .await
+        {
             eprintln!(
                 "{}",
                 serde_json::json!({"event":"metrics_error","kind":format!("{:?}", error.kind())})

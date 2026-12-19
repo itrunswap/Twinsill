@@ -24,6 +24,7 @@ import '../session/session_file_overlay.dart';
 import '../session/session_popovers.dart';
 import 'native_collaboration.dart';
 import 'native_desktop.dart';
+import 'remote_modifiers.dart';
 import 'remote_surface.dart';
 import 'session_status.dart';
 import 'session_tools.dart';
@@ -57,14 +58,12 @@ final class SessionDeckTab extends ChangeNotifier {
     required this.popovers,
     required this.fullscreen,
     required this.setFullscreen,
-    required this.requestClose,
     required this.onRemoved,
   });
 
   final SessionPopoverController popovers;
   final ValueListenable<bool> fullscreen;
   final Future<void> Function(bool) setFullscreen;
-  final Future<void> Function() requestClose;
   final VoidCallback onRemoved;
   _LanSessionScreenState? _screen;
   bool _active = false;
@@ -95,8 +94,8 @@ final class SessionDeckTab extends ChangeNotifier {
         screen._sessionShortcutFor(key, modifiers) != null;
   }
 
-  VoidCallback? get dock => switch (_screen) {
-    final screen? when screen._canDock => screen._dockToWall,
+  VoidCallback? get pinToWall => switch (_screen) {
+    final screen? when screen._canPin => screen._pinToWall,
     _ => null,
   };
 
@@ -174,7 +173,6 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   VideoQuality? _applied;
   ToolbarState get _toolbar => _session.toolbar;
   late SessionDisplayModes _modes;
-  String? _checkedDisplay;
   bool get _switching => _session.switchingDisplay;
   late SurfaceScale _scale =
       SurfaceScale.values[widget.launch.preset.scale?.clamp(
@@ -207,12 +205,13 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   @override
   late RemoteImeMode? imeModeOverride = widget.launch.imeModeOverride;
   late bool _controlPaused = widget.launch.controlPaused;
-  late bool _ownsViewer = !widget.launch.fromWall;
   bool _appVisible = true, _appFocused = true;
   bool get _active => widget.deckTab?._active ?? true;
   bool get _videoVisible => _active && _appVisible;
   bool _confirmingClose = false;
   bool _closing = false;
+  bool _pinning = false;
+  static const _transitionTimeout = Duration(seconds: 3);
   bool _restoreFocus = false;
   ModalRoute<dynamic>? _route;
   bool get _acceptsInput =>
@@ -261,8 +260,8 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     }
   }
 
-  bool get _canDock =>
-      !_closing && widget.launch.fromWall && _ownsViewer && _texture != null;
+  bool get _canPin =>
+      !_closing && !_pinning && _viewer != null && _texture != null;
 
   @override
   void initState() {
@@ -290,6 +289,8 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     _session.attach(
       widget.launch.viewer,
       connectedAt: widget.launch.connectedAt,
+      virtualStartup: widget.launch.virtualStartup,
+      connectionAttempt: widget.launch.connectionAttempt,
     );
     _startModes();
     unawaited(_attach(widget.launch.viewer));
@@ -405,7 +406,6 @@ class _LanSessionScreenState extends State<LanSessionScreen>
       });
       return;
     }
-    _ownsViewer = true;
     setState(() {
       _viewer = id;
       _issue = null;
@@ -418,7 +418,6 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   }
 
   void _startModes() {
-    _checkedDisplay = null;
     _modes = SessionDisplayModes(this)..addListener(_modesChanged);
   }
 
@@ -427,11 +426,12 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   }
 
   Future<void> _attach(int id) async {
+    final preview = widget.native.preview;
     final initial = _preferences.get<int>('sharpness') ?? 100;
     if (!widget.launch.fromWall && initial != 100) setSharpness(initial);
-    widget.native.preview.setVideoVisible(id, _videoVisible);
+    preview.setVideoVisible(id, _videoVisible);
     try {
-      final texture = await widget.native.preview.attachTexture(
+      final texture = await preview.attachTexture(
         id,
         accelerated: _preferences.enabled(
           'accelerated_rendering',
@@ -444,14 +444,13 @@ class _LanSessionScreenState extends State<LanSessionScreen>
         },
       );
       if (!mounted || _viewer != id) {
-        await widget.native.preview.detachTexture(id);
+        await preview.detachTexture(id);
         return;
       }
       if (texture == null) {
         _attachmentFailed('无法创建远控视频纹理。');
         return;
       }
-      _ownsViewer = true;
       setState(() => _texture = texture);
       _requestRemoteFocus();
       _notifyDeck();
@@ -479,12 +478,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   }
 
   void _attachmentFailed(String issue) {
-    final adopted = _ownsViewer;
-    if (adopted) {
-      unawaited(_stop(issue));
-    } else {
-      unawaited(_finishClose(issue));
-    }
+    unawaited(_finishClose(issue: issue));
   }
 
   void _pollSession(int id) {
@@ -496,19 +490,20 @@ class _LanSessionScreenState extends State<LanSessionScreen>
 
   void _refresh(int id) {
     if (_viewer != id) return;
-    final wasReadOnly = _session.ready && !_info.canInput;
     final update = _session.refresh(
+      autoVirtualDisplay: !_controlPaused && _preferences.autoVirtualDisplay,
       enableDefaultLock: _preferences.lockRemoteOnDisconnect,
     );
     if (update.reconnecting) {
       _resetQualityDefaults();
       _applied = null;
-      _modes.leaveView();
-      _checkedDisplay = null;
+      _modes.newConnection();
     }
     if (_session.issue case final error?) {
       if (_frames.status == 14) _canUseSaved = false;
-      unawaited(_stop(error));
+      // The home engine removes every view of a terminal session.
+      unawaited(SessionWindow.viewerEnded(id));
+      unawaited(_stop(issue: error));
       return;
     }
     if (_session.ready) {
@@ -521,18 +516,14 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     }
     if (update.releaseInput) _release();
     if (update.changed) {
-      setState(() {
-        if (wasReadOnly && _info.canInput) _controlPaused = false;
-      });
+      setState(() {});
       _notifyDeck();
     }
-    if (_active &&
-        _modes.supported &&
-        !_modes.busy &&
-        _modes.preview == null &&
-        _checkedDisplay != _info.selected) {
-      _checkedDisplay = _info.selected;
-      unawaited(_modes.load(autoMatch: View.of(context).display.size));
+    if (_active) {
+      _modes.checkStartup(
+        View.of(context).display.size,
+        defer: _session.deferPhysicalPreset,
+      );
     }
   }
 
@@ -582,13 +573,18 @@ class _LanSessionScreenState extends State<LanSessionScreen>
               _qualityDefaultsDone = true;
               _applied = applied;
             });
-            if (!applied.matches(quality)) {
+            if (!quality.accepts(applied)) {
               NdToastOverlay.show(context, '被控端只应用了部分画质设置。');
             }
           })
           .onError<CollaborationIssue>((error, _) {
             if (!mounted || !current()) return;
-            if (error.transient && _session.quality.retry(() {}, limit: 3)) {
+            if (error.transient &&
+                _session.quality.retry(() {
+                  if (mounted && current() && _session.ready) {
+                    _applySessionDefaults(viewer, _toolbar);
+                  }
+                }, limit: 3)) {
               return;
             }
             _qualityDefaultsDone = true;
@@ -648,7 +644,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     return showConnectionPrompt(context, data, passwordPolicy: _passwords);
   }
 
-  Future<void> _stop([String? issue]) async {
+  Future<void> _stop({String? issue, bool disconnect = false}) async {
     if (widget.deckTab == null) _popovers.closeAll();
     _resetQualityDefaults();
     if (_viewer != null) {
@@ -660,7 +656,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     if (widget.deckTab == null && _full && !_closing) {
       unawaited(_fullscreen(false));
     }
-    final viewer = _ownsViewer ? _viewer : null;
+    final viewer = _viewer;
     setState(() {
       _viewer = null;
       _texture = null;
@@ -670,14 +666,23 @@ class _LanSessionScreenState extends State<LanSessionScreen>
       _menuOpen = false;
     });
     _notifyDeck();
-    if (viewer != null) await widget.native.preview.stop(viewer);
+    if (viewer != null) {
+      if (disconnect) {
+        widget.native.preview.forceDisconnect(viewer);
+        unawaited(SessionWindow.viewerEnded(viewer));
+      } else {
+        widget.native.preview.release(viewer);
+      }
+      await widget.native.preview.detachTexture(viewer);
+    }
   }
 
-  Future<void> _requestClose() =>
-      widget.deckTab?.requestClose() ?? _confirmClose();
-
-  Future<void> _confirmClose({bool confirmed = false}) async {
-    if (_confirmingClose || _closing) return;
+  Future<void> _confirmClose({
+    bool confirmed = false,
+    bool disconnect = false,
+  }) async {
+    if (_confirmingClose && !confirmed) return;
+    if (_closing) return;
     _confirmingClose = true;
     _focus.unfocus();
     _release();
@@ -690,23 +695,41 @@ class _LanSessionScreenState extends State<LanSessionScreen>
                 byId: widget.launch.origin != null,
               ) ==
               null) {
-        final confirmed = await confirmSessionEnd(context, _targetLabel);
-        if (!mounted || confirmed != true) return;
+        final agreed = await confirmSessionEnd(
+          context,
+          _targetLabel,
+          closingView: !disconnect,
+        );
+        if (!mounted || agreed != true || _closing || _viewer != viewer) return;
       }
-      await _finishClose();
+      await _finishClose(disconnect: disconnect);
     } finally {
       _confirmingClose = false;
     }
   }
 
-  Future<void> _finishClose([String? issue]) async {
+  Future<void> _finishClose({String? issue, bool disconnect = false}) async {
+    if (_closing) return;
     _closing = true;
-    await _stop(issue);
+    try {
+      await _stop(
+        issue: issue,
+        disconnect: disconnect,
+      ).timeout(_transitionTimeout);
+    } catch (_) {
+      // The reference was released synchronously. The runner may be exiting.
+    }
     if (!mounted) return;
     final tab = widget.deckTab;
-    final closed = tab == null
-        ? await SessionWindow.close()
-        : await SessionWindow.tabClosed(launch.viewer);
+    var closed = false;
+    try {
+      final close = tab == null
+          ? SessionWindow.close()
+          : SessionWindow.tabClosed(launch.viewer);
+      closed = await close.timeout(_transitionTimeout);
+    } catch (_) {
+      // Leave the close action available for a retry.
+    }
     if (!mounted) return;
     if (closed) {
       tab?.onRemoved();
@@ -717,54 +740,18 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     }
   }
 
-  Future<void> _dockToWall() async {
-    final viewer = _viewer;
-    if (viewer == null || !_canDock || _closing || _confirmingClose) return;
-    setState(() {
-      _closing = true;
-      _menuOpen = false;
-    });
-    _focus.unfocus();
-    _release();
-    _poller.stop();
-    _resetQualityDefaults(confirmed: _qualityDefaultsDone);
-    _modes.removeListener(_modesChanged);
-    _modes.leaveView();
-    await _fullscreenChange;
-    if (!mounted) return;
-    if (_full && _active) await _fullscreen(false);
-    if (!mounted) return;
-    final tab = widget.deckTab;
-    // Even a standalone engine stays alive until the destination accepts.
-    widget.native.preview.setVideoVisible(viewer, false);
-    setState(() => _texture = null);
-    await widget.native.preview.detachTexture(viewer);
-    if (!mounted) return;
-    _ownsViewer = false;
-    final docked = tab == null
-        ? await SessionWindow.close(
-            returnViewer: viewer,
-            controlPaused: _controlPaused,
-            syncClipboard: clipboard.enabled,
-            imeModeOverride: imeModeOverride,
-          )
-        : await SessionWindow.dockTab(
-            launch.viewer,
-            viewer,
-            _controlPaused,
-            syncClipboard: clipboard.enabled,
-            imeModeOverride: imeModeOverride,
-          );
-    if (!mounted) return;
-    if (docked) {
-      tab?.onRemoved();
-      return;
+  Future<void> _pinToWall() async {
+    final id = _viewer;
+    if (id == null || !_canPin || _confirmingClose) return;
+    _pinning = true;
+    try {
+      final shown = await SessionWindow.pinToWall(id);
+      if (!shown && mounted && _viewer == id && !_closing) {
+        NdToastOverlay.show(context, '未能在屏幕墙中显示，当前远控不受影响。');
+      }
+    } finally {
+      _pinning = false;
     }
-    _ownsViewer = true;
-    _modes.addListener(_modesChanged);
-    setState(() => _closing = false);
-    NdToastOverlay.show(context, '无法移入屏幕墙，远程会话仍在此窗口中。');
-    await _attach(viewer);
   }
 
   void _selectDisplay(String? display) {
@@ -785,29 +772,17 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     if (viewer == null || !canControl) {
       return;
     }
-    for (final key in keys) {
-      if (!widget.native.send(
+    final sent = sendRemoteChord(
+      keys,
+      (key, down) => widget.native.send(
         viewer,
         DesktopAction.key,
         generation: _info.generation,
         code: key,
-        down: true,
-      )) {
-        _release();
-        return;
-      }
-    }
-    for (final key in keys.reversed) {
-      if (!widget.native.send(
-        viewer,
-        DesktopAction.key,
-        generation: _info.generation,
-        code: key,
-      )) {
-        _release();
-        return;
-      }
-    }
+        down: down,
+      ),
+    );
+    if (!sent) _release();
   }
 
   Future<void> _fullscreen(bool enabled, {bool remember = false}) =>
@@ -864,8 +839,9 @@ class _LanSessionScreenState extends State<LanSessionScreen>
         widget.native.preview.setFullscreen(false).catchError((Object _) {}),
       );
     }
-    if (_viewer case final viewer? when _ownsViewer) {
-      unawaited(widget.native.preview.stop(viewer));
+    if (_viewer case final viewer?) {
+      widget.native.preview.release(viewer);
+      unawaited(widget.native.preview.detachTexture(viewer));
     }
     _focus.dispose();
     if (widget.transfers == null) _transfers.dispose();
@@ -881,17 +857,6 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     if (!_active) return const SizedBox.expand();
     final viewer = _viewer;
     final texture = _texture;
-    if (_closing && viewer != null && texture == null) {
-      return const ColoredBox(
-        color: NexDeskPalette.videoBackdrop,
-        child: Center(
-          child: Text(
-            '正在移交会话…',
-            style: TextStyle(color: NexDeskPalette.glassText),
-          ),
-        ),
-      );
-    }
     final active = _frames.status == 2;
     return TransferScope(
       center: _transfers,
@@ -908,16 +873,12 @@ class _LanSessionScreenState extends State<LanSessionScreen>
                   child: SessionDisplayMenu(
                     session: this,
                     modes: _modes,
-                    independentWindow: true,
-                    windowChromeHeight: widget.deckTab != null && !_full
-                        ? SessionWindow.deckTitleBarHeight
-                        : 0,
                     onOpenChanged: _setMenu,
                     layout: (context, _, displayBranch) {
                       final surface = active && texture != null
                           ? _surface(viewer, texture)
                           : _waiting(viewer);
-                      final dock = _canDock ? _dockToWall : null;
+                      final pin = _canPin ? _pinToWall : null;
                       return Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
@@ -940,9 +901,9 @@ class _LanSessionScreenState extends State<LanSessionScreen>
                                   onFullscreen: _toggleFullscreen,
                                   onKeys: _shortcut,
                                   onImeChanged: _changeIme,
-                                  onEnd: _requestClose,
+                                  onEnd: () => _confirmClose(disconnect: true),
                                   onToggleControl: _toggleControl,
-                                  onDockToWall: dock,
+                                  onPinToWall: pin,
                                   surface: surface,
                                 ),
                               ),
@@ -977,9 +938,22 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   }
 
   void _toggleControl() {
+    final id = _viewer;
+    if (id == null || !_active || !controlAvailable || !_info.canInput) return;
+    if (_controlPaused) {
+      _refresh(id);
+      if (_viewer != id ||
+          !controlAvailable ||
+          !_info.canInput ||
+          _modes.busy ||
+          _modes.preview != null) {
+        return;
+      }
+    }
     _release();
     setState(() => _controlPaused = !_controlPaused);
     _notifyDeck();
+    if (!_controlPaused) _requestRemoteFocus();
   }
 
   void _setMenu(bool open) {
@@ -1002,7 +976,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
       SessionShortcut.fullscreen,
       SessionShortcut.windowsSecurity,
       SessionShortcut.nextDisplay,
-      if (_canDock) SessionShortcut.wall,
+      if (_canPin) SessionShortcut.wall,
     ]) {
       final binding = _preferences.shortcut(action);
       if (binding.modifiers == modifiers && binding.key == key.keyId) {
@@ -1045,7 +1019,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
           );
         }
       case SessionShortcut.wall:
-        unawaited(_dockToWall());
+        unawaited(_pinToWall());
       case SessionShortcut.synchronize:
         break;
     }
@@ -1057,6 +1031,8 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     final notice =
         _switching ||
         _info.mediaInterrupted ||
+        !_info.canInput ||
+        _controlPaused ||
         const {
           'display_changed',
           'capture_unavailable',
@@ -1131,8 +1107,8 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     bool down = false,
     String display = '',
   }) =>
-      (!_closing || _ownsViewer) &&
-      (action == DesktopAction.release || _acceptsInput && _appFocused) &&
+      (action == DesktopAction.release ||
+          viewer == _viewer && _acceptsInput && _appFocused && canControl) &&
       widget.native.send(
         viewer,
         action,
@@ -1344,9 +1320,9 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     2 when _switching => '正在切换显示器…',
     2 when _info.notice == 'display_changed' => '显示器发生变化，已切换到可用来源',
     2 when _info.notice == 'capture_unavailable' => '无法切换到该显示器',
-    2 when _info.notice == 'input_unavailable' => '系统拒绝了键鼠权限，当前仅观看',
-    2 when _info.canInput && _controlPaused => '已连接 · 控制已暂停',
-    2 => _info.canInput ? '已连接 · 可控制' : '已连接 · 仅观看',
+    2 when !_info.canInput && _info.inputRestriction != null =>
+      '仅观看 · ${_info.inputRestriction}',
+    2 => '已连接 · ${controlAction(_controlPaused).status}',
     _ => sessionProgress(_frames.status),
   };
 

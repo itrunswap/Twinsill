@@ -1,11 +1,13 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../session/cascading_menu.dart';
 import '../session/session_display_controller.dart';
 import '../session/session_file_overlay.dart';
+import '../session/virtual_display.dart';
 import '../settings/workspace_preferences.dart';
 import '../ui/components/nd_components.dart';
 import 'clipboard_transfer.dart';
@@ -69,9 +71,8 @@ class SessionToolActions {
     await showSessionTerminal(context, arguments);
   }
 
-  bool get hasFiles =>
-      session.allows(CollaborationCapability.fileRead) ||
-      session.allows(CollaborationCapability.fileWrite);
+  bool get hasFiles => session.hasFileGrant;
+  bool get canOpenFileManager => session.canOpenFileManager;
   bool get canType => session.canLocalIme;
 
   // Only physical input is synchronized. Recheck before each queued text
@@ -107,6 +108,12 @@ class SessionToolActions {
         NdMenuItem(
           '使用被控端输入法',
           selected: !local,
+          hint:
+              !syncing &&
+                  defaultTargetPlatform == TargetPlatform.windows &&
+                  session.info.remoteOs == 'macOS'
+              ? 'Caps Lock 按原键发送，切换输入法可使用下方菜单'
+              : null,
           onPressed: syncing ? null : () => onChanged(RemoteImeMode.remote),
         ),
         NdMenuItem(
@@ -240,10 +247,13 @@ class SessionToolActions {
         ],
         if (granted &&
             session.info.clipboardMediaSupported &&
-            session.allows(CollaborationCapability.fileRead))
+            (session.canReceiveCopiedFiles ||
+                session.allows(CollaborationCapability.fileRead)))
           NdMenuItem(
             '取回远端剪贴板文件',
-            hint: '仅限共享范围，确认后下载',
+            hint: session.canReceiveCopiedFiles
+                ? '保存到本机收件目录，同名保留两份'
+                : '仅限共享范围，确认后下载',
             onPressed: !syncing && session.canControl
                 ? () => _run(
                     (_, _) => session.clipboard.download(
@@ -334,7 +344,7 @@ class SessionToolActions {
   });
 
   void files() {
-    if (context.mounted && hasFiles) {
+    if (context.mounted && canOpenFileManager) {
       unawaited(requestSessionFiles(context, session));
     }
   }
@@ -355,9 +365,125 @@ class SessionToolActions {
     }
   }
 
+  ({SessionControlAction action, VoidCallback? onPressed, String? hint})
+  controlButton(bool paused, VoidCallback toggle) {
+    final action = session.controlAction(paused);
+    final VoidCallback? onPressed = !session.controlAvailable
+        ? null
+        : switch (action) {
+            SessionControlAction.view => null,
+            SessionControlAction.request => requestControl,
+            _ => toggle,
+          };
+    return (
+      action: action,
+      onPressed: onPressed,
+      hint: switch (action) {
+        SessionControlAction.view => session.info.inputRestriction,
+        SessionControlAction.request => '需要重新连接，观看可能中断',
+        _ => null,
+      },
+    );
+  }
+
+  static final _controlRequests = <(SessionDisplayController, int)>{};
+
   Future<void> requestControl() => _run((backend, viewer) async {
-    await backend.request(viewer, {'operation': 'request_control'});
+    final key = (session, viewer);
+    if (!session.canRequestControl || !_controlRequests.add(key)) return;
+    final connectedAt = session.connectedAt;
+    try {
+      final confirmed = await NdModal.show<bool>(
+        context,
+        builder: (context) => NdModal(
+          title: '申请键鼠控制？',
+          actions: [
+            NdButton(
+              variant: NdButtonVariant.ghost,
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('继续观看'),
+            ),
+            NdButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('确认申请'),
+            ),
+          ],
+          child: Text(
+            '将重新连接「${session.launch.label}」并申请键鼠控制，画面会暂时中断。如果对方拒绝或确认超时，当前观看将结束。',
+          ),
+        ),
+      );
+      if (!context.mounted ||
+          confirmed != true ||
+          session.viewer != viewer ||
+          session.connectedAt != connectedAt ||
+          !identical(backend, session.collaboration) ||
+          !session.canRequestControl) {
+        return;
+      }
+      await backend.request(viewer, {'operation': 'request_control'});
+    } finally {
+      _controlRequests.remove(key);
+    }
   });
+
+  bool get canSetVirtualDisplay =>
+      session.displayAvailable &&
+      session.allows(CollaborationCapability.display) &&
+      session.collaboration != null &&
+      session.canControl &&
+      session.info.canInput &&
+      !session.switchingDisplay &&
+      !session.info.mediaInterrupted &&
+      session.info.virtualDisplaySupported == true;
+
+  Future<void> setVirtualDisplay(bool enabled) => _run((backend, viewer) async {
+    if (!canSetVirtualDisplay ||
+        enabled == (session.info.virtualDisplayActive != null)) {
+      return;
+    }
+    try {
+      await backend.setVirtualDisplay(
+        viewer,
+        enabled ? virtualDisplaySpec(View.of(context)) : null,
+      );
+    } on CollaborationIssue catch (error) {
+      if (error.code == 'unavailable') {
+        throw const CollaborationIssue('virtual_display_unavailable');
+      }
+      rethrow;
+    }
+  });
+
+  String? privacyHint(PrivacyFeature feature) {
+    final info = session.info;
+    final bits = info.privacyCapabilities;
+    if (bits == null) return '被控端未声明隐私控制能力，请检查版本。';
+    if (!info.canInput || !session.canControl) return '需要已启用的键鼠控制权限。';
+    if (!session.displayAvailable || session.collaboration == null) {
+      return '当前会话不可用。';
+    }
+    if (bits & feature.bit != 0) return null;
+    if (info.remoteOs == 'Linux') return 'Linux 被控端暂不支持隐私控制。';
+    return switch (feature) {
+      PrivacyFeature.blockLocalInput => '无法保证本机退出热键可用，暂不支持禁用键鼠。',
+      PrivacyFeature.privacyScreen => '被控端未允许，或当前采集方式无法排除遮罩。',
+      PrivacyFeature.localMute => '被控端未允许，或系统不支持本地静音。',
+    };
+  }
+
+  Future<void> setPrivacyControl(PrivacyFeature feature, bool enabled) =>
+      _run((backend, viewer) async {
+        if (privacyHint(feature) != null) return;
+        try {
+          await backend.setPrivacyControl(viewer, feature, enabled);
+        } on CollaborationIssue catch (error) {
+          if (error.code == 'unavailable') {
+            throw const CollaborationIssue('privacy_unavailable');
+          }
+          rethrow;
+        }
+      });
 
   String? get lockOnDisconnectHint => !session.info.sessionSecuritySupported
       ? '被控端版本不支持会话锁屏。'
@@ -431,26 +557,33 @@ class SessionToolActions {
   });
 }
 
-Future<bool?> confirmSessionEnd(BuildContext context, String label) =>
-    NdModal.show<bool>(
-      context,
-      builder: (context) => NdModal(
-        title: '断开远程连接？',
-        actions: [
-          NdButton(
-            variant: NdButtonVariant.ghost,
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('继续会话'),
-          ),
-          NdButton(
-            variant: NdButtonVariant.danger,
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('断开连接'),
-          ),
-        ],
-        child: Text('将结束与 $label 的当前会话。'),
+Future<bool?> confirmSessionEnd(
+  BuildContext context,
+  String label, {
+  bool closingView = false,
+}) => NdModal.show<bool>(
+  context,
+  builder: (context) => NdModal(
+    title: closingView ? '关闭远控标签？' : '断开远程连接？',
+    actions: [
+      NdButton(
+        variant: NdButtonVariant.ghost,
+        onPressed: () => Navigator.pop(context, false),
+        child: const Text('继续会话'),
       ),
-    );
+      NdButton(
+        variant: NdButtonVariant.danger,
+        onPressed: () => Navigator.pop(context, true),
+        child: Text(closingView ? '关闭标签' : '断开连接'),
+      ),
+    ],
+    child: Text(
+      closingView
+          ? '关闭 $label 的远控标签。若屏幕墙仍在监看，连接会保留。'
+          : '将结束与 $label 的连接，并关闭此设备的所有远控和监看视图。',
+    ),
+  ),
+);
 
 class _CommittedText extends StatefulWidget {
   const _CommittedText();

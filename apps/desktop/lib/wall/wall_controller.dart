@@ -21,6 +21,9 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
     required this.onEnded,
     this.appearance,
     this.onPopOut,
+    this.onFocusDeck,
+    this.onDeckChanged,
+    this.onConnectionLost,
   }) {
     WidgetsBinding.instance.addObserver(this);
   }
@@ -30,6 +33,9 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
   final void Function(String? issue) onEnded;
   final ThemeMode Function()? appearance;
   final Future<bool> Function(SessionWindowLaunch)? onPopOut;
+  final Future<bool> Function(int viewer)? onFocusDeck;
+  final VoidCallback? onDeckChanged;
+  final ValueChanged<int>? onConnectionLost;
   final _sessions = <SessionTarget, WallSession>{};
   final _visibleTiles = <WallSession, Object>{};
   final _syncTargets = <int>{};
@@ -48,9 +54,11 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
   Iterable<WallSession> get sessions => _sessions.values;
 
   List<WallSession> get tiles =>
-      sessions.where((session) => !session.inWindow).toList(growable: false);
-  List<WallSession> get windowSessions =>
-      sessions.where((session) => session.inWindow).toList(growable: false);
+      sessions.where((session) => session.localTile).toList(growable: false);
+  Iterable<WallSession> get deckSessions =>
+      sessions.where((session) => session.inDeck);
+  WallSession? byViewer(int id) =>
+      sessions.where((s) => s.viewer == id).firstOrNull;
   int get wallCount => tiles.length;
   WallSession? get selected => _selected;
   WallSession? get focused => _focused;
@@ -196,8 +204,7 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
       remapKeys: false,
     );
     // dispatch releases the entire active set on any failed edge.
-    return keys.every((key) => send(key, true)) &&
-        keys.reversed.every((key) => send(key, false));
+    return sendRemoteChord(keys, send);
   }
 
   bool sendInput(
@@ -209,7 +216,7 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
     int code = 0,
     bool down = false,
   }) {
-    if (_disposed) return false;
+    if (_disposed || byViewer(viewer)?.inDeck == true) return false;
     if (_inputSource?.viewer != viewer) {
       return action == DesktopAction.release &&
           (native?.send(viewer, action) ?? false);
@@ -247,39 +254,52 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
   }
 
-  /// Ownership transfers only on success. A rejected viewer stays with
-  /// its caller, which may need to return it to another window.
-  WallSession? add(SessionWindowLaunch launch, {bool activate = true}) {
+  // The home engine also keeps routing records for views in other engines.
+  // Only a local tile owns a wall reference and a texture in this engine.
+  WallSession? add(
+    SessionWindowLaunch launch, {
+    bool activate = true,
+    bool inWall = true,
+    bool external = false,
+    bool inDeck = false,
+  }) {
     final desktop = native;
     if (desktop == null || _disposed || !launch.videoEnabled || isFull) {
       return null;
     }
     final target = sessionTarget(launch.origin, launch.address, launch.port);
-    if (contains(target)) return null;
-    final session = WallSession(desktop, launch);
+    if (contains(target) || byViewer(launch.viewer) != null) return null;
+    final session = WallSession(desktop, launch)
+      ..inWall = inWall
+      ..externalWall = external
+      ..inDeck = inDeck;
     _sessions[target] = session;
     if (_preferences case final preferences?) {
       session.applyImeSettings(preferences);
     }
-    if (activate) {
+    if (activate && session.localTile) {
       _input?.release();
       _fullscreen = null;
-      _focused = session.fullscreen ? session : null;
+      _focused = !session.inDeck && session.fullscreen ? session : null;
       _selected = session;
     }
-    _startPoll();
+    if (session.localTile) _startPoll();
     _updatePresentation();
     notifyListeners();
     return session;
   }
 
   void select(WallSession session) {
-    if (_selected == session ||
+    if (_disposed ||
         _sessions[session.target] != session ||
-        session.inWindow ||
-        session.handoff) {
+        !session.localTile) {
       return;
     }
+    if (session.inDeck) {
+      unawaited(_focusDeck(session.viewer));
+      return;
+    }
+    if (_selected == session) return;
     _input?.release();
     _selected = session;
     _updatePresentation();
@@ -287,12 +307,16 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void focus(WallSession session) {
-    if (_focused == session ||
+    if (_disposed ||
         _sessions[session.target] != session ||
-        session.inWindow ||
-        session.handoff) {
+        !session.localTile) {
       return;
     }
+    if (session.inDeck) {
+      unawaited(_focusDeck(session.viewer));
+      return;
+    }
+    if (_focused == session) return;
     _input?.release();
     _focused?.release();
     _fullscreen = null;
@@ -350,6 +374,7 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void _updateSession(WallSession session) {
+    if (!session.localTile) return;
     session.present(switch ((
       session == _focused,
       _focused,
@@ -364,137 +389,138 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
     });
   }
 
-  Future<bool> popOut(WallSession session) async {
-    if (_disposed || _sessions[session.target] != session) return false;
-    _input?.release();
-    final opened = await session.openWindow(
-      appearance: appearance,
-      workspace: () => _preferences,
-      open: onPopOut,
-    );
-    if (_disposed || _sessions[session.target] != session) return opened;
-    if (opened && onPopOut != null) {
-      // The home engine now tracks the deck. Never stop its viewer here.
-      _remove(session, notify: false);
-    } else if (opened) {
+  Future<bool> _focusDeck(int viewer) =>
+      (onFocusDeck ?? SessionWindow.focus)(viewer);
+
+  void setDeck(WallSession session, bool active) {
+    if (_disposed ||
+        session.inDeck == active ||
+        _sessions[session.target] != session) {
+      return;
+    }
+    if (active) {
+      _input?.release();
       _syncTargets.remove(session.viewer);
-      if (_focused == session) _focused = null;
-      if (_selected == session) _selected = tiles.firstOrNull;
+      if (_focused == session) _focused = _fullscreen = null;
+    }
+    session.setDeck(active);
+    if (!active && !session.inWall) {
+      _remove(session);
+      return;
     }
     _updatePresentation();
     notifyListeners();
+  }
+
+  void setWall(WallSession session, {required bool external}) {
+    if (_disposed || _sessions[session.target] != session) return;
+    session.inWall = true;
+    session.externalWall = external;
+    if (!external) {
+      _selected = session;
+      _startPoll();
+    }
+    _updatePresentation();
+    notifyListeners();
+  }
+
+  // The remote wall has already released its own reference.
+  void externalClosed(WallSession session) {
+    if (_disposed || !session.externalWall) return;
+    session.inWall = session.externalWall = false;
+    if (!session.inDeck) {
+      _remove(session);
+    } else {
+      notifyListeners();
+    }
+  }
+
+  Future<bool> popOut(
+    WallSession session, {
+    int? tab,
+    SessionWindowLaunch? launch,
+  }) async {
+    if (_disposed || _sessions[session.target] != session) return false;
+    if (session.inDeck) return _focusDeck(session.viewer);
+    if (session.localTile) {
+      session.poll(inspectHidden: true);
+      if (!session.canHandOff) return false;
+    }
+    final next =
+        launch ??
+        session.windowLaunch(
+          theme: appearance?.call(),
+          workspace: _preferences,
+        );
+    if (onPopOut case final open?) {
+      // Stop sending input before the new tab can start. A subsequent deck
+      // snapshot (including a fast close) always wins over a late open reply.
+      setDeck(session, true);
+      final opened = await open(next);
+      if (!opened) setDeck(session, false);
+      return opened;
+    }
+    // A first tab consumes the connection's initial reference. A second view
+    // must acquire its own reference before the destination engine can start.
+    final shared = session.inWall;
+    if (shared && !session.native.preview.retain(session.viewer)) return false;
+    setDeck(session, true);
+    // Publish before open, without waiting on another engine to respond.
+    onDeckChanged?.call();
+    final opened = await SessionWindow.open(
+      next,
+      '邻窗 Twinsill · ${next.label}',
+      multiTab: next.preferences.multiTabWindow,
+      inDeck: tab,
+    );
+    if (!opened) {
+      if (shared) session.native.preview.release(session.viewer);
+      if (!_disposed && _sessions[session.target] == session) {
+        if (!shared && tab == null) setWall(session, external: false);
+        setDeck(session, false);
+      }
+      onDeckChanged?.call();
+    }
     return opened;
   }
 
-  // A deck owned by another engine needs a routing record, never a texture.
-  WallSession? trackWindow(SessionWindowLaunch launch) {
-    final desktop = native;
-    if (_disposed || desktop == null || isFull) return null;
-    final target = sessionTarget(launch.origin, launch.address, launch.port);
-    if (contains(target)) return null;
-    final session = WallSession(desktop, launch)..inWindow = true;
-    _sessions[target] = session;
-    notifyListeners();
-    return session;
-  }
-
-  void untrackWindow(WallSession session) {
-    if (_disposed || !session.inWindow) return;
-    _remove(session, notify: false);
-    notifyListeners();
-  }
-
-  bool windowClosed(
-    int viewer, {
-    int? returnedViewer,
-    bool? controlPaused,
-    bool? syncClipboard,
-    void Function(SessionWindowLaunch)? onDocked,
-  }) {
-    if (_disposed || native == null) return false;
-    final session = sessions
-        .where((session) => session.viewer == viewer)
-        .firstOrNull;
-    if (session == null || !session.inWindow && !session.handoff) {
-      // A tab may outlive its row, or report an event after it was reclaimed.
-      // Only an unclaimed replacement viewer needs to be stopped.
-      if (returnedViewer != null &&
-          !sessions.any((session) => session.viewer == returnedViewer)) {
-        unawaited(native!.preview.stop(returnedViewer));
-      }
-      return false;
-    }
-    if (returnedViewer == null) {
-      session.inWindow = false;
-      _remove(session);
-      return false;
-    }
-    final status = native!.preview.inspect(returnedViewer).status;
-    if (sessionIssue(status, session) != null) {
-      if (returnedViewer != viewer) {
-        unawaited(native!.preview.stop(returnedViewer));
-      }
-      session.inWindow = false;
-      _remove(session);
-      return false;
-    }
-    if (syncClipboard != null) session.clipboard.setEnabled(syncClipboard);
-    if (onDocked != null) {
-      final launch = session.windowLaunch(
-        returnedViewer: returnedViewer,
-        paused: controlPaused,
-        workspace: _preferences,
-        theme: appearance?.call(),
-      );
-      session.inWindow = true;
-      untrackWindow(session);
-      onDocked(launch);
-      return true;
-    }
-    return reclaimWindow(session, returnedViewer, controlPaused);
-  }
-
-  bool reclaimWindow(
-    WallSession session,
-    int returnedViewer,
-    bool? controlPaused,
-  ) {
-    if (_disposed ||
-        _sessions[session.target] != session ||
-        (!session.inWindow && !session.handoff)) {
-      return false;
-    }
-    _input?.release();
-    _focused?.release();
-    _focused = null;
-    _selected = session;
-    session.reclaimWindow(
-      returnedViewer: returnedViewer,
-      paused: controlPaused,
-    );
-    _startPoll();
-    _updatePresentation();
-    notifyListeners();
-    return true;
+  void windowClosed(int viewer) {
+    final session = byViewer(viewer);
+    if (session != null) setDeck(session, false);
   }
 
   Future<void> disconnect(WallSession session) async {
-    if (session.handoff) return;
-    if (session.inWindow && await SessionWindow.requestClose(session.viewer)) {
-      return;
-    }
-    if (!_disposed && _sessions[session.target] == session) {
-      session.inWindow = false;
+    if (_disposed || _sessions[session.target] != session) return;
+    if (session.inDeck && onPopOut == null && session.localTile) {
+      // Embedded wall: keep the deck's routing record after removing its tile.
+      _visibleTiles.remove(session);
+      if (_selected == session) _selected = null;
+      session.removeTile();
+      if (tiles.isEmpty) _poller.stop();
+      _selected ??= tiles.firstOrNull;
+      _updatePresentation();
+      notifyListeners();
+    } else {
       _remove(session);
     }
+    await session.stopped;
   }
 
+  void forget(WallSession session) => _remove(session);
+
   void disconnectAll() {
-    final before = count;
-    for (final session in tiles) {
-      if (!session.handoff) _remove(session, notify: false);
+    final closing = tiles;
+    for (final session in closing) {
+      if (session.inDeck && onPopOut == null) {
+        _visibleTiles.remove(session);
+        session.removeTile();
+      } else {
+        _remove(session, notify: false);
+      }
     }
-    if (count == before) return;
+    if (closing.isEmpty) return;
+    _poller.stop();
+    _selected = null;
     _updatePresentation();
     notifyListeners();
     onEnded(null);
@@ -508,7 +534,6 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
       final inspectHidden = ++tick % 5 == 0;
       var identityChanged = false;
       for (final session in tiles) {
-        if (session.handoff) continue;
         final before = session.info;
         session.poll(inspectHidden: inspectHidden);
         if (session.info.hostName != before.hostName ||
@@ -516,6 +541,10 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
           identityChanged = true;
         }
         if (session.issue case final issue?) {
+          if (session.inDeck && onConnectionLost != null) {
+            onConnectionLost!(session.viewer);
+            continue;
+          }
           _remove(session, issue: '${session.label} · $issue');
         }
       }
@@ -540,7 +569,7 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
       _selected = tiles.firstOrNull;
     }
     session.dispose();
-    if (_sessions.isEmpty) {
+    if (tiles.isEmpty) {
       _poller.stop();
     }
     if (notify) {

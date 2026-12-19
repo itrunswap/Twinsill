@@ -3,16 +3,37 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleListener;
 
 import '../connection/desktop_settings.dart';
 import '../connection/password_policy.dart';
 import '../connection/directory_origin.dart';
+import '../connection/session_permissions.dart';
 import '../connection/transport_engine.dart';
 import '../transfer/host_transfer_notice.dart';
 import '../ui/brand.dart';
+import 'native_collaboration.dart'
+    show CollaborationCapability, canReadFiles, canWriteFiles, isFileDelivery;
 import 'native_desktop.dart';
 import 'receiver_diagnostics.dart';
+
+part 'host_enrollment.dart';
+part 'host_permissions.dart';
+
+enum QuickFiles {
+  off('关闭'),
+  receive('仅接收对方发来的文件'),
+  both('允许双向传文件');
+
+  const QuickFiles(this.label);
+  final String label;
+  static QuickFiles parse(Object? value) => switch (value) {
+    'both' => both,
+    'receive' => receive,
+    _ => off,
+  };
+}
 
 final class HostRequest {
   const HostRequest(
@@ -24,6 +45,12 @@ final class HostRequest {
     this.directory,
     this.controller, {
     this.controlNotice,
+    this.quickLimit = QuickFiles.off,
+    this.delivery = const [],
+    this.inbox = '',
+    this.share,
+    this.askFileAccess = false,
+    this.canRememberFiles = false,
     this.videoEnabled = true,
   });
   final int id;
@@ -34,8 +61,74 @@ final class HostRequest {
   final bool directory;
   final String? controller;
   final String? controlNotice;
+  final QuickFiles quickLimit;
+  final List<(String, int?)> delivery;
+  final String inbox;
+  final String? share;
+  final bool askFileAccess;
+  final bool canRememberFiles;
   final bool videoEnabled;
+
+  static const shell = 64;
+  bool get requestsShell => capabilities & shell != 0;
+  bool get isDesktop => videoEnabled && !requestsShell;
+  bool get isFileManagement =>
+      !videoEnabled && !requestsShell && !isFileDelivery(capabilities);
+  bool get canRemember =>
+      controller?.isNotEmpty == true &&
+      (isDesktop ||
+          (isFileManagement &&
+              canRememberFiles &&
+              !askFileAccess &&
+              share != null));
+
+  static final fileMask =
+      CollaborationCapability.fileRead.bit |
+      CollaborationCapability.fileWrite.bit;
+
+  static final transferMask = fileMask | CollaborationCapability.fileDrop.bit;
+
+  // The transport also uses 'view' for a dedicated file or terminal session.
+  // A desktop viewing decision grants only the requested system audio.
+  int approvedCapabilities(String decision) {
+    if (decision != 'view' && decision != 'control') return 0;
+    if (requestsShell) return shell;
+    if (!videoEnabled) {
+      if (isFileDelivery(capabilities)) {
+        return capabilities;
+      }
+      // A receiver must describe the boundary before the user can consent.
+      return share == null ? 0 : capabilities & fileMask;
+    }
+    return capabilities &
+        (canControl && decision == 'control'
+            ? SessionPermissions.approvalLimit.capabilities & ~fileMask
+            : SessionPermissions.viewing.capabilities);
+  }
 }
+
+String fileAccessLabel(int capabilities, {bool? changes}) {
+  if (canWriteFiles(capabilities) && changes != null) {
+    if (changes) {
+      return canReadFiles(capabilities) ? '可下载、新建、覆盖、改名和删除' : '可新建、覆盖、改名和删除';
+    }
+    return canReadFiles(capabilities) ? '下载与新建' : '仅新建';
+  }
+  if (canReadFiles(capabilities)) {
+    return canWriteFiles(capabilities) ? '读写' : '只读';
+  }
+  return canWriteFiles(capabilities) ? '仅写入' : '已关闭';
+}
+
+typedef HostFileAccess = ({
+  int id,
+  bool? changes,
+  String peer,
+  String? share,
+  int capabilities,
+  bool starting,
+  bool unattended,
+});
 
 typedef HostSourceProbe = ({List<HostSource> sources, bool recordingDenied});
 
@@ -58,7 +151,10 @@ final class HostSource {
 }
 
 typedef _IncomingSession = ({
+  QuickFiles quick,
+  bool? changes,
   String peer,
+  String? share,
   String grant,
   int capabilities,
   bool directory,
@@ -74,6 +170,10 @@ final class HostController extends ChangeNotifier {
     this.onFileTransfer,
     this.onFileSessionEnded,
   }) : _platform = Platform.operatingSystem,
+       _permissionChannel = Platform.isMacOS ? _macPermissions : null,
+       _permissions = null,
+       _openPrivacy = null,
+       _freshPermissions = _probeFreshPermissions,
        _startReceiver = _startManaged,
        _interfaces = _listInterfaces,
        _sources = _listSources;
@@ -86,6 +186,10 @@ final class HostController extends ChangeNotifier {
     this.onFileSessionEnded,
     required this._platform,
     required this._startReceiver,
+    this._permissions,
+    this._permissionChannel,
+    this._freshPermissions,
+    this._openPrivacy,
     Future<List<String>> Function()? interfaces,
     Future<HostSourceProbe?> Function()? listSources,
   }) : _interfaces = interfaces ?? (() async => const ['127.0.0.1']),
@@ -104,12 +208,18 @@ final class HostController extends ChangeNotifier {
   final Future<Process> Function() _startReceiver;
   final Future<List<String>> Function() _interfaces;
   final Future<HostSourceProbe?> Function() _sources;
+  final Future<MacPermissionStatus> Function(MacPermission?)? _permissions;
+  final MethodChannel? _permissionChannel;
+  final Future<MacPermissionStatus> Function()? _freshPermissions;
+  final Future<bool> Function(MacPermission)? _openPrivacy;
 
   final NativeDesktop native;
   final String defaultDirectory;
   final ValueChanged<HostTransferActivity>? onFileTransfer;
   final ValueChanged<int?>? onFileSessionEnded;
-  String? _publishedFilePeerCode;
+  String? _publishedFilePeerCode, _requestedFilePeerCode;
+  bool _publishingFilePeer = false;
+  Timer? _filePeerRetry;
   List<String> interfaces = const ['127.0.0.1'];
   List<HostSource> sources = const [];
   DesktopSettings settings = const DesktopSettings();
@@ -131,6 +241,7 @@ final class HostController extends ChangeNotifier {
   static const _confirmingSettings = '更新接收设置超时，正在确认实际接收状态。';
   bool _reloadAfterExit = false;
   bool _settingsLoaded = false;
+  bool _accessReviewPending = false;
   bool _disposed = false;
   bool _rechecking = false;
   int _nextRequest = 0;
@@ -140,10 +251,42 @@ final class HostController extends ChangeNotifier {
   Timer? _retryTimer, _stableTimer;
   final _requests = <int, HostRequest>{};
   final _incoming = <int, _IncomingSession>{};
+  final _quickRequests = <int, QuickFiles>{};
+  Iterable<({int id, String peer, QuickFiles mode, QuickFiles limit})>
+  get quickSessions sync* {
+    for (final entry in _incoming.entries) {
+      final session = entry.value;
+      if (!session.videoEnabled || session.starting) continue;
+      final limit = _quickRequests[entry.key] ?? session.quick;
+      if (limit != QuickFiles.off) {
+        yield (
+          id: entry.key,
+          peer: session.peer,
+          mode: session.quick,
+          limit: limit,
+        );
+      }
+    }
+  }
+
+  void setQuickFiles(int id, QuickFiles mode) {
+    if (_disposed ||
+        !quickSessions.any((s) => s.id == id && mode.index <= s.limit.index)) {
+      return;
+    }
+    _current?.send({
+      'command': 'set_quick_files',
+      'session': id,
+      'mode': mode.name,
+    });
+  }
+
   final _diagnostics = ReceiverDiagnostics();
   bool _incomingStarting = false;
   final _approvals = <int, ({bool directory, Timer timer})>{};
   int? _directoryGeneration;
+  bool _enrolling = false, _enrollmentDialog = false;
+  String? _dismissedEnrollment;
   bool? _activeDirectory;
   Timer? _networkTimer;
   _HostProcess? _starting;
@@ -152,22 +295,38 @@ final class HostController extends ChangeNotifier {
   String? _resolvedSource;
   String? _sourceError;
   bool _discoveryFailed = false;
+  bool _discoveringSources = false;
   bool _recordingDenied = false;
   int _refreshRevision = 0;
   bool _sourcePending = false;
   bool _syncingSource = false;
   AppLifecycleListener? _lifecycle;
+  MacPermissionStatus? _permissionStatus;
+  String? _permissionIssue;
+  bool _requestingPermission = false;
+  bool _checkingPermissions = false;
+  bool _permissionGuideVisible = false;
+  bool _permissionGuideShown = false;
+  final _requestedMacPermissions = <MacPermission>{};
+  bool _restartReceiverForPermissions = false;
+  bool _permissionRestartAttempted = false;
+  bool _restartingForPermissions = false;
+  Timer? _permissionPoll, _permissionGrace;
+  int _permissionRevision = 0;
+  bool get _recordingUnavailable =>
+      _recordingDenied || _permissionStatus?.recording == false;
 
   String? get sourceIssue {
     final config = settingsDraft;
     if (config.usesNativeUdp && config.source == 'picker') {
-      return 'Native UDP 无法使用系统选屏窗口。请改选自动或具体显示器，或切换至 WebRTC。';
+      return '当前连接方式无法使用系统选屏窗口。请改选自动或具体显示器。';
     }
     if (_discoveryFailed) return _settingsError('discovery');
-    if (_recordingDenied && config.source != 'picker') {
+    if (_recordingUnavailable && config.source != 'picker') {
       return _settingsError('recording_denied');
     }
     if (_sourceError != null) return _sourceError;
+    if (_discoveringSources && sources.isEmpty) return null;
     if (config.source.isNotEmpty && _sourceFor(config).isEmpty) {
       return '指定的显示器不可用。请重新连接显示器或选择其他共享来源。';
     }
@@ -185,6 +344,25 @@ final class HostController extends ChangeNotifier {
   List<ReceiverStage> get receiverStages => _diagnostics.stages;
   Listenable get receiverStageUpdates => _diagnostics;
   bool get incomingStarting => _incomingStarting;
+
+  Iterable<HostFileAccess> get fileSessions sync* {
+    for (final entry in _incoming.entries) {
+      final session = entry.value;
+      if (session.videoEnabled ||
+          session.capabilities & HostRequest.fileMask == 0) {
+        continue;
+      }
+      yield (
+        id: entry.key,
+        peer: session.peer,
+        share: session.share,
+        capabilities: session.capabilities,
+        changes: session.changes,
+        starting: session.starting,
+        unattended: session.unattended,
+      );
+    }
+  }
 
   void clearReceiverDiagnostics() {
     _diagnostics.clear();
@@ -235,8 +413,85 @@ final class HostController extends ChangeNotifier {
         : current;
   }
 
-  static Future<Process> _startManaged() =>
-      Process.start(_executable, ['host', '--managed']);
+  @visibleForTesting
+  static Map<String, String> managedEnvironment(Map<String, String> parent) => {
+    // A managed receiver can change directories. Never pass a process-wide
+    // enrollment key, including to older agents and on case-insensitive hosts.
+    for (final entry in parent.entries)
+      if (entry.key.toUpperCase() != 'NEXDESK_ENROLLMENT_KEY')
+        entry.key: entry.value,
+  };
+
+  static Future<Process> _startManaged() => Process.start(
+    _executable,
+    ['host', '--managed'],
+    environment: managedEnvironment(Platform.environment),
+    includeParentEnvironment: false,
+  );
+
+  static Future<ProcessResult> _probeAgent(List<String> arguments) =>
+      Process.run(
+        _executable,
+        arguments,
+        environment: managedEnvironment(Platform.environment),
+        includeParentEnvironment: false,
+        stdoutEncoding: utf8,
+        stderrEncoding: utf8,
+      ).timeout(const Duration(seconds: 6));
+
+  Future<String?>? _serviceStatus;
+
+  Future<String?> serviceStatus({bool refresh = false}) {
+    if (refresh) _serviceStatus = null;
+    return _serviceStatus ??= _readServiceStatus();
+  }
+
+  Future<String?> _readServiceStatus() async {
+    try {
+      final result = await native
+          .local(const {'operation': 'service_status'})
+          .timeout(const Duration(seconds: 3), onTimeout: () => null);
+      return result is String ? result : null;
+    } on StateError {
+      // Older local libraries do not recognize the diagnostic operation.
+      return null;
+    } on Exception {
+      return null;
+    }
+  }
+
+  bool get showAccessReview =>
+      _accessReviewPending && !loading && _receiving(settings);
+
+  Future<void> _loadAccessReview() async {
+    try {
+      final pending = await native.local({
+        'operation': 'access_review_pending',
+      });
+      if (_disposed || pending != true) return;
+      _accessReviewPending = true;
+      _notify();
+    } on StateError {
+      // Older cores do not expose the first-use marker.
+    } on Exception {
+      // Leave the persistent marker intact for the next launch.
+    }
+  }
+
+  Future<bool> acknowledgeAccessReview() async {
+    if (_disposed || !_accessReviewPending) return false;
+    try {
+      await native.local({'operation': 'acknowledge_access_review'});
+      if (_disposed) return false;
+      _accessReviewPending = false;
+      _notify();
+      return true;
+    } on StateError {
+      return false;
+    } on Exception {
+      return false;
+    }
+  }
 
   Future<void> initialize() async {
     _publishFilePeer();
@@ -247,8 +502,9 @@ final class HostController extends ChangeNotifier {
         (saved as Map).cast<String, Object?>(),
       );
       _settingsLoaded = true;
-      await refreshDevices();
-      if (!_disposed) await _apply(settings, save: false);
+      // A slow screen probe must not delay the managed receiver or its ID.
+      unawaited(refreshDevices());
+      await _apply(settings, save: false);
     } on StateError catch (error) {
       issue = error.message.toString();
     } on TimeoutException {
@@ -259,19 +515,13 @@ final class HostController extends ChangeNotifier {
       loading = false;
       _notify();
       if (!_disposed) {
-        if (Platform.isMacOS) {
-          _lifecycle = AppLifecycleListener(
-            onResume: () {
-              if (_settingsLoaded &&
-                  (_discoveryFailed ||
-                      _resolvedSource == null ||
-                      _resolvedSource == '' ||
-                      sources.every((s) => s.id == 'picker'))) {
-                unawaited(refreshDevices());
-              }
-            },
-          );
+        if (_settingsLoaded) unawaited(_loadAccessReview());
+        if (supportsMacPermissions) _observeMacPermissions();
+        // Never queue a service query ahead of starting the receiver.
+        if (defaultTargetPlatform == TargetPlatform.windows) {
+          unawaited(serviceStatus());
         }
+        _syncStartupAddress();
         unawaited(_syncSource());
         _networkTimer = Timer.periodic(
           const Duration(seconds: 15),
@@ -283,12 +533,56 @@ final class HostController extends ChangeNotifier {
 
   Future<void> refreshDevices() async {
     final revision = ++_refreshRevision;
-    final (addresses, displays) = await (_interfaces(), _sources()).wait;
-    if (_disposed || revision != _refreshRevision) return;
-    interfaces = addresses;
-    _recordSources(displays);
-    _notify();
-    await _syncSource();
+    final startup = loading;
+    Future<void>? sourceUpdate;
+    bool current() => !_disposed && revision == _refreshRevision;
+
+    Future<void> refreshInterfaces() async {
+      final List<String> addresses;
+      try {
+        addresses = await _interfaces();
+      } on Exception {
+        // Keep the last known interfaces until the next network check.
+        return;
+      }
+      if (!current()) return;
+      interfaces = addresses;
+      _notify();
+      if (startup && !loading) {
+        // A network update would be skipped while refresh_source is in flight.
+        // Wait only for an already submitted update, never for enumeration.
+        if (sourceUpdate != null) await sourceUpdate;
+        if (current()) _syncStartupAddress();
+      }
+    }
+
+    Future<void> refreshSources() async {
+      _discoveringSources = true;
+      HostSourceProbe? displays;
+      try {
+        displays = await _sources();
+      } on Exception {
+        // A failed probe is not evidence that the selected screen disappeared.
+        displays = null;
+      }
+      if (!current()) return;
+      _discoveringSources = false;
+      _recordSources(displays);
+      _notify();
+      sourceUpdate = _syncSource();
+      await sourceUpdate;
+    }
+
+    await Future.wait([refreshInterfaces(), refreshSources()]);
+  }
+
+  void _syncStartupAddress() {
+    // Discovery can finish on either side of the first apply_settings reply.
+    if (_current != null &&
+        issue == null &&
+        _addressFor(settings) != _resolvedAddress) {
+      unawaited(_refreshNetwork(knownAddresses: interfaces));
+    }
   }
 
   void _recordSources(HostSourceProbe? displays) {
@@ -347,7 +641,9 @@ final class HostController extends ChangeNotifier {
       if (_sourcePending && _sourceFor(settings) != source) {
         unawaited(_syncSource());
       }
-      if (_deferred != null) _applyDeferredWhenIdle();
+      if (_deferred != null || _restartReceiverForPermissions) {
+        _applyDeferredWhenIdle();
+      }
     }
   }
 
@@ -369,7 +665,7 @@ final class HostController extends ChangeNotifier {
       _retryTimer != null ||
       _receiverCrashes >= _receiverCrashLimit;
 
-  Future<void> _refreshNetwork() async {
+  Future<void> _refreshNetwork({List<String>? knownAddresses}) async {
     if (_disposed) return;
     if (_unconfirmed != null) {
       _requestSettingsStatus();
@@ -398,10 +694,12 @@ final class HostController extends ChangeNotifier {
         _reloadAfterExit = false;
         if (!_receiving(settings)) return;
       }
-      final addresses = await _interfaces();
+      final addresses = knownAddresses ?? await _interfaces();
       if (applying || _disposed || !identical(receiver, _current)) return;
       interfaces = addresses;
-      if (_discoveryFailed || _current == null && sources.isEmpty) {
+      if (knownAddresses == null &&
+          !_discoveringSources &&
+          (_discoveryFailed || _current == null && sources.isEmpty)) {
         final revision = _refreshRevision;
         final displays = await _sources();
         if (_disposed || !identical(receiver, _current)) return;
@@ -425,6 +723,15 @@ final class HostController extends ChangeNotifier {
     }
   }
 
+  static bool isLanInterfaceAddress(InternetAddress ip) {
+    final octets = ip.rawAddress;
+    if (ip.type == InternetAddressType.IPv6) return (octets[0] & 0xfe) == 0xfc;
+    return octets[0] == 10 ||
+        (octets[0] == 100 && (octets[1] & 0xc0) == 64) ||
+        (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31) ||
+        (octets[0] == 192 && octets[1] == 168);
+  }
+
   static Future<List<String>> _listInterfaces() async {
     try {
       final adapters = await NetworkInterface.list(
@@ -434,21 +741,18 @@ final class HostController extends ChangeNotifier {
       final preferred = <String>{};
       final alternatives = <String>{};
       final virtual = RegExp(
-        r'vethernet|virtual|vmware|vbox|docker|wsl|tunnel',
+        r'vethernet|virtual|vmware|vbox|docker|wsl|tunnel|tailscale|zerotier',
         caseSensitive: false,
       );
       for (final adapter in adapters) {
         for (final ip in adapter.addresses) {
-          final octets = ip.rawAddress;
-          final ipv4 = ip.type == InternetAddressType.IPv4;
-          final private = ipv4
-              ? octets[0] == 10 ||
-                    (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31) ||
-                    (octets[0] == 192 && octets[1] == 168)
-              : (octets[0] & 0xfe) == 0xfc;
-          if (private) {
-            (ipv4 && !virtual.hasMatch(adapter.name) ? preferred : alternatives)
-                .add(ip.address);
+          if (isLanInterfaceAddress(ip)) {
+            // Keep existing physical interfaces first when an overlay appears.
+            final primary =
+                ip.type == InternetAddressType.IPv4 &&
+                ip.rawAddress.first != 100 &&
+                !virtual.hasMatch(adapter.name);
+            (primary ? preferred : alternatives).add(ip.address);
           }
         }
       }
@@ -467,12 +771,7 @@ final class HostController extends ChangeNotifier {
     final sources = <HostSource>[];
     final bool denied;
     try {
-      final result = await Process.run(
-        _executable,
-        ['sources', 'screen'],
-        stdoutEncoding: utf8,
-        stderrEncoding: utf8,
-      ).timeout(const Duration(seconds: 6));
+      final result = await _probeAgent(['sources', 'screen']);
       if (result.exitCode != 0) return null;
       denied = const LineSplitter()
           .convert(result.stderr as String)
@@ -510,7 +809,7 @@ final class HostController extends ChangeNotifier {
   }
 
   String _sourceFor(DesktopSettings config) =>
-      _recordingDenied && config.source != 'picker'
+      _recordingUnavailable && config.source != 'picker'
       ? ''
       : HostSource.resolve(config, sources);
 
@@ -522,10 +821,11 @@ final class HostController extends ChangeNotifier {
       });
       return switch (result) {
         'ready' => null,
+        'not_ready' => '目录服务暂未就绪，请稍后重试或联系管理员检查注册表。',
         'timeout' => '目录响应超时。请检查域名、端口和网络。',
         'tls' => 'HTTPS 握手失败。请核对域名和证书信任。',
         'proxy' => '无法读取代理配置或系统凭据。',
-        'incompatible' => '目录服务和当前客户端的协议版本不兼容。',
+        'incompatible' => '目录协议或就绪检查不兼容，请核对地址并升级目录服务。',
         'invalid_response' => '该地址没有返回 邻窗 Twinsill 目录健康状态。',
         _ => '无法访问目录服务。请检查域名、端口和网络。',
       };
@@ -534,7 +834,10 @@ final class HostController extends ChangeNotifier {
     }
   }
 
-  bool affectsCurrentSession(DesktopSettings config) {
+  bool affectsCurrentSession(
+    DesktopSettings config, {
+    bool ignoreFileAccess = false,
+  }) {
     final modes = {
       for (final session in _incoming.values) session.directory,
       for (final approval in _approvals.values) approval.directory,
@@ -543,10 +846,20 @@ final class HostController extends ChangeNotifier {
     };
     if (modes.isEmpty) return false;
     final approvalChanges = config.approvalPolicy != settings.approvalPolicy;
+    final previous = settings.permissions.incoming;
+    final fileMask = ignoreFileAccess ? HostRequest.transferMask : 0;
+    final requiredPermissions = SessionPermissions(
+      control: previous.control,
+      capabilities: previous.capabilities & ~fileMask,
+    );
     if (_sourceFor(config) != _sourceFor(settings) ||
-        config.fileAccessScope != settings.fileAccessScope ||
-        config.shareRoot != settings.shareRoot ||
-        !config.permissions.incoming.permits(settings.permissions.incoming) ||
+        !ignoreFileAccess &&
+            (config.fileAccessScope != settings.fileAccessScope ||
+                config.shareRoot != settings.shareRoot ||
+                config.downloadRoot != settings.downloadRoot ||
+                config.permissions.allowFileChanges !=
+                    settings.permissions.allowFileChanges) ||
+        !config.permissions.incoming.permits(requiredPermissions) ||
         approvalChanges &&
             (unattendedSession ||
                 _incoming.values.any((item) => item.unattended) ||
@@ -597,6 +910,7 @@ final class HostController extends ChangeNotifier {
       _saving = false;
       _notify();
       unawaited(_syncSource());
+      _resumePermissionRestart();
     }
   }
 
@@ -629,11 +943,7 @@ final class HostController extends ChangeNotifier {
         _receiverStopped = false;
       }
     }
-    final source =
-        _sourcePending && config.source == settings.source && _current != null
-        ? _resolvedSource ?? _sourceFor(config)
-        : _sourceFor(config);
-    final address = _addressFor(config);
+    final reuseSource = _current != null && config.source == settings.source;
     final _HostProcess receiver;
     try {
       if (save && _current == null && _platform != 'macos') {
@@ -647,6 +957,11 @@ final class HostController extends ChangeNotifier {
       return;
     }
     if (_disposed || !identical(receiver, _current)) return;
+    // Use fast discovery results that arrived while the receiver launched.
+    final source = _sourcePending && reuseSource
+        ? _resolvedSource ?? _sourceFor(config)
+        : _sourceFor(config);
+    final address = _addressFor(config);
     final id = ++_nextRequest;
     final Map<String, Object?> response;
     try {
@@ -708,6 +1023,8 @@ final class HostController extends ChangeNotifier {
         }
       });
     }
+    final wasReceiving = _receiving(settings);
+    final inputEnabled = settings.permissions.incoming.control;
     if (save) {
       final value = response['settings'] as Map;
       settings = DesktopSettings.fromJson(value.cast<String, Object?>());
@@ -728,6 +1045,16 @@ final class HostController extends ChangeNotifier {
     lanIssue = _receiverIssue(response['lan_issue']);
     shareIssue = _receiverIssue(response['share_issue']);
     issue = null;
+    if (supportsMacPermissions) {
+      if (!_receiving(settings)) {
+        _resetPermissionCheck();
+      } else if (!wasReceiving ||
+          inputEnabled != settings.permissions.incoming.control ||
+          !receiver.checkedPermissions) {
+        receiver.checkedPermissions = true;
+        if (!_restartingForPermissions) unawaited(checkSystemPermissions());
+      }
+    }
   }
 
   Future<void> _saveWithoutReceiver(DesktopSettings config) async {
@@ -798,41 +1125,26 @@ final class HostController extends ChangeNotifier {
     }
   }
 
-  Future<void> requestSystemPermissions() async {
-    String? error;
-    try {
-      final result = await Process.run(_executable, ['permissions']);
-      final granted =
-          result.exitCode == 0 &&
-          switch (jsonDecode(result.stdout as String)) {
-            {'available': true} => true,
-            _ => false,
-          };
-      if (!granted) {
-        error = '请在系统设置中授权录屏和辅助功能。';
-      }
-    } on ProcessException {
-      error = '无法打开系统授权。';
-    } on FormatException {
-      error = '无法读取系统授权状态。';
-    }
-    if (_disposed) return;
-    // Screen recording may already be granted even when input is denied.
-    await refreshDevices();
-    if (_disposed) return;
-    if (_current != null || !_restartBlocked) issue = error;
-    _notify();
-  }
-
   void decide(
     HostRequest pending,
     String decision, {
     int capabilities = 0,
+    String? saveTo,
     bool rememberController = false,
+    QuickFiles quickFiles = QuickFiles.off,
   }) {
     // Request IDs are local to the receiver process and restart from one.
     // A closing dialog from an older receiver must never authorize a new peer.
     if (_disposed || !identical(request, pending)) return;
+    if (decision != 'view' &&
+        (decision != 'control' || !pending.isDesktop || !pending.canControl)) {
+      decision = 'deny';
+    }
+    capabilities &= pending.approvedCapabilities(decision);
+    if (pending.isFileManagement) {
+      capabilities &= settings.permissions.incoming.capabilities;
+      if (capabilities == 0) decision = 'deny';
+    }
     final id = pending.id;
     if (decision != 'deny') {
       _approvals[id]?.timer.cancel();
@@ -845,12 +1157,34 @@ final class HostController extends ChangeNotifier {
       'command': 'decide',
       'request': id,
       'decision': decision,
+      if (decision == 'control' &&
+          pending.canControl &&
+          pending.isDesktop &&
+          quickFiles != QuickFiles.off &&
+          quickFiles.index <= pending.quickLimit.index &&
+          settings.permissions.incoming.capabilities &
+                  CollaborationCapability.fileDrop.bit !=
+              0)
+        'quick_files': quickFiles.name,
+      if (pending.delivery.isNotEmpty && decision != 'deny' && saveTo != null)
+        'save_to': saveTo,
       if (capabilities != 0) 'capabilities': capabilities,
-      if (rememberController) 'remember_controller': true,
+      if (decision != 'deny' &&
+          pending.isFileManagement &&
+          pending.askFileAccess)
+        'confirm_file_access': true,
+      if (decision != 'deny' && rememberController && pending.canRemember)
+        'remember_controller': true,
     });
   }
 
   void revoke() => _current?.send({'command': 'revoke'});
+
+  void stopFileAccess(int sessionId) {
+    if (!_disposed && fileSessions.any((item) => item.id == sessionId)) {
+      _current?.send({'command': 'stop_file_access', 'session': sessionId});
+    }
+  }
 
   void abortFileTransfer(int sessionId) {
     if (_incoming.containsKey(sessionId)) {
@@ -986,6 +1320,7 @@ final class HostController extends ChangeNotifier {
     if (_syncingSource) return;
     final deferred = _deferred;
     if (deferred == null) {
+      _resumePermissionRestart();
       unawaited(_syncSource());
       return;
     }
@@ -1006,21 +1341,18 @@ final class HostController extends ChangeNotifier {
     );
   }
 
-  void _setPresence(Map<String, Object?> event) {
-    if (event['generation'] == _directoryGeneration) {
-      directoryStatus = event['status'] as String?;
-      directoryDevice = event['device'] as String? ?? directoryDevice;
+  String _controlNotice(Object? reason, bool displays) {
+    if (reason == 'input_view_only') {
+      return '本机仅授权此设备观看画面。';
     }
-  }
-
-  String _controlNotice(bool displays) {
-    if (!settings.permissions.incoming.control) {
-      return '请在「设置 → 权限」的「允许的权限上限」中开启键鼠控制。';
+    if (reason == 'input_disabled' || !settings.permissions.incoming.control) {
+      return '本机已关闭「允许远程键鼠控制」。可在「设置 → 安全与授权」中开启。';
     }
-    if (!displays) {
-      return '当前共享来源仅支持观看。可在「设置 → 共享」选择具体显示器后重新连接。';
+    // Older receivers report only the shared source and can_input.
+    if (reason == 'input_requires_screen' || (reason == null && !displays)) {
+      return '当前共享来源仅支持观看。可在「设置 → 连接设置 → 高级设置」选择具体显示器后重新连接。';
     }
-    return Platform.isMacOS
+    return _platform == 'macos'
         ? '键鼠输入暂不可用。请在 macOS「隐私与安全性 → 辅助功能」中检查 邻窗 Twinsill 的权限。'
         : '系统的键鼠输入暂不可用。';
   }
@@ -1028,6 +1360,9 @@ final class HostController extends ChangeNotifier {
   void _event(_HostProcess process, Map<String, Object?> event) {
     if (_disposed || !identical(process, _current)) return;
     switch (event['event']) {
+      case 'permission_status':
+        // Completed through receiver.exchange; don't notify with stale state.
+        return;
       case 'settings_result':
         final pending = _unconfirmed;
         if (pending == null || pending.id != event['request']) return;
@@ -1045,21 +1380,47 @@ final class HostController extends ChangeNotifier {
         }
         _applyDeferredWhenIdle();
       case 'request':
-        final requestedControl = event['request_input'] == true;
-        final canControl = requestedControl && event['can_input'] == true;
+        final videoEnabled = event['video_enabled'] != false;
+        final requestedControl = videoEnabled && event['request_input'] == true;
+        final reason = event['input_notice'];
+        final canControl =
+            requestedControl &&
+            reason == null &&
+            event['can_input'] == true &&
+            settings.permissions.incoming.control;
         final displays = event['displays'] == true;
         final id = event['request'] as int;
+        final bits = event['capabilities'] as int? ?? 0;
+        final fileRequest =
+            !videoEnabled &&
+            !isFileDelivery(bits) &&
+            bits & HostRequest.shell == 0;
         _requests[id] = HostRequest(
           id,
           event['peer'] as String,
           canControl,
           displays,
-          event['capabilities'] as int? ?? 0,
+          fileRequest
+              ? bits &
+                    settings.permissions.incoming.capabilities &
+                    HostRequest.fileMask
+              : bits,
           event['mode'] == 'id',
           event['controller'] as String?,
-          videoEnabled: event['video_enabled'] != false,
+          quickLimit: canControl
+              ? QuickFiles.parse(event['quick_limit'])
+              : QuickFiles.off,
+          delivery: [
+            for (final item in (event['delivery'] as List? ?? const []))
+              if (item case [final String name, final int? size]) (name, size),
+          ],
+          inbox: event['inbox'] as String? ?? '',
+          share: event['share'] as String?,
+          askFileAccess: event['ask_file_access'] == true,
+          canRememberFiles: event['can_remember_files'] == true,
+          videoEnabled: videoEnabled,
           controlNotice: requestedControl && !canControl
-              ? _controlNotice(displays)
+              ? _controlNotice(reason, displays)
               : null,
         );
         request = _requests.values.firstOrNull;
@@ -1071,11 +1432,20 @@ final class HostController extends ChangeNotifier {
         _diagnostics.add(event);
         // Only the feedback timeline listens to these fine-grained updates.
         return;
+      case 'quick_request':
+        final id = event['request'];
+        if (id is int && _incoming[id]?.videoEnabled == true) {
+          _quickRequests[id] = QuickFiles.parse(event['quick_limit']);
+        }
       case 'starting':
       case 'active':
         final id = event['request'] as int;
+        _quickRequests.remove(id);
         _incoming[id] = (
+          quick: QuickFiles.parse(event['quick_files']),
+          changes: event['allow_file_changes'] as bool?,
           peer: event['peer'] as String,
+          share: event['share'] as String? ?? _incoming[id]?.share,
           grant: event['grant'] as String,
           capabilities: event['capabilities'] as int? ?? 0,
           directory: event['mode'] == 'id',
@@ -1086,6 +1456,7 @@ final class HostController extends ChangeNotifier {
         _updateIncoming();
         _approvalFinished(id);
       case 'ended':
+        _quickRequests.remove(event['request']);
         if (event['request'] case final int id) _diagnostics.finish(id);
         if (_incoming.remove(event['request']) != null) {
           onFileSessionEnded?.call(event['request'] as int);
@@ -1131,6 +1502,7 @@ final class HostController extends ChangeNotifier {
     _stableTimer?.cancel();
     _stableTimer = null;
     _current = null;
+    _resetPermissionCheck();
     if (_unconfirmed?.save == true) _reloadAfterExit = true;
     _unconfirmed = null;
     _requests.clear();
@@ -1143,6 +1515,7 @@ final class HostController extends ChangeNotifier {
         null;
     _directoryGeneration = null;
     _incoming.clear();
+    _quickRequests.clear();
     onFileSessionEnded?.call(null);
     _updateIncoming();
     issue = _receiverFailure(process);
@@ -1209,34 +1582,12 @@ final class HostController extends ChangeNotifier {
     }
   }
 
-  void _publishFilePeer() {
-    if (onFileTransfer == null) return;
-    final code = directoryDevice ?? '';
-    if (code == _publishedFilePeerCode) return;
-    _publishedFilePeerCode = code;
-    unawaited(_setFilePeer(code));
-  }
-
-  Future<void> _setFilePeer(String code) async {
-    try {
-      await native.local({
-        'operation': 'set_file_transfer_peer',
-        'label': Platform.localHostname,
-        'code': code,
-      });
-    } on StateError {
-      // Older libraries use the session address for the transfer notice.
-    } on OSError {
-      // A sandbox can restrict hostname lookup.
-    }
-  }
-
   static String _settingsError(String error) => switch (error) {
     'port_in_use' => '该 IP 和端口已被占用，请选择其他端口。',
     'address' || 'listen' => '无法监听所选地址，请检查网卡和端口。',
     'source' => '无法使用所选显示器，请刷新并选择可共享的来源。',
     'discovery' => '无法获取显示器列表，请稍后刷新。',
-    'recording_denied' => '系统未授权屏幕录制，请在“隐私与安全性”中允许录屏后刷新显示器列表。',
+    'recording_denied' => '系统未授权屏幕录制。请在「隐私与安全性」中开启，显示器列表将自动更新。',
     'share_root' => '无法打开被控端共享目录，请检查路径和权限。',
     'file_access_scope' => '无法打开本机磁盘，请检查系统文件访问权限。',
     'download_root' => '无法打开本机接收文件的目录。',
@@ -1252,8 +1603,11 @@ final class HostController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _diagnostics.dispose();
+    _resetPermissionCheck();
+    _permissionChannel?.setMethodCallHandler(null);
     _lifecycle?.dispose();
     _networkTimer?.cancel();
+    _filePeerRetry?.cancel();
     _retryTimer?.cancel();
     _stableTimer?.cancel();
     _clearApprovals();
@@ -1331,11 +1685,14 @@ final class _HostProcess {
               final event = (jsonDecode(line) as Map).cast<String, Object?>();
               switch (event['event']) {
                 case 'ready':
+                  supportsPermissionStatus =
+                      event['supports_permission_status'] == true;
                   if (!ready.isCompleted) ready.complete(event);
                 case 'directory':
                   final generation = event['generation'] as int? ?? 0;
                   final cached = presence?['generation'] as int? ?? 0;
                   if (generation >= cached) presence = event;
+                case 'permission_status':
                 case 'settings_result':
                   final result = _settings.remove(event['request']);
                   result?.complete(event);
@@ -1370,6 +1727,8 @@ final class _HostProcess {
   int? exitCode;
   int? windowsFault;
   bool closed = false;
+  bool supportsPermissionStatus = false;
+  bool checkedPermissions = false;
   bool _stopping = false;
 
   Future<Map<String, Object?>> apply(int id, Map<String, Object?> settings) =>

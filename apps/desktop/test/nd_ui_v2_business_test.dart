@@ -60,7 +60,7 @@ void main() {
     );
     await tester.tap(find.byKey(const ValueKey('settings-category-security')));
     await tester.pumpAndSettle();
-    const label = '远控结束后自动锁定被控屏幕';
+    const label = '远控结束后自动锁定屏幕';
     expect(find.text(label), findsOneWidget);
     final toggle = find.byWidgetPredicate(
       (w) => w is NdSwitch && w.label == label,
@@ -183,7 +183,7 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.text('画面窗口适配'));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('1:1 原始像素'));
+        await tester.tap(find.text('原始比例 (1:1)'));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
       },
@@ -307,7 +307,7 @@ void main() {
               host: null,
               devices: [trusted, savedOnly],
               discovered: const [discovered],
-              presence: (device) => device == savedOnly ? '上次查询在线' : null,
+              presence: (device) => device == savedOnly ? true : null,
               onAdd: () {},
               onConnect: (device, mode) => opened = (device, mode),
               onAction: (_, _) {},
@@ -358,7 +358,7 @@ void main() {
       expect(rowFill(trustedRow), p.bgHover);
       await mouse.down(trustedRect.center);
       await mouse.up();
-      await tester.pump();
+      await tester.pump(kDoubleTapTimeout);
       expect(rowFill(trustedRow), p.bgActive);
       expect(tester.getRect(trustedRow), trustedRect);
       expect(tester.getRect(nearbyRow), nearbyRect);
@@ -378,13 +378,16 @@ void main() {
         isNull,
       );
       expect(find.text('远程终端'), findsNothing);
-      await tester.tap(find.widgetWithText(NdButton, '仅观看'));
+      await tester.tap(find.widgetWithText(NdButton, '更多'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('仅观看'));
+      await tester.pumpAndSettle();
       expect(opened, (trusted, DeviceConnectionMode.view));
 
       await mouse.moveTo(nearbyRect.center);
       await mouse.down(nearbyRect.center);
       await mouse.up();
-      await tester.pump();
+      await tester.pump(kDoubleTapTimeout);
       expect(rowFill(nearbyRow), p.bgActive);
       expect(tester.getRect(trustedRow), trustedRect);
       expect(tester.getRect(nearbyRow), nearbyRect);
@@ -427,7 +430,7 @@ void main() {
               body: DevicesPage(
                 host: null,
                 devices: const [device],
-                presence: (_) => '上次查询在线',
+                presence: (_) => true,
                 onAdd: () {},
                 onConnect: (_, _) {},
                 onAction: (_, _) {},

@@ -7,7 +7,8 @@ use std::{
 };
 
 use nexdesk_files::{
-    BLOCK, FileError, FileReply, FileRequest, Opened, Outgoing, RelativePath, Root, TransferStore,
+    FileError, FileReply, FileRequest, Opened, Outgoing, RelativePath, Root, TransferMode,
+    TransferStore,
 };
 use nexdesk_media::ControlPipe;
 use nexdesk_session::collaboration::{Capabilities, decode, encode};
@@ -187,8 +188,12 @@ impl Drop for SessionFiles<'_> {
 }
 
 pub(crate) struct FileService {
+    pub mode: TransferMode,
+    pub peer_identity: Option<String>,
+    pub quick: Option<Arc<crate::quick_files::QuickSession>>,
     pub scope: Option<(Arc<Root>, Arc<Mutex<TransferStore>>)>,
     pub capabilities: Capabilities,
+    pub allow_file_changes: bool,
     pub revoked: watch::Receiver<u64>,
     pub shutdown: watch::Receiver<bool>,
     pub session_id: u64,
@@ -213,7 +218,18 @@ impl FilePipe for ControlPipe {
 
 impl FileService {
     pub async fn run(self, pipe: ControlPipe, stopped: watch::Receiver<bool>) {
+        let scope = self.scope.clone();
+        let quick = self.quick.clone();
         self.serve(pipe, stopped, None).await;
+        let scopes = [scope, quick.and_then(|q| q.destination())];
+        let _ = tokio::task::spawn_blocking(move || {
+            for (_, store) in scopes.into_iter().flatten() {
+                if let Ok(mut transfers) = store.lock() {
+                    transfers.disconnect();
+                }
+            }
+        })
+        .await;
     }
 
     async fn serve(
@@ -222,15 +238,37 @@ impl FileService {
         mut stopped: watch::Receiver<bool>,
         mut committing: Option<(u64, FileJob)>,
     ) {
+        let decode_request = if self.mode == TransferMode::NativeV3 {
+            nexdesk_session::envelope::decode_native_file::<FileRequest>
+        } else {
+            decode::<FileRequest>
+        };
+        let encode_reply = if self.mode == TransferMode::NativeV3 {
+            nexdesk_session::envelope::encode_native_file::<Result<FileReply, FileError>>
+        } else {
+            encode::<Result<FileReply, FileError>>
+        };
         let mut opening: Option<FileJob> = None;
         let mut opening_size: Option<oneshot::Receiver<u64>> = None;
         let mut deferred = None;
-        let root = self.scope.as_ref().map(|(root, _)| root.as_ref());
+        let root = self.scope.as_ref().map(|(root, _)| root.clone());
+        let quick = self.quick.clone();
         let session_id = self.session_id;
         let peer_label = &self.peer_label;
         let peer_code = &self.peer_code;
         let emit_activity = |file: &Activity, incoming, phase: &str| {
-            let Some(root) = root else { return };
+            let root = root.clone().or_else(|| {
+                if incoming {
+                    quick.as_ref()?.destination().map(|s| s.0)
+                } else {
+                    None
+                }
+            });
+            // The opaque copy id is not a path. Never expose a previous
+            // selection's directory or offer an invalid "open folder" action.
+            if root.is_none() && quick.is_none() {
+                return;
+            }
             report(json!({
                 "event": "file_transfer_activity",
                 "session": session_id,
@@ -240,8 +278,8 @@ impl FileService {
                 "peer": peer_label,
                 "peer_code": peer_code,
                 "file_name": file.path.0.last(),
-                "host_path": root.display_path(&file.path),
-                "host_directory": root.display_parent(&file.path),
+                "host_path": root.as_ref().map(|root|root.display_path(&file.path)).unwrap_or_default(),
+                "host_directory": root.as_ref().map(|root|root.display_parent(&file.path)).unwrap_or_default(),
                 "bytes": file.bytes,
                 "size": file.size,
             }));
@@ -306,14 +344,14 @@ impl FileService {
                     (id, std::mem::take(&mut job.activity), result)
                 }
                 Input::Packet(packet) => {
-                    let Some((id, request, bytes)) =
-                        packet.as_deref().and_then(decode::<FileRequest>)
+                    let Some((id, request, bytes)) = packet.as_deref().and_then(decode_request)
                     else {
                         break;
                     };
-                    if bytes.len() > BLOCK || !self.allows(&request) {
+                    if bytes.len() > self.mode.block_size() || !self.allows(&request) {
                         (id, ActivityRequest::Other, Err(FileError::Denied))
-                    } else if let Some(scope) = self.scope.clone() {
+                    } else if self.scope.is_some() || self.quick.is_some() {
+                        let scope = self.scope.clone();
                         // A canceled worker can outlive its store ticket. Park just this
                         // packet until select! drains its reply (or the session ends).
                         let needs_writer = matches!(
@@ -423,7 +461,7 @@ impl FileService {
             if !reading {
                 files.observe(id, &activity, reply.as_ref().ok(), block_len);
             }
-            let packet = encode(id, &reply, block)
+            let packet = encode_reply(id, &reply, block)
                 .or_else(|| encode(id, &Err::<FileReply, _>(FileError::Limit), Vec::new()));
             let Some(mut packet) = packet else { break };
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -475,7 +513,14 @@ impl FileService {
         if let Some((_, job)) = committing {
             job.cancel();
         }
-        let writer = if let Some((_, store)) = &self.scope {
+        if let Some(q) = self.quick.clone() {
+            let _ = tokio::task::spawn_blocking(move || q.abort_read()).await;
+        }
+        let writer = if let Some((_, store)) = self
+            .scope
+            .clone()
+            .or_else(|| self.quick.as_ref()?.destination())
+        {
             let store = store.clone();
             let pending = committing.map(|(id, _)| *id);
             tokio::task::spawn_blocking(move || store.lock().ok()?.abort_active(pending))
@@ -530,7 +575,10 @@ impl SessionFiles<'_> {
             {
                 self.finish_activity(false, "canceled", None);
             }
-            (ActivityRequest::ReadBlock, Some(FileReply::Block { offset })) => {
+            (
+                ActivityRequest::ReadBlock,
+                Some(FileReply::Block { offset } | FileReply::FinalBlock { offset, .. }),
+            ) => {
                 let Some(file) = self.reading.as_mut() else {
                     return;
                 };
@@ -600,7 +648,7 @@ impl FileService {
     fn worker(
         &self,
         id: u64,
-        (root, transfers): (Arc<Root>, Arc<Mutex<TransferStore>>),
+        scope: Option<crate::quick_files::Scope>,
         stopped: watch::Receiver<bool>,
         request: FileRequest,
         bytes: Vec<u8>,
@@ -611,18 +659,57 @@ impl FileService {
         let canceled = Arc::new(AtomicBool::new(false));
         let cancellation = canceled.clone();
         let activity = ActivityRequest::from(&request);
+        let quick = self.quick.clone();
+        let mode = self.mode;
+        let open = matches!(
+            request,
+            FileRequest::ReadOpen { .. } | FileRequest::WriteOpen { .. }
+        );
+        let peer = if open {
+            self.peer_identity.clone()
+        } else {
+            None
+        };
         let worker = tokio::task::spawn_blocking(move || {
+            let mut request = request;
+            let exporting = matches!(
+                request,
+                FileRequest::Stat { .. }
+                    | FileRequest::List { .. }
+                    | FileRequest::ReadOpen { .. }
+                    | FileRequest::ReadBlock { .. }
+            );
+            let interrupted = || {
+                quick.as_ref().is_some_and(|q| exporting && !q.can_export())
+                    || revoked.has_changed().unwrap_or(true)
+                    || shutdown.has_changed().unwrap_or(true)
+                    || stopped.has_changed().unwrap_or(true)
+                    || quick.as_ref().is_some_and(|q| !q.active())
+            };
+            if interrupted() || cancellation.load(Ordering::Acquire) {
+                return Err(FileError::Canceled);
+            }
+            let (root, transfers) = match (&quick, scope) {
+                (None, Some(scope)) => scope,
+                (Some(q), None) => q.resolve(&mut request)?,
+                _ => return Err(FileError::Denied),
+            };
+            if !root.shared_path_is_current() {
+                return Err(FileError::Denied);
+            }
+            if open {
+                transfers
+                    .lock()
+                    .map_err(|_| FileError::Io)?
+                    .configure(mode, peer)?;
+            }
             execute_with_open(
                 &root,
                 &transfers,
                 request,
                 &bytes,
                 &cancellation,
-                || {
-                    revoked.has_changed().unwrap_or(true)
-                        || shutdown.has_changed().unwrap_or(true)
-                        || stopped.has_changed().unwrap_or(true)
-                },
+                interrupted,
                 |size| {
                     if let Some(opened) = opened {
                         let _ = opened.send(size);
@@ -639,6 +726,25 @@ impl FileService {
     }
 
     fn allows(&self, request: &FileRequest) -> bool {
+        if let Some(q) = &self.quick {
+            return q.allows(request);
+        }
+        if self.capabilities == Capabilities::FILE_DROP {
+            use nexdesk_files::Conflict::{KeepBoth, Skip};
+            return matches!(
+                request,
+                FileRequest::Directory {
+                    conflict: KeepBoth | Skip,
+                    ..
+                } | FileRequest::WriteOpen {
+                    conflict: KeepBoth | Skip,
+                    ..
+                } | FileRequest::WriteBlock { .. }
+                    | FileRequest::Commit { .. }
+                    | FileRequest::Cancel { id: 1.. }
+                    | FileRequest::Suspend { id: 1.. }
+            );
+        }
         match request {
             FileRequest::Stat { .. } | FileRequest::List { .. } | FileRequest::Cancel { .. } => {
                 self.capabilities.any_files()
@@ -646,7 +752,21 @@ impl FileService {
             FileRequest::ReadOpen { .. }
             | FileRequest::ReadBlock { .. }
             | FileRequest::Suspend { id: 0 } => self.capabilities.includes(Capabilities::FILE_READ),
-            _ => self.capabilities.includes(Capabilities::FILE_WRITE),
+            FileRequest::Rename { .. }
+            | FileRequest::Delete { .. }
+            | FileRequest::Directory {
+                conflict: nexdesk_files::Conflict::Replace,
+                ..
+            }
+            | FileRequest::WriteOpen {
+                conflict: nexdesk_files::Conflict::Replace,
+                ..
+            } => self.allow_file_changes && self.capabilities.includes(Capabilities::FILE_WRITE),
+            FileRequest::Directory { .. }
+            | FileRequest::WriteOpen { .. }
+            | FileRequest::WriteBlock { .. }
+            | FileRequest::Commit { .. }
+            | FileRequest::Suspend { .. } => self.capabilities.includes(Capabilities::FILE_WRITE),
         }
     }
 }
@@ -681,10 +801,16 @@ fn execute_with_open(
     opened: impl FnOnce(u64),
 ) -> FileResult {
     if let FileRequest::Commit { id } = request {
-        if !bytes.is_empty() {
+        if !matches!(bytes.len(), 0 | 32) {
             return Err(FileError::Invalid);
         }
-        let reply = TransferStore::commit_shared(transfers, id, cancellation, interrupted)?;
+        let reply = TransferStore::commit_shared_with_digest(
+            transfers,
+            id,
+            cancellation,
+            interrupted,
+            bytes,
+        )?;
         return Ok((reply, Vec::new()));
     }
     let canceled = || cancellation.load(Ordering::Acquire) || interrupted();
@@ -692,7 +818,8 @@ fn execute_with_open(
         if !bytes.is_empty() {
             return Err(FileError::Invalid);
         }
-        let reader = Outgoing::open_with_size(root, &path, expected.as_ref(), canceled, opened)?;
+        let mode = transfers.lock().map_err(|_| FileError::Io)?.mode();
+        let reader = Outgoing::open_for(root, &path, expected.as_ref(), canceled, opened, mode)?;
         let mut store = transfers.lock().map_err(|_| FileError::Io)?;
         if canceled() {
             return Err(FileError::Canceled);
@@ -707,6 +834,7 @@ fn execute_with_open(
 
 #[cfg(test)]
 mod tests {
+    use nexdesk_files::BLOCK;
     use std::cell::Cell;
 
     use super::*;
@@ -803,7 +931,11 @@ mod tests {
         let (_stop, shutdown) = watch::channel(false);
         let (_abort, abort_file) = watch::channel(0);
         let mut service = FileService {
+            quick: None,
             scope: None,
+            mode: TransferMode::Legacy,
+            peer_identity: None,
+            allow_file_changes: true,
             capabilities: Capabilities::FILE_READ,
             revoked,
             shutdown,
@@ -831,6 +963,17 @@ mod tests {
         assert!(service.allows(&FileRequest::Suspend { id: 1 }));
         assert!(service.allows(&rename));
         assert!(service.allows(&delete));
+        service.allow_file_changes = false;
+        assert!(!service.allows(&delete));
+        assert!(!service.allows(&rename));
+        let create = |conflict| FileRequest::Directory {
+            id: 1,
+            path: RelativePath(vec!["name".into()]),
+            conflict,
+        };
+        assert!(!service.allows(&create(nexdesk_files::Conflict::Replace)));
+        assert!(service.allows(&create(nexdesk_files::Conflict::KeepBoth)));
+        assert!(service.allows(&create(nexdesk_files::Conflict::Skip)));
         service.capabilities = Capabilities::default();
         assert!(!service.allows(&stat));
     }
@@ -934,6 +1077,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn video_pipe_delivery_requires_consent_keeps_copies_and_stops_on_revocation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use nexdesk_session::collaboration::QuickFiles;
+        let directory = tempfile::tempdir()?;
+        let name = "测试 文件.txt";
+        std::fs::write(directory.path().join(name), b"original")?;
+        let (_inbox, inbox) = watch::channel(directory.path().to_str().unwrap().to_owned());
+        let (_policy, policy) = watch::channel(Some(crate::desktop_host::FilePolicy::Ask));
+        let quick = Arc::new(crate::quick_files::QuickSession::new(
+            1,
+            QuickFiles::Off,
+            QuickFiles::Receive,
+            inbox,
+            policy,
+        ));
+        let (_revoke, revoked) = watch::channel(0);
+        let (_shutdown, shutdown) = watch::channel(false);
+        let (_abort, abort_file) = watch::channel(0);
+        let (stop, stopped) = watch::channel(false);
+        let service = FileService {
+            quick: Some(quick.clone()),
+            scope: None,
+            mode: TransferMode::Legacy,
+            peer_identity: None,
+            allow_file_changes: true,
+            capabilities: Capabilities::CLIPBOARD,
+            revoked,
+            shutdown,
+            abort_file,
+            session_id: 1,
+            peer_label: "test".into(),
+            peer_code: String::new(),
+        };
+        let (send, requests) = tokio::sync::mpsc::channel(1);
+        let (replies, mut receive) = tokio::sync::mpsc::channel(1);
+        let server = tokio::spawn(service.serve(TestPipe { requests, replies }, stopped, None));
+        let mut seq = 0;
+        let mut call = async |request: FileRequest, body: Vec<u8>| {
+            seq += 1;
+            send.send(encode(seq, &request, body).unwrap())
+                .await
+                .unwrap();
+            let bytes = tokio::time::timeout(Duration::from_secs(5), receive.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let (returned, result, _) = decode::<Result<FileReply, FileError>>(&bytes).unwrap();
+            assert_eq!(returned, seq);
+            result
+        };
+        let payload = b"transfer body";
+        let open = |id, conflict| FileRequest::WriteOpen {
+            id,
+            path: RelativePath(vec![name.into()]),
+            stamp: Stamp {
+                size: payload.len() as u64,
+                sha256: ring::digest::digest(&ring::digest::SHA256, payload)
+                    .as_ref()
+                    .try_into()
+                    .unwrap(),
+            },
+            conflict,
+        };
+        assert!(matches!(
+            call(open(1, Conflict::KeepBoth), vec![]).await,
+            Err(FileError::Denied)
+        ));
+        assert!(quick.destination().is_none());
+        assert!(quick.ask().is_ok() && quick.change(QuickFiles::Receive));
+        assert!(matches!(
+            call(open(1, Conflict::Replace), vec![]).await,
+            Err(FileError::Denied)
+        ));
+        assert!(matches!(
+            call(
+                FileRequest::Stat {
+                    path: RelativePath(vec![name.into()])
+                },
+                vec![]
+            )
+            .await,
+            Err(FileError::Denied)
+        ));
+        for id in 1..=2 {
+            assert!(matches!(
+                call(open(id, Conflict::KeepBoth), vec![]).await?,
+                FileReply::Destination {
+                    status: Opened::Writing { offset: 0 }
+                }
+            ));
+            call(FileRequest::WriteBlock { id, offset: 0 }, payload.to_vec()).await?;
+            let FileReply::Complete { name: Some(saved) } =
+                call(FileRequest::Commit { id }, vec![]).await?
+            else {
+                panic!("missing receipt")
+            };
+            assert_ne!(saved, name);
+            assert_eq!(std::fs::read(directory.path().join(saved))?, payload);
+        }
+        assert!(quick.change(QuickFiles::Off));
+        assert!(matches!(
+            call(open(3, Conflict::KeepBoth), vec![]).await,
+            Err(FileError::Denied)
+        ));
+        stop.send(true)?;
+        server.await?;
+        assert_eq!(std::fs::read(directory.path().join(name))?, b"original");
+        assert_eq!(std::fs::read_dir(directory.path())?.count(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn canceled_commit_drains_before_another_writer_is_admitted()
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
@@ -945,7 +1200,11 @@ mod tests {
         let (_abort, abort_file) = watch::channel(0);
         let (stop, stopped) = watch::channel(false);
         let service = FileService {
+            quick: None,
             scope: Some((root, Arc::new(Mutex::new(store)))),
+            mode: TransferMode::Legacy,
+            peer_identity: None,
+            allow_file_changes: true,
             capabilities: Capabilities::FILE_WRITE,
             revoked,
             shutdown,

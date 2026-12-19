@@ -2,6 +2,7 @@ use std::{
     sync::{
         Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering::Relaxed},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -23,9 +24,10 @@ use crate::{FrameSize, MediaError, Preset, Quality, ResolutionLimit};
 
 pub(crate) const PROBE_WIDTH: u32 = 960;
 pub(crate) const PROBE_HEIGHT: u32 = 540;
-pub(crate) const MAX_WIDTH: u32 = 4096;
-pub(crate) const MAX_HEIGHT: u32 = 4096;
+pub(crate) const MAX_WIDTH: u32 = 8192;
+pub(crate) const MAX_HEIGHT: u32 = 8192;
 const STILL_INTERACTION_PAUSE: Duration = Duration::from_millis(350);
+pub(crate) const CAPTURE_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) struct CaptureSettings {
     pub(crate) separate_cursor: bool,
@@ -157,8 +159,8 @@ impl CaptureSettings {
             Some(limit) => source.fit(limit.size()),
             None if valid_size(source.width, source.height) => source,
             None => source.fit(FrameSize {
-                width: 4096,
-                height: 2304,
+                width: 8192,
+                height: 4320,
             }),
         }
     }
@@ -232,6 +234,20 @@ struct Counters {
     skipped: AtomicU64,
     failed: AtomicBool,
     frame: Mutex<Option<CaptureFrame>>,
+    // Only a visible replacement needs a first-frame acknowledgement.
+    startup: Mutex<Option<mpsc::Sender<bool>>>,
+}
+
+impl Counters {
+    fn finish_startup(&self, ready: bool) -> bool {
+        if let Ok(mut startup) = self.startup.lock()
+            && let Some(sender) = startup.take()
+        {
+            let _ = sender.send(ready);
+            return true;
+        }
+        false
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -266,6 +282,7 @@ pub struct CaptureStatus {
     pub hardware_encoded: u64,
     pub mf_software_fallback: bool,
     pub mf_native_software: bool,
+    pub videotoolbox_software: bool,
     pub h264_profile_idc: Option<u32>,
     pub zero_copy: Option<bool>,
     pub gpu_fallback: Option<GpuCaptureFallback>,
@@ -274,7 +291,7 @@ pub struct CaptureStatus {
     pub text_detail: Option<bool>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, serde::Deserialize)]
+#[derive(PartialEq, Clone, Copy, Debug, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GpuCaptureFallback {
     CaptureUnavailable = 1,
@@ -335,7 +352,7 @@ impl FrameSink {
 
 pub(crate) struct CaptureTask {
     pub(crate) target: CaptureTarget,
-    worker: Option<thread::JoinHandle<()>>,
+    worker: CaptureLifecycle,
     visible: bool,
     pacer: Arc<CapturePacer>,
     settings: Arc<CaptureSettings>,
@@ -346,22 +363,158 @@ pub(crate) struct CaptureTask {
     videotoolbox: Option<Arc<crate::native_send::NativeEncoderOutput>>,
 }
 
+pub(crate) struct CaptureWorker {
+    thread: thread::JoinHandle<()>,
+    released: mpsc::Receiver<()>,
+}
+
+impl CaptureWorker {
+    fn capture(
+        run: impl FnOnce() + Send + 'static,
+        counters: Arc<Counters>,
+    ) -> Result<Self, MediaError> {
+        Self::spawn(move || {
+            run();
+            counters.finish_startup(false);
+        })
+    }
+
+    fn spawn(run: impl FnOnce() + Send + 'static) -> Result<Self, MediaError> {
+        let (done, released) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("nexdesk-capture".into())
+            .spawn(move || {
+                // All capture resources owned by the closure are gone before the
+                // acknowledgement. A panic disconnects the channel instead.
+                run();
+                let _ = done.send(());
+            })
+            .map_err(MediaError::CaptureWorker)?;
+        Ok(Self { thread, released })
+    }
+
+    pub(crate) fn wait(self, timeout: Duration) -> bool {
+        self.released.recv_timeout(timeout).is_ok()
+    }
+}
+
+enum CaptureLifecycle {
+    Active(CaptureWorker),
+    Starting(CaptureWorker),
+    Switching,
+    Failed,
+    Stopped,
+}
+
 impl CaptureTask {
-    pub(crate) fn stop(&self) {
+    fn signal_stop(&self) {
         self.pacer.set(CaptureState::Stopped);
+        self.counters.finish_startup(false);
         if let Some(source) = self.settings.still.get() {
             source.clear();
         }
     }
 
-    pub(crate) fn stop_worker(&mut self) -> Option<thread::JoinHandle<()>> {
-        self.stop();
-        self.worker.take()
+    pub(crate) fn stop(&mut self) -> Option<CaptureWorker> {
+        self.signal_stop();
+        match std::mem::replace(&mut self.worker, CaptureLifecycle::Stopped) {
+            CaptureLifecycle::Active(worker) | CaptureLifecycle::Starting(worker) => Some(worker),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn switch(
+        capture: &Mutex<Self>,
+        target: CaptureTarget,
+        timeout: Duration,
+        mut spawn: impl FnMut(
+            CaptureTarget,
+            bool,
+            Option<mpsc::Sender<bool>>,
+        ) -> Result<Self, MediaError>,
+    ) -> Result<(), MediaError> {
+        let worker = {
+            let mut current = capture.lock().map_err(|_| MediaError::CaptureUnavailable)?;
+            let previous = std::mem::replace(&mut current.worker, CaptureLifecycle::Switching);
+            let CaptureLifecycle::Active(worker) = previous else {
+                current.worker = previous;
+                return Err(MediaError::CaptureUnavailable);
+            };
+            current.signal_stop();
+            worker
+        };
+
+        // Keep heartbeats and stop requests live while the driver releases the output.
+        // A stuck driver must never be allowed to race a replacement on the same sink.
+        let released = worker.wait(timeout);
+        let mut current = capture.lock().map_err(|_| MediaError::CaptureUnavailable)?;
+        if !matches!(current.worker, CaptureLifecycle::Switching) {
+            // A concurrent final stop takes precedence over either spawn.
+            return Err(MediaError::CaptureUnavailable);
+        }
+        if !released {
+            current.worker = CaptureLifecycle::Failed;
+            return Err(MediaError::CaptureUnavailable);
+        }
+        let previous = current.target;
+        let mut failure = MediaError::CaptureUnavailable;
+        for (candidate, restoring) in [(target, false), (previous, true)] {
+            // Paused workers must never open a display or publish a probe frame.
+            // Keep the previous selection until a different source can be verified.
+            if !current.visible && candidate != previous {
+                continue;
+            }
+            let (ready, startup) = mpsc::channel();
+            let next = match spawn(candidate, current.visible, current.visible.then_some(ready)) {
+                Ok(next) => next,
+                Err(error) => {
+                    if !restoring {
+                        failure = error;
+                    }
+                    continue;
+                }
+            };
+            *current = next;
+            if !current.visible {
+                return if restoring { Err(failure) } else { Ok(()) };
+            }
+
+            // Leave the worker reachable by stop and visibility changes while
+            // waiting. Only a successfully submitted frame commits the switch.
+            drop(current);
+            let ready = startup.recv_timeout(timeout) == Ok(true);
+            current = capture.lock().map_err(|_| MediaError::CaptureUnavailable)?;
+            let CaptureLifecycle::Starting(worker) =
+                std::mem::replace(&mut current.worker, CaptureLifecycle::Switching)
+            else {
+                current.worker = CaptureLifecycle::Stopped;
+                return Err(MediaError::CaptureUnavailable);
+            };
+            if ready && !current.counters.failed.load(Relaxed) && !worker.thread.is_finished() {
+                current.worker = CaptureLifecycle::Active(worker);
+                return if restoring { Err(failure) } else { Ok(()) };
+            }
+            current.signal_stop();
+            drop(current);
+            let released = worker.wait(timeout);
+            current = capture.lock().map_err(|_| MediaError::CaptureUnavailable)?;
+            if !matches!(current.worker, CaptureLifecycle::Switching) {
+                return Err(MediaError::CaptureUnavailable);
+            }
+            if !released {
+                break;
+            }
+        }
+        current.worker = CaptureLifecycle::Failed;
+        Err(failure)
     }
 
     pub(crate) fn set_visible(&mut self, visible: bool) {
         self.visible = visible;
         self.pacer.set(CaptureState::for_visibility(visible));
+        if !visible {
+            self.counters.finish_startup(false);
+        }
         if !visible && let Some(source) = self.settings.still.get() {
             source.clear();
         }
@@ -376,12 +529,17 @@ impl CaptureTask {
         source: FrameSink,
         settings: Arc<CaptureSettings>,
         visible: bool,
+        startup: Option<mpsc::Sender<bool>>,
     ) -> Result<Self, MediaError> {
         let pacer = Arc::new(CapturePacer {
             state: Mutex::new(CaptureState::for_visibility(visible)),
             changed: Condvar::new(),
         });
-        let counters = Arc::new(Counters::default());
+        let starting = startup.is_some();
+        let counters = Arc::new(Counters {
+            startup: Mutex::new(startup),
+            ..Counters::default()
+        });
         let pacing = pacer.clone();
         let shared = counters.clone();
         #[cfg(target_os = "windows")]
@@ -399,72 +557,82 @@ impl CaptureTask {
         #[cfg(target_os = "macos")]
         let native_encoder = videotoolbox.clone();
         let capture_settings = settings.clone();
-        let worker = thread::Builder::new()
-            .name("nexdesk-capture".into())
-            .spawn(move || {
-                if !pacing.wait_for_frame(Duration::ZERO) {
-                    return;
-                }
-                #[cfg(target_os = "macos")]
-                if let Some(output) = native_encoder {
-                    if let Err(error) = crate::macos_encode::run(
-                        target,
-                        &pacing,
-                        &settings,
-                        &output,
-                        |accepted, frame| {
-                            record_frame(&shared, accepted, frame);
-                        },
-                    ) {
-                        shared.failed.store(true, Relaxed);
-                        if !matches!(error, MediaError::NativeTransport) {
-                            let code = if matches!(error, MediaError::CaptureUnavailable) {
-                                "macos_native_capture_failed"
-                            } else {
-                                "videotoolbox_encoder_failed"
-                            };
-                            output.diagnostics.fail_if_empty(code, error.to_string());
-                        }
-                        if let Some(endpoint) = output.endpoint.upgrade() {
-                            endpoint.disconnect();
-                        }
+        let run = move || {
+            if !pacing.wait_for_frame(Duration::ZERO) {
+                return;
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(output) = native_encoder {
+                if let Err(error) = crate::macos_encode::run(
+                    target,
+                    &pacing,
+                    &settings,
+                    &output,
+                    |accepted, frame| {
+                        record_frame(&shared, accepted, frame);
+                    },
+                ) {
+                    shared.failed.store(true, Relaxed);
+                    // A source that cannot open can still be rolled back. Do
+                    // not tear down the native link before the switch owner acts.
+                    if starting
+                        && shared.submitted.load(Relaxed) == 0
+                        && matches!(error, MediaError::CaptureUnavailable)
+                    {
+                        return;
                     }
-                    return;
+                    if !matches!(error, MediaError::NativeTransport) {
+                        let code = if matches!(error, MediaError::CaptureUnavailable) {
+                            "macos_native_capture_failed"
+                        } else {
+                            "videotoolbox_encoder_failed"
+                        };
+                        output.diagnostics.fail_if_empty(code, error.to_string());
+                    }
+                    if let Some(endpoint) = output.endpoint.upgrade() {
+                        endpoint.disconnect();
+                    }
                 }
-                match target {
-                    CaptureTarget::Pattern => {
-                        let mut sequence = 0;
-                        run_capture_loop(&pacing, &settings.fps, || {
-                            let started = Instant::now();
-                            let size = settings.output_size(FrameSize {
-                                width: PROBE_WIDTH,
-                                height: PROBE_HEIGHT,
-                            });
-                            let frame = pattern(sequence, size);
-                            sequence = sequence.wrapping_add(1);
-                            let prepared = Instant::now();
-                            let accepted = source.submit(frame);
-                            record_frame(
-                                &shared,
-                                accepted,
-                                CaptureFrame {
-                                    region: None,
-                                    backend: None,
-                                    text_detail: None,
-                                    size,
-                                    preparation: prepared - started,
-                                    submission: prepared.elapsed(),
-                                },
-                            );
+                return;
+            }
+            match target {
+                CaptureTarget::Pattern => {
+                    let mut sequence = 0;
+                    run_capture_loop(&pacing, &settings.fps, || {
+                        let started = Instant::now();
+                        let size = settings.output_size(FrameSize {
+                            width: PROBE_WIDTH,
+                            height: PROBE_HEIGHT,
                         });
-                    }
-                    target => capture_desktop(target, source, &pacing, &settings, &shared),
+                        let frame = pattern(sequence, size);
+                        sequence = sequence.wrapping_add(1);
+                        let prepared = Instant::now();
+                        let accepted = source.submit(frame);
+                        record_frame(
+                            &shared,
+                            accepted,
+                            CaptureFrame {
+                                region: None,
+                                backend: None,
+                                text_detail: None,
+                                size,
+                                preparation: prepared - started,
+                                submission: prepared.elapsed(),
+                            },
+                        );
+                    });
                 }
-            })
-            .map_err(MediaError::CaptureWorker)?;
+                target => capture_desktop(target, source, &pacing, &settings, &shared),
+            }
+        };
+        let worker = CaptureWorker::capture(run, counters.clone())?;
         Ok(Self {
             target,
-            worker: Some(worker),
+            worker: if starting {
+                CaptureLifecycle::Starting(worker)
+            } else {
+                CaptureLifecycle::Active(worker)
+            },
             visible,
             pacer,
             settings: capture_settings,
@@ -483,8 +651,15 @@ impl CaptureTask {
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         let (hardware_encoded, encoder_failed) = (0, false);
         #[cfg(target_os = "macos")]
+        let videotoolbox_software = self
+            .videotoolbox
+            .as_ref()
+            .is_some_and(|output| output.vt_software.load(Relaxed));
+        #[cfg(not(target_os = "macos"))]
+        let videotoolbox_software = false;
+        #[cfg(target_os = "macos")]
         let (hardware_encoded, encoder_failed) = (
-            if self.videotoolbox.is_some() {
+            if self.videotoolbox.is_some() && !videotoolbox_software {
                 self.counters.submitted.load(Relaxed)
             } else {
                 0
@@ -509,7 +684,7 @@ impl CaptureTask {
         let (gpu_path, gpu_fallback, h264_profile_idc) = (false, None, None);
         #[cfg(target_os = "macos")]
         let (gpu_path, gpu_fallback, h264_profile_idc) = (
-            self.videotoolbox.is_some(),
+            self.videotoolbox.is_some() && !videotoolbox_software,
             None,
             self.videotoolbox.as_ref().and_then(|output| {
                 let (_, codec, _, _) = output.published_frame()?;
@@ -527,9 +702,16 @@ impl CaptureTask {
                 .map_or(0, |f| (f.preparation + f.submission).as_micros() as u64),
             preparation_us: frame.map_or(0, |f| f.preparation.as_micros() as u64),
             submission_us: frame.map_or(0, |f| f.submission.as_micros() as u64),
-            unavailable: self.worker.is_none() || self.counters.failed.load(Relaxed),
+            unavailable: match &self.worker {
+                CaptureLifecycle::Active(worker) => {
+                    self.counters.failed.load(Relaxed) || worker.thread.is_finished()
+                }
+                CaptureLifecycle::Switching | CaptureLifecycle::Starting(_) => false,
+                CaptureLifecycle::Failed | CaptureLifecycle::Stopped => true,
+            },
             mf_software_fallback: encoder_failed,
             mf_native_software: native_software,
+            videotoolbox_software,
             h264_profile_idc,
             zero_copy,
             gpu_fallback,
@@ -544,8 +726,11 @@ impl CaptureTask {
 
 impl Drop for CaptureTask {
     fn drop(&mut self) {
-        if self.worker.is_some() {
-            self.stop();
+        if matches!(
+            self.worker,
+            CaptureLifecycle::Active(_) | CaptureLifecycle::Starting(_)
+        ) {
+            self.signal_stop();
         }
     }
 }
@@ -746,7 +931,9 @@ fn record_frame(counters: &Counters, accepted: bool, frame: CaptureFrame) {
         if let Ok(mut last) = counters.frame.lock() {
             *last = Some(frame);
         }
-        counters.submitted.fetch_add(1, Relaxed);
+        if counters.submitted.fetch_add(1, Relaxed) == 0 {
+            counters.finish_startup(true);
+        }
     } else {
         counters.skipped.fetch_add(1, Relaxed);
     }
@@ -755,7 +942,7 @@ fn record_frame(counters: &Counters, accepted: bool, frame: CaptureFrame) {
 pub(crate) fn valid_size(width: u32, height: u32) -> bool {
     (2..=MAX_WIDTH).contains(&width)
         && (2..=MAX_HEIGHT).contains(&height)
-        && width * height <= 4096 * 2304
+        && width * height <= 8192 * 4320
 }
 
 #[cfg(feature = "webrtc")]
@@ -801,5 +988,108 @@ fn pattern(sequence: u32, size: FrameSize) -> crate::desktop_capture::CpuFrame {
         size,
         nv12,
         frame_metadata: None,
+    }
+}
+
+#[cfg(all(test, windows))]
+impl CaptureTask {
+    pub(crate) fn pending_source(
+        target: CaptureTarget,
+        settings: Arc<CaptureSettings>,
+        startup: Option<mpsc::Sender<bool>>,
+        run: impl FnOnce() + Send + 'static,
+    ) -> Result<Self, MediaError> {
+        let counters = Arc::new(Counters {
+            startup: Mutex::new(startup),
+            ..Counters::default()
+        });
+        let worker = CaptureWorker::capture(run, counters.clone())?;
+        Ok(Self {
+            target,
+            counters,
+            settings,
+            visible: true,
+            hardware: None,
+            pacer: Arc::new(CapturePacer {
+                state: Mutex::new(CaptureState::Running),
+                changed: Condvar::new(),
+            }),
+            worker: CaptureLifecycle::Starting(worker),
+        })
+    }
+
+    pub(crate) fn hold_worker_exit(&mut self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (exited, wait) = mpsc::channel();
+        let (resume, held) = mpsc::channel();
+        let CaptureLifecycle::Active(worker) =
+            std::mem::replace(&mut self.worker, CaptureLifecycle::Stopped)
+        else {
+            panic!("expected a running capture");
+        };
+        self.worker = CaptureLifecycle::Active(
+            CaptureWorker::spawn(move || {
+                assert!(worker.wait(CAPTURE_RELEASE_TIMEOUT));
+                let _ = exited.send(());
+                let _ = held.recv_timeout(CAPTURE_RELEASE_TIMEOUT);
+            })
+            .unwrap(),
+        );
+        (wait, resume)
+    }
+}
+
+#[cfg(all(test, feature = "webrtc"))]
+#[tokio::test]
+async fn unexpected_worker_exit_is_not_a_source_switch() {
+    let sink = FrameSink::Raw(NativeVideoSource::new(
+        libwebrtc::video_source::VideoResolution {
+            width: PROBE_WIDTH,
+            height: PROBE_HEIGHT,
+        },
+        true,
+    ));
+    let task = CaptureTask::spawn(
+        CaptureTarget::Pattern,
+        sink,
+        Arc::new(CaptureSettings::new(30)),
+        false,
+        None,
+    )
+    .unwrap();
+    assert!(!task.status().unavailable);
+    // The worker exits without a switch or final stop taking ownership.
+    task.signal_stop();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !task.status().unavailable {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(test)]
+mod dimension_tests {
+    use super::*;
+
+    #[test]
+    fn original_size_keeps_5k_ultrawide_and_8k_within_the_pixel_budget() {
+        for (width, height) in [
+            (5120, 2880),
+            (5120, 1440),
+            (7680, 4320),
+            (8192, 4320),
+            (4320, 8192),
+        ] {
+            assert!(valid_size(width, height));
+        }
+        for (width, height) in [
+            (8193, 1000),
+            (8192, 4321),
+            (8192, 8192),
+            (u32::MAX, u32::MAX),
+        ] {
+            assert!(!valid_size(width, height));
+        }
     }
 }

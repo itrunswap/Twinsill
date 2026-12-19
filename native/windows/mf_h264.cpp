@@ -63,8 +63,8 @@ class Encoder {
              ID3D11Device* device = nullptr, Format format = Format::H264,
              bool software = false, VideoColorSpace color_space = VideoColorSpace::Bt601Studio,
              UINT32 max_qp = 0, bool prefer_peak_vbr = false, bool relayed = false) {
-    if (width < 2 || height < 2 || width > 4096 || height > 4096 ||
-        ((width | height) & 1) || width * height > 4096 * 2304 ||
+    if (width < 2 || height < 2 || width > 8192 || height > 8192 ||
+        ((width | height) & 1) || width * height > 8192 * 4320 ||
         fps < 1 || fps > kMaxFrameRate || !bitrate ||
         (max_qp && (max_qp < 12 || max_qp > 51)) ||
         (format == Format::H264 && std::find(std::begin(kProfiles), std::end(kProfiles), max_profile) == std::end(kProfiles)) ||

@@ -17,83 +17,46 @@ class _StagingBand extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    const surfaceKey = ValueKey('file-center-drop-surface');
+    const minHeight = 164.0;
     final p = context.nd;
     final staged = paths.isNotEmpty;
-    final intro = Row(
-      spacing: NdSpace.md,
-      children: [
-        Container(
-          width: 36,
-          height: 36,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: p.accentSoft,
-            borderRadius: BorderRadius.circular(NdRadius.filled),
-          ),
-          child: NdIcon(NdGlyph.uploadCloud, size: 21, color: p.accentText),
-        ),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            spacing: 2,
-            children: [
-              Text(
-                staged ? '已准备 ${paths.length} 个待发项目' : '将文件或文件夹拖到这里',
-                style: NdTextStyle.heading,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-              Text(
-                staged ? '支持断点续传与 SHA-256 校验' : '点选下方设备发送，或打开双栏窗口浏览文件',
-                style: NdTextStyle.caption.copyWith(color: p.textSecondary),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-            ],
-          ),
-        ),
-      ],
-    );
-    final variant = staged ? NdButtonVariant.subtle : NdButtonVariant.secondary;
-    final buttons = Wrap(
-      spacing: 6,
-      runSpacing: NdSpace.xs,
-      children: [
-        NdButton(
-          size: NdButtonSize.sm,
-          variant: variant,
-          glyph: NdGlyph.add,
-          onPressed: busy ? null : () => pick(directory: false),
-          child: const Text('添加文件'),
-        ),
-        NdButton(
-          size: NdButtonSize.sm,
-          variant: variant,
-          glyph: NdGlyph.folderPlus,
-          onPressed: busy ? null : () => pick(directory: true),
-          child: const Text('添加文件夹'),
-        ),
-        if (staged)
+    final addFile = busy ? null : () => pick(directory: false);
+    final addFolder = busy ? null : () => pick(directory: true);
+    if (!staged) {
+      return NdDropZone.inline(
+        key: surfaceKey,
+        label: '将文件或文件夹拖放到此处',
+        subtitle: '点击选择文件，或一次拖入多个项目',
+        minHeight: minHeight,
+        highlighted: hovering,
+        onPressed: addFile,
+        actions: [
           NdButton(
-            size: NdButtonSize.sm,
-            variant: NdButtonVariant.ghost,
-            onPressed: busy ? null : clear,
-            child: const Text('清空'),
+            variant: NdButtonVariant.secondary,
+            glyph: NdGlyph.add,
+            onPressed: addFile,
+            child: const Text('添加文件'),
           ),
-      ],
-    );
+          NdButton(
+            variant: NdButtonVariant.subtle,
+            glyph: NdGlyph.folderPlus,
+            onPressed: addFolder,
+            child: const Text('添加文件夹'),
+          ),
+        ],
+      );
+    }
+    final hintStyle = NdTextStyle.caption.copyWith(color: p.textMuted);
     return Container(
-      key: const ValueKey('file-center-drop-surface'),
+      key: surfaceKey,
+      constraints: const BoxConstraints(minHeight: minHeight),
       padding: const EdgeInsets.symmetric(
         horizontal: NdSpace.lg,
         vertical: NdSpace.md,
       ),
       decoration: BoxDecoration(
-        color: hovering
-            ? p.accentSoft
-            : staged
-            ? p.bgCard
-            : p.workspaceHighlight,
+        color: hovering ? p.accentSoft : p.bgCard,
         border: Border.all(
           color: hovering ? p.accent : p.border,
           width: hovering ? 1.5 : 1,
@@ -101,58 +64,198 @@ class _StagingBand extends StatelessWidget {
         borderRadius: BorderRadius.circular(NdRadius.lg),
       ),
       child: Column(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
         crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: NdSpace.md,
+        spacing: NdSpace.sm,
         children: [
-          LayoutBuilder(
-            builder: (context, size) => size.maxWidth < (staged ? 490 : 440)
-                ? Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    spacing: NdSpace.sm,
-                    children: [intro, buttons],
-                  )
-                : Row(
-                    spacing: NdSpace.sm,
-                    children: [
-                      Expanded(child: intro),
-                      buttons,
-                    ],
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: NdSpace.sm,
+            runSpacing: NdSpace.xs,
+            children: [
+              _CardTitle(
+                glyph: NdGlyph.uploadCloud,
+                iconSize: 24,
+                title: '待发送 · ${paths.length} 项',
+              ),
+              Wrap(
+                spacing: NdSpace.xs,
+                runSpacing: NdSpace.xs,
+                children: [
+                  NdButton(
+                    size: NdButtonSize.sm,
+                    variant: NdButtonVariant.subtle,
+                    glyph: NdGlyph.add,
+                    onPressed: addFile,
+                    child: const Text('文件'),
                   ),
+                  NdButton(
+                    size: NdButtonSize.sm,
+                    variant: NdButtonVariant.subtle,
+                    glyph: NdGlyph.add,
+                    onPressed: addFolder,
+                    child: const Text('文件夹'),
+                  ),
+                  NdButton(
+                    size: NdButtonSize.sm,
+                    variant: NdButtonVariant.ghost,
+                    onPressed: busy ? null : clear,
+                    child: const Text('清空'),
+                  ),
+                ],
+              ),
+            ],
           ),
-          if (staged)
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: 72),
-              child: SingleChildScrollView(
-                primary: false,
-                child: Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  children: [
-                    for (final MapEntry(key: path, value: directory)
-                        in paths.entries)
-                      NdButton(
-                        key: ValueKey(('file-center-path', path)),
-                        size: NdButtonSize.sm,
-                        variant: NdButtonVariant.subtle,
-                        glyph: directory ? NdGlyph.folder : NdGlyph.file,
-                        trailing: const NdIcon(NdGlyph.close, size: NdSpace.md),
-                        onPressed: busy ? null : () => remove(path),
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 160),
-                          child: Tooltip(
-                            message: '移除 ${fileName(path)}',
-                            child: Text(
-                              fileName(path),
-                              overflow: TextOverflow.ellipsis,
-                              maxLines: 1,
-                            ),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 92),
+            child: SingleChildScrollView(
+              primary: false,
+              child: Wrap(
+                spacing: NdSpace.sm,
+                runSpacing: NdSpace.xs,
+                children: [
+                  for (final MapEntry(key: path, value: directory)
+                      in paths.entries)
+                    NdButton(
+                      key: ValueKey(('file-center-path', path)),
+                      size: NdButtonSize.sm,
+                      variant: NdButtonVariant.subtle,
+                      glyph: directory ? NdGlyph.folder : NdGlyph.file,
+                      trailing: const NdIcon(NdGlyph.close, size: NdSpace.md),
+                      onPressed: busy ? null : () => remove(path),
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 160),
+                        child: Tooltip(
+                          message: '移除 ${fileName(path)}',
+                          child: Text(
+                            fileName(path),
+                            overflow: TextOverflow.ellipsis,
+                            maxLines: 1,
                           ),
                         ),
                       ),
-                  ],
-                ),
+                    ),
+                ],
               ),
             ),
+          ),
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            spacing: NdSpace.sm,
+            children: [
+              Text('继续拖入文件可追加', style: hintStyle),
+              Text('SHA-256 校验', style: hintStyle),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _CardTitle extends StatelessWidget {
+  const _CardTitle({
+    required this.glyph,
+    required this.iconSize,
+    required this.title,
+  });
+
+  final NdGlyph glyph;
+  final double iconSize;
+  final String title;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.nd;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      spacing: NdSpace.sm,
+      children: [
+        Container(
+          width: iconSize,
+          height: iconSize,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: p.accentSoft,
+            borderRadius: BorderRadius.circular(NdRadius.md),
+          ),
+          child: NdIcon(glyph, size: 14, color: p.accentText),
+        ),
+        Flexible(
+          child: Text(
+            title,
+            style: NdTextStyle.heading.copyWith(color: p.text),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _QuickAddressCard extends StatelessWidget {
+  const _QuickAddressCard({
+    required this.controller,
+    required this.busy,
+    required this.duplicate,
+    required this.issue,
+    required this.onChanged,
+    required this.onSubmitted,
+    required this.onPaste,
+  });
+
+  final TextEditingController controller;
+  final bool busy, duplicate;
+  final String? issue;
+  final VoidCallback onChanged, onSubmitted, onPaste;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.nd;
+    final empty = controller.text.isEmpty;
+    return NdCard(
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: NdSpace.md,
+        children: [
+          const _CardTitle(glyph: NdGlyph.link, iconSize: 28, title: '发送给指定设备'),
+          Text(
+            '直接输入对方的 9 位设备代码或局域网 IP，无需先添加设备。',
+            style: NdTextStyle.caption.copyWith(color: p.textSecondary),
+          ),
+          NdInput(
+            controller: controller,
+            fieldKey: const ValueKey('file-center-target'),
+            hint: '例如 884 201 936 或 192.168.1.8',
+            enabled: !busy,
+            autocorrect: false,
+            onChanged: (_) => onChanged(),
+            onSubmitted: (_) => onSubmitted(),
+            suffix: NdIconButton(
+              glyph: empty ? NdGlyph.paste : NdGlyph.close,
+              size: NdButtonSize.sm,
+              tooltip: empty ? '粘贴' : '清空输入',
+              onPressed: busy
+                  ? null
+                  : empty
+                  ? onPaste
+                  : () {
+                      controller.clear();
+                      onChanged();
+                    },
+            ),
+          ),
+          Text(
+            issue ?? (duplicate ? '已匹配下方勾选设备，发送时自动去重' : '支持与下方勾选的设备同时发送'),
+            style: NdTextStyle.caption.copyWith(
+              color: issue != null
+                  ? p.dangerText
+                  : duplicate
+                  ? p.accentText
+                  : p.textMuted,
+            ),
+          ),
         ],
       ),
     );

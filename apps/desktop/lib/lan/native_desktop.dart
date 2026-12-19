@@ -11,6 +11,8 @@ import '../preview/native_preview.dart';
 import 'connection_password.dart';
 import '../connection/password_policy.dart';
 import '../connection/transport_engine.dart';
+import '../connection/video_quality.dart';
+import 'local_requests.dart';
 import 'native_collaboration.dart';
 import 'native_json.dart';
 
@@ -63,14 +65,13 @@ interface class NativeDesktop {
       defaultTargetPlatform == TargetPlatform.macOS;
 
   static const _autoConfirmIdentity = 16;
-  static const _securityPassword = 32;
   static const _filesOnly = 512;
   static const _rendersSystemCursor = 64;
   static int _transportFlags(TransportEnginePreference? engine) =>
       switch (engine) {
         TransportEnginePreference.nativeUdp => 128,
         TransportEnginePreference.webRtc => 256,
-        null => 0,
+        TransportEnginePreference.automatic || null => 0,
       };
 
   NativeDesktop._(this.preview, ffi.DynamicLibrary library)
@@ -90,7 +91,8 @@ interface class NativeDesktop {
       _json = NativeJson.tryLoad(library),
       collaboration = NativeCollaboration.tryLoad(library),
       _directory = _loadDirectory(library),
-      _connectFiles = _loadConnectFiles(library),
+      _connectFiles = _loadConnectFiles(library, 'nexdesk_m4_connect_files'),
+      _requestFiles = _loadConnectFiles(library, 'nexdesk_m4_request_files'),
       _viewersFull = library.providesSymbol('nexdesk_m2_viewers_full')
           ? library.lookupFunction<ffi.Bool Function(), bool Function()>(
               'nexdesk_m2_viewers_full',
@@ -133,12 +135,20 @@ interface class NativeDesktop {
             _Read
           >('nexdesk_m2_info') {
     _snapshot = _json?.open('nexdesk_m2_info_snapshot');
+    const symbol = 'nexdesk_m2_info_revision';
+    _revision = library.providesSymbol(symbol)
+        ? library.lookupFunction<
+            ffi.Uint64 Function(ffi.Uint64),
+            int Function(int)
+          >(symbol)
+        : null;
   }
 
   final NativePreview preview;
   final NativeCollaboration? collaboration;
   final _DirectoryConnect? _directory;
   final int Function(int)? _connectFiles;
+  final int Function(int)? _requestFiles;
   final bool Function()? _viewersFull;
   bool get viewerPoolFull => _viewersFull?.call() ?? false;
   static const viewerLimitMessage = '远控和文件连接总数已达上限，请先断开一项。';
@@ -148,11 +158,14 @@ interface class NativeDesktop {
   final _DownloadPort? _transferHistoryPort;
   final _Connect _connect;
 
-  static int Function(int)? _loadConnectFiles(ffi.DynamicLibrary library) {
+  static int Function(int)? _loadConnectFiles(
+    ffi.DynamicLibrary library,
+    String symbol,
+  ) {
     try {
       return library
           .lookupFunction<ffi.Uint64 Function(ffi.Uint64), int Function(int)>(
-            'nexdesk_m4_connect_files',
+            symbol,
           );
     } on ArgumentError {
       return null;
@@ -160,6 +173,9 @@ interface class NativeDesktop {
   }
 
   int connectCompanionFiles(int viewer) => _connectFiles?.call(viewer) ?? 0;
+
+  /// Explicit user action only. A missing symbol means an older local core.
+  int? requestCompanionFiles(int viewer) => _requestFiles?.call(viewer);
 
   static _CursorPort? _loadCursorPort(ffi.DynamicLibrary library) {
     if (!library.providesSymbol('nexdesk_m2_cursor_port')) return null;
@@ -234,6 +250,9 @@ interface class NativeDesktop {
   final _Read _info;
   final NativeJson? _json;
   late final JsonOpen? _snapshot;
+  late final int Function(int)? _revision;
+
+  int? infoRevision(int viewer) => _revision?.call(viewer);
 
   bool get supportsDirectory => _directory != null;
 
@@ -268,7 +287,8 @@ interface class NativeDesktop {
     bool forceRelay = false,
     TransportEnginePreference? transportEngine,
     bool videoEnabled = true,
-  }) => origin == null
+    List<(String, int?)> delivery = const [],
+  }) => origin == null && delivery.isEmpty
       ? connect(
           address,
           port,
@@ -276,7 +296,6 @@ interface class NativeDesktop {
           control: password.control,
           remember: password.remember,
           stored: password.stored,
-          security: password.security,
           capabilities: password.capabilities,
           deviceAuthorization: password.deviceAuthorization,
           autoConfirmIdentity: true,
@@ -284,17 +303,18 @@ interface class NativeDesktop {
           videoEnabled: videoEnabled,
         )
       : connectDirectory(
-          origin,
+          origin ?? '',
           address,
           password.code,
+          lanPort: origin == null ? port : null,
+          delivery: delivery,
           control: password.control,
           remember: password.remember,
           stored: password.stored,
-          security: password.security,
           capabilities: password.capabilities,
           deviceAuthorization: password.deviceAuthorization,
           autoConfirmIdentity: true,
-          forceRelay: forceRelay,
+          forceRelay: origin != null && forceRelay,
           transportEngine: transportEngine,
           videoEnabled: videoEnabled,
         );
@@ -303,29 +323,31 @@ interface class NativeDesktop {
     String origin,
     String device,
     String code, {
+    int? lanPort,
+    List<(String, int?)> delivery = const [],
     required bool control,
     required bool remember,
     required bool stored,
     required int capabilities,
     bool deviceAuthorization = false,
     bool autoConfirmIdentity = false,
-    bool security = false,
     bool forceRelay = false,
     TransportEnginePreference? transportEngine,
     bool videoEnabled = true,
   }) {
     final connect = _directory;
-    if (connect == null ||
-        (!stored &&
-            !(security
-                ? isSecurityPassword(code)
-                : isTemporaryPassword(code)))) {
+    if (connect == null || (!stored && !isConnectionPassword(code))) {
       return 0;
     }
     final data = utf8.encode(
       jsonEncode({
         'origin': origin,
         'device': device,
+        'lan_port': ?lanPort,
+        if (delivery.isNotEmpty)
+          'delivery': [
+            for (final item in delivery) [item.$1, item.$2],
+          ],
         'code': code,
         'flags':
             (control ? 1 : 0) |
@@ -333,7 +355,6 @@ interface class NativeDesktop {
             (stored ? 4 : 0) |
             (deviceAuthorization ? 8 : 0) |
             (autoConfirmIdentity ? _autoConfirmIdentity : 0) |
-            (security ? _securityPassword : 0) |
             (_cursorPort == null ? 0 : _rendersSystemCursor) |
             (videoEnabled ? 0 : _filesOnly) |
             _transportFlags(transportEngine),
@@ -365,7 +386,6 @@ interface class NativeDesktop {
     int? capabilities,
     bool deviceAuthorization = false,
     bool autoConfirmIdentity = false,
-    bool security = false,
     TransportEnginePreference? transportEngine,
     bool videoEnabled = true,
   }) {
@@ -375,10 +395,7 @@ interface class NativeDesktop {
       if (endpoint.length > 128 ||
           port < 1 ||
           port > 65535 ||
-          (!stored &&
-              !(security
-                  ? isSecurityPassword(code)
-                  : isTemporaryPassword(code)))) {
+          (!stored && !isConnectionPassword(code))) {
         return 0;
       }
       return using((arena) {
@@ -390,7 +407,6 @@ interface class NativeDesktop {
               (stored ? 4 : 0) |
               (deviceAuthorization ? 8 : 0) |
               (autoConfirmIdentity ? _autoConfirmIdentity : 0) |
-              (security ? _securityPassword : 0) |
               (_cursorPort == null ? 0 : _rendersSystemCursor) |
               (videoEnabled ? 0 : _filesOnly) |
               _transportFlags(transportEngine);
@@ -484,7 +500,7 @@ interface class NativeDesktop {
     final wire = request['operation'] == 'set_recent_group'
         ? {...request, 'operation': 'recent_group'}
         : request;
-    return Isolate.run(() => _localOperation(path, wire));
+    return _LocalWorker.forPath(path).request(wire);
   }
 }
 
@@ -534,8 +550,104 @@ extension NativeDesktopTransferHistory on NativeDesktop {
   }
 }
 
-Object? _localOperation(String path, Map<String, Object?> request) {
-  final library = ffi.DynamicLibrary.open(path);
+// Workers and their scheduling policy are shared per library and Flutter
+// engine. No native handles or credential buffers cross isolates.
+final class _LocalWorker {
+  static final _queues = <String, LocalRequests>{};
+  static final _workers = <(String, int), _LocalWorker>{};
+  static LocalRequests forPath(String path) => _queues.putIfAbsent(
+    path,
+    () => LocalRequests(
+      (lane, request) => _workers
+          .putIfAbsent((path, lane), () => _LocalWorker(path, lane))
+          .request(request),
+    ),
+  );
+
+  final _ready = Completer<SendPort>();
+  final _pending = <int, Completer<Object?>>{};
+  final _events = ReceivePort();
+  int _next = 0;
+  bool _closed = false;
+
+  _LocalWorker(String path, int lane) {
+    void close() {
+      if (_closed) return;
+      _closed = true;
+      _workers.remove((path, lane));
+      _events.close();
+      final error = LocalSettingsIssue('unavailable');
+      if (!_ready.isCompleted) _ready.completeError(error);
+      for (final reply in _pending.values) {
+        reply.completeError(error);
+      }
+      _pending.clear();
+    }
+
+    _events.listen((message) {
+      switch (message) {
+        case final SendPort port:
+          _ready.complete(port);
+        case (final int id, final String? error, final Object? value):
+          final reply = _pending.remove(id);
+          if (error == null) {
+            reply?.complete(value);
+          } else {
+            reply?.completeError(LocalSettingsIssue(error));
+          }
+        default:
+          close();
+      }
+    });
+    unawaited(
+      Isolate.spawn(
+        _run,
+        (path, _events.sendPort),
+        onExit: _events.sendPort,
+        onError: _events.sendPort,
+        debugName: 'twinsill-local-$lane',
+      ).then<void>((_) {}, onError: (Object _) => close()),
+    );
+  }
+
+  Future<Object?> request(Map<String, Object?> request) async {
+    final port = await _ready.future;
+    if (_closed) throw LocalSettingsIssue('unavailable');
+    final id = ++_next;
+    final reply = _pending[id] = Completer<Object?>();
+    try {
+      port.send((id, request));
+      return await reply.future;
+    } finally {
+      _pending.remove(id);
+    }
+  }
+
+  static Future<void> _run((String, SendPort) start) async {
+    final (path, reply) = start;
+    final library = ffi.DynamicLibrary.open(path);
+    final requests = ReceivePort();
+    try {
+      final execute = _bindLocal(library);
+      reply.send(requests.sendPort);
+      await for (final message in requests) {
+        final (id, request) = message as (int, Map<String, Object?>);
+        try {
+          reply.send((id, null, execute(request)));
+        } on LocalSettingsIssue catch (error) {
+          reply.send((id, error.code, null));
+        } catch (_) {
+          reply.send((id, 'invalid_request', null));
+        }
+      }
+    } finally {
+      requests.close();
+      library.close();
+    }
+  }
+}
+
+Object? Function(Map<String, Object?>) _bindLocal(ffi.DynamicLibrary library) {
   final json = NativeJson.tryLoad(library);
   final snapshot = json?.exchange('nexdesk_m2_local_snapshot');
   final exchange = snapshot != null
@@ -549,29 +661,33 @@ Object? _localOperation(String path, Map<String, Object?> request) {
           ),
           _Local
         >('nexdesk_m2_local');
-  final bytes = utf8.encode(jsonEncode(request));
-  return using((arena) {
-    final input = _bytes(arena, bytes);
-    try {
-      Map<String, Object?>? reply;
-      if (snapshot != null) {
-        reply = json?.read(snapshot(input, bytes.length));
-      } else if (exchange != null) {
-        const capacity = 64 * 1024;
-        final result = arena<ffi.Uint8>(capacity);
-        final count = exchange(input, bytes.length, result, capacity);
-        if (count != 0) reply = decodeNativeJson(result, count);
+  return (request) {
+    final bytes = utf8.encode(jsonEncode(request));
+    return using((arena) {
+      final input = _bytes(arena, bytes);
+      try {
+        Map<String, Object?>? reply;
+        if (snapshot != null) {
+          reply = json?.read(snapshot(input, bytes.length));
+        } else if (exchange != null) {
+          const capacity = 64 * 1024;
+          final result = arena<ffi.Uint8>(capacity);
+          final count = exchange(input, bytes.length, result, capacity);
+          if (count != 0) reply = decodeNativeJson(result, count);
+        }
+        if (reply == null) throw LocalSettingsIssue('invalid_request');
+        if (reply['error'] case final String code) {
+          throw LocalSettingsIssue(code);
+        }
+        return reply['ok'];
+      } finally {
+        if (bytes.isNotEmpty) {
+          input.asTypedList(bytes.length).fillRange(0, bytes.length, 0);
+          bytes.fillRange(0, bytes.length, 0);
+        }
       }
-      if (reply == null) throw LocalSettingsIssue('invalid_request');
-      if (reply['error'] case final String code) throw LocalSettingsIssue(code);
-      return reply['ok'];
-    } finally {
-      if (bytes.isNotEmpty) {
-        input.asTypedList(bytes.length).fillRange(0, bytes.length, 0);
-        bytes.fillRange(0, bytes.length, 0);
-      }
-    }
-  });
+    });
+  };
 }
 
 ffi.Pointer<ffi.Uint8> _bytes(Arena arena, List<int> bytes) {
@@ -612,20 +728,32 @@ final class DesktopInfo {
     this.identity,
     this.generation = 0,
     this.canInput = false,
+    this.canRequestControl,
     this.sessionSecuritySupported = false,
     this.lockOnDisconnect,
+    this.virtualDisplaySupported,
+    this.virtualDisplayActive,
+    this.virtualDisplayStatus,
+    this.privacyCapabilities,
+    this.privacyActive = 0,
+    this.wolRelay = false,
     this.powerActionsSupported = false,
     this.clipboardSyncSupported = false,
     this.clipboardMediaSupported = false,
     this.clipboardTextVariantSupported = false,
+    this.quickFiles = 0,
+    this.canRequestQuickFiles = false,
     this.mediaInterrupted = false,
     this.selected = '',
     this.displays = const [],
     this.notice = '',
     this.sourceWidth = 0,
     this.sourceHeight = 0,
+    this.displayRate,
     this.route,
     this.transportEngine,
+    this.connectionAttempt,
+    this.attemptedEngine,
     this.nativeDiagnosticCode,
     this.nativeStartupStage,
     this.fecRecoveredShards,
@@ -653,15 +781,38 @@ final class DesktopInfo {
     final data = json['desktop'] as Map? ?? const {};
     final displays = data['displays'] as List? ?? const [];
     final security = data['security'];
+    int? privacyMask(String key) {
+      final bits = security is Map ? security[key] : null;
+      return bits is int && bits >= 0 ? bits & 7 : null;
+    }
+
     return DesktopInfo(
       identity: json['identity'] as String?,
       generation: data['generation'] as int? ?? 0,
       canInput: data['can_input'] == true,
+      canRequestControl: json['can_request_control'] as bool?,
       sessionSecuritySupported: security is Map,
       lockOnDisconnect:
           security is Map && security['lock_on_disconnect'] is bool
           ? security['lock_on_disconnect'] as bool
           : null,
+      virtualDisplaySupported:
+          security is Map && security['virtual_display_supported'] is bool
+          ? security['virtual_display_supported'] as bool
+          : null,
+      virtualDisplayStatus:
+          security is Map && security['virtual_display_status'] is String
+          ? security['virtual_display_status'] as String
+          : null,
+      virtualDisplayActive:
+          security is Map &&
+              security['virtual_display_active'] is String &&
+              security['virtual_display_active'] != ''
+          ? security['virtual_display_active'] as String
+          : null,
+      privacyCapabilities: privacyMask('privacy_capabilities'),
+      privacyActive: privacyMask('privacy_active') ?? 0,
+      wolRelay: security is Map && security['wol_relay'] == true,
       powerActionsSupported:
           security is Map && security['power_actions'] == true,
       clipboardSyncSupported:
@@ -670,6 +821,20 @@ final class DesktopInfo {
           security is Map &&
           security['clipboard_sync'] == true &&
           security['clipboard_media'] == true,
+      canRequestQuickFiles:
+          security is Map &&
+          data['can_input'] == true &&
+          security['quick_files'] == 0,
+      quickFiles: security is Map && data['can_input'] == true
+          ? switch (security['quick_files']) {
+              1 => 1,
+              3
+                  when security['clipboard_media'] == true &&
+                      security['clipboard_sync'] == true =>
+                3,
+              _ => 0,
+            }
+          : 0,
       clipboardTextVariantSupported:
           security is Map &&
           security['clipboard_sync'] == true &&
@@ -689,10 +854,24 @@ final class DesktopInfo {
       notice: data['notice'] as String? ?? '',
       sourceWidth: data['width'] as int? ?? 0,
       sourceHeight: data['height'] as int? ?? 0,
+      displayRate: switch (data['display_rate']) {
+        {'requested': final int requested, 'effective': final int effective}
+            when (requested == 0 ||
+                    requested >= 10 && requested <= VideoQuality.maxFps) &&
+                effective >= 10 &&
+                effective <= VideoQuality.maxFps &&
+                (requested == 0 || effective <= requested) =>
+          (requested: requested, effective: effective),
+        _ => null,
+      },
       route: json['route'] as String?,
       transportEngine: json['transport_engine'] as String?,
+      connectionAttempt: json['connection_attempt'] as int?,
+      attemptedEngine: json['attempted_engine'] as String?,
       nativeDiagnosticCode: json['native_diagnostic_code'] as String?,
-      nativeStartupStage: json['native_startup_stage'] as String?,
+      nativeStartupStage:
+          json['native_startup_stage'] as String? ??
+          (json['transport_engine'] == 'webrtc' ? 'accepted' : null),
       fecRecoveredShards: json['fec_recovered_shards'] as int?,
       rttMs: (json['rtt_ms'] as num?)?.toDouble(),
       decodeFps: (json['decode_fps'] as num?)?.toDouble(),
@@ -726,7 +905,10 @@ final class DesktopInfo {
   final String? identity;
   final int generation;
   final int sourceWidth, sourceHeight;
+  final ({int requested, int effective})? displayRate;
   final String? route, transportEngine, nativeDiagnosticCode;
+  final int? connectionAttempt;
+  final String? attemptedEngine;
   final String? nativeStartupStage;
   final int? fecRecoveredShards;
   final double? rttMs, decodeFps;
@@ -741,12 +923,30 @@ final class DesktopInfo {
   final String os, appVersion;
   final String? remoteOs, hostName;
   final bool canInput, storageFailed, mediaInterrupted;
+  final bool? canRequestControl;
+
+  String? get inputRestriction => switch (notice) {
+    'input_disabled' => '对方已关闭键鼠控制',
+    'input_view_only' => '对方仅允许此设备观看',
+    'input_requires_screen' => '当前共享来源仅支持观看',
+    'input_unavailable' when remoteOs == 'macOS' =>
+      '可以看画面，暂时不能操作。请对方在 Mac 的「隐私与安全性 → 辅助功能」中检查邻窗的权限。',
+    'input_unavailable' => '对方电脑暂时无法接受键鼠操作',
+    _ => canRequestControl == false && !canInput ? '当前会话无法申请控制' : null,
+  };
   final bool sessionSecuritySupported;
   final bool? lockOnDisconnect;
+  final bool? virtualDisplaySupported;
+  final String? virtualDisplayActive, virtualDisplayStatus;
+  final int? privacyCapabilities;
+  final int privacyActive;
+  final bool wolRelay;
   final bool powerActionsSupported;
   final bool clipboardSyncSupported;
   final bool clipboardMediaSupported;
   final bool clipboardTextVariantSupported;
+  final int quickFiles;
+  final bool canRequestQuickFiles;
   final bool? savedCredentials;
   final String selected, notice;
   final List<DisplayChoice> displays;
@@ -755,11 +955,20 @@ final class DesktopInfo {
       identity == other.identity &&
       generation == other.generation &&
       canInput == other.canInput &&
+      canRequestControl == other.canRequestControl &&
       sessionSecuritySupported == other.sessionSecuritySupported &&
       lockOnDisconnect == other.lockOnDisconnect &&
+      virtualDisplaySupported == other.virtualDisplaySupported &&
+      virtualDisplayActive == other.virtualDisplayActive &&
+      virtualDisplayStatus == other.virtualDisplayStatus &&
+      privacyCapabilities == other.privacyCapabilities &&
+      privacyActive == other.privacyActive &&
+      wolRelay == other.wolRelay &&
       powerActionsSupported == other.powerActionsSupported &&
       clipboardSyncSupported == other.clipboardSyncSupported &&
       clipboardMediaSupported == other.clipboardMediaSupported &&
+      quickFiles == other.quickFiles &&
+      canRequestQuickFiles == other.canRequestQuickFiles &&
       clipboardTextVariantSupported == other.clipboardTextVariantSupported &&
       mediaInterrupted == other.mediaInterrupted &&
       storageFailed == other.storageFailed &&
@@ -768,8 +977,11 @@ final class DesktopInfo {
       notice == other.notice &&
       sourceWidth == other.sourceWidth &&
       sourceHeight == other.sourceHeight &&
+      displayRate == other.displayRate &&
       route == other.route &&
       transportEngine == other.transportEngine &&
+      connectionAttempt == other.connectionAttempt &&
+      attemptedEngine == other.attemptedEngine &&
       nativeDiagnosticCode == other.nativeDiagnosticCode &&
       nativeStartupStage == other.nativeStartupStage &&
       fecRecoveredShards == other.fecRecoveredShards &&
@@ -817,10 +1029,12 @@ final class RecentDevice {
     this.identity,
     this.hostName,
     this.hostOs,
+    this.macAddress,
   });
   factory RecentDevice.fromJson(Map json) => RecentDevice(
     hostName: _optionalText(json['host_name']),
     hostOs: _optionalText(json['host_os']),
+    macAddress: _optionalText(json['mac_address']),
     endpoint: json['endpoint'] as String,
     address: json['address'] as String,
     port: json['port'] as int,
@@ -833,6 +1047,7 @@ final class RecentDevice {
   factory RecentDevice.fromDirectory(Map json) => RecentDevice(
     hostName: _optionalText(json['host_name']),
     hostOs: _optionalText(json['host_os']),
+    macAddress: _optionalText(json['mac_address']),
     endpoint: "${json['device']} · ${json['origin']}",
     address: json['device'] as String,
     port: 0,
@@ -844,7 +1059,7 @@ final class RecentDevice {
     identity: json['identity'] as String?,
   );
   final String endpoint, address, label, group;
-  final String? origin, identity, hostName, hostOs;
+  final String? origin, identity, hostName, hostOs, macAddress;
   final int port;
   final int? connectedAt;
   final bool remembered;
@@ -863,6 +1078,7 @@ final class RecentDevice {
       connectedAt: connectedAt,
       hostName: name,
       hostOs: os,
+      macAddress: macAddress,
     );
   }
 }

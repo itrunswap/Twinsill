@@ -1,4 +1,6 @@
+import ApplicationServices
 import Cocoa
+import CoreGraphics
 import CoreVideo
 import FlutterMacOS
 import ServiceManagement
@@ -53,6 +55,8 @@ private final class WindowPlacement {
 
 class MainFlutterWindow: NSWindow {
   private let placement = WindowPlacement(.main)
+  private var macPermissions: MacPermissionsChannel?
+  private var fileOffers: SessionFileOfferChannel?
   private var remoteTexture: RemoteTextureChannel?
   private var background: NexDeskBackground?
   private var sessions: SessionWindows?
@@ -66,6 +70,8 @@ class MainFlutterWindow: NSWindow {
     RegisterGeneratedPlugins(registry: flutterViewController)
     remoteTexture = RemoteTextureChannel(flutterViewController.registrar(forPlugin: "NexDeskTexture"), window: self)
     let messenger = flutterViewController.engine.binaryMessenger
+    macPermissions = MacPermissionsChannel(messenger: messenger)
+    fileOffers = SessionFileOfferChannel(window: self, messenger: messenger)
     let sessions = SessionWindows(messenger: messenger, homeWindow: self)
     self.sessions = sessions
     hostNotices = HostNoticeWindows(messenger: messenger)
@@ -77,6 +83,12 @@ class MainFlutterWindow: NSWindow {
 
   func savePlacement() { placement.save(self) }
 
+  func windowWillClose() {
+    savePlacement()
+    macPermissions = nil
+    closeHostNotices()
+  }
+
   func confirmWallExit(_ reply: @escaping (Bool) -> Void) -> Bool {
     sessions?.confirmWallExit(reply) ?? false
   }
@@ -85,6 +97,75 @@ class MainFlutterWindow: NSWindow {
     let notices = hostNotices
     hostNotices = nil
     notices?.close()
+  }
+}
+
+// Only the home engine requests permission. Flutter's platform handler and
+// activation notifications both run on the main thread with the app's identity.
+private final class MacPermissionsChannel {
+  private enum Permission: String {
+    case recording, accessibility
+
+    func request() -> Bool {
+      switch self {
+      case .recording:
+        return CGRequestScreenCaptureAccess()
+      case .accessibility:
+        let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        return AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
+      }
+    }
+
+    func openSettings() -> Bool {
+      let pane = self == .recording ? "Privacy_ScreenCapture" : "Privacy_Accessibility"
+      guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)")
+      else { return false }
+      return NSWorkspace.shared.open(url)
+    }
+  }
+
+  private let channel: FlutterMethodChannel
+  private var activeObserver: NSObjectProtocol?
+
+  init(messenger: FlutterBinaryMessenger) {
+    channel = FlutterMethodChannel(name: "dev.nexdesk/mac_permissions", binaryMessenger: messenger)
+    channel.setMethodCallHandler { call, reply in
+      switch call.method {
+      case "status":
+        reply(Self.status())
+      case "request", "openSettings":
+        guard let args = call.arguments as? [String: Any],
+              let name = args["permission"] as? String,
+              let permission = Permission(rawValue: name) else {
+          reply(FlutterError(code: "argument", message: nil, details: nil))
+          return
+        }
+        if call.method == "openSettings" {
+          reply(permission.openSettings())
+          return
+        }
+        if !permission.request(), args["openSettings"] as? Bool == true {
+          _ = permission.openSettings()
+        }
+        reply(Self.status())
+      default:
+        reply(FlutterMethodNotImplemented)
+      }
+    }
+    activeObserver = NotificationCenter.default.addObserver(
+      forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+    ) { [weak self] _ in
+      self?.channel.invokeMethod("becameActive", arguments: nil)
+    }
+  }
+
+  private static func status() -> [String: Bool] {
+    ["recording": CGPreflightScreenCaptureAccess(), "accessibility": AXIsProcessTrusted()]
+  }
+
+  deinit {
+    if let activeObserver { NotificationCenter.default.removeObserver(activeObserver) }
+    channel.setMethodCallHandler(nil)
   }
 }
 
@@ -204,7 +285,7 @@ private final class HostNoticeWindows {
            let arguments = call.arguments as? [String: Any],
            let revision = arguments["revision"] as? Int,
            revision > 0, revision <= self.revision, revision >= self.lastSizedRevision,
-           let height = arguments["height"] as? Int, (1...4096).contains(height) {
+           let height = arguments["height"] as? Int, (1...8192).contains(height) {
           self.lastSizedRevision = revision
           self.layout(height: CGFloat(height))
         }
@@ -306,7 +387,7 @@ private final class SessionWindows {
       guard !wall.closingWall else { reply(false); return }
       wall.show()
       wall.send(call.method, arguments: launch, reply: reply)
-    case "selectSession", "disconnect":
+    case "selectSession", "snapshotSession", "removeSession", "deckState":
       guard let wallWindow, !wallWindow.closingWall else { reply(false); return }
       if call.method == "selectSession" { wallWindow.show() }
       wallWindow.send(call.method, arguments: call.arguments, reply: reply)
@@ -382,6 +463,11 @@ private final class SessionWindows {
       deck.updateSetting("tabShowDeviceCode", value: tabShowDeviceCode)
       deck.show()
       reply(true)
+    case "removeTab" where !files:
+      guard let id = (call.arguments as? NSNumber)?.int64Value,
+            let deck = sessionFor(id), deck.containsTab(id) else { reply(false); return }
+      deck.send("removeTab", arguments: id)
+      reply(true)
     case "focus", "requestClose":
       guard let id = (call.arguments as? NSNumber)?.int64Value,
             let deck = files ? fileDeck : sessionFor(id) else { reply(false); return }
@@ -453,11 +539,50 @@ private final class SessionDeckWindow: NSWindow {
   }
 }
 
+private final class SessionFileOfferChannel {
+  private let channel: FlutterMethodChannel
+  private let banner: SessionFileOfferBanner
+
+  init(window: NSWindow, messenger: FlutterBinaryMessenger) {
+    let channel = FlutterMethodChannel(name: "dev.nexdesk/paste", binaryMessenger: messenger)
+    self.channel = channel
+    banner = SessionFileOfferBanner(window: window) { id, path, complete in
+      // The existing transfer service handles authorization, progress, conflict
+      // resolution and cancellation. This is a user destination, never a cache.
+      channel.invokeMethod("saveOffer", arguments: ["id": id, "directory": path]) { value in
+        complete(value as? Bool == true)
+      }
+    }
+    channel.setMethodCallHandler { [weak self, weak window] call, reply in
+      guard let self, let window else { reply(FlutterMethodNotImplemented); return }
+      switch call.method {
+      case "installFileOffer":
+        guard let offer = RemoteFileSelection(call.arguments, clipboardStamp: NSPasteboard.general.changeCount),
+              offer.canPresent(key: window.isKeyWindow, active: NSApp.isActive,
+                               visible: window.isVisible && !window.isMiniaturized),
+              self.banner.show(offer) else { reply(-1); return }
+        reply(offer.stamp)
+      case "revokeFileOffer":
+        guard let id = call.arguments as? String else { reply(false); return }
+        reply(self.banner.revoke(id))
+      default:
+        reply(FlutterMethodNotImplemented)
+      }
+    }
+  }
+
+  func close() {
+    channel.setMethodCallHandler(nil)
+    banner.dismiss()
+  }
+}
+
 private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDraggingDestination {
   private let window: SessionDeckWindow
   private let placement: WindowPlacement
   private let channel: FlutterMethodChannel
   private let windowChannel: FlutterMethodChannel
+  private let fileOffers: SessionFileOfferChannel
   private let homeChannel: FlutterMethodChannel
   private let fileChannel: FlutterMethodChannel
   private let wallChannel: FlutterMethodChannel?
@@ -468,9 +593,6 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
   private var remoteTexture: RemoteTextureChannel?
   private var tabs: Set<Int64>
   private var pending: [(method: String, arguments: Any?, reply: FlutterResult?)] = []
-  private var pendingDock: [(id: Int64, arguments: [Any], reply: FlutterResult)] = []
-  private var docking = Set<Int64>()
-  private var dockRequests: [Int64: UUID] = [:]
   private var ready = false
   private var transitioningFullscreen = false
   private var transitioningZoom: (frame: NSRect, toZoomed: Bool)?
@@ -504,6 +626,7 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
       name: files ? "dev.nexdesk/file_transfer_window" : "dev.nexdesk/session_window",
       binaryMessenger: messenger)
     windowChannel = FlutterMethodChannel(name: "dev.nexdesk/window", binaryMessenger: messenger)
+    fileOffers = SessionFileOfferChannel(window: window, messenger: messenger)
     super.init()
     window.title = title
     window.titlebarAppearsTransparent = true
@@ -531,9 +654,9 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
           guard !self.closingWall else { reply(true); return }
           self.closingWall = true
           reply(true)
-          self.scheduleDockOrClose()
-        case "wallCountChanged", "requestConnect", "connectTargets", "popOutSession", "requestFiles", "sessionEnded":
-          if call.method == "requestConnect" { self.showHome() }
+          self.scheduleClose()
+        case "wallCountChanged", "focusDeckTab", "requestConnect", "connectTargets", "popOutSession", "requestFiles", "openSender", "sessionEnded":
+          if call.method == "requestConnect" || call.method == "openSender" { self.showHome() }
           homeWall.invokeMethod(call.method, arguments: call.arguments, result: reply)
         default:
           reply(FlutterMethodNotImplemented)
@@ -574,12 +697,11 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
         reply(nil)
         return
       }
+      if args[2] as? String == "send" { showHome() }
       fileChannel.invokeMethod("fromRemote", arguments: args, result: reply)
     case "minimize":
       window.miniaturize(nil)
       reply(true)
-    case "fitFrame":
-      reply(fitFrame(call.arguments))
     case "deckReady":
       flushPending()
       reply(true)
@@ -597,59 +719,20 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
       showHome()
       homeChannel.invokeMethod(call.method, arguments: call.arguments)
       reply(true)
-    case "dockStatus" where !files:
-      guard let args = call.arguments as? [Any], (3...5).contains(args.count),
-            let id = (args[0] as? NSNumber)?.int64Value else { reply(false); return }
-      if !docking.contains(id) {
-        reply(!tabs.contains(id))
-      } else if let index = pendingDock.firstIndex(where: { $0.id == id }) {
-        // AppKit never left fullscreen. Withdraw the unsent offer.
-        docking.remove(id)
-        let offer = pendingDock.remove(at: index)
-        offer.reply(false)
-        reply(false)
-      } else {
-        requestDock(id, arguments: args, reply: reply, query: true)
-      }
-    case "dockTab" where !files:
-      guard let args = call.arguments as? [Any], (3...5).contains(args.count),
-            let id = (args[0] as? NSNumber)?.int64Value, tabs.contains(id),
-            docking.insert(id).inserted
+    case "pinToWall" where !files, "viewerEnded" where !files:
+      guard let id = (call.arguments as? NSNumber)?.int64Value, tabs.contains(id)
       else { reply(false); return }
-      // Dart can report the dock while AppKit is still leaving its fullscreen Space.
-      if tabs.count == docking.count && (transitioningFullscreen || window.styleMask.contains(.fullScreen)) {
-        pendingDock.append((id, args, reply))
-        scheduleDockOrClose()
-      } else {
-        requestDock(id, arguments: args, reply: reply)
-      }
+      homeChannel.invokeMethod(call.method, arguments: id, result: reply)
     case "tabClosed":
-      guard let id = (call.arguments as? NSNumber)?.int64Value, !docking.contains(id),
+      guard let id = (call.arguments as? NSNumber)?.int64Value,
             tabs.remove(id) != nil
       else { reply(false); return }
       homeChannel.invokeMethod("closed", arguments: id)
       reply(true)
-      scheduleDockOrClose()
+      scheduleClose()
     default:
       reply(FlutterMethodNotImplemented)
     }
-  }
-
-  private func fitFrame(_ arguments: Any?) -> Bool {
-    guard let screen = window.screen, !window.styleMask.contains(.fullScreen),
-          let dims = arguments as? [Int], dims.count == 2,
-          dims.allSatisfy({ (1...8192).contains($0) }) else { return false }
-    let work = screen.visibleFrame
-    let area = window.contentRect(forFrameRect: work)
-    let w = CGFloat(dims[0]) / window.backingScaleFactor
-    let h = CGFloat(dims[1]) / window.backingScaleFactor
-    let factor = min(1, area.width / w, area.height / h)
-    let size = NSSize(width: ceil(w * factor), height: ceil(h * factor))
-    var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
-    frame.origin.x = max(work.minX, min(window.frame.minX, work.maxX - frame.width))
-    frame.origin.y = max(work.minY, min(window.frame.maxY - frame.height, work.maxY - frame.height))
-    window.setFrame(frame, display: true)
-    return true
   }
 
   func show() {
@@ -674,8 +757,6 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
   }
 
   func focusTab(_ id: Int64, close: Bool) -> Bool {
-    // Let the pending dock finish transferring this viewer back to the wall.
-    if docking.contains(id) { return true }
     guard tabs.contains(id) else { return false }
     show()
     send(close ? "requestCloseTab" : "selectTab", arguments: id)
@@ -736,42 +817,24 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
     remoteTexture?.drop(sender) ?? false
   }
 
-  private func scheduleDockOrClose() {
-    guard shouldClose || !pendingDock.isEmpty else { return }
-    DispatchQueue.main.async { [weak self] in self?.finishDockOrClose() }
+  private func scheduleClose() {
+    guard shouldClose else { return }
+    DispatchQueue.main.async { [weak self] in self?.finishClose() }
+    if transitioningFullscreen || window.styleMask.contains(.fullScreen) {
+      // A failed Space transition may never deliver its completion callback.
+      DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(3)) { [weak self] in
+        guard let self, self.shouldClose else { return }
+        self.window.close()
+      }
+    }
   }
 
-  private func finishDockOrClose() {
-    guard !transitioningFullscreen, shouldClose || !pendingDock.isEmpty else { return }
+  private func finishClose() {
+    guard !transitioningFullscreen, shouldClose else { return }
     if window.styleMask.contains(.fullScreen) {
       window.toggleFullScreen(nil)
     } else {
-      publishPendingDock()
-      if shouldClose { window.close() }
-    }
-  }
-
-  private func publishPendingDock() {
-    guard !pendingDock.isEmpty else { return }
-    let docked = pendingDock
-    pendingDock.removeAll()
-    for tab in docked {
-      requestDock(tab.id, arguments: tab.arguments, reply: tab.reply)
-    }
-  }
-
-  private func requestDock(_ id: Int64, arguments: [Any], reply: @escaping FlutterResult, query: Bool = false) {
-    let request = UUID()
-    dockRequests[id] = request
-    homeChannel.invokeMethod(query ? "dockStatus" : "acceptDock", arguments: arguments) { [weak self] result in
-      guard let self else { return }
-      guard self.dockRequests[id] == request else { reply(false); return }
-      self.dockRequests.removeValue(forKey: id)
-      self.docking.remove(id)
-      let accepted = (result as? Bool) == true
-      if accepted { self.tabs.remove(id) }
-      reply(accepted)
-      self.scheduleDockOrClose()
+      window.close()
     }
   }
 
@@ -823,7 +886,6 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
   func windowDidFailToExitFullScreen(_ window: NSWindow) {
     if shouldClose { window.close() }
     else {
-      publishPendingDock()
       fullscreenTransitionEnded()
     }
   }
@@ -831,7 +893,7 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
   private func fullscreenTransitionEnded() {
     transitioningFullscreen = false
     (wallChannel ?? channel).invokeMethod("fullscreenChanged", arguments: window.styleMask.contains(.fullScreen))
-    scheduleDockOrClose()
+    scheduleClose()
   }
 
   func windowWillClose(_ notification: Notification) {
@@ -841,12 +903,9 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
     wallChannel?.setMethodCallHandler(nil)
     channel.setMethodCallHandler(nil)
     windowChannel.setMethodCallHandler(nil)
+    fileOffers.close()
     window.unregisterDraggedTypes()
     remoteTexture = nil
-    for tab in pendingDock { tab.reply(false) }
-    pendingDock.removeAll()
-    docking.removeAll()
-    dockRequests.removeAll()
     for id in tabs { homeChannel.invokeMethod("closed", arguments: id) }
     tabs.removeAll()
     onClosed()
@@ -983,8 +1042,7 @@ private final class NexDeskBackground: NSObject, NSWindowDelegate, NSDraggingDes
   }
 
   func windowWillClose(_ notification: Notification) {
-    (notification.object as? MainFlutterWindow)?.savePlacement()
-    (notification.object as? MainFlutterWindow)?.closeHostNotices()
+    (notification.object as? MainFlutterWindow)?.windowWillClose()
   }
 
   @objc private func showWindow() {
@@ -1002,6 +1060,9 @@ private final class NexDeskBackground: NSObject, NSWindowDelegate, NSDraggingDes
 private final class FrameLibrary {
   typealias FrameCallback = @convention(c) (UInt64, UnsafeMutableRawPointer?) -> Void
   typealias SetCallback = @convention(c) (UInt64, FrameCallback?, UnsafeMutableRawPointer?) -> Void
+  typealias SubscribeFrames = @convention(c) (UInt64, FrameCallback?, UnsafeMutableRawPointer?) -> UInt64
+  typealias UnsubscribeFrames = @convention(c) (UInt64, UInt64) -> Void
+  typealias SubscriptionVisible = @convention(c) (UInt64, UInt64, Bool) -> Bool
   typealias Sequence = @convention(c) (UInt64) -> UInt64
   typealias CopyBGRA = @convention(c) (UInt64, UInt32, UInt32, UnsafeMutableRawPointer, UInt32, Int) -> Bool
   typealias AcquireCV = @convention(c) (UInt64, UnsafeMutablePointer<UnsafeMutableRawPointer?>,
@@ -1016,6 +1077,12 @@ private final class FrameLibrary {
   let sequence: Sequence
   let dimensions: Sequence
   let setCallback: SetCallback?
+  let subscribeFrames: SubscribeFrames?
+  let unsubscribeFrames: UnsubscribeFrames?
+  let subscriptionVisible: SubscriptionVisible?
+  var needsPolling: Bool {
+    setCallback == nil && (subscribeFrames == nil || unsubscribeFrames == nil)
+  }
   let copyBGRA: CopyBGRA
   let acquireCV: AcquireCV?
   let acquireCVV2: AcquireCVV2?
@@ -1036,6 +1103,15 @@ private final class FrameLibrary {
     self.dimensions = unsafeBitCast(dimensions, to: Sequence.self)
     setCallback = dlsym(library, "nexdesk_m1_set_frame_callback").map {
       unsafeBitCast($0, to: SetCallback.self)
+    }
+    subscribeFrames = dlsym(library, "nexdesk_m1_subscribe_frames").map {
+      unsafeBitCast($0, to: SubscribeFrames.self)
+    }
+    unsubscribeFrames = dlsym(library, "nexdesk_m1_unsubscribe_frames").map {
+      unsafeBitCast($0, to: UnsubscribeFrames.self)
+    }
+    subscriptionVisible = dlsym(library, "nexdesk_m2_subscription_visible").map {
+      unsafeBitCast($0, to: SubscriptionVisible.self)
     }
     self.copyBGRA = unsafeBitCast(copyBGRA, to: CopyBGRA.self)
     acquireCV = dlsym(library, "nexdesk_m1_acquire_cv_render_frame").map {
@@ -1070,6 +1146,7 @@ private final class RemoteTexture: NSObject, FlutterTexture {
   private var busy = false
   private var needsAdvance = false
   private var attached = true
+  private var subscriptionId: UInt64 = 0
   private var delivered: UInt64 = 0
   private var settings = VideoPresentation.standard
   private var accelerated: Bool
@@ -1116,8 +1193,33 @@ private final class RemoteTexture: NSObject, FlutterTexture {
     }
   }
 
+  func subscribe() -> Bool {
+    let wake: FrameLibrary.FrameCallback = { _, context in
+      guard let context else { return }
+      Unmanaged<RemoteTexture>.fromOpaque(context).takeUnretainedValue().enqueueWake()
+    }
+    let context = Unmanaged.passUnretained(self).toOpaque()
+    if let subscribe = backend.subscribeFrames, backend.unsubscribeFrames != nil {
+      subscriptionId = subscribe(viewer, wake, context)
+      return subscriptionId != 0
+    }
+    backend.setCallback?(viewer, wake, context)
+    return true
+  }
+
+  func setSubscriptionVisible(_ visible: Bool) -> Bool {
+    guard subscriptionId != 0, let update = backend.subscriptionVisible else { return false }
+    return update(viewer, subscriptionId, visible)
+  }
+
   func detach() {
-    backend.setCallback?(viewer, nil, nil)
+    guard attached else { return }
+    if subscriptionId != 0 {
+      backend.unsubscribeFrames?(viewer, subscriptionId)
+      subscriptionId = 0
+    } else {
+      backend.setCallback?(viewer, nil, nil)
+    }
     attached = false
     onWake = nil
     needsAdvance = false
@@ -1193,7 +1295,8 @@ private final class RemoteTexture: NSObject, FlutterTexture {
     let dimensions = backend.dimensions(viewer)
     let width = UInt32(dimensions >> 32)
     let height = UInt32(truncatingIfNeeded: dimensions)
-    guard width > 0, height > 0, width <= 4096, height <= 4096 else { return nil }
+    guard width > 0, height > 0, width <= 8192, height <= 8192,
+          width * height <= 8192 * 4320 else { return nil }
     guard let image = sourcePool.buffer(width: Int(width), height: Int(height)),
           CVPixelBufferLockBaseAddress(image, []) == kCVReturnSuccess else { return nil }
     defer { CVPixelBufferUnlockBaseAddress(image, []) }
@@ -1280,12 +1383,19 @@ private final class RemoteTextureChannel {
             let sw = args["sourceWidth"] as? Int, let sh = args["sourceHeight"] as? Int,
             let tw = args["targetWidth"] as? Int, let th = args["targetHeight"] as? Int,
             let shadows = args["liftShadows"] as? Bool,
-            [sw, sh, tw, th].allSatisfy({ (0...4096).contains($0) }) else { result(false); return }
+            [sw, sh, tw, th].allSatisfy({ (0...8192).contains($0) }),
+            sw * sh <= 8192 * 4320, tw * th <= 8192 * 4320 else { result(false); return }
       let settings = VideoPresentation(sourceWidth: sw, sourceHeight: sh, targetWidth: tw,
                                        targetHeight: th, liftShadows: shadows)
       registration.texture.configure(settings)
       advance(registration)
       result(true)
+    } else if call.method == "setSubscriptionVisible" {
+      guard let args = call.arguments as? [String: Any], let id = args["textureId"] as? NSNumber,
+            let visible = args["visible"] as? Bool,
+            let registration = textures.values.first(where: { $0.id == id.int64Value })
+      else { result(false); return }
+      result(registration.texture.setSubscriptionVisible(visible))
     } else if call.method == "renderAcceleration" {
       guard let args = call.arguments as? [String: Any], let viewer = args["viewer"] as? NSNumber,
             let registration = textures[viewer.uint64Value], let enabled = args["accelerated"] as? Bool,
@@ -1297,7 +1407,7 @@ private final class RemoteTextureChannel {
          let registration = textures.removeValue(forKey: viewer.uint64Value) {
         registration.texture.detach()
         registry.unregisterTexture(registration.id)
-        if !textures.values.contains(where: { $0.texture.backend.setCallback == nil }) {
+        if !textures.values.contains(where: { $0.texture.backend.needsPolling }) {
           timer?.invalidate()
           timer = nil
         }
@@ -1325,16 +1435,18 @@ private final class RemoteTextureChannel {
         return
       }
       textures[viewer.uint64Value] = Registration(id: id, texture: source)
-      if let setCallback = backend.setCallback {
+      if !backend.needsPolling {
         source.onWake = { [weak self, weak source] in
           guard let self, let source, let registration = self.textures[source.viewer],
                 registration.texture === source else { return }
           self.advance(registration)
         }
-        setCallback(source.viewer, { _, context in
-          guard let context else { return }
-          Unmanaged<RemoteTexture>.fromOpaque(context).takeUnretainedValue().enqueueWake()
-        }, Unmanaged.passUnretained(source).toOpaque())
+        guard source.subscribe() else {
+          textures.removeValue(forKey: source.viewer)
+          registry.unregisterTexture(id)
+          result(FlutterError(code: "texture_registration_failed", message: nil, details: nil))
+          return
+        }
         source.onWake?()
       } else if timer == nil {
         let clock = Timer(timeInterval: 0.016, repeats: true) { [weak self] _ in self?.advanceAll() }
@@ -1389,7 +1501,7 @@ private final class RemoteTextureChannel {
   }
 
   private func advanceAll() {
-    for registration in textures.values where registration.texture.backend.setCallback == nil {
+    for registration in textures.values where registration.texture.backend.needsPolling {
       advance(registration)
     }
   }

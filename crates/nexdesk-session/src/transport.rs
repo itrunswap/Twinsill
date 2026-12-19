@@ -33,10 +33,35 @@ pub struct TransportCapabilities {
 #[serde(rename_all = "snake_case")]
 pub enum TransportRejection {
     EngineMismatch,
+    Declined,
+    ApprovalTimeout,
     WebRtcUnavailable,
     WebRtcStartupFailed,
     CaptureUnavailable,
     Native(NativeFallbackReason),
+    Files(FileSessionIssue),
+}
+
+/// Closed, path-free reasons sent only to file clients which opted in via SDP.
+/// Do not forward OS errors, usernames or the local directory through signaling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize, thiserror::Error)]
+#[serde(rename_all = "snake_case")]
+pub enum FileSessionIssue {
+    #[error("the shared file directory is unavailable")]
+    ShareUnavailable,
+    #[error("the file reception directory is unavailable")]
+    ReceiveUnavailable,
+    #[error("the host has disabled the requested file operation")]
+    Disabled,
+    #[error("the host requires a trusted device with file access")]
+    TrustedOnly,
+    #[error("the user declined this file request")]
+    Declined,
+    #[error("the file request expired while awaiting approval")]
+    ApprovalTimeout,
+    #[serde(other)]
+    #[error("the host did not grant file access")]
+    Unspecified,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize, thiserror::Error)]
@@ -48,6 +73,8 @@ pub enum NativeFallbackReason {
     RemoteVideo(NativeVideoIssue),
     #[error("invalid or incompatible Native UDP signaling response")]
     NegotiationFailed,
+    #[error("UDP connectivity failed and Native UDP cannot use TURN over TCP or TLS")]
+    UnsupportedTurnTransport,
     #[error("local UDP candidate gathering failed")]
     LocalGatherFailed,
     #[error("local UDP candidate gathering timed out")]
@@ -85,6 +112,7 @@ impl NativeFallbackReason {
                 NativeVideoIssue::Unknown => "remote_unsupported",
             },
             Self::NegotiationFailed => "native_negotiation_failed",
+            Self::UnsupportedTurnTransport => "unsupported_turn_transport",
             Self::LocalGatherFailed => "local_gather_failed",
             Self::LocalGatherTimeout => "local_gather_timeout",
             Self::RemoteGatherFailed => "remote_gather_failed",
@@ -193,6 +221,42 @@ impl TransportCapabilities {
         }
     }
 
+    /// Automatic mode accepts one concrete offer. An absent extension means
+    /// legacy WebRTC. Never reinterpret malformed native signaling as WebRTC.
+    pub fn offered_engine(sdp: &str, offer: Option<&Self>) -> Option<TransportPreference> {
+        if sdp.lines().next() != Some("v=0")
+            || !sdp
+                .lines()
+                .any(|line| line.starts_with("m=video ") || line.starts_with("m=application "))
+            || sdp
+                .lines()
+                .filter(|line| line.starts_with(ATTRIBUTE))
+                .count()
+                > 1
+        {
+            return None;
+        }
+        let Some(offer) = offer else {
+            return (!sdp.lines().any(|line| line.starts_with(ATTRIBUTE)))
+                .then_some(TransportPreference::WebRtc);
+        };
+        if offer.rejection.is_some()
+            || offer.native_video_issue.is_some()
+            || offer.transport_engines.len() != 1
+        {
+            return None;
+        }
+        if offer.web_rtc() && offer.native_transport.is_none() {
+            Some(TransportPreference::WebRtc)
+        } else if offer.native_gather_failed {
+            None
+        } else {
+            offer
+                .native_candidates()
+                .map(|_| TransportPreference::NativeUdp)
+        }
+    }
+
     pub fn web_rtc(&self) -> bool {
         self.transport_engines.iter().any(|engine| engine == WEBRTC)
     }
@@ -292,6 +356,77 @@ mod tests {
     use super::*;
 
     const SDP: &str = "v=0\r\ns=-\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n";
+
+    #[test]
+    fn automatic_mode_never_interprets_an_invalid_extension_as_webrtc() {
+        use TransportCapabilities as Caps;
+        assert_eq!(Caps::offered_engine("", None), None);
+        assert_eq!(Caps::offered_engine("v=0\r\na=test\r\n", None), None);
+        assert_eq!(
+            Caps::offered_engine(
+                "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n",
+                None
+            ),
+            Some(TransportPreference::WebRtc)
+        );
+        assert_eq!(
+            Caps::offered_engine(SDP, None),
+            Some(TransportPreference::WebRtc)
+        );
+        assert_eq!(
+            Caps::offered_engine("v=0\r\na=x-nexdesk-transport:?\r\nm=video\r\n", None),
+            None
+        );
+        let mut ext = Caps::native(serde_json::from_str(
+            r#"{"codecs":["h264"],"username_fragment":"abcd","password":"abcdefghijklmnopqrstuv","candidates":["test"]}"#
+        ).unwrap());
+        assert_eq!(
+            Caps::offered_engine(SDP, Some(&ext)),
+            Some(TransportPreference::NativeUdp)
+        );
+        ext.native_gather_failed = true;
+        assert_eq!(Caps::offered_engine(SDP, Some(&ext)), None);
+        ext.native_gather_failed = false;
+        ext.transport_engines.push(WEBRTC.to_owned());
+        assert_eq!(Caps::offered_engine(SDP, Some(&ext)), None);
+        ext.transport_engines.remove(0);
+        assert_eq!(Caps::offered_engine(SDP, Some(&ext)), None);
+        ext.native_transport = None;
+        assert_eq!(
+            Caps::offered_engine(SDP, Some(&ext)),
+            Some(TransportPreference::WebRtc)
+        );
+        ext.rejection = Some(TransportRejection::Declined);
+        assert_eq!(Caps::offered_engine(SDP, Some(&ext)), None);
+    }
+
+    #[test]
+    fn file_rejections_round_trip_inside_the_protected_description() {
+        for issue in [
+            FileSessionIssue::ShareUnavailable,
+            FileSessionIssue::ReceiveUnavailable,
+            FileSessionIssue::Disabled,
+            FileSessionIssue::TrustedOnly,
+            FileSessionIssue::Declined,
+            FileSessionIssue::ApprovalTimeout,
+        ] {
+            let mut sdp = SDP.to_owned();
+            let rejection = TransportRejection::Files(issue);
+            TransportCapabilities::rejected(rejection)
+                .advertise(&mut sdp)
+                .expect("advertise rejection");
+            let parsed = TransportCapabilities::from_sdp(&sdp).expect("decode rejection");
+            assert_eq!(parsed.rejection_reason(), Some(rejection));
+            assert!(parsed.native_transport.is_none());
+            assert!(parsed.transport_engines.is_empty());
+        }
+        let unknown: TransportRejection =
+            serde_json::from_str(r#"{"files":"future_reason"}"#).unwrap();
+        assert_eq!(
+            unknown,
+            TransportRejection::Files(FileSessionIssue::Unspecified)
+        );
+    }
 
     #[test]
     fn video_rejections_preserve_the_v1_reason_and_round_trip_detail() {

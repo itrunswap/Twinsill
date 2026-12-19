@@ -30,7 +30,7 @@ class FloatingControlMenu extends StatefulWidget {
     required this.onKeys,
     required this.onImeChanged,
     required this.onEnd,
-    this.onDockToWall,
+    this.onPinToWall,
   });
   final SessionDisplayController session;
   final NdMenuController? controller;
@@ -41,7 +41,7 @@ class FloatingControlMenu extends StatefulWidget {
   final bool paused, fullscreen;
   final ValueChanged<bool> onOpenChanged;
   final VoidCallback onToggleControl, onFullscreen, onEnd;
-  final VoidCallback? onDockToWall;
+  final VoidCallback? onPinToWall;
   final ValueChanged<List<int>> onKeys;
   final ValueChanged<RemoteImeMode> onImeChanged;
   @override
@@ -81,6 +81,7 @@ class _FloatingControlMenuState extends State<FloatingControlMenu> {
 
   List<Widget> _items() {
     final tools = SessionToolActions(context, session);
+    final control = tools.controlButton(widget.paused, widget.onToggleControl);
     final displays = session.info.displays;
     final index = displays.indexWhere((d) => d.id == session.info.selected);
     final canSwitch =
@@ -163,21 +164,11 @@ class _FloatingControlMenuState extends State<FloatingControlMenu> {
       NdSubmenu(
         '控制',
         [
-          if (session.info.canInput)
-            NdMenuItem(
-              widget.paused ? '恢复控制' : '切换为只读',
-              onPressed: session.displayAvailable
-                  ? widget.onToggleControl
-                  : null,
-            )
-          else
-            NdMenuItem(
-              '申请控制',
-              onPressed:
-                  session.displayAvailable && session.collaboration != null
-                  ? tools.requestControl
-                  : null,
-            ),
+          NdMenuItem(
+            control.action.label,
+            hint: control.hint,
+            onPressed: control.onPressed,
+          ),
           for (final (label, keys, hint) in sessionKeyCombinations)
             NdMenuItem(
               label,
@@ -200,7 +191,8 @@ class _FloatingControlMenuState extends State<FloatingControlMenu> {
       NdMenuItem(
         '文件传输',
         glyph: NdGlyph.folder,
-        onPressed: tools.hasFiles ? tools.files : null,
+        hint: '打开双栏文件管理',
+        onPressed: tools.canOpenFileManager ? tools.files : null,
       ),
       NdMenuItem(
         '远程终端',
@@ -212,8 +204,8 @@ class _FloatingControlMenuState extends State<FloatingControlMenu> {
         glyph: NdGlyph.copy,
         onPressed: session.ready ? tools.copyRemoteInfo : null,
       ),
-      if (widget.onDockToWall case final dock?)
-        NdMenuItem('移入屏幕墙监看', glyph: NdGlyph.wall, onPressed: dock),
+      if (widget.onPinToWall case final pin?)
+        NdMenuItem('在屏幕墙中显示', glyph: NdGlyph.wall, onPressed: pin),
       NdMenuItem(
         '结束远控',
         glyph: NdGlyph.power,

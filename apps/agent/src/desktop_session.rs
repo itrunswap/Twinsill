@@ -22,26 +22,28 @@ use nexdesk_session::{
     DesktopAnswer, DesktopOffer, FileTransferPeer,
     collaboration::{Capabilities, Problem},
     control::{
-        Action, ActionKind, ControlMessage, DesktopState, Display, EndReason, Grant, INPUT_SILENCE,
-        LEGACY_DESKTOP_DIMENSION, MAX_DESKTOP_DIMENSION, RECOVERY_GRACE, SessionSecurity,
+        Action, ActionKind, ControlMessage, DesktopState, Display, DisplayRate, EndReason, Grant,
+        INPUT_SILENCE, LEGACY_DESKTOP_DIMENSION, MAX_DESKTOP_DIMENSION, RECOVERY_GRACE,
+        SessionSecurity,
     },
     ice_options,
     native_ice::{NativeDiagnostics, PendingNative},
     pairing::{LoginConfirmation, NativeSessionKey, ProtectedAnswer, ProtectedOffer, SignalKey},
     transport::{
-        NATIVE_DESCRIPTION, NativeCandidates, NativeFallbackReason, TransportCapabilities,
-        TransportRejection,
+        FileSessionIssue, NATIVE_DESCRIPTION, NativeCandidates, NativeFallbackReason,
+        TransportCapabilities, TransportRejection,
     },
 };
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 mod input;
+mod sources;
 use input::{DispatchError, SessionInput, TextInput};
 
 use crate::{
     collaboration::{Collaboration, SessionAlive},
-    desktop_host::{DesktopHost, Incoming, SessionSlot, report},
+    desktop_host::{ApprovalError, DesktopHost, Incoming, InputRestriction, SessionSlot, report},
     file_service::FileService,
     server::{Host, LoginRoute},
 };
@@ -157,8 +159,9 @@ pub(crate) async fn finish_session(
             let (proof, offer) = request.split();
             let pending = host.take_challenge(ip, &route, &proof.id)?;
             (
-                pending
-                    .authenticate(proof)
+                tokio::task::spawn_blocking(move || pending.authenticate(proof))
+                    .await
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
                     .map_err(|_| StatusCode::UNAUTHORIZED)?,
                 offer,
             )
@@ -172,10 +175,7 @@ pub(crate) async fn finish_session(
     } else {
         LEGACY_DESKTOP_DIMENSION
     };
-    let engine = host.transport_engine().await?;
-    let native_key = (engine == TransportPreference::NativeUdp)
-        .then(|| login.native_session_key())
-        .flatten();
+    let native_key = login.native_session_key();
     let challenge = request.id.clone();
     let (clear, key, binding) = login
         .open_bound(request)
@@ -191,19 +191,50 @@ pub(crate) async fn finish_session(
         .transpose()
         .map_err(|_| StatusCode::UNAUTHORIZED)?
         .flatten();
+    let file_identity = controller.as_ref().map(|id| id.encoded());
     let remote = directory.as_ref().map(|session| &session.remote);
     if offer.capabilities.is_some() != extended || offer.remote.as_ref() != remote {
         return Err(StatusCode::BAD_REQUEST);
     }
     let video_enabled = offer.video_enabled;
-    let file_capabilities = Capabilities::FILE_READ.with(Capabilities::FILE_WRITE);
-    if !video_enabled
-        && (offer.request_input
-            || !offer
-                .capabilities
-                .is_some_and(|caps| caps.any_files() && file_capabilities.includes(caps)))
+    let file_parent = offer.file_parent().map_err(|_| StatusCode::BAD_REQUEST)?;
+    let drop_only = offer.capabilities == Some(Capabilities::FILE_DROP);
+    if (drop_only
+        && (file_parent.is_some()
+            || !nexdesk_files::TransferStore::valid_delivery(&offer.delivery)))
+        || (!drop_only && !offer.delivery.is_empty())
     {
         return Err(StatusCode::BAD_REQUEST);
+    }
+    if (video_enabled
+        && offer
+            .capabilities
+            .is_some_and(|caps| caps.includes(Capabilities::FILE_DROP)))
+        || (!video_enabled
+            && (offer.request_input
+                || !offer
+                    .capabilities
+                    .is_some_and(Capabilities::is_file_request)))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    // The authenticated offer describes exactly one legal transport. Resolve
+    // it before any prompt, display probe or reservation. An explicit choice
+    // on either side must never be overridden by the other's auto policy.
+    let extension = TransportCapabilities::from_sdp(&offer.sdp);
+    let Some(engine) = TransportCapabilities::offered_engine(&offer.sdp, extension.as_ref()) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    if host
+        .forced_transport()
+        .await?
+        .is_some_and(|forced| forced != engine)
+        || (engine == TransportPreference::NativeUdp && !TransportPreference::NATIVE_SUPPORTED)
+    {
+        return reject_transport(key, remote, TransportRejection::EngineMismatch);
+    }
+    if engine == TransportPreference::WebRtc && !cfg!(feature = "webrtc") {
+        return reject_transport(key, remote, TransportRejection::WebRtcUnavailable);
     }
     let mut slot = desktop.reserve(video_enabled)?;
     let mut capture = desktop.capture_changes();
@@ -216,9 +247,6 @@ pub(crate) async fn finish_session(
             Ok(false)
         )
     {
-        if engine == TransportPreference::WebRtc {
-            return reject_transport(key, remote, TransportRejection::CaptureUnavailable);
-        }
         return reject_transport(
             key,
             remote,
@@ -243,13 +271,6 @@ pub(crate) async fn finish_session(
         }
         (false, _) => CaptureTarget::Pattern,
     };
-    let extension = TransportCapabilities::from_sdp(&offer.sdp);
-    if !TransportCapabilities::allows(extension.as_ref(), engine) {
-        return reject_transport(key, remote, TransportRejection::EngineMismatch);
-    }
-    if engine == TransportPreference::WebRtc && !cfg!(feature = "webrtc") {
-        return reject_transport(key, remote, TransportRejection::WebRtcUnavailable);
-    }
     let mut media_settings = DesktopMediaSettings {
         capture: target,
         extended,
@@ -290,8 +311,14 @@ pub(crate) async fn finish_session(
     } else {
         None
     };
+    // Check policy before touching either directory. A disabled file operation
+    // must not trigger a picker, reveal directory availability or prompt.
+    if !video_enabled && !desktop.allows_files(offer.capabilities.unwrap_or_default()) {
+        return reject_file(key, remote, &offer, FileSessionIssue::Disabled);
+    }
+    let wants_input =
+        video_enabled && offer.request_input && desktop.allows_control() && is_screen(target);
     let (input, supports_modes, audio_supported) = if video_enabled {
-        let wants_input = offer.request_input && desktop.allows_control() && is_screen(target);
         tokio::task::spawn_blocking(move || {
             let input = wants_input.then(|| NativeInput::open().ok()).flatten();
             (
@@ -305,7 +332,6 @@ pub(crate) async fn finish_session(
     } else {
         (None, false, false)
     };
-    let share = desktop.share();
     let mut available = if video_enabled {
         Capabilities::CLIPBOARD
     } else {
@@ -314,7 +340,9 @@ pub(crate) async fn finish_session(
     if audio_supported {
         available = available.with(Capabilities::AUDIO);
     }
-    if share.is_some() {
+    if drop_only {
+        available = Capabilities::FILE_DROP;
+    } else if desktop.offers_file_manager(video_enabled) {
         available = available
             .with(Capabilities::FILE_READ)
             .with(Capabilities::FILE_WRITE);
@@ -333,24 +361,75 @@ pub(crate) async fn finish_session(
         .unwrap_or_default()
         .intersection(available);
     if !video_enabled && !requested.any_files() {
-        NativeDiagnostics::unscoped("host_file_share_unavailable", "no shared file scope");
-        return Err(StatusCode::FORBIDDEN);
+        let issue = if drop_only {
+            FileSessionIssue::ReceiveUnavailable
+        } else {
+            FileSessionIssue::ShareUnavailable
+        };
+        return reject_file(key, remote, &offer, issue);
     }
-    let (id, access) = tokio::select! {
+    let inbox = drop_only.then(|| desktop.inbox());
+    let (id, mut access) = tokio::select! {
         biased;
         _ = revoked.changed() => return Err(StatusCode::FORBIDDEN),
         _ = capture.changed(), if video_enabled => return Err(StatusCode::FORBIDDEN),
         _ = shutdown.changed() => return Err(StatusCode::SERVICE_UNAVAILABLE),
         _ = closed.wait_for(|value| *value) => return Err(StatusCode::FORBIDDEN),
-        result = desktop.authorize(Incoming {
+        result = desktop.authorize_request(Incoming {
+            quick_requested: offer.requests_quick_files(),
             ip, request_input: offer.request_input, can_input: input.is_some(),
             capabilities: requested, remote: remote.cloned(), controller, video_enabled,
-        }, offer.resume.as_deref()) => result?,
+        }, offer.resume.as_deref(), &offer.delivery) => match result {
+            Ok(approval) => approval,
+            Err(ApprovalError::Status(status)) => return Err(status),
+            Err(ApprovalError::UserDeclined) if offer.supports_approval_errors() => {
+                return reject_transport(key, remote, TransportRejection::Declined);
+            }
+            Err(ApprovalError::ApprovalTimeout) if offer.supports_approval_errors() => {
+                return reject_transport(key, remote, TransportRejection::ApprovalTimeout);
+            }
+            Err(ApprovalError::UserDeclined | ApprovalError::ApprovalTimeout) => {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            Err(ApprovalError::Files(issue)) => return reject_file(key, remote, &offer, issue),
+        },
     };
     if !video_enabled && !access.capabilities.any_files() {
-        NativeDiagnostics::unscoped("host_file_access_denied", "no file capability granted");
-        return Err(StatusCode::FORBIDDEN);
+        return reject_file(key, remote, &offer, FileSessionIssue::Declined);
     }
+    desktop.bind_manager(&mut access, file_parent, ip)?;
+    access.allow_file_changes &= offer.supports_file_changes();
+    let allow_file_changes = access.allow_file_changes;
+    // Do not create directories (or trigger macOS file-access prompts) until
+    // the user has approved. Reconnects retain the exact root and manifest.
+    let share = if let Some(path) = inbox {
+        let store = access.files.as_ref().ok_or(StatusCode::FORBIDDEN)?;
+        store
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            .bind_delivery(&offer.delivery)
+            .map_err(|_| StatusCode::FORBIDDEN)?;
+        if access.inbox.is_none() {
+            if access.save_to.is_none() && desktop.inbox() != path {
+                return reject_file(key, remote, &offer, FileSessionIssue::ReceiveUnavailable);
+            }
+            let path = access.save_to.take().unwrap_or(path);
+            let Ok(Ok(root)) =
+                tokio::task::spawn_blocking(move || nexdesk_files::Root::open_inbox(&path)).await
+            else {
+                return reject_file(key, remote, &offer, FileSessionIssue::ReceiveUnavailable);
+            };
+            access.inbox = Some(std::sync::Arc::new(root));
+        }
+        access.inbox.clone()
+    } else if access.capabilities.any_files() {
+        let Some(root) = access.approved_root(&desktop).await else {
+            return reject_file(key, remote, &offer, FileSessionIssue::ShareUnavailable);
+        };
+        Some(root)
+    } else {
+        None
+    };
     let trace = SessionTrace {
         diagnostics: NativeDiagnostics::default(),
         request: id,
@@ -437,6 +516,15 @@ pub(crate) async fn finish_session(
         }
     };
     let grant = access.input;
+    // A deliberate view grant does not imply a failed input provider. For
+    // trusted-only sessions, the stored grant can also rule out reapplying.
+    let input_restriction = if access.trusted_view_only {
+        Some(InputRestriction::TrustedViewOnly)
+    } else if wants_input && input.is_none() {
+        Some(InputRestriction::Unavailable)
+    } else {
+        None
+    };
     let capabilities = access.capabilities;
     let clipboard_media = access.clipboard_media && nexdesk_platform::Clipboard::media_supported();
     let inherited_lock = access.lock_on_disconnect;
@@ -449,6 +537,20 @@ pub(crate) async fn finish_session(
     let resume = desktop
         .begin(id, ip, access, epoch)
         .inspect_err(|_| trace.mark("startup_cancelled"))?;
+    let quick = desktop.quick_session(id);
+    if let Err(status) = desktop.watch_session(id, &mut revoked) {
+        desktop
+            .end(
+                id,
+                false,
+                remote.is_some(),
+                None,
+                slot,
+                nexdesk_platform::lock_screen,
+            )
+            .await;
+        return Err(status);
+    }
     let mut answer = DesktopAnswer {
         sdp,
         grant,
@@ -458,6 +560,10 @@ pub(crate) async fn finish_session(
         video_enabled,
     };
     answer.advertise_file_ops();
+    let block_size = answer.negotiate_file_stream(&offer, engine);
+    if offer.supports_file_changes() {
+        answer.advertise_file_policy(allow_file_changes, desktop.manager_hint(id));
+    }
     let answer = serde_json::to_string(&answer)
         .ok()
         .and_then(|answer| key.seal(&Zeroizing::new(answer)).ok());
@@ -514,7 +620,15 @@ pub(crate) async fn finish_session(
             .zip(desktop.file_abort(id))
             .map(|(pipe, abort_file)| {
                 let service = FileService {
+                    mode: if block_size == nexdesk_files::NATIVE_BLOCK {
+                        nexdesk_files::TransferMode::NativeV3
+                    } else {
+                        nexdesk_files::TransferMode::Legacy
+                    },
+                    peer_identity: file_identity,
+                    allow_file_changes,
                     scope: file_scope,
+                    quick: quick.clone(),
                     capabilities,
                     revoked: revoked.clone(),
                     shutdown: shutdown.clone(),
@@ -527,6 +641,7 @@ pub(crate) async fn finish_session(
             });
         run(DesktopSession {
             owner: desktop,
+            grant,
             trace,
             id,
             peer,
@@ -535,11 +650,13 @@ pub(crate) async fn finish_session(
             collaboration: pipes.collaboration,
             capabilities,
             clipboard_media,
+            quick: file_task.is_some().then_some(quick).flatten(),
             file_root: file_task.is_some().then_some(file_root).flatten(),
             files_stop,
             file_task,
             shell_task,
             input,
+            input_restriction,
             inherited_lock,
             target,
             video_enabled,
@@ -574,6 +691,28 @@ fn native_encoding(encoding: &mut nexdesk_media::EncodingPreference) {
     }
 }
 
+fn reject_file(
+    key: SignalKey,
+    remote: Option<&RemoteIdentity>,
+    offer: &DesktopOffer,
+    issue: FileSessionIssue,
+) -> Result<ProtectedAnswer, StatusCode> {
+    let code = match issue {
+        FileSessionIssue::ShareUnavailable => "host_file_share_unavailable",
+        FileSessionIssue::ReceiveUnavailable => "host_file_receive_unavailable",
+        FileSessionIssue::Disabled => "host_file_disabled",
+        FileSessionIssue::TrustedOnly => "host_file_trust_required",
+        FileSessionIssue::Declined => "host_file_access_denied",
+        FileSessionIssue::ApprovalTimeout => "host_file_approval_timeout",
+        FileSessionIssue::Unspecified => "host_file_unavailable",
+    };
+    NativeDiagnostics::unscoped(code, issue.to_string());
+    if !offer.supports_file_errors() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    reject_transport(key, remote, TransportRejection::Files(issue))
+}
+
 fn reject_transport(
     key: SignalKey,
     remote: Option<&RemoteIdentity>,
@@ -595,7 +734,7 @@ fn reject_transport(
             resume: String::new(),
             capabilities: None,
             remote: remote.cloned(),
-            video_enabled: true,
+            video_enabled: !matches!(reason, TransportRejection::Files(_)),
         })
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
     );
@@ -778,6 +917,7 @@ async fn start_transport(
 }
 
 struct DesktopSession {
+    grant: Grant,
     owner: Arc<DesktopHost>,
     trace: SessionTrace,
     id: u64,
@@ -787,11 +927,13 @@ struct DesktopSession {
     collaboration: Option<ControlPipe>,
     capabilities: Capabilities,
     clipboard_media: bool,
+    quick: Option<Arc<crate::quick_files::QuickSession>>,
     file_root: Option<Arc<nexdesk_files::Root>>,
     files_stop: watch::Sender<bool>,
     file_task: Option<tokio::task::JoinHandle<()>>,
     shell_task: Option<tokio::task::JoinHandle<()>>,
     input: Option<NativeInput>,
+    input_restriction: Option<InputRestriction>,
     inherited_lock: Option<bool>,
     target: CaptureTarget,
     video_enabled: bool,
@@ -812,34 +954,69 @@ enum SessionMessage {
 
 struct KeepDisplayAwake;
 
+// Cleanup may run after the next session has already acquired the display.
+// Serialize the platform calls on the blocking pool and keep the assertion
+// enabled until the last session releases it.
+static DISPLAY_USERS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+
+fn update_display_users(users: &mut usize, acquire: bool, set: impl FnOnce(bool) -> bool) -> bool {
+    if acquire {
+        if *users == 0 && !set(true) {
+            return false;
+        }
+        *users += 1;
+    } else {
+        *users -= 1;
+        if *users == 0 {
+            return set(false);
+        }
+    }
+    true
+}
+
 impl KeepDisplayAwake {
     async fn for_session() -> Option<Self> {
         if !cfg!(any(target_os = "windows", target_os = "macos")) {
             return None;
         }
-        let enabled = tokio::task::spawn_blocking(|| {
-            nexdesk_store::Store::open()
+        tokio::task::spawn_blocking(|| {
+            let enabled = nexdesk_store::Store::shared()
                 .and_then(|store| store.workspace_preferences())
-                .is_ok_and(|preferences| preferences.keep_screen_awake_when_controlled)
+                .is_ok_and(|preferences| preferences.keep_screen_awake_when_controlled);
+            if !enabled {
+                return None;
+            }
+            let mut users = DISPLAY_USERS.lock().ok()?;
+            if !update_display_users(&mut users, true, nexdesk_platform::set_keep_display_awake) {
+                return None;
+            }
+            Some(Self)
         })
         .await
-        .unwrap_or(false);
-        if enabled && nexdesk_platform::set_keep_display_awake(true) {
-            Some(Self)
-        } else {
-            None
-        }
+        .ok()
+        .flatten()
     }
 }
 
 impl Drop for KeepDisplayAwake {
     fn drop(&mut self) {
-        nexdesk_platform::set_keep_display_awake(false);
+        let release = || {
+            if let Ok(mut users) = DISPLAY_USERS.lock() {
+                update_display_users(&mut users, false, nexdesk_platform::set_keep_display_awake);
+            }
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(release);
+        } else {
+            // A guard dropped outside Tokio still owns a display assertion.
+            release();
+        }
     }
 }
 
 async fn run(session: DesktopSession) {
     let DesktopSession {
+        grant,
         owner,
         trace,
         id,
@@ -849,11 +1026,13 @@ async fn run(session: DesktopSession) {
         collaboration,
         capabilities,
         clipboard_media,
+        quick,
         file_root,
         files_stop,
         file_task,
         shell_task,
         input,
+        input_restriction,
         inherited_lock,
         target,
         video_enabled,
@@ -866,16 +1045,36 @@ async fn run(session: DesktopSession) {
         mut closed,
         mut slot,
     } = session;
-    let display_awake = if video_enabled {
-        KeepDisplayAwake::for_session().await
+    let (display_awake, mac_address) = if video_enabled && collaboration.is_some() {
+        let (awake, addresses) = tokio::join!(
+            KeepDisplayAwake::for_session(),
+            tokio::task::spawn_blocking(nexdesk_platform::primary_mac_addresses)
+        );
+        (
+            awake,
+            addresses
+                .ok()
+                .and_then(|v| v.first().map(ToString::to_string)),
+        )
+    } else if video_enabled {
+        (KeepDisplayAwake::for_session().await, None)
     } else {
-        None
+        (None, None)
     };
     let peer = Arc::new(peer);
     let clipboard = capabilities.includes(Capabilities::CLIPBOARD);
-    let security = collaboration.is_some().then_some(SessionSecurity {
+    let mut security = collaboration.is_some().then_some(SessionSecurity {
+        mac_address,
+        wol_relay: None,
         lock_on_disconnect: inherited_lock,
+        virtual_display_supported: Some(false),
+        virtual_display_active: None,
+        virtual_display_status: None,
+        display_mode_hint: capabilities.includes(Capabilities::DISPLAY).then_some(true),
+        privacy_capabilities: Some(0),
+        privacy_active: Some(0),
         power_actions: video_enabled.then_some(true),
+        quick_files: quick.as_ref().and_then(|q| q.advertised()),
         clipboard_sync: clipboard.then_some(true),
         clipboard_media: (clipboard && clipboard_media).then_some(true),
         clipboard_text_variant: (clipboard && clipboard_media).then_some(true),
@@ -887,9 +1086,33 @@ async fn run(session: DesktopSession) {
         file_root,
         SessionAlive::new(revoked.clone(), shutdown.clone(), closed.clone()),
     );
+    if let Some(s) = &mut security {
+        s.wol_relay = Some(collaboration.configure_wake(video_enabled, grant));
+    }
+    collaboration.quick = quick.clone();
     let mut cursor = peer.cursor.as_deref().cloned();
     let mut desktop = RemoteDesktop::new(target, input, can_switch_displays, dimension_limit);
-    desktop.state.security = security;
+    if video_enabled {
+        let fps = peer.fps();
+        desktop.report_display_rate(fps, fps);
+    }
+    if video_enabled && let Some(notice) = owner.input_notice(is_screen(target), input_restriction)
+    {
+        desktop.state.notice = notice.into();
+    }
+    desktop.state.security = security.map(Box::new);
+    if desktop.state.security.is_some() && video_enabled {
+        if grant == Grant::Control
+            && can_switch_displays
+            && is_screen(target)
+            && capabilities.includes(Capabilities::DISPLAY)
+        {
+            desktop
+                .virtual_screen
+                .configure(owner.virtual_display.subscribe());
+        }
+        desktop.privacy.configure(grant, owner.privacy.subscribe());
+    }
     desktop.state.cursor_kind = cursor
         .as_ref()
         .map(|c| *c.borrow())
@@ -916,6 +1139,16 @@ async fn run(session: DesktopSession) {
             _ = revoked.changed() => break (EndReason::Revoked, false, "permission revoked"),
             _ = capture.changed(), if video_enabled => break (EndReason::Revoked, false, "capture revoked"),
             _ = receiver_closed(&mut closed), if closed.is_some() => break (EndReason::Revoked, false, "host listener closed"),
+            Some(change) = desktop.privacy.changes.recv() => {
+                if let Some((id, result)) = desktop.privacy.observe(change) {
+                    collaboration.reply(id, result);
+                }
+                desktop.refresh_privacy();
+                if channel.is_open() && last_sent.as_ref() != Some(&desktop.state)
+                    && channel.send(&ControlMessage::State(desktop.state.clone()).pack()) {
+                    last_sent = Some(desktop.state.clone());
+                }
+            }
             _ = &mut fixture => break (EndReason::Closed, true, "test interruption"),
             _ = tick.tick() => {
                 let now = Instant::now();
@@ -935,11 +1168,21 @@ async fn run(session: DesktopSession) {
                 }
                 if contact.expired(now) { break (EndReason::Closed, contact.last.is_some(), "controller heartbeat expired"); }
                 if contact.interrupted(now, link) { desktop.suspend_input(); }
+                if let Some(s)=desktop.state.security.as_mut() {
+                    s.quick_files=quick.as_ref().and_then(|q|q.advertised());
+                }
                 collaboration.tick(&peer, &mut desktop);
                 if video_enabled {
+                    // Enabling input permits a new request, never an automatic
+                    // upgrade. Disabling it revokes the current session.
+                    if desktop.state.notice == "input_disabled" && owner.allows_control() {
+                        desktop.state.notice = owner.input_notice(is_screen(desktop.target), input_restriction)
+                            .unwrap_or_default().into();
+                    }
                     match desktop.update(&peer, collaboration.display_busy()) {
                         Ok(Some(choice)) => collaboration.select(choice, "display_changed", &peer, &mut desktop),
                         Ok(None) => {}
+                        Err(()) if collaboration.recover_virtual(&peer,&mut desktop) => continue,
                         Err(()) => break (EndReason::CaptureUnavailable, false, "desktop capture unavailable"),
                     }
                 }
@@ -1032,6 +1275,7 @@ async fn run(session: DesktopSession) {
             }
         }
     };
+    desktop.privacy.stop();
     owner.control_ready(id, false);
     if reason == EndReason::Revoked && !slot.connected() {
         slot.revoke_startup();
@@ -1052,6 +1296,10 @@ async fn run(session: DesktopSession) {
     desktop.release();
     collaboration.cancel();
     let _ = files_stop.send(true);
+    // Prevent an in-flight switch or a virtual display lease from starting
+    // another capture while resolution restoration is waiting for the driver.
+    peer.finish_capture().await;
+    collaboration.restore().await;
     if let Some(mut file_task) = file_task {
         // Let FileService retire visible transfers before the session ends.
         if tokio::time::timeout(Duration::from_millis(200), &mut file_task)
@@ -1070,9 +1318,7 @@ async fn run(session: DesktopSession) {
     if let Some(shell_task) = shell_task {
         let _ = tokio::time::timeout(Duration::from_secs(2), shell_task).await;
     }
-    collaboration.restore().await;
-    peer.stop_capture();
-    // Release before returning the desktop slot to a reconnecting session.
+    // Reconnecting sessions can acquire the display while this release is queued.
     drop(display_awake);
     // A failed attempt to reconnect leaves the original expiry in charge.
     let lock = if video_enabled && slot.connected() {
@@ -1127,6 +1373,8 @@ async fn receiver_closed(closed: &mut Option<watch::Receiver<bool>>) {
     }
 }
 
+pub(crate) mod virtual_display;
+
 #[derive(Clone, PartialEq)]
 pub(crate) struct Choice {
     display: Display,
@@ -1144,6 +1392,9 @@ impl Choice {
 }
 
 pub(crate) struct RemoteDesktop {
+    virtual_screen: virtual_display::Session,
+    pub(crate) privacy: crate::privacy::PrivacySession,
+    privacy_backend: Option<&'static str>,
     target: CaptureTarget,
     can_switch_displays: bool,
     dimension_limit: u32,
@@ -1172,6 +1423,9 @@ impl RemoteDesktop {
             dimension_limit,
             choices: Vec::new(),
             enumeration: tokio::task::JoinSet::new(),
+            virtual_screen: Default::default(),
+            privacy: Default::default(),
+            privacy_backend: None,
             selected_since: now,
             next_refresh: now,
             state: DesktopState {
@@ -1188,120 +1442,6 @@ impl RemoteDesktop {
             input_suspended: false,
             changing_display: false,
             region: None,
-        }
-    }
-
-    fn update(&mut self, peer: &HostPeer, display_busy: bool) -> Result<Option<Choice>, ()> {
-        if self.changing_display {
-            return Ok(None);
-        }
-        if !display_busy && is_screen(self.target) {
-            if let Some(Ok(Ok(choices))) = self.enumeration.try_join_next()
-                && let Some(target) = self.refresh_displays(choices)?
-            {
-                return Ok(Some(target));
-            }
-            if self.enumeration.is_empty() && Instant::now() >= self.next_refresh {
-                self.next_refresh = Instant::now() + Duration::from_secs(2);
-                self.enumeration.spawn_blocking(display_choices);
-            }
-        }
-        let status = peer.status();
-        self.state.capture_zero_copy = status.zero_copy;
-        self.state.h264_profile_idc = status.h264_profile_idc;
-        self.state.hardware_encoding = if status.mf_software_fallback || status.mf_native_software {
-            Some(false)
-        } else {
-            (status.hardware_encoded > 0).then_some(true)
-        };
-        peer.refresh_quality(status);
-        if status.unavailable {
-            return Err(());
-        }
-        if status.submitted == 0 {
-            if status.paused {
-                self.selected_since = Instant::now();
-            } else if self.selected_since.elapsed() > CONNECT_TIME {
-                return Err(());
-            }
-        }
-        if let Some(capture) = status.region {
-            self.apply_region(capture);
-        }
-        Ok(None)
-    }
-
-    fn refresh_displays(&mut self, mut choices: Vec<Choice>) -> Result<Option<Choice>, ()> {
-        let CaptureTarget::Source { id, .. } = self.target else {
-            return Err(());
-        };
-        let selected = choices
-            .iter()
-            .find(|choice| {
-                if self.state.selected.is_empty() {
-                    choice.source_id == id
-                } else {
-                    choice.display.id == self.state.selected
-                }
-            })
-            .ok_or(())?;
-        self.state.selected.clone_from(&selected.display.id);
-        let next = (selected.source_id != id).then(|| selected.clone());
-        if !self.can_switch_displays {
-            choices.retain(|choice| choice.display.id == self.state.selected);
-        }
-        self.state.displays = choices
-            .iter()
-            .map(|choice| choice.display.clone())
-            .collect();
-        self.choices = choices;
-        Ok(next)
-    }
-
-    pub(crate) fn end_mode_change(&mut self, selected: Option<(Choice, &str)>, success: bool) {
-        self.changing_display = false;
-        if let Some((choice, notice)) = selected {
-            if success {
-                self.target = choice.target();
-                self.state.selected = choice.display.id;
-                self.state.notice = notice.into();
-            } else {
-                self.state.notice = "capture_unavailable".into();
-                self.next_refresh = Instant::now();
-            }
-        }
-    }
-
-    fn selection(&self, action: &Action) -> Option<Choice> {
-        if !self.can_switch_displays
-            || action.generation != self.state.generation
-            || action.display == self.state.selected
-        {
-            return None;
-        }
-        self.choices
-            .iter()
-            .find(|choice| choice.display.id == action.display)
-            .cloned()
-    }
-
-    pub(crate) fn lookup_monitor(&self, display: String) -> Option<MonitorLookup> {
-        let choice = self
-            .choices
-            .iter()
-            .find(|choice| choice.display.id == self.state.selected)?;
-        Some(MonitorLookup {
-            source: choice.source_id,
-            platform: choice.platform_id,
-            selected: self.state.selected == display,
-            display,
-        })
-    }
-
-    pub(crate) fn refresh_source(&self) -> RefreshSource {
-        RefreshSource {
-            display: self.lookup_monitor(self.state.selected.clone()),
-            capture: self.target,
         }
     }
 
@@ -1330,6 +1470,7 @@ impl RemoteDesktop {
 
     pub(crate) fn begin_mode_change(&mut self) {
         self.changing_display = true;
+        self.refresh_privacy();
         self.release();
         self.state.generation += 1;
         self.state.can_input = false;
@@ -1345,6 +1486,14 @@ impl RemoteDesktop {
 
     pub(crate) fn has_picture(&self) -> bool {
         self.state.width > 0
+    }
+
+    fn refresh_privacy(&mut self) {
+        self.privacy.refresh(
+            self.state.can_input && !self.input_suspended && !self.changing_display,
+            self.privacy_backend,
+            self.state.security.as_deref_mut(),
+        );
     }
 
     pub(crate) fn can_input(&self) -> bool {
@@ -1410,6 +1559,7 @@ impl RemoteDesktop {
             self.state.generation += 1;
             self.state.can_input = false;
             self.input_suspended = true;
+            self.refresh_privacy();
         }
     }
 
@@ -1488,7 +1638,12 @@ impl RefreshSource {
     }
 
     pub(crate) fn refresh_rate(self) -> Option<u16> {
-        let millihertz = self.monitor()?.current().ok()?.refresh_millihz;
+        let monitor = self.monitor()?;
+        let millihertz = monitor.current().ok()?.refresh_millihz;
+        #[cfg(target_os = "macos")]
+        if millihertz == 0 {
+            return monitor.adaptive_refresh_rate();
+        }
         u16::try_from((millihertz + 500) / 1000)
             .ok()
             .filter(|fps| *fps >= 10)
@@ -1609,6 +1764,22 @@ mod recovery_tests {
     use super::*;
     use tokio::sync::oneshot;
 
+    #[test]
+    fn late_display_release_does_not_disable_a_reconnected_session() {
+        let mut users = 0;
+        assert!(!update_display_users(&mut users, true, |_| false));
+        assert_eq!(users, 0);
+        let mut changes = Vec::new();
+        for acquire in [true, true, false, false] {
+            assert!(update_display_users(&mut users, acquire, |enabled| {
+                changes.push(enabled);
+                true
+            }));
+        }
+        assert_eq!(changes, [true, false]);
+        assert_eq!(users, 0);
+    }
+
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[tokio::test(start_paused = true)]
     async fn native_startup_has_time_for_slow_capture_but_is_bounded_after_ice() {
@@ -1662,6 +1833,7 @@ mod recovery_tests {
 
     fn lock_request() -> Incoming {
         Incoming {
+            quick_requested: false,
             ip: IpAddr::from([127, 0, 0, 1]),
             request_input: true,
             can_input: true,
@@ -1752,7 +1924,7 @@ mod recovery_tests {
     #[test]
     fn disconnect_lock_requires_input_and_preserves_an_explicit_opt_out() {
         let mut desktop = RemoteDesktop::new(CaptureTarget::Pattern, None, false, 4096);
-        desktop.state.security = Some(SessionSecurity::default());
+        desktop.state.security = Some(Box::default());
         assert!(matches!(
             desktop.set_lock_on_disconnect(true, false),
             Err(Problem::Denied)
@@ -1802,6 +1974,43 @@ mod recovery_tests {
             desktop.refresh_source().refresh_rate(),
             u16::try_from((mode.refresh_millihz + 500) / 1000).ok()
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn source_switch_requires_a_new_picture_before_input_resumes() {
+        let mut session = RemoteDesktop::new(
+            CaptureTarget::Pattern,
+            Some(NativeInput::open().unwrap()),
+            false,
+            4096,
+        );
+        let picture = CaptureRegion {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let region = Region {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        session.selected_since = Instant::now() - Duration::from_secs(1);
+        session.update_input_region(picture, Some(region));
+        assert!(session.can_input());
+        let old = session.state.generation;
+        session.begin_mode_change();
+        assert!(!session.has_picture() && !session.can_input());
+        assert!(session.take_text_input(old).is_err());
+        session.end_mode_change(None, true);
+        assert!(!session.can_input());
+        session.selected_since = Instant::now() - Duration::from_secs(1);
+        session.update_input_region(picture, Some(region));
+        assert!(session.has_picture() && session.can_input());
+        assert!(session.take_text_input(old).is_err());
+        assert_eq!(session.state.generation, old + 1);
     }
 
     #[cfg(target_os = "windows")]

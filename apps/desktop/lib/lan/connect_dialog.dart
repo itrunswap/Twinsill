@@ -1,8 +1,10 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../connection/desktop_settings.dart';
+import '../connection/desktop_version.dart';
 import '../connection/device_id.dart';
 import '../connection/session_permissions.dart';
 import '../connection/transport_engine.dart';
@@ -27,6 +29,7 @@ class ConnectDialog extends StatefulWidget {
     required this.settings,
     this.preferences = const WorkspacePreferences(),
     this.permissions,
+    this.delivery = const [],
     this.videoEnabled = true,
     this.joinWall = false,
     this.onAllocationFailed,
@@ -40,6 +43,7 @@ class ConnectDialog extends StatefulWidget {
   final DesktopSettings settings;
   final WorkspacePreferences preferences;
   final DesktopPermissions? permissions;
+  final List<(String, int?)> delivery;
   final bool videoEnabled;
   final bool joinWall;
   final ValueChanged<String>? onAllocationFailed;
@@ -52,6 +56,7 @@ class ConnectDialog extends StatefulWidget {
     forceRelay: settings.forceRelay,
     transportEngine: preferences.configuredTransportEngine,
     videoEnabled: videoEnabled,
+    delivery: delivery,
   );
 
   String get _allocationIssue => native.viewerPoolFull
@@ -60,9 +65,11 @@ class ConnectDialog extends StatefulWidget {
       ? '无法发起连接，请核对连接信息。'
       : '无法发起纯文件连接，请确认当前版本支持该模式。';
 
-  String? _issue(int viewer, int status) => sessionError(
+  SessionFailure? _failure(int viewer, int status) => sessionFailure(
     status,
     byId: origin != null,
+    videoEnabled: videoEnabled,
+    supportsAuto: preferences.supportsAutomatic,
     nativeCode: status == 34 || status == 35
         ? native.inspect(viewer).nativeDiagnosticCode
         : null,
@@ -145,7 +152,7 @@ class ConnectDialog extends StatefulWidget {
           return null;
         }
         final frame = native.preview.inspect(id);
-        final issue = _issue(id, frame.status);
+        final issue = _failure(id, frame.status)?.message;
         if (issue != null) {
           if (credential.stored &&
               rejectedStored != null &&
@@ -168,7 +175,7 @@ class ConnectDialog extends StatefulWidget {
                         native.inspect(id).identity == fingerprint) {
                       return null;
                     }
-                    return _issue(id, status) ?? '设备身份已变化，请重新连接。';
+                    return _failure(id, status)?.message ?? '设备身份已变化，请重新连接。';
                   },
                 ) ||
                 !source.active()) {
@@ -212,16 +219,14 @@ class _ConnectDialogState extends State<ConnectDialog> {
   Timer? _timer;
   int _viewer = 0;
   int _status = 1;
-  String? _fingerprint, _error, _nativeStage;
+  String? _fingerprint, _nativeStage;
+  SessionFailure? _failure;
+  Map<String, Object>? _details;
   bool _opening = false;
-  bool _retryPassword = false;
-
-  String get _destinationProgress =>
-      switch ((widget.videoEnabled, widget.joinWall)) {
-        (false, _) => '正在建立文件连接…',
-        (true, true) => '正在加入屏幕墙…',
-        (true, false) => '正在打开远控窗口…',
-      };
+  bool _showSteps = false;
+  bool _retrying = false;
+  late ConnectionPassword _credential;
+  Future<void>? _closing;
 
   @override
   void initState() {
@@ -230,10 +235,11 @@ class _ConnectDialogState extends State<ConnectDialog> {
   }
 
   void _start(ConnectionPassword password) {
+    _credential = password;
     final id = widget._startViewer(password);
     if (id == 0) {
       final issue = widget._allocationIssue;
-      _fail(issue);
+      _fail(SessionFailure('连接失败', issue));
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) widget.onAllocationFailed?.call(issue);
       });
@@ -244,8 +250,9 @@ class _ConnectDialogState extends State<ConnectDialog> {
       _status = 1;
       _nativeStage = null;
       _fingerprint = null;
-      _error = null;
-      _retryPassword = false;
+      _failure = null;
+      _details = null;
+      _showSteps = false;
     });
     _timer = Timer.periodic(const Duration(milliseconds: 100), (_) => _check());
   }
@@ -253,9 +260,23 @@ class _ConnectDialogState extends State<ConnectDialog> {
   void _check() {
     final frame = widget.native.preview.inspect(_viewer);
     final status = frame.status;
-    final issue = widget._issue(_viewer, status);
-    if (issue != null) {
-      _fail(issue, retryPassword: _passwordIssue(status));
+    final failure = widget._failure(_viewer, status);
+    if (failure != null) {
+      final info = widget.native.inspect(_viewer);
+      _fail(
+        failure,
+        details: connectionDiagnostics(
+          status: status,
+          byId: widget.origin != null,
+          videoEnabled: widget.videoEnabled,
+          sending: widget.delivery.isNotEmpty,
+          relayOnly: widget.settings.forceRelay,
+          attempt: info.connectionAttempt ?? 1,
+          code: info.nativeDiagnosticCode,
+          engine: info.transportEngine ?? info.attemptedEngine,
+          path: info.route,
+        ),
+      );
       return;
     }
     // Status 9 covers both consent and Native UDP startup in the existing ABI.
@@ -274,7 +295,7 @@ class _ConnectDialogState extends State<ConnectDialog> {
     if (status == 2 &&
         (!widget.videoEnabled || frame.width > 0 && frame.height > 0)) {
       final remembered = widget.native.inspect(_viewer).savedCredentials;
-      unawaited(_finish(remembered ?? widget.password.stored));
+      unawaited(_finish(remembered ?? _credential.stored));
     }
   }
 
@@ -306,34 +327,48 @@ class _ConnectDialogState extends State<ConnectDialog> {
     }
   }
 
-  void _fail(String issue, {bool retryPassword = false}) {
+  void _fail(SessionFailure failure, {Map<String, Object>? details}) {
     _stop();
     setState(() {
-      _error = issue;
+      _failure = failure;
+      _details = details;
       _opening = false;
-      _retryPassword = retryPassword;
+      _showSteps = false;
     });
   }
 
   void _stop() {
     _timer?.cancel();
     if (_viewer != 0) {
-      unawaited(widget.native.preview.stop(_viewer));
+      _closing = widget.native.preview.stop(_viewer);
       _viewer = 0;
     }
   }
 
-  Future<void> _enterPassword() async {
-    final password = await askConnectionPassword(
-      context,
-      target: widget.label,
-      saved: false,
-      offersCollaboration: widget.native.collaboration != null,
-      videoEnabled: widget.videoEnabled,
-      permissions: widget.permissions ?? widget.settings.permissions,
-      allowRemember: widget.preferences.savePasswords,
-    );
-    if (mounted && password != null) _start(password);
+  Future<void> _retry() async {
+    if (_retrying) return;
+    setState(() => _retrying = true);
+    final route = ModalRoute.of(context);
+    try {
+      await _closing;
+      if (!mounted || route?.isCurrent == false) return;
+      final password = _failure?.action == FailureAction.password
+          ? await askConnectionPassword(
+              context,
+              target: widget.label,
+              saved: false,
+              offersCollaboration: widget.native.collaboration != null,
+              videoEnabled: widget.videoEnabled,
+              permissions: widget.permissions ?? widget.settings.permissions,
+              allowRemember: widget.preferences.savePasswords,
+            )
+          : _credential;
+      if (mounted && route?.isCurrent != false && password != null) {
+        _start(password);
+      }
+    } finally {
+      if (mounted) setState(() => _retrying = false);
+    }
   }
 
   @override
@@ -346,22 +381,37 @@ class _ConnectDialogState extends State<ConnectDialog> {
   Widget build(BuildContext context) => PopScope(
     canPop: !_opening,
     child: NdModal(
-      title: _error == null ? '正在连接' : '连接失败',
+      title: _failure?.title ?? '正在连接',
       width: NdModal.sm,
       closable: false,
       actions: [
         NdButton(
           variant: NdButtonVariant.ghost,
           onPressed: _opening ? null : () => Navigator.of(context).pop(),
-          child: Text(_error == null ? '取消' : '关闭'),
+          child: Text(_failure == null ? '取消' : '关闭'),
         ),
-        if (_retryPassword)
+        if (_failure?.action == FailureAction.steps)
           NdButton(
             variant: NdButtonVariant.accent,
-            onPressed: _enterPassword,
-            child: const Text('重新输入密码'),
+            onPressed: () => setState(() => _showSteps = !_showSteps),
+            child: Text(_showSteps ? '收起步骤' : '查看步骤'),
           ),
-        if (_error == null && _fingerprint != null)
+        if (_failure case final failure?
+            when const {
+              FailureAction.password,
+              FailureAction.retry,
+              FailureAction.requestAgain,
+            }.contains(failure.action))
+          NdButton(
+            variant: NdButtonVariant.accent,
+            onPressed: _retrying ? null : _retry,
+            child: Text(switch (failure.action) {
+              FailureAction.password => '重新输入密码',
+              FailureAction.requestAgain => '重新申请',
+              _ => '重新连接',
+            }),
+          ),
+        if (_failure == null && _fingerprint != null)
           NdButton(
             variant: NdButtonVariant.accent,
             onPressed: () => widget.native.trust(_viewer),
@@ -378,26 +428,33 @@ class _ConnectDialogState extends State<ConnectDialog> {
               style: NdTextStyle.label.merge(NdTextStyle.tnum),
             ),
             const SizedBox(height: NdSpace.sm),
-            Semantics(
-              liveRegion: true,
-              child: Text(
-                _error ??
-                    switch (_status) {
-                      2 when !_opening => '正在等待首帧画面…',
-                      1 || 2 => _destinationProgress,
-                      _ => sessionProgress(
-                        _status,
-                        nativeStage: _nativeStage,
-                        videoEnabled: widget.videoEnabled,
-                      ),
-                    },
+            if (_failure?.hint.isNotEmpty != false)
+              Semantics(
+                liveRegion: true,
+                child: Text(
+                  _failure?.hint ??
+                      switch (_status) {
+                        1 || 2 when widget.joinWall => '正在加入屏幕墙…',
+                        _ => sessionProgress(
+                          _status,
+                          nativeStage: _nativeStage,
+                          videoEnabled: widget.videoEnabled,
+                          sending: widget.delivery.isNotEmpty,
+                        ),
+                      },
+                ),
               ),
-            ),
-            if (_error == null && _status != 12) ...[
+            if (_showSteps && _failure?.action == FailureAction.steps) ...[
+              const SizedBox(height: NdSpace.sm),
+              Text(_failure!.steps!),
+            ],
+            if (_details case final details?)
+              _ProblemDetails(details, widget.native),
+            if (_failure == null && _status != 12) ...[
               const SizedBox(height: NdSpace.md),
               const NdProgress(),
             ],
-            if (_fingerprint case final fingerprint? when _error == null) ...[
+            if (_fingerprint case final fingerprint? when _failure == null) ...[
               const SizedBox(height: NdSpace.md),
               const Text('请与被控电脑核对以下指纹。'),
               const SizedBox(height: NdSpace.sm),
@@ -407,5 +464,66 @@ class _ConnectDialogState extends State<ConnectDialog> {
         ),
       ),
     ),
+  );
+}
+
+class _ProblemDetails extends StatefulWidget {
+  _ProblemDetails(this.details, this.native) : super(key: ObjectKey(details));
+  final Map<String, Object> details;
+  final NativeDesktop native;
+
+  @override
+  State<_ProblemDetails> createState() => _ProblemDetailsState();
+}
+
+class _ProblemDetailsState extends State<_ProblemDetails> {
+  bool _expanded = false;
+  String? _copied;
+  late final _version = DesktopBuildInfo.load(widget.native.local);
+
+  Future<void> _copy(String text) async {
+    try {
+      await Clipboard.setData(ClipboardData(text: text));
+      if (mounted) setState(() => _copied = '已复制');
+    } on Exception {
+      if (mounted) setState(() => _copied = '请手动选中复制');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      const SizedBox(height: NdSpace.sm),
+      NdButton(
+        variant: NdButtonVariant.ghost,
+        onPressed: () => setState(() => _expanded = !_expanded),
+        child: Text(_expanded ? '收起详情' : '查看详情'),
+      ),
+      if (_expanded)
+        FutureBuilder<DesktopBuildInfo>(
+          future: _version,
+          builder: (context, snapshot) {
+            final text = [
+              for (final entry in widget.details.entries)
+                '${entry.key}　${entry.value}',
+              if (snapshot.data case final build?) build.summary,
+            ].join('\n');
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SelectableText(text, style: NdTextStyle.mono),
+                const SizedBox(height: NdSpace.sm),
+                NdButton(
+                  onPressed: snapshot.connectionState == ConnectionState.done
+                      ? () => _copy(text)
+                      : null,
+                  child: Text(_copied ?? '复制问题详情'),
+                ),
+              ],
+            );
+          },
+        ),
+    ],
   );
 }

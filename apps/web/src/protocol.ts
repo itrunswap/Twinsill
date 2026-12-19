@@ -1,3 +1,11 @@
+import {
+  checkReply,
+  sameMode,
+  validMode,
+  type DisplayMode,
+} from "./replies.ts";
+export type { DisplayMode } from "./replies.ts";
+
 type BrowserCore = typeof import("../public/core/nexdesk_core.js");
 
 let runtime: Promise<BrowserCore> | undefined;
@@ -6,9 +14,21 @@ export function browserCore(): Promise<BrowserCore> {
   runtime ??= (async () => {
     // Use the same public asset in development and production. Vite appends
     // ?import to relative module URLs, which public assets reject.
-    const entry = new URL("/core/nexdesk_core.js", location.href).href;
+    const version = "directory-auto-v2";
+    const entry = new URL("/core/nexdesk_core.js?v=" + version, location.href)
+      .href;
     const core = (await import(/* @vite-ignore */ entry)) as BrowserCore;
-    await core.default();
+    const wasm = await core.default({
+      module_or_path: new URL(
+        "/core/nexdesk_core_bg.wasm?v=" + version,
+        location.href,
+      ),
+    });
+    if (
+      typeof core.BrowserPairing.for_route !== "function" ||
+      typeof wasm.browserpairing_for_route !== "function"
+    )
+      throw new Error("页面与连接组件版本不一致，请刷新页面。");
     return core;
   })().catch((error: unknown) => {
     runtime = undefined;
@@ -17,16 +37,11 @@ export function browserCore(): Promise<BrowserCore> {
   return runtime;
 }
 
-export type DisplayMode = {
-  width: number;
-  height: number;
-  refresh_millihz: number;
-};
-
 export type DesktopState = {
   generation: number;
   can_input: boolean;
   selected: string;
+  security?: { display_mode_hint?: boolean };
   displays: { id: string; label: string }[];
   width: number;
   height: number;
@@ -43,7 +58,82 @@ export const Capability = {
   FileWrite: 8,
   Display: 16,
   Text: 32,
+  Delivery: 128,
 } as const;
+
+export const desktopMask =
+  Capability.Audio |
+  Capability.Clipboard |
+  Capability.Display |
+  Capability.Text;
+const managerMask = Capability.FileRead | Capability.FileWrite;
+
+export type Purpose =
+  | { kind: "desktop" }
+  | { kind: "browse" }
+  | {
+      kind: "deliver";
+      manifest: readonly (readonly [string, number | null])[];
+    };
+
+export function validPassword(value: string) {
+  return /^[!-~]{6,24}$/u.test(value);
+}
+
+function validRequest(kind: Purpose["kind"], input: boolean, bits: number) {
+  if (!Number.isSafeInteger(bits) || bits < 0 || bits > 255) return false;
+  switch (kind) {
+    case "desktop":
+      return (
+        (bits & ~desktopMask) === 0 && (input || !(bits & Capability.Text))
+      );
+    case "deliver":
+      return !input && bits === Capability.Delivery;
+    case "browse":
+      return (
+        !input &&
+        (bits & ~managerMask) === 0 &&
+        Boolean(bits & Capability.FileRead)
+      );
+    default:
+      return false;
+  }
+}
+
+type Target = Pick<
+  ConnectionOptions,
+  "device" | "input" | "capabilities" | "purpose"
+>;
+
+export function checkTarget(target: Target) {
+  const { device, input, capabilities, purpose } = target;
+  if (
+    !/^[0-9]{9}$/u.test(device) ||
+    typeof input !== "boolean" ||
+    !validRequest(purpose.kind, input, capabilities)
+  )
+    throw new Error("连接请求无效，请重新选择操作。");
+  if (purpose.kind === "deliver") {
+    if (purpose.manifest.length < 1 || purpose.manifest.length > 32)
+      throw new Error("每次可发送 1 至 32 项，请分批发送。");
+    for (const [name, size] of purpose.manifest) {
+      if (
+        typeof name !== "string" ||
+        !name ||
+        name === "." ||
+        name === ".." ||
+        /[ .]$/u.test(name) ||
+        /[<>:"/\\|?*\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(
+          name,
+        ) ||
+        new TextEncoder().encode(name).length > 255 ||
+        (size !== null &&
+          (!Number.isSafeInteger(size) || size < 0 || size > 512 * 1024 ** 3))
+      )
+        throw new Error("文件名或大小不受支持，请重新选择。");
+    }
+  }
+}
 
 export enum ActionKind {
   Move = 1,
@@ -66,15 +156,18 @@ type Action = {
   display: string;
 };
 
-type Packet<T> = { Ok: T } | { Err: string };
 type Reply<T> = { value: T; data: Uint8Array };
 type Waiting = {
+  kind: string;
+  display: unknown;
+  mode: unknown;
   accept: (data: Reply<unknown>) => void;
   fail: (reason: Error) => void;
   timer: number;
   unlisten: () => void;
 };
 
+const controlHighWater = 32 * 1024;
 const channelHighWater = 64 * 1024;
 const channelRequests = 32;
 
@@ -106,14 +199,16 @@ class Channel {
         const serial = packet.id();
         const waiting = this.pending.get(serial);
         if (!waiting) return;
-        const message = JSON.parse(packet.message()) as Packet<unknown>;
-        const result =
-          "Err" in message
-            ? message.Err
-            : { value: message.Ok, data: packet.bytes() };
+        const data = packet.bytes();
+        const result = checkReply(
+          waiting.kind,
+          JSON.parse(packet.message()),
+          data.length,
+          waiting,
+        );
         this.take(serial);
         if (typeof result === "string") waiting.fail(new Error(result));
-        else waiting.accept(result);
+        else waiting.accept({ value: result, data });
       } finally {
         packet.free();
       }
@@ -157,7 +252,7 @@ class Channel {
   };
 
   async request<T>(
-    message: object,
+    message: { kind: string; [key: string]: unknown },
     data = new Uint8Array(),
     signal?: AbortSignal,
   ): Promise<Reply<T>> {
@@ -183,6 +278,9 @@ class Channel {
         if (this.take(serial)) fail(signal?.reason);
       };
       this.pending.set(serial, {
+        kind: message.kind,
+        display: message.display,
+        mode: message.mode,
         accept: (result) => accept(result as Reply<T>),
         fail,
         timer,
@@ -222,9 +320,12 @@ type Answer = {
   resume: string;
   remote: { origin: string; device: string };
   capabilities: number;
+  video_enabled?: boolean;
 };
 
 export type ResumeGrant = {
+  // Never loop indefinitely when the peer repeatedly opens and closes a channel.
+  retries: readonly number[];
   token: string;
   identity: string;
   input: boolean;
@@ -232,17 +333,123 @@ export type ResumeGrant = {
 };
 
 export type ConnectionOptions = {
+  purpose: Purpose;
   device: string;
   code: Uint8Array;
   input: boolean;
   capabilities: number;
   resume?: ResumeGrant;
+  expectedIdentity?: string;
   signal: AbortSignal;
   trust: (identity: string) => Promise<boolean>;
   status: (text: string) => void;
   desktop: (state: DesktopState) => void;
   closed: (reason: string, resume?: ResumeGrant) => void;
 };
+
+// Interpret only authenticated session attributes. Never display a peer's raw
+// error, path or arbitrary SDP text to the user.
+function checkRejection(sdp: string, desktop: boolean) {
+  const prefix = "a=x-nexdesk-transport:";
+  const attributes = sdp.split(/\r?\n/u);
+  let advertised = false;
+  for (const line of attributes) {
+    if (line.startsWith("m=")) break;
+    if (!line.startsWith(prefix)) continue;
+    if (advertised)
+      throw new Error("收到重复的连接信息，请更新两端版本后重试。");
+    advertised = true;
+    let info: {
+      rejection?: unknown;
+      native_video_issue?: string;
+      transport_engines?: unknown;
+    };
+    try {
+      const body = line.slice(prefix.length);
+      if (body.length > 8192) throw new Error();
+      info = JSON.parse(atob(body.replaceAll("-", "+").replaceAll("_", "/")));
+      if (!info || typeof info !== "object") throw new Error();
+    } catch {
+      throw new Error("收到的连接信息无效，请更新两端版本后重试。");
+    }
+    const cause = info.rejection;
+    if (cause === undefined || cause === null) {
+      if (
+        !Array.isArray(info.transport_engines) ||
+        !info.transport_engines.includes("webrtc")
+      )
+        throw new Error("对方暂不支持网页连接，请对方检查连接方式或更新邻窗。");
+      continue;
+    }
+    if (!desktop && typeof cause === "object" && "files" in cause) {
+      switch (cause.files) {
+        case "share_unavailable":
+          throw new Error("对方的共享目录暂不可用，请对方检查文件访问设置。");
+        case "receive_unavailable":
+          throw new Error("对方的接收目录不可用，请对方选择可写入的文件夹。");
+        case "disabled":
+          throw new Error("对方已关闭此文件操作。");
+        case "trusted_only":
+          throw new Error("对方只允许已授权的可信设备访问文件。");
+        case "declined":
+          throw new Error("对方拒绝了这次文件请求。");
+        case "approval_timeout":
+          throw new Error("还没收到对方确认，请提醒对方查看文件请求。");
+        default:
+          throw new Error("本次文件请求没有获得允许。");
+      }
+    }
+    if (cause === "declined") throw new Error("对方拒绝了这次连接。");
+    if (cause === "approval_timeout")
+      throw new Error("还没收到对方确认，请提醒对方查看连接请求。");
+    if (cause === "web_rtc_startup_failed")
+      throw new Error("对方暂时无法启动网页连接，请对方重启邻窗后重试。");
+    if (cause === "engine_mismatch" || cause === "web_rtc_unavailable")
+      throw new Error("对方暂不支持网页连接，请对方检查连接方式或更新邻窗。");
+    if (desktop && info.native_video_issue === "screen_recording_denied")
+      throw new Error(
+        "对方的 Mac 尚未允许共享屏幕，请对方在「隐私与安全性」中允许邻窗录屏。",
+      );
+    if (desktop && cause === "capture_unavailable")
+      throw new Error("暂时无法显示对方画面，请对方检查屏幕共享。");
+    throw new Error("对方暂时无法建立连接，请稍后重试。");
+  }
+}
+
+export function checkAnswer(target: Target, origin: string, answer: Answer) {
+  checkTarget(target);
+  const desktop = target.purpose.kind === "desktop";
+  const invalid = () => new Error("被控端返回的授权或连接信息无效。");
+  if (
+    answer?.remote?.origin !== origin ||
+    answer.remote.device !== target.device ||
+    typeof answer.sdp !== "string" ||
+    answer.sdp.length > 48 * 1024
+  )
+    throw invalid();
+  checkRejection(answer.sdp, desktop);
+  const video =
+    answer.video_enabled === undefined ? true : answer.video_enabled;
+  if (
+    video !== desktop ||
+    !["view", "control"].includes(answer.grant) ||
+    (!target.input && answer.grant === "control") ||
+    !validRequest(
+      target.purpose.kind,
+      answer.grant === "control",
+      answer.capabilities,
+    ) ||
+    (answer.capabilities & ~target.capabilities) !== 0 ||
+    typeof answer.resume !== "string" ||
+    !/^[A-Za-z0-9_-]{43}$/u.test(answer.resume) ||
+    (!desktop &&
+      (!/^m=application /mu.test(answer.sdp) ||
+        /^m=(?!application )/mu.test(answer.sdp)))
+  )
+    throw invalid();
+}
+
+class StartUnsupported extends Error {}
 
 const responseLimit = 80 * 1024;
 
@@ -251,13 +458,14 @@ async function post<T>(
   body: unknown,
   parent: AbortSignal,
   timeout: number,
+  purpose?: Purpose["kind"],
 ): Promise<T> {
   const controller = new AbortController();
   const cancel = () => controller.abort(parent.reason);
   parent.throwIfAborted();
   parent.addEventListener("abort", cancel, { once: true });
   const timer = window.setTimeout(
-    () => controller.abort(new Error("信令请求超时。")),
+    () => controller.abort(new Error("连接服务响应超时，请稍后再试。")),
     timeout,
   );
   try {
@@ -271,17 +479,30 @@ async function post<T>(
       signal: controller.signal,
     });
     if (!response.ok) {
+      if (response.status === 400 && url.endsWith("/start"))
+        throw new StartUnsupported("对方暂不支持当前连接方式，请更新邻窗。");
+      if (response.status === 400 && purpose === "deliver")
+        throw new Error("对方未确认支持单独收件，请更新对方的邻窗后重试。");
       const messages: Record<number, string> = {
-        401: "配对失败，请核对连接密码。",
-        403: "配对失败，或被控端拒绝了会话。",
+        401: "无法验证连接密码，请核对密码和大小写。",
+        403: "这次连接没有获得允许，请和对方确认是否收到请求。",
         404: "设备离线或设备 ID 不存在。",
         409: "被控端正忙，请稍后重试。",
         410: "协商已过期，请重新连接。",
-        426: "此目录要求认证后使用 TURN，请更新被控端和主控端。",
-        429: "请求过于频繁，请稍后重试。",
-        503: "服务或设备暂不可用。",
+        426: "两端连接版本不兼容，请更新邻窗并刷新网页。",
+        429: url.endsWith("/session")
+          ? "请求过于频繁，请稍后重试。"
+          : "被控端正忙，请稍后重试。",
+        503:
+          response.headers.get("x-nexdesk-route-issue") === "registry-not-ready"
+            ? "设备目录尚未就绪，请稍后重试。"
+            : url.endsWith("/session")
+              ? "连接服务暂不可用，请稍后重试。"
+              : "暂时无法转发连接请求，请稍后重试。",
       };
-      throw new Error(messages[response.status] ?? "信令处理失败。");
+      throw new Error(
+        messages[response.status] ?? "连接服务暂时无法完成请求。",
+      );
     }
     const reader = response.body?.getReader();
     if (!reader) throw new Error("服务未返回数据。");
@@ -293,10 +514,14 @@ async function post<T>(
         const chunk = await reader.read();
         if (chunk.done) break;
         received += chunk.value.byteLength;
-        if (received > responseLimit) throw new Error("信令响应过大。");
+        if (received > responseLimit)
+          throw new Error("连接服务返回的数据过大，请稍后重试。");
         raw += decoder.decode(chunk.value, { stream: true });
       }
-      return JSON.parse(raw + decoder.decode()) as T;
+      const result: unknown = JSON.parse(raw + decoder.decode());
+      if (!result || typeof result !== "object" || Array.isArray(result))
+        throw new Error("连接服务返回的数据无效。");
+      return result as T;
     } finally {
       await reader.cancel();
     }
@@ -333,8 +558,10 @@ function checkIce(ice: IceConfiguration) {
     !Array.isArray(ice.servers) ||
     ice.servers.length > 8 ||
     typeof ice.relay_only !== "boolean" ||
-    ice.servers.some(
-      ({ urls, username, credential }) =>
+    ice.servers.some((server) => {
+      if (!server) return true;
+      const { urls, username, credential } = server;
+      return (
         !Array.isArray(urls) ||
         urls.length === 0 ||
         urls.length > 4 ||
@@ -342,11 +569,21 @@ function checkIce(ice: IceConfiguration) {
         typeof username !== "string" ||
         username.length > 256 ||
         typeof credential !== "string" ||
-        credential.length > 256,
-    )
+        credential.length > 256
+      );
+    })
   ) {
-    throw new Error("目录返回的连接配置无效。");
+    throw new Error("连接服务返回的配置无效，请稍后重试。");
   }
+  if (
+    ice.relay_only &&
+    !ice.servers.some(
+      (server) =>
+        Array.isArray(server.urls) &&
+        server.urls.some((url) => /^turns?:/u.test(url)),
+    )
+  )
+    throw new Error("当前没有可用的中转服务，请稍后再试或联系管理员。");
 }
 
 const pin = (device: string) => `nexdesk:trust:v1:${device}`;
@@ -372,6 +609,89 @@ export function advertisesCancelResult(sdp: string): boolean {
   return false;
 }
 
+// The route determines which OPAQUE exchange is permitted. An old host may
+// reject an unknown start field before issuing any challenge. That is the sole
+// retry case and requires a new route at the same proof version.
+export async function startPairing(
+  core: BrowserCore,
+  device: string,
+  code: Uint8Array,
+  signal: AbortSignal,
+) {
+  try {
+    for (const initial of [true, false]) {
+      const route = await post<Route>(
+        `/api/v1/devices/${device}/session`,
+        { version: 1 },
+        signal,
+        10_000,
+      );
+      if (
+        typeof route?.id !== "string" ||
+        !/^[A-Za-z0-9_-]{43}$/u.test(route.id) ||
+        (route.pairing !== undefined && route.pairing !== 2) ||
+        (!initial && route.pairing !== 2)
+      )
+        throw new Error("连接服务版本不一致，请更新邻窗后重试。");
+      signal.throwIfAborted();
+      const path = `/api/v1/sessions/${route.id}`;
+      const automatic = initial && route.pairing === 2;
+      const context = core.BrowserPairing.for_route(code.slice(), automatic);
+      try {
+        const challenge = await post<{ proof_version?: number }>(
+          `${path}/start`,
+          JSON.parse(context.request()),
+          signal,
+          10_000,
+        );
+        if (challenge.proof_version !== route.pairing)
+          throw new Error("对方的验证版本与当前服务不一致。");
+        return { route, path, context, challenge };
+      } catch (error) {
+        context.free();
+        if (!automatic || !(error instanceof StartUnsupported)) throw error;
+      }
+    }
+    throw new Error("对方暂不支持当前连接方式，请更新邻窗。");
+  } finally {
+    code.fill(0);
+  }
+}
+
+export function buildOffer(
+  target: Target,
+  origin: string,
+  sdp: string,
+  resume?: ResumeGrant,
+) {
+  checkTarget(target);
+  const { device, capabilities } = target;
+  const desktop = target.purpose.kind === "desktop";
+  if (
+    !/^m=application /mu.test(sdp) ||
+    (!desktop && /^m=(?!application )/mu.test(sdp))
+  )
+    throw new Error("当前浏览器无法单独打开此连接，请更新浏览器。");
+  const engines = btoa(JSON.stringify({ transport_engines: ["webrtc"] }))
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replace(/=+$/, "");
+
+  return JSON.stringify({
+    sdp: sdp.replace(
+      "\nm=",
+      `\na=x-nexdesk-transport:${engines}\r\na=x-nexdesk-${desktop ? "approval" : "file"}-errors:1\r\nm=`,
+    ),
+    request_input: target.input,
+    video_enabled: desktop ? undefined : false,
+    delivery:
+      target.purpose.kind === "deliver" ? target.purpose.manifest : undefined,
+    resume: resume?.token ?? null,
+    capabilities,
+    remote: { device, origin },
+  });
+}
+
 export class RemoteSession {
   readonly stream = new MediaStream();
   readonly collaboration: Channel;
@@ -382,7 +702,12 @@ export class RemoteSession {
   private disconnectTimer?: number;
   private closed = false;
   private installed = false;
+  private fileReady = false;
   private foreground = true;
+  private readonly keys = new Set<number>();
+  private readonly buttons = new Set<number>();
+  private inputRelease?: "pending" | "sent";
+  private resetInput?: () => void;
 
   private constructor(
     private readonly peer: RTCPeerConnection,
@@ -403,9 +728,19 @@ export class RemoteSession {
     this.collaboration = new Channel(collaboration, core, sessionClosed);
     this.files = new Channel(files, core, sessionClosed);
     control.binaryType = "arraybuffer";
+    const desktop = options.purpose.kind === "desktop";
+    if (!desktop) {
+      files.addEventListener("close", () =>
+        this.close("文件连接已中断。", true),
+      );
+      this.files.onOpen(() => {
+        this.fileReady = true;
+        clearTimeout(this.openTimer);
+      });
+    }
     control.addEventListener("open", () => {
       if (this.closed) return;
-      clearTimeout(this.openTimer);
+      if (desktop) clearTimeout(this.openTimer);
       this.send(ActionKind.Heartbeat);
       this.heartbeat = window.setInterval(
         () => this.send(ActionKind.Heartbeat),
@@ -420,7 +755,14 @@ export class RemoteSession {
           core.decode_control(new Uint8Array(event.data)),
         ) as { state?: DesktopState; ended?: number };
         if (reply.state) {
+          const previous = this.latest;
           this.latest = reply.state;
+          if (
+            previous &&
+            (previous.generation !== reply.state.generation ||
+              (previous.can_input && !reply.state.can_input))
+          )
+            this.send(ActionKind.Release);
           this.publishDesktop();
         } else
           this.close(reply.ended === 1 ? "被控端已撤销授权。" : "会话已结束。");
@@ -432,7 +774,7 @@ export class RemoteSession {
     peer.addEventListener("connectionstatechange", () => {
       if (this.closed) return;
       if (peer.connectionState === "failed") {
-        this.close("媒体连接中断。", true);
+        this.close("网络连接中断。", true);
       } else if (
         peer.connectionState === "connected" &&
         this.disconnectTimer !== undefined
@@ -454,7 +796,7 @@ export class RemoteSession {
       }
     });
     this.openTimer = window.setTimeout(
-      () => this.close("媒体连接超时，请检查 ICE 和 TURN 配置。"),
+      () => this.close("两台电脑暂时连不上，请确认两边网络正常后重试。"),
       14_000,
     );
   }
@@ -475,39 +817,30 @@ export class RemoteSession {
   static async connect(options: ConnectionOptions): Promise<RemoteSession> {
     const { device, code, capabilities, signal } = options;
     const origin = location.origin;
-    const pairing = await (async () => {
-      try {
-        const core = await browserCore();
-        signal.throwIfAborted();
-        return { core, context: new core.BrowserPairing(code) };
-      } finally {
-        code.fill(0);
-      }
-    })();
-    const { core, context } = pairing;
+    const desktop = options.purpose.kind === "desktop";
+    let core: BrowserCore;
+    try {
+      checkTarget(options);
+      core = await browserCore();
+      signal.throwIfAborted();
+    } catch (error) {
+      code.fill(0);
+      throw error;
+    }
+    const { route, path, context, challenge } = await startPairing(
+      core,
+      device,
+      code,
+      signal,
+    );
     let peer: RTCPeerConnection | undefined;
     try {
-      const route = await post<Route>(
-        `/api/v1/devices/${device}/session`,
-        { version: 1 },
-        signal,
-        10_000,
-      );
-      if (
-        !/^[A-Za-z0-9_-]{43}$/u.test(route.id) ||
-        (route.pairing !== undefined && route.pairing !== 2)
-      )
-        throw new Error("目录返回的连接配置无效。");
-      const path = `/api/v1/sessions/${route.id}`;
-      const challenge = await post<{ proof_version?: number }>(
-        `${path}/start`,
-        JSON.parse(context.request()),
-        signal,
-        10_000,
-      );
-      if (challenge.proof_version !== route.pairing)
-        throw new Error("被控端返回的配对版本无效。");
-      const previous = options.resume?.identity ?? readSaved(pin(device)) ?? "";
+      signal.throwIfAborted();
+      const previous =
+        options.expectedIdentity ??
+        options.resume?.identity ??
+        readSaved(pin(device)) ??
+        "";
       const proof = JSON.parse(
         context.authenticate(JSON.stringify(challenge), previous),
       ) as {
@@ -543,8 +876,8 @@ export class RemoteSession {
         }
         stream.addTrack(track);
       });
-      peer.addTransceiver("video", { direction: "recvonly" });
-      if (capabilities & Capability.Audio) {
+      if (desktop) peer.addTransceiver("video", { direction: "recvonly" });
+      if (desktop && capabilities & Capability.Audio) {
         peer.addTransceiver("audio", { direction: "recvonly" });
       }
       const channels = [
@@ -567,26 +900,15 @@ export class RemoteSession {
       await peer.setLocalDescription(await peer.createOffer());
       await gather(peer, signal);
       const sdp = peer.localDescription?.sdp;
+      if (
+        ice.relay_only &&
+        !/^a=candidate:.* typ relay(?:\s|$)/mu.test(sdp ?? "")
+      )
+        throw new Error("暂时连不上中转服务，请检查本机网络后重试。");
       if (!sdp?.includes("\na=candidate:"))
-        throw new Error("未获得 ICE 地址，请检查本机网络与 TURN。");
-      const engines = btoa(JSON.stringify({ transport_engines: ["webrtc"] }))
-        .replaceAll("+", "-")
-        .replaceAll("/", "_")
-        .replace(/=+$/, "");
+        throw new Error("暂时无法建立连接，请检查本机网络后重试。");
       const description: unknown = JSON.parse(
-        context.offer(
-          JSON.stringify({
-            sdp: sdp.replace(
-              "\nm=",
-              `\na=x-nexdesk-transport:${engines}\r\nm=`,
-            ),
-            request_input: options.input,
-            resume: options.resume?.token ?? null,
-            capabilities,
-            remote: { device, origin },
-          }),
-          scoped,
-        ),
+        context.offer(buildOffer(options, origin, sdp, options.resume), scoped),
       );
       options.status(options.resume ? "验证原会话授权" : "等待被控电脑同意");
       const reply = await post<{ answer: string }>(
@@ -594,23 +916,19 @@ export class RemoteSession {
         description,
         signal,
         45_000,
+        options.purpose.kind,
       );
+      if (typeof reply.answer !== "string" || !reply.answer)
+        throw new Error("连接服务返回的数据无效。");
       const answer = JSON.parse(context.answer(reply.answer)) as Answer;
-      if (
-        answer.remote.origin !== origin ||
-        answer.remote.device !== device ||
-        !["view", "control"].includes(answer.grant) ||
-        (!options.input && answer.grant === "control") ||
-        !Number.isSafeInteger(answer.capabilities) ||
-        answer.capabilities < 0 ||
-        answer.capabilities > 63 ||
-        (answer.capabilities & ~capabilities) !== 0 ||
-        !/^[A-Za-z0-9_-]{43}$/u.test(answer.resume) ||
-        typeof answer.sdp !== "string" ||
-        answer.sdp.length > 32 * 1024
-      ) {
-        throw new Error("被控端返回的授权或协商信息无效。");
-      }
+      checkAnswer(options, origin, answer);
+      options.status(
+        desktop
+          ? "正在打开画面"
+          : options.purpose.kind === "deliver"
+            ? "正在连接对方接收文件夹"
+            : "正在打开对方文件夹",
+      );
       const session = new RemoteSession(
         peer,
         channels[0],
@@ -632,6 +950,7 @@ export class RemoteSession {
           sdp: answer.sdp,
         });
         signal.throwIfAborted();
+        if (session.closed) throw new Error("连接已中断，请重新连接。");
         try {
           localStorage.setItem(pin(device), proof.identity);
         } catch {
@@ -649,15 +968,61 @@ export class RemoteSession {
     }
   }
 
-  send(kind: ActionKind, fields: Partial<Action> = {}) {
-    const releaseOrClose =
-      kind === ActionKind.Release || kind === ActionKind.Close;
+  get device() {
+    return this.options.device;
+  }
+
+  get verifiedIdentity() {
+    return this.identity;
+  }
+
+  get purpose() {
+    return this.options.purpose;
+  }
+
+  keyPressed(code: number) {
+    return this.keys.has(code);
+  }
+
+  get buttonHeld() {
+    return this.buttons.size > 0;
+  }
+
+  onInputReset(callback: () => void) {
+    this.resetInput = callback;
+    return () => {
+      if (this.resetInput === callback) this.resetInput = undefined;
+    };
+  }
+
+  send(kind: ActionKind, fields: Partial<Action> = {}): boolean {
     if (
       this.closed ||
-      this.control.readyState !== "open" ||
-      (!releaseOrClose && this.control.bufferedAmount > 32 * 1024)
+      (this.purpose.kind !== "desktop" &&
+        kind !== ActionKind.Heartbeat &&
+        kind !== ActionKind.Close)
     )
       return false;
+    if (kind === ActionKind.Close) return this.writeControl(kind);
+    if (kind === ActionKind.Release) {
+      this.keys.clear();
+      this.buttons.clear();
+      this.resetInput?.();
+      // Coalesce repeated blur and gesture cancellations while backed up.
+      if (
+        this.inputRelease === "sent" &&
+        this.control.bufferedAmount > controlHighWater
+      )
+        return false;
+      this.inputRelease = "pending";
+    }
+    // Keep one release barrier, never a queue of stale user input. The next
+    // heartbeat or input must clear it on the same ordered channel first.
+    if (this.inputRelease === "pending") {
+      if (!this.writeControl(ActionKind.Release)) return false;
+      this.inputRelease = "sent";
+      if (kind === ActionKind.Release) return true;
+    }
     if (
       this.disconnectTimer !== undefined &&
       (kind === ActionKind.Select ||
@@ -670,6 +1035,35 @@ export class RemoteSession {
       (!this.foreground || !this.latest?.can_input || this.grant !== "control")
     )
       return false;
+    // Only a successfully queued down earns a matching up above the watermark.
+    // The encoder limits these sets to the supported HID usages and buttons.
+    const held =
+      kind === ActionKind.Key
+        ? this.keys
+        : kind === ActionKind.Button
+          ? this.buttons
+          : undefined;
+    const code = fields.code ?? 0;
+    if (held && !fields.down) {
+      if (!held.has(code)) return false;
+      if (!this.writeControl(kind, fields)) {
+        this.send(ActionKind.Release);
+        return false;
+      }
+      held.delete(code);
+      return true;
+    }
+    if (this.control.bufferedAmount > controlHighWater) return false;
+    if (!this.writeControl(kind, fields)) return false;
+    if (held) {
+      held.add(code);
+      this.inputRelease = undefined;
+    }
+    return true;
+  }
+
+  private writeControl(kind: ActionKind, fields: Partial<Action> = {}) {
+    if (this.control.readyState !== "open") return false;
     try {
       this.control.send(
         this.core
@@ -683,7 +1077,9 @@ export class RemoteSession {
               down: false,
               display: "",
               video_visible:
-                kind === ActionKind.Heartbeat ? this.foreground : undefined,
+                kind === ActionKind.Heartbeat
+                  ? this.foreground && this.purpose.kind === "desktop"
+                  : undefined,
               ...fields,
             }),
           )
@@ -738,18 +1134,18 @@ export class RemoteSession {
       const turn =
         local?.candidateType === "relay" &&
         ["udp", "tcp", "tls"].includes(local.relayProtocol)
-          ? `本端到 TURN ${String(local.relayProtocol).toUpperCase()}`
+          ? `本端到中转服务 ${String(local.relayProtocol).toUpperCase()}`
           : "";
       const rtt =
         typeof pair.currentRoundTripTime === "number"
-          ? ` · RTT ${Math.round(pair.currentRoundTripTime * 1000)} ms`
+          ? ` · 延迟 ${Math.round(pair.currentRoundTripTime * 1000)} ms`
           : "";
       const source =
         this.latest?.width && this.latest.height
           ? `远端桌面 ${this.latest.width} × ${this.latest.height}`
           : "";
       return [
-        (relay ? "TURN 中继" : "直连") + rtt,
+        (relay ? "中转连接" : "直连") + rtt,
         turn,
         source,
         decoded && "实收 " + decoded,
@@ -764,12 +1160,38 @@ export class RemoteSession {
     return `nexdesk:quality:v1:${this.options.device}:${this.identity}`;
   }
 
+  private savedMode(display: string): DisplayMode | undefined {
+    const raw = readSaved(this.modeKey(display));
+    if (!raw) return;
+    try {
+      const saved: unknown = JSON.parse(raw);
+      if (validMode(saved)) {
+        // Do not copy extra fields from local storage into a wire request.
+        const { width, height, refresh_millihz } = saved;
+        return { width, height, refresh_millihz };
+      }
+    } catch {
+      // An unreadable preference must not prevent enumeration.
+    }
+  }
+
+  modesRequest(display: string) {
+    const preferred =
+      this.latest?.selected === display &&
+      this.latest.security?.display_mode_hint === true
+        ? this.savedMode(display)
+        : undefined;
+    // Older agents reject unknown request fields.
+    return { kind: "modes", display, ...(preferred && { preferred }) };
+  }
+
   rememberedMode(display: string, choices: DisplayMode[]) {
-    const mode = readSaved(this.modeKey(display));
-    return choices.find((choice) => JSON.stringify(choice) === mode);
+    const saved = this.savedMode(display);
+    return saved && choices.find((choice) => sameMode(choice, saved));
   }
 
   rememberMode(display: string, mode: DisplayMode) {
+    if (!display.trim() || !validMode(mode)) return false;
     try {
       localStorage.setItem(this.modeKey(display), JSON.stringify(mode));
       return true;
@@ -787,6 +1209,7 @@ export class RemoteSession {
     this.send(ActionKind.Release);
     if (!recover) this.send(ActionKind.Close);
     this.closed = true;
+    this.resetInput = undefined;
     clearInterval(this.heartbeat);
     clearTimeout(this.openTimer);
     clearTimeout(this.disconnectTimer);
@@ -798,9 +1221,16 @@ export class RemoteSession {
       this.peer.close();
     }, 60);
     if (this.installed) {
+      const now = performance.now();
+      const retries = (this.options.resume?.retries ?? []).filter(
+        (start) => now - start < 30_000,
+      );
       const resume =
-        recover && this.latest
+        recover &&
+        retries.length < 2 &&
+        (this.purpose.kind === "desktop" ? this.latest : this.fileReady)
           ? {
+              retries: [...retries, now],
               token: this.resumeToken,
               identity: this.identity,
               input: this.grant === "control",

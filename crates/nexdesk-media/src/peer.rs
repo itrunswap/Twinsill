@@ -53,7 +53,7 @@ use tokio_stream::StreamExt;
 use crate::{
     CaptureStatus, CaptureTarget, ControlPipe, FrameSize, IceServer, MediaError,
     PeerConnectionState, Preset, Quality,
-    capture::{CaptureSettings, CaptureTask, FrameSink},
+    capture::{CAPTURE_RELEASE_TIMEOUT, CaptureSettings, CaptureTask, FrameSink},
     sound,
     still::{self, StillSource},
 };
@@ -351,7 +351,11 @@ impl DesktopPipes {
         let open = |id| {
             endpoint
                 .open_stream(id)
-                .map(ControlPipe::native)
+                .map(if id == StreamId::Files {
+                    ControlPipe::native_files
+                } else {
+                    ControlPipe::native
+                })
                 .map_err(|_| MediaError::NativeTransport)
         };
         Ok(Self {
@@ -577,7 +581,8 @@ impl HostMedia {
         )?);
         #[cfg(target_os = "macos")]
         let sink = FrameSink::VideoToolbox(output.clone());
-        let capture = CaptureTask::spawn(options.capture, sink.clone(), settings.clone(), true)?;
+        let capture =
+            CaptureTask::spawn(options.capture, sink.clone(), settings.clone(), true, None)?;
         let system_sound = options
             .audio
             .then(AudioCapture::start)
@@ -622,6 +627,8 @@ impl HostMedia {
     }
 
     pub fn new(cfg: MediaConfig) -> Result<Self, MediaError> {
+        // This is the pre-negotiation rate. High refresh requires an explicit
+        // viewer request and the refresh rate of the selected host display.
         if !(1..=60).contains(&cfg.fps) {
             return Err(MediaError::InvalidFrame);
         }
@@ -1040,8 +1047,13 @@ impl HostMedia {
         let (source, sink) = self.video_source(&settings, mf_encoding);
         let video = self.factory.create_video_track("desktop", source);
         video.set_content_hint(screen_content_hint(Preset::Auto));
-        let capture =
-            CaptureTask::spawn(target, sink.clone(), settings.clone(), initially_visible)?;
+        let capture = CaptureTask::spawn(
+            target,
+            sink.clone(),
+            settings.clone(),
+            initially_visible,
+            None,
+        )?;
         let system_sound = if audio {
             AudioCapture::start()
                 .ok()
@@ -1243,12 +1255,27 @@ impl HostPeer {
         if !quality.valid() {
             return Err(MediaError::InvalidFrame);
         }
-        let quality = quality.at_capture_limit(refresh_rate.unwrap_or(60));
+        #[cfg(target_os = "macos")]
+        let limit = quality.macos_capture_limit(
+            refresh_rate,
+            crate::event_capture::macos_capture::low_power(),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let limit = refresh_rate.unwrap_or(60);
+        let quality = quality.at_capture_limit(limit);
         let mut applied = self
             .applied_quality
             .lock()
             .map_err(|_| MediaError::WebRtc)?;
         let bitrate = quality.bitrate_limit_for(self.status().source_size());
+        // A monitor-rate check with the same effective settings should not
+        // bump the capture revision or cause an encoder reconfiguration.
+        if applied
+            .as_ref()
+            .is_some_and(|state| state.quality == quality && state.bitrate == bitrate)
+        {
+            return Ok(quality);
+        }
         self.apply_quality(quality, bitrate)?;
         #[cfg(feature = "webrtc")]
         if let Some(video) = &feed.video {
@@ -1339,10 +1366,21 @@ impl HostPeer {
     }
 
     pub fn stop_capture(&self) {
-        if let Some(task) = self.feed.as_ref().and_then(|feed| feed.capture.lock().ok()) {
-            task.stop();
+        drop(self.retire_capture());
+    }
+
+    fn retire_capture(&self) -> Option<crate::capture::CaptureWorker> {
+        self.feed.as_ref()?.capture.lock().ok()?.stop()
+    }
+
+    /// Stop before removing a virtual display. During a switch the display
+    /// operation already owns the wait and will observe the terminal state.
+    pub async fn finish_capture(&self) {
+        if let Some(worker) = self.retire_capture() {
+            let _ = tokio::task::spawn_blocking(move || worker.wait(CAPTURE_RELEASE_TIMEOUT)).await;
         }
     }
+
     pub fn status(&self) -> CaptureStatus {
         let Some(feed) = &self.feed else {
             return CaptureStatus::default();
@@ -1362,33 +1400,20 @@ impl HostPeer {
             .source_change
             .lock()
             .map_err(|_| MediaError::CaptureUnavailable)?;
-        let (previous, worker) = {
-            let mut current = feed
-                .capture
-                .lock()
-                .map_err(|_| MediaError::CaptureUnavailable)?;
-            (current.target, current.stop_worker())
-        };
-        // Leave status and heartbeat access available while DXGI releases the output.
-        if let Some(worker) = worker {
-            let _ = worker.join();
-        }
-        let mut current = feed
-            .capture
-            .lock()
-            .map_err(|_| MediaError::CaptureUnavailable)?;
-        let visible = !current.paused();
-        let spawn =
-            |target| CaptureTask::spawn(target, feed.sink.clone(), feed.settings.clone(), visible);
-        match spawn(target) {
-            Ok(next) => *current = next,
-            Err(error) => {
-                if let Ok(restored) = spawn(previous) {
-                    *current = restored;
-                }
-                return Err(error);
-            }
-        }
+        CaptureTask::switch(
+            &feed.capture,
+            target,
+            CAPTURE_RELEASE_TIMEOUT,
+            |target, visible, startup| {
+                CaptureTask::spawn(
+                    target,
+                    feed.sink.clone(),
+                    feed.settings.clone(),
+                    visible,
+                    startup,
+                )
+            },
+        )?;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         if let HostLink::Native {
             output: Some(output),
@@ -1507,7 +1532,7 @@ impl HostPeer {
                     stats.video_codec = Some(codec.mime().into());
                     stats.video_frames = frames;
                     stats.negotiated_codec = Some(codec);
-                    stats.power_efficient = Some(true);
+                    stats.power_efficient = Some(!capture.videotoolbox_software);
                     stats.encoded_format = Some(
                         match codec {
                             Codec::Hevc => "HEVC Main 4:2:0",
@@ -1515,7 +1540,14 @@ impl HostPeer {
                         }
                         .into(),
                     );
-                    stats.codec_implementation = Some("VideoToolbox".into());
+                    stats.codec_implementation = Some(
+                        if capture.videotoolbox_software {
+                            "VideoToolbox (software)"
+                        } else {
+                            "VideoToolbox"
+                        }
+                        .into(),
+                    );
                     stats.color_conversion = Some(
                         if link.bt709_full {
                             "NV12 · BT.709 Full (0–255)"
@@ -2298,7 +2330,9 @@ fn valid_candidate(line: &str, routed: bool, relay_only: bool) -> bool {
                 && !ip.is_multicast()
                 && !matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
         }
-        Ok(IpAddr::V4(ip)) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+        Ok(IpAddr::V4(ip)) => {
+            nexdesk_core::local_ipv4(ip) || ip.is_loopback() || ip.is_link_local()
+        }
         Ok(IpAddr::V6(ip)) => {
             ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
         }
@@ -2311,7 +2345,7 @@ fn valid_candidate(line: &str, routed: bool, relay_only: bool) -> bool {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(PartialEq, Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct MediaStats {
     pub transport_engine: TransportEngine,
@@ -2333,6 +2367,8 @@ pub struct MediaStats {
     pub loss_rate_permille: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fec_recovered_shards: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reliable_unacked_ms: Option<u32>,
     /// True when captured pixels stayed on the GPU up to the encoder's input.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zero_copy: Option<bool>,
@@ -2395,7 +2431,7 @@ pub enum TransportEngine {
     NativeUdp,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(PartialEq, Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoLimitation {
     None,
@@ -2404,7 +2440,7 @@ pub enum VideoLimitation {
     Other,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(PartialEq, Clone, Debug, Deserialize, Serialize)]
 pub struct IcePathStats {
     pub protocol: String,
     /// The selected local relay candidate's client-to-TURN transport.
@@ -2622,7 +2658,7 @@ fn ice_path(entries: &[RtcStats], relay_only: bool) -> Option<IcePathStats> {
 fn address_scope(address: &str) -> &'static str {
     match address.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
         Ok(ip) if ip.is_loopback() => "loopback",
-        Ok(IpAddr::V4(ip)) if ip.is_private() || ip.is_link_local() => "private",
+        Ok(IpAddr::V4(ip)) if nexdesk_core::local_ipv4(ip) || ip.is_link_local() => "private",
         Ok(IpAddr::V6(ip)) if ip.is_unique_local() || ip.is_unicast_link_local() => "private",
         Ok(_) => "other",
         Err(_) if address.ends_with(".local") => "local-name",
@@ -2639,6 +2675,9 @@ fn packet_loss_permille(received: u64, lost: i64) -> Option<u16> {
         .checked_div(expected)
         .map(|permille| permille as u16)
 }
+
+#[cfg(all(test, windows))]
+mod source_switch_tests;
 
 #[cfg(feature = "webrtc")]
 #[cfg(test)]
@@ -2743,7 +2782,7 @@ mod tests {
         );
         assert!(matches!(host.video_feed().sink, FrameSink::Hardware(_)));
         let mut view = offer.apply_answer(&answer).await?;
-        host.video_feed().capture.lock().unwrap().stop();
+        host.stop_capture();
         let check_rate =
             |fps: u16, refresh: Option<u16>, expected: u16| -> Result<(), MediaError> {
                 let quality = host.set_quality_for_display(
@@ -3059,7 +3098,7 @@ mod tests {
             .await?;
         assert!(still::advertised(&answer));
         let mut view = offer.apply_answer(&answer).await?;
-        host.video_feed().capture.lock().unwrap().stop();
+        host.stop_capture();
         host.set_quality(Quality::new(Preset::Auto, 60))?;
         let mut bgra = vec![0; (size.width * size.height * 4) as usize];
         for (i, p) in bgra.chunks_exact_mut(4).enumerate() {
@@ -3153,7 +3192,7 @@ mod tests {
         let offer = ControllerOffer::new().await?;
         let (host, answer) = media.answer(offer.sdp()).await?;
         let mut view = offer.apply_answer(&answer).await?;
-        host.video_feed().capture.lock().unwrap().stop();
+        host.stop_capture();
         let source = match &host.video_feed().sink {
             FrameSink::Raw(source) => source,
             #[cfg(target_os = "windows")]
@@ -3310,6 +3349,18 @@ mod tests {
             AppliedQuality::updated(Some(&state), smooth, rate).refresh,
             PictureRefresh::Resume
         );
+    }
+
+    #[test]
+    fn lan_webrtc_accepts_overlay_host_candidates_only_within_the_shared_range() {
+        for (ip, expected) in [
+            ("100.64.0.1", true),
+            ("100.127.255.254", true),
+            ("100.128.0.0", false),
+        ] {
+            let candidate = format!("candidate:1 1 udp 2122260223 {ip} 50102 typ host");
+            assert_eq!(valid_candidate(&candidate, false, false), expected);
+        }
     }
 
     #[test]
