@@ -22,11 +22,11 @@
 1. 在**被控电脑**上阅读 [Virtual Display Driver 官方安装说明](https://github.com/VirtualDrivers/Virtual-Display-Driver#readme)。从[官方发行页](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases)选择与系统架构匹配、带有效数字签名的版本，按项目说明安装。已有 Parsec Virtual Display Adapter 时可先检查现有驱动。邻窗不附带驱动，也不会下载或安装驱动。
 2. 在设备管理器的「显示适配器」中检查设备是否正常启动，在「属性 → 驱动程序」检查数字签名者。签名无效时停止安装，不要关闭驱动签名验证或启用测试模式。
 3. 使用驱动自带配置程序预留一个虚拟输出。在 Windows「系统 → 屏幕」中识别它，保留实体主显示器，只断开预留的虚拟显示器与桌面的连接。保持驱动启用。重新连接邻窗以重新检测。
-4. 如果显示「未检测到虚拟显示驱动」，检查被控端的驱动名称和安装状态。若提示无法验证或没有空闲输出，确认 Windows 仍能枚举已断开的输出和其分辨率列表。
+4. 如果显示「未检测到虚拟显示驱动」，检查被控端的驱动名称和安装状态。若提示驱动不兼容、签名未验证或没有空闲输出，确认 Windows 仍能枚举受支持驱动的输出和分辨率列表。MuMu、ToDesk 等其他应用的专用虚拟适配器不会被邻窗接管。
 
-支持范围取决于驱动实际公开的 Windows 接口。邻窗用 SetupAPI 核对正在运行的显示设备和驱动目录签名，再用 [ChangeDisplaySettingsExW](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-changedisplaysettingsexw) 测试并临时接入空闲输出。只提供厂商专有控制通道、断开后不再枚举输出、或所有输出都在使用中的版本无法按此方式启用。不会接管现有活动显示器。驱动只支持预设模式时优先匹配最接近的宽高，再匹配刷新率。缩放沿用 Windows 对该屏幕的设置。
+支持范围取决于驱动实际公开的 Windows 接口。邻窗通过 [Windows 显示路径](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-querydisplayconfig)定位适配器，用 SetupAPI 核对设备运行状态和 [INF 目录签名](https://learn.microsoft.com/windows/win32/api/setupapi/nf-setupapi-setupverifyinffilew)，再用 [ChangeDisplaySettingsExW](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-changedisplaysettingsexw) 测试并临时接入空闲输出。只提供厂商专有控制通道、断开后不再枚举输出、或所有输出都在使用中的版本无法按此方式启用。不会接管现有活动显示器。驱动只支持预设模式时优先匹配最接近的宽高，再匹配刷新率。缩放沿用 Windows 对该屏幕的设置。
 
-如果驱动拒绝断开，检查 Windows 显示设置并手动断开预留的虚拟输出。异常断电或强制结束进程可能阻止退出清理。卸载第三方驱动前请先结束使用它的会话。
+手动关闭时如果暂时无法切回原屏幕，邻窗会保留虚拟屏幕供重试。若驱动拒绝断开或虚拟屏幕已被设为主屏，请在 Windows 显示设置中将实体显示器设为主屏后重试。异常断电或强制结束进程可能阻止退出清理。卸载第三方驱动前请先结束使用它的会话。
 
 ## Linux
 

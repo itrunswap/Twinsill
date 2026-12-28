@@ -9,7 +9,7 @@
 | 领域核心和服务 | Rust，异步 I/O 使用 Tokio | 类型化状态、显式资源所有权，支持桌面、CLI、服务端共用规则 |
 | 桌面和移动界面 | Flutter / Dart，`dart:ffi` 调用 Rust，平台纹理呈现视频 | Flutter 复用界面；原生编码、解码、呈现分别按系统验证 |
 | 浏览器 | TypeScript / React，原生 `RTCPeerConnection`、`<video>` | 可自托管的标准 Web 媒体与输入通道 |
-| 原生媒体 | Windows 和 macOS 默认 Native UDP，Linux 默认 WebRTC | 桌面端的传输引擎设置同时用于发起和接收会话。新会话只协商所选引擎，重连沿用本次会话的引擎 |
+| 原生媒体 | Windows 和 macOS 双引擎新装默认自动，优先 Native UDP。Linux 使用 WebRTC | 桌面端收发共用传输策略。手动选择锁定引擎，自动模式仅在新会话建立时允许一次受限的 Native UDP → WebRTC 回退。重连和控制升级沿用已协商的引擎 |
 | 编解码 | H.264 硬件优先、AV1 可选、VP8 兼容，音频使用 Opus | 双方按实际支持的编解码格式协商。会话统计显示当前使用的编码器、解码器和收发尺寸 |
 | 业务消息 | Protobuf 控制、带编号与长度的协作和文件消息 | Native UDP 可靠流和 WebRTC DataChannel 复用业务消息格式 |
 | 信令和中继 | Rust / Axum + HTTPS/WSS，coturn，部署自带配置 | ID 寻址和跨网路径可自托管，LAN 使用本地入口 |
@@ -122,6 +122,8 @@ M1 的协议审查须明确验证过的库版本、密钥确认、端到端信�
 
 会话拥有任务取消、媒体句柄、输入租约和超时。远控会话在授权及媒体和控制通道就绪后显示连接成功。纯文件会话在文件通道就绪后进入可用状态，不初始化视频采集。宿主为远控和文件会话分别保留并发名额。恢复同一会话要验证对端和原授权，恢复令牌按会话分别跟踪。重新建立的会话获得新 ID 和租约。重试不会自动重复非幂等的写入、覆盖和授权。
 
+桌面自动模式回退时保持已验证的对端身份、授权范围和强制中继要求。允许回退的情况包括对端在授权前明确返回受保护的引擎不匹配，以及目录连接的 TURN 传输方式与 Native UDP 不兼容。如果发送 Finish 前本地候选收集失败、超时或没有共同编解码器，还须有该身份近期成功使用 WebRTC 的记录。认证失败、用户拒绝、普通网络超时和已建立会话断线均不会触发引擎切换。
+
 ## 协议、输入与文件
 
 M3 经 `/m3/pair/start` 与 `/m3/pair/finish` 认证协商 SDP 和能力。挑战同时绑定请求来源和握手入口。发起 M3 的原生客户端要求对端支持 M3。按键、点击、滚轮和释放使用可靠有序控制通道。双方在认证 SDP 中协商 `a=x-nexdesk-pointer:move-v1` 后，WebRTC 纯指针移动优先使用编号 10 的无序通道，Native UDP 使用低延迟输入流。接收端依据移动序号及其前一项有序操作处理乱序，滚轮携带落点。协作和文件各用独立通道。协作回复按请求编号关联，显示模式写操作串行执行。浏览器最多保持八个文件块请求在途，按缓冲余量发包。主机在阻塞线程计算文件摘要，文件状态锁仅用于登记完成的读取句柄。
@@ -163,7 +165,7 @@ M3 经 `/m3/pair/start` 与 `/m3/pair/finish` 认证协商 SDP 和能力。挑�
 
 进入或退出文字清晰模式，或在文字模式提高已知的码率上限时，被控端等待新设置处理的采集帧，再刷新当前视频编码的帧间参考。这样停在文档上的主控端也能收到更新后的笔画。重复应用相同参数会保留当前编码状态。
 
-桌面菜单的「自动」传输原尺寸，码率上限随策略调整。「流畅」和「高清」的分辨率上限均为 1080p，默认码率上限分别为 6 和 12 Mbps。「超清」为 1440p、24 Mbps，「原画」为原尺寸、48 Mbps。修改带宽上限保留当前档位。WebRTC 的直连起始码率为 8 Mbps，中继为 3.5 Mbps。路径未确定时先按中继设置，随后根据实际选中的 ICE 路径调整。
+桌面菜单的「自动」传输原尺寸，码率上限随策略调整。「流畅」和「高清」的分辨率上限均为 1080p，默认码率上限分别为 6 和 12 Mbps。「超清」为 1440p、24 Mbps，「原画」为原尺寸、48 Mbps。修改带宽上限保留当前档位。WebRTC 的直连起始码率为 12 Mbps，中继为 5 Mbps。给定码率上限时取起始值与上限的较小值，实际发送速率还受拥塞控制影响。路径未确定时先按中继设置，随后根据实际选中的 ICE 路径调整。
 
 启用静帧增强时，采集器在画面稳定 100 ms 后可发送无损 RGB。单张压缩图像默认最多 1 MiB，双方另外协商 `a=x-nexdesk-still:max-2m` 后可达 2 MiB。静帧发送最多占用当前估计可用带宽的四分之一，同时受用户设置的带宽上限约束。直连最多 2,000,000 字节/秒，中继最多 500,000 字节/秒。等待稳定、压缩、带宽与图像大小共同决定无损帧到达时间。
 
@@ -180,15 +182,15 @@ Mac 会话窗口在装入 Flutter 视图后，按主窗口所在显示器的可�
             → WebRTC 发送与拥塞控制 → WebRTC 接收 → 硬件解码 → 纹理 / 终端显示
 ```
 
-| 平台 | 采集、输入与显示 | 编解码及系统声 |
-| --- | --- | --- |
-| Windows | DXGI Desktop Duplication，必要时 Windows Graphics Capture；Win32 输入与 DisplayConfig，Rust `windows` bindings | D3D11 与 Media Foundation 硬件路径，WASAPI Loopback |
-| macOS | ScreenCaptureKit，CoreGraphics 与辅助功能授权，Rust bindings 优先；AppKit 或复杂回调必要时使用 Swift/Objective-C 桥接 | VideoToolbox、CVPixelBuffer，ScreenCaptureKit 音频 |
-| Linux X11 | X11/XShm 与 XTest，RandR 枚举和修改显示模式 | VA-API 或已验证厂商后端，PipeWire 或 PulseAudio monitor |
-| Linux Wayland | XDG RemoteDesktop/ScreenCast + PipeWire + EIS/libei，获取 Portal 授权 | 按合成器、驱动和 DMA-BUF 互通决定硬件路径，系统声单独探测 |
-| 移动主控 | iOS/iPadOS 使用必要的 Swift/Objective-C 平台薄层，Android 按需用 Kotlin 接入生命周期与 Surface | VideoToolbox 与 MediaCodec，分别验证播放、触控和背景切换 |
+| 平台 | 现有实现 | 使用条件和限制 | 待验证或规划 |
+| --- | --- | --- | --- |
+| Windows | DXGI、Windows Graphics Capture、Win32 输入与 DisplayConfig，D3D11、Media Foundation 和 WASAPI Loopback | 硬件编解码取决于设备和驱动。随包服务程序提供状态诊断，交互桌面由用户会话中的 Agent 处理 | 多显示器与虚拟屏驱动组合实测 |
+| macOS | ScreenCaptureKit、CoreGraphics、VideoToolbox 与平台桥接 | 需要相应录屏和辅助功能授权，系统声和硬件路径取决于系统版本 | 跨版本权限与回切实测 |
+| Linux X11 | X11 输入通过 XTest 注入，RandR 枚举和修改显示模式 | 需要可用 X 会话、扩展与相应动态库 | 各厂商硬件和系统声组合验证 |
+| Linux Wayland | 现有 Linux 输入及物理模式接口检测到 Wayland 时返回不可用 | 不提供上述 X11 输入与物理分辨率调整，实际采集能力应单独验证 | 通过 Portal、PipeWire 和 EIS/libei 补齐授权、输入与恢复 |
+| 移动主控 | Flutter 移动入口用 WebView 承载 Web 主控 | 媒体、触控和后台行为受系统 WebView 限制 | 原生解码优化及 iOS、Android 真机验证 |
 
-Wayland 的物理显示模式调整取决于合成器。支持矩阵单独区分看屏、输入、音频、分辨率和恢复授权。优先使用 Rust 调用稳定绑定；libwebrtc 对象及插件需要时用少量原生语言。Kotlin 用于未来 Android 入口。[Windows 采集](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/desktop-dup-api) · [ScreenCaptureKit](https://developer.apple.com/documentation/screencapturekit) · [VideoToolbox](https://developer.apple.com/documentation/videotoolbox) · [XDG RemoteDesktop](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html)
+[Windows 采集](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/desktop-dup-api) · [ScreenCaptureKit](https://developer.apple.com/documentation/screencapturekit) · [VideoToolbox](https://developer.apple.com/documentation/videotoolbox) · [XDG RemoteDesktop](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html)
 
 捕获和编解码运行在合适的工作线程，Tokio 负责 I/O、超时和背压。帧采用单调时间戳及有界队列，采集积压时在编码前舍弃旧帧。编码后的参考帧和恢复交给媒体引擎。显示器无变化时减少采集/编码，静态文字保细节，动态操作优先时效。系统声和视频共享可比对的采集时间基准，按时钟漂移做校正。Flutter 接收纹理标识、显示参数及状态。初始原生链路按 1080p60、CPU/GPU 到显示的拷贝次数和资源释放验证。
 
@@ -217,6 +219,8 @@ Linux 和 macOS 都会清理远程 Shell 所在的 PTY 进程组与会话。Linu
 | 策略 | 用户授权、监听设置和偏好；应用更改失败保留上一个有效配置 |
 
 数据库迁移有版本、事务和恢复测试。按会话记录脱敏追踪 ID、状态转换、路径类型及性能指标；用户可主动导出本地诊断。桌面常驻资源和数据留存均可度量。后台托盘、捕获和连接按需启动，默认不采集产品使用遥测。
+
+桌面存储第 6 版将主控的自动帧率和 120 FPS 放在 `video_fps_overrides` 的 `workspace` 行，自动创建虚拟屏选项放在 `workspace_auto_virtual_display`。升级时在同一事务里拆出旧测试库的内联选项，保留接收端帧率、自动传输和键盘映射。v1.0.2 读取主行时沿用默认 30 FPS。只读回滚保留新选项，旧版重新保存工作区偏好时清除对应的帧率、自动虚拟屏和自动传输选项，以旧版的新选择为准。
 
 ## 可验证的 M0 接口
 

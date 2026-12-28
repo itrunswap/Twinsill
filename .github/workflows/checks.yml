@@ -22,7 +22,7 @@ jobs:
       - name: Check tracked text files for CRLF
         run: |
           set -o pipefail
-          git ls-files --eol -- apps crates tools deploy .github |
+          git ls-files --eol -- apps crates tools deploy extensions native .github |
             awk '$1 == "i/crlf" || $1 == "i/mixed" { print; bad=1 } END { exit bad }'
       - name: Test release tools
         run: python3 -m unittest tools/release/test_release.py
@@ -64,22 +64,44 @@ jobs:
         run: |
           flutter --suppress-analytics pub get --enforce-lockfile
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $formatPaths = @('lib', 'test', 'test_support') | Where-Object {
-            Test-Path -LiteralPath $_ -PathType Container
-          }
+          $formatPaths = @('lib', 'test', 'test_support',
+            '../../tools/contracts/desktop_test.dart', '../../tools/contracts/ffi_test.dart')
           dart format --output=none --set-exit-if-changed @formatPaths
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           flutter analyze --no-pub
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if (Test-Path -LiteralPath 'test' -PathType Container) {
             $core = (Resolve-Path '../../target/release/nexdesk_ffi.dll').Path
+            $env:NEXDESK_DATA_DIR = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString()))).FullName
             flutter test --no-pub "--dart-define=NEXDESK_CORE_LIBRARY=$core"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
-            # Run the two real drag-and-drop profiles with a private data directory.
+            # Verify conditional tests actually ran. A skipped test also exits zero.
+            function Invoke-RequiredFlutterTests([string[]]$TestArguments, [int]$Minimum) {
+              $events = flutter test --no-pub --machine @TestArguments
+              if ($LASTEXITCODE) { $events; exit $LASTEXITCODE }
+              $passed = 0
+              foreach ($line in $events) {
+                if (-not $line.StartsWith('{')) { continue }
+                $event = $line | ConvertFrom-Json
+                if ($event.type -ne 'testDone' -or $event.hidden) { continue }
+                if ($event.skipped -or $event.result -ne 'success') {
+                  throw "Required Flutter test did not run successfully. $line"
+                }
+                $passed++
+              }
+              if ($passed -lt $Minimum) { throw "Expected at least $Minimum tests, ran $passed" }
+              Write-Host "$passed required tests passed"
+            }
+            # No native library in the Flutter runner directory or dart defines.
+            Invoke-RequiredFlutterTests @('test/nd_ui_v2_test.dart', '--plain-name', 'applies live theme messages') 4
+            Invoke-RequiredFlutterTests @('../../tools/contracts/desktop_test.dart') 3
+            $env:NEXDESK_DATA_DIR = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString()))).FullName
+            Invoke-RequiredFlutterTests @("--dart-define=NEXDESK_CORE_LIBRARY=$core", '--dart-define=NEXDESK_TEST_ACCESS_REVIEW=true', '../../tools/contracts/ffi_test.dart') 1
+            # Run delivery and both drag-and-drop profiles with a private store.
+            $env:NEXDESK_REQUIRE_NATIVE_TEST = '1'
             $env:NEXDESK_FILE_PANEL_TEST_AGENT = (Resolve-Path '../../target/release/twinsill-agent.exe').Path
             $env:NEXDESK_DATA_DIR = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString()))).FullName
-            flutter test --no-pub "--dart-define=NEXDESK_CORE_LIBRARY=$core" test/file_panel_acceptance_test.dart
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            Invoke-RequiredFlutterTests @("--dart-define=NEXDESK_CORE_LIBRARY=$core", 'test/file_panel_acceptance_test.dart', 'test/delivery_acceptance_test.dart') 5
           }
 
   windows-media:
@@ -198,6 +220,7 @@ jobs:
           npm run format
       - name: Test Web client and touch controls
         run: |
+          node --experimental-transform-types tools/contracts/check.mjs
           npm --prefix apps/web test
           node --test tools/m6/touch.test.mjs
       - name: Check Pi extension

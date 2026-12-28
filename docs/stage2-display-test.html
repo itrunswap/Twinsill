@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>邻窗 · 被控端画面测试</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#eff6ff;background:#0b1a2b;font:16px/1.55 "Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+main{max-width:1440px;margin:auto;padding:clamp(12px,3vw,46px)}header,nav{display:flex;align-items:center;gap:12px;flex-wrap:wrap;justify-content:space-between}
+h1{font-size:clamp(22px,3vw,36px);letter-spacing:.02em;margin:.25em 0}small{font:600 13px/1.6 monospace;color:#6be5d4}
+button{background:#203852;color:#fff;border:1px solid #577491;padding:.62em 1em;border-radius:9px;cursor:pointer;font:inherit}button[aria-pressed=true]{background:#6ce2d1;color:#062636;border-color:#6ce2d1;font-weight:650}
+p{color:#becee3;margin:12px 0 22px}output{font-size:20px;color:#76e9d8;font-variant-numeric:tabular-nums}nav{justify-content:flex-start}
+section{background:#142943;padding:12px 16px;margin-top:20px;border:1px solid #39546e;border-radius:10px}canvas{display:block;width:100%;height:clamp(220px,50vh,600px);margin:16px 0;border-radius:6px}
+b{color:#eefaff}footer{font-size:14px;color:#b2c6df}
+</style>
+<main>
+<small>TWINSILL　/　REMOTE DISPLAY TEST　·　02</small>
+<header><h1>被控端画面测试</h1><output id="rate">静态图</output></header>
+<p>把本页放在被采集的那块屏幕上，浏览器缩放设为 100%。开启运动前确认观看者适合观看移动图案。</p>
+<nav><button id="still" aria-pressed="true">静态细线</button><button id="move" aria-pressed="false">开始运动</button><span id="info"></span></nav>
+<canvas id="pattern" aria-label="细线、彩字、灰阶或运动标尺"></canvas>
+<footer>静态图从上到下为彩字、交替竖线、交替横线、灰阶与色块。线宽按画布像素绘制，显示缩放会影响观感。</footer>
+<section id="help"><b>检查静帧</b>　主控选原画和原始比例，关闭极速刷新及真彩 4:4:4。保持静止，等诊断显示无损补帧。切换静态图后本页停止刷新数字。</section>
+</main>
+<script>
+'use strict';
+const el=id=>document.getElementById(id),canvas=el('pattern'),ctx=canvas.getContext('2d',{alpha:false});
+let motion=false, request=0, start=0, last=0, ticks=0, seq=0;
+function box(x,y,w,h,c){ctx.fillStyle=c;ctx.fillRect(Math.round(x),Math.round(y),Math.ceil(w),Math.ceil(h))}
+function label(t,x,y,p,c){ctx.fillStyle=c;ctx.font='600 '+p+'px "Segoe UI","PingFang SC","Microsoft YaHei",sans-serif';ctx.fillText(t,x,y)}
+function resize(){
+  const d=window.devicePixelRatio||1;
+  canvas.width=Math.round(canvas.clientWidth*d);canvas.height=Math.round(canvas.clientHeight*d);
+  el('info').textContent='画布 '+canvas.width+' × '+canvas.height+' px　DPR '+d.toFixed(2);
+  if(!motion) drawStill();
+}
+function drawStill(){
+  const w=canvas.width,h=canvas.height,p=Math.max(1,Math.min(w/650,h/280));
+  box(0,0,w,h,'#fff');
+  for(let i=0;i<4;i++){
+    const color=['#d40039','#064dea','#006f69','#181821'][i];
+    label('细字 Aa · 0123456789 / 邻窗 Twinsill  田目日  细线对照　'.repeat(10),10*p,(i+1)*h*.064,Math.max(10,Math.round([10,12,13,14][i]*p)),color);
+  }
+  const a=Math.round(h*.30),b=Math.round(h*.52),c=Math.round(h*.74);
+  for(let j=0;j<3;j++){
+    const l=Math.round(w*j/3),r=Math.round(w*(j+1)/3),step=[1,2,4][j];
+    for(let x=l;x<r;x+=step)box(x,a,Math.min(step,r-x),b-a-2,((x-l)/step)%2?'#ff2525':'#005fff');
+    for(let y=b;y<c;y+=step)box(l,y,r-l,Math.min(step,c-y),((y-b)/step)%2?'#00b6a2':'#b00071');
+  }
+  for(let i=0;i<16;i++){const v=i*17;box(i*w/16,c+2,w/16,h*.11,'rgb('+[v,v,v].join(',')+')')}
+  ['#e83843','#eb8b27','#f4db64','#18a883','#2fa2de','#104de7','#7b36c1','#dd328d'].forEach((v,i)=>box(i*w/8,h*.87,w/8,h*.14,v));
+}
+function frame(t){
+  if(!motion)return;
+  if(!last){last=t;start=t;ticks=0}
+  else ticks++;
+  seq++;
+  const w=canvas.width,h=canvas.height;
+  box(0,0,w,h,'#112742');
+  for(let i=1;i<24;i++) box(w*i/24,0,1,h,'#365274');
+  for(let i=0;i<3;i++){
+    const x=(w*.93)*(.5-.5*Math.cos((t-start)*.0012*(1+i*.6)));
+    box(x,h*(.27+i*.24),w*.07,h*.16,['#55ded3','#ffbf61','#96acff'][i]);
+  }
+  label('FRAME  '+String(seq).padStart(6,'0'),w*.03,h*.16,Math.round(Math.min(w*.055,h*.105)),'#e9faff');
+  if(t-last>=1000){
+    el('rate').textContent='浏览器回调 '+(ticks*1000/(t-last)).toFixed(1)+' 次/秒';
+    last=t;ticks=0;
+  }
+  request=requestAnimationFrame(frame);
+}
+function setMode(value){
+  cancelAnimationFrame(request);motion=value;last=0;seq=0;
+  el('move').setAttribute('aria-pressed',String(value));el('still').setAttribute('aria-pressed',String(!value));
+  el('rate').textContent=value?'正在采样…':'静态图';
+  el('help').textContent=value?'检查高刷　保持本页在前台。上方只统计浏览器的绘制回调，请在主控的「安全 → 网络诊断」另记实际解码帧率。按 Esc 停止运动。':'检查静帧　主控选原画和原始比例，关闭极速刷新及真彩 4:4:4。保持静止，等诊断显示无损补帧。切换静态图后本页停止刷新数字。';
+  if(value)request=requestAnimationFrame(frame);else drawStill();
+}
+el('still').onclick=()=>setMode(false);el('move').onclick=()=>setMode(true);
+window.addEventListener('keydown',e=>{if(e.key==='Escape')setMode(false)});
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&motion)setMode(false)});
+window.addEventListener('resize',resize);resize();
+</script>
+</html>

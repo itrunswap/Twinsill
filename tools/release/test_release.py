@@ -14,9 +14,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 if __package__:
-    from . import android_signing, checksums, notices, portable
+    from . import android_signing, build_record, checksums, notices, portable
 else:
     import android_signing
+    import build_record
     import checksums
     import notices
     import portable
@@ -24,11 +25,50 @@ else:
 
 def cli(script, *args, success=True):
     result = subprocess.run(
-        (sys.executable, Path(__file__).with_name(script), *args),
-        capture_output=True, text=True, timeout=20,
+        (sys.executable, "-X", "utf8", Path(__file__).with_name(script), *args),
+        capture_output=True, encoding="utf-8", timeout=20,
     )
     if (result.returncode == 0) != success:
         raise AssertionError(result.stderr or result.stdout or result.returncode)
+
+
+class BuildRecordTest(unittest.TestCase):
+    def test_source_digest_covers_paths_and_contents_in_stable_order(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name in ("a", "b", "c"):
+                (root / name).write_bytes(b"input")
+            digest = build_record.source_digest(root, ["a", "b"])
+            self.assertEqual(digest, build_record.source_digest(root, ["b", "a"]))
+            self.assertNotEqual(digest, build_record.source_digest(root, ["a", "c"]))
+            (root / "a").write_bytes(b"changed")
+            self.assertNotEqual(digest, build_record.source_digest(root, ["a", "b"]))
+
+    def test_artifact_verification_rejects_mixed_missing_and_empty_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            artifacts = root / "artifacts"
+            artifacts.mkdir()
+            for name in (*build_record.components(), *build_record.WEB):
+                (artifacts / name).write_bytes(name.encode())
+            record = {"sha256": build_record.hashes(artifacts)}
+            (root / "verification.json").write_text(json.dumps(record), encoding="utf-8")
+            build_record.verify(root)
+            for name in record["sha256"]:
+                path = artifacts / name
+                for payload in (b"other build", b""):
+                    path.write_bytes(payload)
+                    with self.assertRaises(ValueError):
+                        build_record.verify(root)
+                path.unlink()
+                with self.assertRaises(ValueError):
+                    build_record.verify(root)
+                path.write_bytes(name.encode())
+
+    def test_existing_output_is_never_reused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(FileExistsError):
+                build_record.build(Path(folder), offline=True)
 
 
 class ReleaseTest(unittest.TestCase):
