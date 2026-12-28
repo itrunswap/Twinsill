@@ -264,7 +264,7 @@ async function* fileBlocks(
   start: number,
   size: number,
   signal: AbortSignal,
-  message: (offset: number) => object,
+  message: (offset: number) => { kind: string; offset: number },
   source?: File,
 ) {
   const controller = new AbortController();

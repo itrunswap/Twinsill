@@ -34,9 +34,10 @@ use base64::{
 use futures_util::{SinkExt, StreamExt};
 use nexdesk_core::{DeviceId, PAIRING_HEADER, SCOPED_PAIRING_VERSION, rate_limit_key};
 use nexdesk_directory::{
-    BODY_LIMIT, DevicePresence, FromHost, IceConfiguration, IceServer, OpenRequest,
-    PROTOCOL_VERSION, PairStep, RoutedRequest, SOCKET_LIMIT, ServerOrigin, SessionRoute, ToHost,
-    registration_message, token_bytes, valid_ice_url,
+    BODY_LIMIT, DevicePresence, ENROLLMENT_HEADER, ENROLLMENT_VERSION, FromHost, IceConfiguration,
+    IceServer, OpenRequest, PROTOCOL_VERSION, PairStep, REGISTRY_NOT_READY, ROUTE_ISSUE_HEADER,
+    RoutedRequest, SOCKET_LIMIT, ServerOrigin, SessionRoute, ToHost, registration_message,
+    token_bytes, valid_ice_url,
 };
 use ring::{
     digest, hmac,
@@ -358,10 +359,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     });
     let metrics_address = metrics::start(service.clone()).await?;
     let app = Router::new()
-        .route(
-            "/healthz",
-            get(|| async { Json(json!({"ok":true,"protocol":PROTOCOL_VERSION})) }),
-        )
+        .route("/healthz", get(health))
+        .route("/readyz", get(readiness))
         .route("/api/v1/host", get(upgrade_host))
         .route("/api/v1/devices/{device}/presence", get(presence))
         .route(
@@ -411,6 +410,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
+async fn health() -> Json<Value> {
+    Json(json!({"ok":true,"protocol":PROTOCOL_VERSION}))
+}
+
+async fn readiness(State(service): State<Arc<Service>>) -> Response {
+    let status = service.registry.readiness();
+    let code = if status.ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (code, [(header::CACHE_CONTROL, "no-store")], Json(status)).into_response()
+}
+
 async fn refresh_registry(registry: Arc<Registry>, mut shutdown: watch::Receiver<bool>) {
     let mut timer = tokio::time::interval(Duration::from_secs(1));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -439,6 +452,9 @@ async fn upgrade_host(
     if headers.contains_key(header::ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    if !service.registry.ready() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let slot = client_address(&service, source, &headers)
         .and_then(|source| RegistrationSlot::acquire(&service, source));
     let slot = match slot {
@@ -446,10 +462,21 @@ async fn upgrade_host(
         Err(status) => return status.into_response(),
     };
     let scoped = supports_scoped_pairing(&headers);
+    let detailed = headers
+        .get(ENROLLMENT_HEADER)
+        .is_some_and(|value| value == ENROLLMENT_VERSION);
     let shutdown = service.shutdown.subscribe();
-    ws.max_message_size(SOCKET_LIMIT)
+    let mut response = ws
+        .max_message_size(SOCKET_LIMIT)
         .max_frame_size(SOCKET_LIMIT)
-        .on_upgrade(move |socket| host_socket(service, socket, slot, scoped, shutdown))
+        .on_upgrade(move |socket| host_socket(service, socket, slot, scoped, detailed, shutdown));
+    if detailed {
+        response.headers_mut().insert(
+            ENROLLMENT_HEADER,
+            header::HeaderValue::from_static(ENROLLMENT_VERSION),
+        );
+    }
+    response
 }
 
 async fn send(socket: &mut WebSocket, message: ToHost) -> Option<()> {
@@ -468,6 +495,7 @@ async fn register(
     service: &Arc<Service>,
     socket: &mut WebSocket,
     source: IpAddr,
+    detailed: bool,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Option<DeviceId> {
     let nonce = random::<32>().ok()?;
@@ -499,6 +527,10 @@ async fn register(
             &signed,
         )
         .ok()?;
+    let supplied_key = proof
+        .enrollment
+        .as_ref()
+        .is_some_and(|value| !value.is_empty());
     let can_enroll = service.enrollment.is_none_or(|expected| {
         proof.enrollment.as_ref().is_some_and(|actual| {
             let key = hmac::Key::new(hmac::HMAC_SHA256, &expected);
@@ -512,20 +544,41 @@ async fn register(
         })
     });
     let registry = service.registry.clone();
-    match tokio::task::spawn_blocking(move || {
+    let result = tokio::task::spawn_blocking(move || {
         registry.register(&proof.key, &proof.identity, can_enroll, source)
     })
-    .await
-    .ok()?
-    .ok()?
-    {
-        Enrollment::Registered(device) => Some(device),
-        Enrollment::Limited => None,
-        Enrollment::Denied => {
-            send(socket, ToHost::Revoked).await;
-            None
-        }
+    .await;
+    let outcome = result
+        .ok()
+        .and_then(Result::ok)
+        .filter(|_| service.registry.ready());
+    let rejection = match registration_result(outcome, supplied_key, detailed) {
+        Ok(device) => return Some(device),
+        Err(rejection) => rejection,
+    };
+    // Legacy hosts cannot decode the new variants. Disconnect for retry
+    // instead of reporting ordinary enrollment failures as revocation.
+    if let Some(message) = rejection {
+        send(socket, message).await;
     }
+    None
+}
+
+fn registration_result(
+    outcome: Option<Enrollment>,
+    supplied_key: bool,
+    detailed: bool,
+) -> Result<DeviceId, Option<ToHost>> {
+    let issue = match outcome {
+        Some(Enrollment::Registered(device)) => return Ok(device),
+        Some(Enrollment::Denied) => ToHost::Revoked,
+        _ if !detailed => return Err(None),
+        Some(Enrollment::Limited) => ToHost::EnrollmentLimited,
+        Some(Enrollment::KeyRequired) if supplied_key => ToHost::EnrollmentInvalid,
+        Some(Enrollment::KeyRequired) => ToHost::EnrollmentRequired,
+        None => ToHost::EnrollmentUnavailable,
+    };
+    Err(Some(issue))
 }
 
 struct RegistrationSlot {
@@ -577,13 +630,15 @@ async fn host_socket(
     mut socket: WebSocket,
     slot: RegistrationSlot,
     scoped: bool,
+    detailed: bool,
     mut shutdown: watch::Receiver<bool>,
 ) {
     if *shutdown.borrow() {
         return;
     }
     let source = slot.source;
-    let Some(device) = register(&service, &mut socket, source, &mut shutdown).await else {
+    let Some(device) = register(&service, &mut socket, source, detailed, &mut shutdown).await
+    else {
         return;
     };
     drop(slot);
@@ -592,20 +647,28 @@ async fn host_socket(
     }
     let lease = service.serial.fetch_add(1, Relaxed);
     let (send_queue, mut queue) = mpsc::channel::<Dispatch>(16);
-    if let Ok(mut live) = service.live.lock() {
-        if !live.can_connect(&device, source) {
-            return;
+    let accepted = if let Ok(mut live) = service.live.lock() {
+        if live.can_connect(&device, source) {
+            live.devices.insert(
+                device.clone(),
+                Device {
+                    source,
+                    lease,
+                    send: send_queue,
+                    scoped,
+                },
+            );
+            true
+        } else {
+            false
         }
-        live.devices.insert(
-            device.clone(),
-            Device {
-                source,
-                lease,
-                send: send_queue,
-                scoped,
-            },
-        );
     } else {
+        return;
+    };
+    if !accepted {
+        if detailed {
+            send(&mut socket, ToHost::EnrollmentLimited).await;
+        }
         return;
     }
     let _lease = HostLease {
@@ -720,16 +783,49 @@ impl Drop for HostLease<'_> {
     }
 }
 
+// A bare 503 can also come from a proxy, a full queue or a host. Only
+// the registry guard can identify a readiness failure on the wire.
+#[derive(Debug, PartialEq)]
+enum RouteError {
+    NotReady,
+    Status(StatusCode),
+}
+
+impl From<StatusCode> for RouteError {
+    fn from(status: StatusCode) -> Self {
+        Self::Status(status)
+    }
+}
+
+impl IntoResponse for RouteError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::NotReady => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [
+                    (ROUTE_ISSUE_HEADER, REGISTRY_NOT_READY),
+                    ("cache-control", "no-store"),
+                ],
+            )
+                .into_response(),
+            Self::Status(status) => status.into_response(),
+        }
+    }
+}
+
 async fn open_route(
     State(service): State<Arc<Service>>,
     PathParam(device): PathParam<String>,
     ConnectInfo(source): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(request): Json<OpenRequest>,
-) -> Result<Json<SessionRoute>, StatusCode> {
+) -> Result<Json<SessionRoute>, RouteError> {
     check_origin(&service, &headers)?;
+    if !service.registry.ready() {
+        return Err(RouteError::NotReady);
+    }
     if request.version != PROTOCOL_VERSION {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
     let device: DeviceId = device.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
     let source = client_address(&service, source, &headers)?;
@@ -741,13 +837,13 @@ async fn open_route(
     admit_open_attempt(&mut live.open_attempts, source, now)?;
     live.routes.retain(|_, route| route.expires > now);
     if live.routes.len() >= MAX_ROUTES {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
+        return Err(StatusCode::TOO_MANY_REQUESTS.into());
     }
     let host = live.devices.get(&device).ok_or(StatusCode::NOT_FOUND)?;
     let lease = host.lease;
     let scoped = host.scoped && supports_scoped_pairing(&headers);
     if !scoped && service.ice.relay_only {
-        return Err(StatusCode::UPGRADE_REQUIRED);
+        return Err(StatusCode::UPGRADE_REQUIRED.into());
     }
     let target_routes = live.routes.values().filter(|route| route.device == device);
     let key = rate_limit_key(source);
@@ -759,7 +855,7 @@ async fn open_route(
         || source_routes.clone().count() >= MAX_SOURCE_ROUTES
         || source_routes.filter(|route| route.device == device).count() >= MAX_SOURCE_DEVICE_ROUTES
     {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
+        return Err(StatusCode::TOO_MANY_REQUESTS.into());
     }
     admit_target_open(&mut live.opens, source, &device, now)?;
     let id = random::<32>()?;
@@ -798,6 +894,9 @@ async fn presence(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, StatusCode> {
     check_origin(&service, &headers)?;
+    if !service.registry.ready() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     let device: DeviceId = device.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
     let source = client_address(&service, source, &headers)?;
     let mut live = service
@@ -903,16 +1002,19 @@ async fn forward(
     source: IpAddr,
     headers: HeaderMap,
     body: Value,
-) -> Result<Reply, StatusCode> {
+) -> Result<Reply, RouteError> {
     check_origin(service, &headers)?;
+    if !service.registry.ready() {
+        return Err(RouteError::NotReady);
+    }
     if token_bytes::<32>(&id).is_none() || !body.is_object() {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
     let expected = match step.as_str() {
         "start" => RouteState::New,
         "authenticate" => RouteState::AwaitingProof,
         "finish" => RouteState::Ready,
-        _ => return Err(StatusCode::NOT_FOUND),
+        _ => return Err(StatusCode::NOT_FOUND.into()),
     };
     let (send_queue, ice, step, _transition) = {
         let mut live = service
@@ -921,10 +1023,10 @@ async fn forward(
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let entry = live.routes.get_mut(&id).ok_or(StatusCode::GONE)?;
         if entry.source != source || entry.expires <= Instant::now() {
-            return Err(StatusCode::GONE);
+            return Err(StatusCode::GONE.into());
         }
         if entry.state != expected {
-            return Err(StatusCode::CONFLICT);
+            return Err(StatusCode::CONFLICT.into());
         }
         let step = match (expected, entry.scoped) {
             (RouteState::New, true) => PairStep::StartScoped,
@@ -932,7 +1034,7 @@ async fn forward(
             (RouteState::AwaitingProof, true) => PairStep::Authenticate,
             (RouteState::Ready, true) => PairStep::FinishScoped,
             (RouteState::Ready, false) => PairStep::Finish,
-            _ => return Err(StatusCode::CONFLICT),
+            _ => return Err(StatusCode::CONFLICT.into()),
         };
         let (device, lease, ice) = (entry.device.clone(), entry.lease, entry.host_ice.clone());
         let queue = live
@@ -1004,7 +1106,7 @@ async fn forward(
             return Ok((StatusCode::OK, ice));
         }
     }
-    response
+    response.map_err(RouteError::from)
 }
 
 fn check_origin(service: &Service, headers: &HeaderMap) -> Result<(), StatusCode> {
@@ -1334,6 +1436,98 @@ mod tests {
         })
     }
 
+    #[test]
+    fn only_negotiated_hosts_receive_registration_details() {
+        for detailed in [false, true] {
+            assert!(
+                registration_result(
+                    Some(Enrollment::Registered("123456789".parse().unwrap())),
+                    false,
+                    detailed
+                )
+                .is_ok()
+            );
+            assert!(matches!(
+                registration_result(Some(Enrollment::Denied), false, detailed),
+                Err(Some(ToHost::Revoked))
+            ));
+        }
+        for (outcome, supplied) in [
+            (Some(Enrollment::Limited), true),
+            (None, false),
+            (Some(Enrollment::KeyRequired), false),
+            (Some(Enrollment::KeyRequired), true),
+        ] {
+            assert!(matches!(
+                registration_result(outcome, supplied, false),
+                Err(None)
+            ));
+        }
+        assert!(matches!(
+            registration_result(Some(Enrollment::Limited), true, true),
+            Err(Some(ToHost::EnrollmentLimited))
+        ));
+        assert!(matches!(
+            registration_result(None, true, true),
+            Err(Some(ToHost::EnrollmentUnavailable))
+        ));
+        assert!(matches!(
+            registration_result(Some(Enrollment::KeyRequired), true, true),
+            Err(Some(ToHost::EnrollmentInvalid))
+        ));
+        assert!(matches!(
+            registration_result(Some(Enrollment::KeyRequired), false, true),
+            Err(Some(ToHost::EnrollmentRequired))
+        ));
+    }
+
+    #[tokio::test]
+    async fn stale_registry_keeps_liveness_but_suspends_routes_and_presence_until_refresh() {
+        let service = fixture();
+        let _queue = install_fake_host(&service);
+        let source: SocketAddr = "192.0.2.1:1000".parse().unwrap();
+        service.registry.expire();
+        assert_eq!(health().await.0["ok"], true);
+        let stale = readiness(State(service.clone())).await;
+        assert_eq!(stale.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(stale.headers()[header::CACHE_CONTROL], "no-store");
+        let failed = forward(
+            &service,
+            "A".repeat(43),
+            "start".into(),
+            source.ip(),
+            HeaderMap::new(),
+            json!({}),
+        )
+        .await
+        .unwrap_err()
+        .into_response();
+        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(failed.headers()[ROUTE_ISSUE_HEADER], REGISTRY_NOT_READY);
+        let generic = RouteError::Status(StatusCode::SERVICE_UNAVAILABLE).into_response();
+        assert!(!generic.headers().contains_key(ROUTE_ISSUE_HEADER));
+        assert!(matches!(
+            open_test_route(service.clone(), source, true).await,
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        ));
+        assert!(matches!(
+            presence(
+                State(service.clone()),
+                PathParam("123456789".into()),
+                ConnectInfo(source),
+                HeaderMap::new()
+            )
+            .await,
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        ));
+        service.registry.refresh().unwrap();
+        assert_eq!(
+            readiness(State(service.clone())).await.status(),
+            StatusCode::OK
+        );
+        assert!(open_test_route(service, source, true).await.is_ok());
+    }
+
     async fn open_test_route(
         service: Arc<Service>,
         source: SocketAddr,
@@ -1357,6 +1551,7 @@ mod tests {
         )
         .await
         .map(|response| response.0)
+        .map_err(|error| error.into_response().status())
     }
 
     fn install_fake_host(service: &Service) -> mpsc::Receiver<Dispatch> {
@@ -1402,7 +1597,7 @@ mod tests {
                 json!({})
             )
             .await,
-            Err(StatusCode::GONE)
+            Err(RouteError::Status(StatusCode::GONE))
         );
         open_test_route(service.clone(), other, true).await.unwrap();
         assert!(matches!(
@@ -1503,7 +1698,7 @@ mod tests {
                 json!({})
             )
             .await,
-            Err(StatusCode::CONFLICT)
+            Err(RouteError::Status(StatusCode::CONFLICT))
         ));
         let (status, body) = step(
             &service,
@@ -1545,6 +1740,89 @@ mod tests {
         let legacy = open_test_route(service, source, false).await.unwrap();
         assert!(legacy.pairing.is_none());
         assert!(legacy.ice.servers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn presence_capacity_by_egress_target_and_trusted_proxy() {
+        // One rotation per controller. Model the same 30 s window without
+        // sleeping or opening external connections.
+        for (controllers, proxy, shared, concentrated, expected) in [
+            (3, false, true, false, 24),
+            (3, true, true, false, 24),
+            (3, true, false, false, 36),
+            (3, false, true, true, 6),
+            (3, true, false, true, 12),
+            (64, true, false, false, 512),
+        ] {
+            let mut service = fixture();
+            if proxy {
+                Arc::get_mut(&mut service).unwrap().proxies = trusted_proxies("192.0.2.1").unwrap();
+            }
+            let mut admitted = 0;
+            let start = Instant::now();
+            for client in 1..=controllers {
+                let mut headers = HeaderMap::new();
+                let group = if shared { 1 } else { client };
+                headers.insert(
+                    "x-nexdesk-source",
+                    format!("2001:db8:{group}::{client}").parse().unwrap(),
+                );
+                for index in 0..12 {
+                    let id = if concentrated { 0 } else { client * 12 + index };
+                    match presence(
+                        State(service.clone()),
+                        PathParam(format!("{}", 100_000_000 + id)),
+                        ConnectInfo("192.0.2.1:54000".parse().unwrap()),
+                        headers.clone(),
+                    )
+                    .await
+                    {
+                        Ok(_) => admitted += 1,
+                        Err(error) => assert_eq!(error, StatusCode::TOO_MANY_REQUESTS),
+                    }
+                }
+            }
+            assert_eq!(admitted, expected);
+            let mut live = service.live.lock().unwrap();
+            assert_eq!(live.presence_queries.len(), expected);
+            // An exhausted presence budget must never consume a route ticket.
+            assert!(live.open_attempts.is_empty());
+            let now = Instant::now();
+            println!(
+                "controllers={controllers} proxy={proxy} shared={shared} concentrated={concentrated} admitted={admitted} limited={} elapsed={:?}",
+                controllers * 12 - admitted,
+                now - start
+            );
+            let (ip, id, _) = live.presence_queries.back().unwrap().clone();
+            assert!(admit_lookup(&mut live.presence_queries, ip, &id, now + WINDOW).is_ok());
+            assert_eq!(live.presence_queries.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn route_capacity_is_independent_of_presence_and_bounded_per_target() {
+        let service = fixture();
+        let _host = install_fake_host(&service);
+        let source = "192.0.2.1:54000".parse().unwrap();
+        for _ in 0..MAX_SOURCE_DEVICE_ROUTES {
+            assert!(open_test_route(service.clone(), source, true).await.is_ok());
+        }
+        assert!(matches!(
+            open_test_route(service.clone(), source, true).await,
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        ));
+        for index in 2..=9 {
+            let other = format!("192.0.2.{index}:54000").parse().unwrap();
+            let result = open_test_route(service.clone(), other, true).await;
+            if index <= 7 {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(result, Err(StatusCode::TOO_MANY_REQUESTS)));
+            }
+        }
+        let live = service.live.lock().unwrap();
+        assert_eq!(live.routes.len(), MAX_DEVICE_ROUTES);
+        assert!(live.presence_queries.is_empty());
     }
 
     #[test]

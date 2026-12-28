@@ -2,7 +2,7 @@ use std::{net::SocketAddr, path::Path};
 
 use nexdesk_core::{DEFAULT_LAN_PORT, LanEndpoint, TransportPreference, local_listener_ip};
 use nexdesk_directory::ServerOrigin;
-use nexdesk_session::collaboration::{Capabilities, Codec, EncodingPreference, ResolutionLimit};
+use nexdesk_session::preferences::{Capabilities, Codec, EncodingPreference, ResolutionLimit};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -233,6 +233,7 @@ pub(super) fn initialize_file_access(
 ) -> Result<(), StoreError> {
     if fresh {
         db.execute("INSERT OR IGNORE INTO desktop_first_run VALUES(1)", [])?;
+        db.execute("INSERT OR IGNORE INTO desktop_access_review VALUES(1)", [])?;
         db.execute(
             "INSERT OR IGNORE INTO desktop_file_access (id,full_system,ask_version) VALUES (1,1,0)",
             [],
@@ -268,6 +269,21 @@ pub(super) fn initialize_file_access(
 }
 
 impl Store {
+    /// Reading or editing permissions must never dismiss the first-use review.
+    pub fn access_review_pending(&self) -> Result<bool, StoreError> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM desktop_access_review WHERE id=1)",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn acknowledge_access_review(&self) -> Result<(), StoreError> {
+        self.db
+            .execute("DELETE FROM desktop_access_review WHERE id=1", [])?;
+        Ok(())
+    }
+
     /// Claim the system prompt once per fresh installation, across receivers.
     pub fn claim_mac_permission_setup(&self) -> Result<bool, StoreError> {
         Ok(self
@@ -840,6 +856,61 @@ mod file_scope_tests {
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].capabilities, granted.bits());
         assert!(devices[0].clipboard_media);
+        Ok(())
+    }
+
+    #[test]
+    fn access_review_survives_restarts_until_explicitly_dismissed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open_in(dir.path())?;
+        let prefs = store.desktop_preferences()?;
+        assert_eq!(prefs.approval_policy, ApprovalPolicy::PasswordAccess);
+        assert_eq!(prefs.file_access_scope, FileAccessScope::FullSystem);
+        assert!(!prefs.allow_shell);
+        assert!(store.access_review_pending()?);
+        assert!(store.claim_mac_permission_setup()?);
+        store.save_desktop_preferences(prefs.clone())?;
+        drop(store);
+        let store = Store::open_in(dir.path())?;
+        assert!(store.access_review_pending()?);
+        store.acknowledge_access_review()?;
+        store.acknowledge_access_review()?;
+        drop(store);
+        let store = Store::open_in(dir.path())?;
+        assert!(!store.access_review_pending()?);
+        assert_eq!(store.desktop_preferences()?, prefs);
+        Ok(())
+    }
+
+    #[test]
+    fn upgrading_keeps_permissions_and_trust_without_a_first_use_review()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use nexdesk_session::controller::ControllerIdentity;
+        let dir = tempfile::tempdir()?;
+        let store = Store::open_in(dir.path())?;
+        let mut prefs = store.desktop_preferences()?;
+        prefs.approval_policy = ApprovalPolicy::TrustedDevices;
+        prefs.file_access_scope = FileAccessScope::AskEachTime;
+        store.save_desktop_preferences(prefs.clone())?;
+        let identity = ControllerIdentity::parse(&"A".repeat(43))?;
+        store.trust_controller("lan", &identity, true, Capabilities::CLIPBOARD)?;
+        store
+            .db
+            .execute_batch("DROP TABLE desktop_access_review; PRAGMA user_version=4;")?;
+        drop(store);
+        let store = Store::open_in(dir.path())?;
+        assert!(!store.access_review_pending()?);
+        assert_eq!(store.desktop_preferences()?, prefs);
+        assert_eq!(
+            store.controller_grant("lan", &identity)?,
+            Some((true, Capabilities::CLIPBOARD))
+        );
+        store.revoke_controller("lan", &identity)?;
+        drop(store);
+        let store = Store::open_in(dir.path())?;
+        assert!(store.controller_grant("lan", &identity)?.is_none());
+        assert!(!store.access_review_pending()?);
         Ok(())
     }
 

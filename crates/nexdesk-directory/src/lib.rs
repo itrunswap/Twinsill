@@ -11,6 +11,12 @@ mod proxy;
 pub use proxy::DirectoryProxy;
 
 pub const PROTOCOL_VERSION: u16 = 1;
+pub const ROUTE_ISSUE_HEADER: &str = "x-nexdesk-route-issue";
+pub const REGISTRY_NOT_READY: &str = "registry-not-ready";
+// Negotiate registration errors on the WebSocket upgrade. Legacy v1 hosts
+// reject unknown JSON fields, including extra fields on the challenge.
+pub const ENROLLMENT_HEADER: &str = "x-nexdesk-enrollment";
+pub const ENROLLMENT_VERSION: &str = "1";
 pub const BODY_LIMIT: usize = 80 * 1024;
 pub const SOCKET_LIMIT: usize = BODY_LIMIT + 4096;
 
@@ -83,6 +89,14 @@ pub enum DirectoryError {
     UpgradeRequired,
     #[error("the directory or device is busy")]
     Busy,
+    #[error("the directory request limit was reached")]
+    RateLimited,
+    #[error("the directory or its upstream service is temporarily unavailable")]
+    Unavailable,
+    #[error("the device registry is not ready")]
+    NotReady,
+    #[error("the directory could not forward the request or the host is unavailable")]
+    ForwardUnavailable,
     #[error("the connection request expired")]
     Expired,
     #[error("the directory returned an invalid response")]
@@ -316,6 +330,10 @@ pub enum ToHost {
     Challenge { nonce: String },
     Registered { device: String },
     Request(RoutedRequest),
+    EnrollmentRequired,
+    EnrollmentInvalid,
+    EnrollmentLimited,
+    EnrollmentUnavailable,
     Revoked,
 }
 
@@ -335,6 +353,7 @@ pub struct DirectoryClient {
 #[serde(rename_all = "snake_case")]
 pub enum DirectoryHealth {
     Ready,
+    NotReady,
     Unreachable,
     Timeout,
     Tls,
@@ -374,7 +393,7 @@ impl DirectoryClient {
 
         let response = self
             .http
-            .get(format!("{}/healthz", self.origin))
+            .get(format!("{}/readyz", self.origin))
             .timeout(Duration::from_secs(5))
             .send()
             .await;
@@ -395,6 +414,11 @@ impl DirectoryClient {
                 return DirectoryHealth::Unreachable;
             }
         };
+        match response.status().as_u16() {
+            503 => return DirectoryHealth::NotReady,
+            404 | 426 => return DirectoryHealth::Incompatible,
+            _ => {}
+        }
         match read_json::<Health>(response).await {
             Ok(Health { ok: true, protocol }) if protocol == PROTOCOL_VERSION => {
                 DirectoryHealth::Ready
@@ -455,6 +479,13 @@ impl DirectoryClient {
             timeout,
         )
         .await
+        .map_err(|error| match error {
+            // Route admission and presence use 429 for directory limits.
+            // After admission the host uses 429 for a busy pairing slot.
+            DirectoryError::RateLimited => DirectoryError::Busy,
+            DirectoryError::Unavailable => DirectoryError::ForwardUnavailable,
+            other => other,
+        })
     }
 
     async fn post<T: Serialize, R: DeserializeOwned>(
@@ -475,25 +506,40 @@ impl DirectoryClient {
             .send()
             .await
             .map_err(|_| DirectoryError::Unreachable)?;
+        if response.status().as_u16() == 503
+            && response
+                .headers()
+                .get(ROUTE_ISSUE_HEADER)
+                .is_some_and(|issue| issue == REGISTRY_NOT_READY)
+        {
+            return Err(DirectoryError::NotReady);
+        }
         read_json(response).await
     }
+}
+
+fn check_status(status: u16) -> Result<(), DirectoryError> {
+    use DirectoryError::*;
+    Err(match status {
+        200 => return Ok(()),
+        400 => BadRequest,
+        401 => Rejected,
+        403 => Declined,
+        404 => Offline,
+        409 => Busy,
+        410 => Expired,
+        426 => UpgradeRequired,
+        429 => RateLimited,
+        502 | 504 => Unreachable,
+        503 => Unavailable,
+        _ => InvalidResponse,
+    })
 }
 
 async fn read_json<R: DeserializeOwned>(
     mut response: reqwest::Response,
 ) -> Result<R, DirectoryError> {
-    match response.status().as_u16() {
-        200 => {}
-        400 => return Err(DirectoryError::BadRequest),
-        401 => return Err(DirectoryError::Rejected),
-        403 => return Err(DirectoryError::Declined),
-        404 => return Err(DirectoryError::Offline),
-        410 => return Err(DirectoryError::Expired),
-        426 => return Err(DirectoryError::UpgradeRequired),
-        409 | 429 | 503 => return Err(DirectoryError::Busy),
-        502 | 504 => return Err(DirectoryError::Unreachable),
-        _ => return Err(DirectoryError::InvalidResponse),
-    }
+    check_status(response.status().as_u16())?;
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -511,6 +557,16 @@ async fn read_json<R: DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::{IceConfiguration, IceServer, ice_url_allowed, valid_ice_url};
+
+    #[test]
+    fn directory_failures_distinguish_capacity_and_readiness() {
+        use super::{DirectoryError::*, check_status};
+        assert!(matches!(check_status(409), Err(Busy)));
+        assert!(matches!(check_status(429), Err(RateLimited)));
+        assert!(matches!(check_status(503), Err(Unavailable)));
+        assert!(matches!(check_status(504), Err(Unreachable)));
+        assert!(matches!(check_status(404), Err(Offline)));
+    }
 
     #[test]
     fn invalid_ice_authorities_and_ports_are_never_accepted() {

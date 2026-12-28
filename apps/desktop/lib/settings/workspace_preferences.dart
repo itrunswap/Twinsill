@@ -368,7 +368,9 @@ final class WorkspacePreferences {
         ..remove('supports_webrtc')
         ..removeWhere(
           (key, value) =>
-              (key == preventSleepKey || key == autoOpenDownloadDirKey) &&
+              (key == preventSleepKey ||
+                  key == autoOpenDownloadDirKey ||
+                  key == autoVirtualDisplayKey) &&
               value != true,
         );
   Map<String, Object?> forSession() => toJson()..remove('proxy');

@@ -39,6 +39,7 @@ class DevicesPage extends StatefulWidget {
     required this.host,
     required this.devices,
     required this.presence,
+    this.presenceDetail,
     required this.onAdd,
     required this.onConnect,
     required this.onAction,
@@ -57,7 +58,8 @@ class DevicesPage extends StatefulWidget {
   final List<RecentDevice> devices;
   final List<DiscoveredLanDevice> discovered;
   final Map<SessionTarget, LiveDeviceIdentity> liveIdentities;
-  final String? Function(RecentDevice) presence;
+  final bool? Function(RecentDevice) presence;
+  final String? Function(RecentDevice)? presenceDetail;
   final VoidCallback onAdd;
   final void Function(RecentDevice, DeviceConnectionMode) onConnect;
   final void Function(RecentDevice, RecentAction) onAction;
@@ -180,8 +182,8 @@ class _DevicesPageState extends State<DevicesPage> {
       return '在线';
     }
     return switch (widget.presence(entry.device)) {
-      '上次查询在线' => '在线',
-      '上次查询离线' => '离线',
+      true => '在线',
+      false => '离线',
       _ => '未知',
     };
   }
@@ -334,7 +336,8 @@ class _DevicesPageState extends State<DevicesPage> {
     List<_DeviceEntry> entries,
     _DeviceEntry? active,
   ) {
-    final localAddress = widget.host?.directoryDevice ?? widget.host?.endpoint;
+    final localAddress =
+        widget.host?.shareableDirectoryDevice ?? widget.host?.endpoint;
     final recent = <_DeviceEntry>[];
     final mine = <_DeviceEntry>[];
     for (final entry in entries) {
@@ -509,10 +512,8 @@ class _DevicesPageState extends State<DevicesPage> {
 
   Widget _localDetails(String name, {bool compact = false}) {
     final host = widget.host;
-    final byId =
-        host?.settings.idReceiveDisabled == false &&
-        host?.directoryDevice != null;
-    final code = byId ? host?.directoryDevice : host?.endpoint;
+    final byId = host?.shareableDirectoryDevice != null;
+    final code = host?.shareableDirectoryDevice ?? host?.endpoint;
     final mode = host?.passwordMode(byId);
     final modeLabel = mode?.shortLabel ?? '待就绪';
     final temporary = mode == ConnectionPasswordMode.security
@@ -574,7 +575,7 @@ class _DevicesPageState extends State<DevicesPage> {
     if (compact) {
       return _LocalDeviceBanner(
         name: name,
-        code: formatted,
+        code: !byId && code != null ? '局域网地址 $formatted' : formatted,
         modeLabel: modeLabel,
         online: _localOnline,
         copyCode: copyCode,
@@ -683,6 +684,8 @@ class _DevicesPageState extends State<DevicesPage> {
             onConnect: (mode) => widget.onConnect(device, mode),
           ),
           _DeviceProperties([
+            if (widget.presenceDetail?.call(device) case final detail?)
+              _PropertyRow('目录查询', detail),
             if (entry.display.manualAlias != null &&
                 entry.display.hostName != null)
               _PropertyRow('主机名称', entry.display.hostName!),

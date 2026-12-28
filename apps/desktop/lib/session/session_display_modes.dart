@@ -28,6 +28,10 @@ final class SessionDisplayModes extends ChangeNotifier {
   String _display = '';
   final _originals = <String, PhysicalDisplayMode>{};
   final _initialized = <String>{};
+  String? _checkedDisplay;
+  Timer? _retry;
+  bool _retried = false;
+  bool _checkedWithControl = false;
   List<PhysicalDisplayMode> choices = const [];
   PhysicalDisplayMode? current, remembered;
   DisplayPreview? preview;
@@ -54,20 +58,53 @@ final class SessionDisplayModes extends ChangeNotifier {
       seconds > 0 &&
       supported &&
       session.info.selected == _display &&
-      session.info.generation != preview!.previousGeneration &&
-      session.info.sourceWidth == preview!.mode.width &&
-      session.info.sourceHeight == preview!.mode.height;
+      session.info.generation > preview!.previousGeneration &&
+      _matchesAxis(preview!.mode.width, session.info.sourceWidth) &&
+      _matchesAxis(preview!.mode.height, session.info.sourceHeight);
+
+  // The source may report the physical extent or its upward even alignment.
+  static bool _matchesAxis(int physical, int source) =>
+      source == physical || physical.isOdd && source == physical + 1;
+
+  void newConnection() {
+    leaveView();
+    _initialized.clear();
+    _originals.clear();
+    _display = '';
+    _checkedDisplay = null;
+    _retried = false;
+  }
+
+  void checkStartup(Size local, {required bool defer}) {
+    if (_disposed || busy || !supported || preview != null || _retry != null) {
+      return;
+    }
+    final display = session.info.selected;
+    if (_checkedDisplay == display &&
+        (_checkedWithControl ||
+            !session.canControl ||
+            _initialized.contains(display))) {
+      return;
+    }
+    if (defer && session.info.virtualDisplayActive != display) return;
+    _checkedDisplay = display;
+    _checkedWithControl = session.canControl;
+    unawaited(load(autoMatch: local));
+  }
 
   Future<void> load({Size? autoMatch}) async {
     if (_disposed || busy || !supported || preview != null) return;
     final backend = session.collaboration!;
     final display = session.info.selected;
     final revision = _viewRevision;
+    final generation = session.info.generation;
+    final canApply = autoMatch != null && session.canControl;
     if (_display != display) {
       choices = const [];
       current = null;
       remembered = null;
       _display = display;
+      _retried = false;
     }
     busy = true;
     issue = null;
@@ -81,7 +118,10 @@ final class SessionDisplayModes extends ChangeNotifier {
       );
       if (_disposed ||
           revision != _viewRevision ||
-          session.info.selected != display) {
+          session.info.selected != display ||
+          session.info.generation != generation ||
+          !supported) {
+        if (!_disposed && revision == _viewRevision) _checkedDisplay = null;
         return;
       }
       final data = response['ok'];
@@ -95,8 +135,11 @@ final class SessionDisplayModes extends ChangeNotifier {
             .toList(growable: false);
       }
       remembered = PhysicalDisplayMode.parse(response['remembered']);
-      if (!_initialized.contains(display) && autoMatch != null) {
-        _initialized.add(display);
+      if (canApply &&
+          session.info.canInput &&
+          !session.info.mediaInterrupted &&
+          session.info.virtualDisplayActive != display &&
+          _initialized.add(display)) {
         automatic = session.preferences.rememberPresets ? remembered : null;
         if (automatic == null &&
             session.preferences.enabled('match_local_resolution')) {
@@ -104,12 +147,25 @@ final class SessionDisplayModes extends ChangeNotifier {
         }
       }
     } on CollaborationIssue catch (error) {
-      if (!_disposed && revision == _viewRevision) issue = error.message;
+      if (!_disposed && revision == _viewRevision) {
+        issue = error.message;
+        if (autoMatch != null && error.transient && !_retried) {
+          _retried = true;
+          _retry = Timer(const Duration(milliseconds: 500), () {
+            _retry = null;
+            _checkedDisplay = null;
+            notifyListeners();
+          });
+        }
+      }
     } finally {
       busy = false;
       if (!_disposed) notifyListeners();
     }
-    if (automatic != null && !_disposed && revision == _viewRevision) {
+    if (automatic != null &&
+        !_disposed &&
+        revision == _viewRevision &&
+        session.canControl) {
       await apply(automatic, keepAsPreset: automatic == remembered);
     }
   }
@@ -155,6 +211,7 @@ final class SessionDisplayModes extends ChangeNotifier {
         mode == current) {
       return;
     }
+    _initialized.add(_display);
     busy = true;
     issue = null;
     final display = session.info.selected;
@@ -258,6 +315,9 @@ final class SessionDisplayModes extends ChangeNotifier {
   void leaveView() {
     if (_disposed) return;
     _viewRevision++;
+    _retry?.cancel();
+    _retry = null;
+    _checkedDisplay = null;
     final token = preview?.token;
     _clearPreview();
     // A pending finish owns its token until its reply arrives.

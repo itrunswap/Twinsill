@@ -2,8 +2,8 @@ use std::net::IpAddr;
 
 use nexdesk_core::TransportPreference;
 use nexdesk_directory::DirectoryProxy;
-use nexdesk_session::{collaboration::Quality, pairing::HostIdentity};
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use nexdesk_session::{pairing::HostIdentity, preferences::Quality};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use zeroize::Zeroizing;
 
@@ -64,6 +64,10 @@ pub struct WorkspacePreferences {
     // Accept persisted settings and requests from clients that still send this key.
     #[serde(rename = "theme_preset", skip_serializing)]
     _legacy_theme_preset: IgnoredAny,
+    // v1.0.2 echoes the entire workspace snapshot on save. Build capabilities
+    // come only from the loaded core and must never become stored preferences.
+    #[serde(rename = "supports_webrtc", skip_serializing)]
+    _reported_webrtc: bool,
     pub theme_mode: WorkspaceThemeMode,
     pub device_cover_style: DeviceCoverStyle,
     pub assist_layout: AssistLayout,
@@ -130,6 +134,7 @@ impl Default for WorkspacePreferences {
     fn default() -> Self {
         Self {
             _legacy_theme_preset: IgnoredAny,
+            _reported_webrtc: false,
             theme_mode: WorkspaceThemeMode::default(),
             device_cover_style: Default::default(),
             assist_layout: Default::default(),
@@ -279,7 +284,7 @@ impl WorkspacePreferences {
         self.quality.is_none_or(|value| value <= 4)
             && self
                 .fps
-                .is_none_or(|fps| matches!(fps, 0 | 30 | 60 | 144 | 160 | 240))
+                .is_none_or(|fps| matches!(fps, 0 | 30 | 60 | 120 | 144 | 160 | 240))
             && !(self.fps == Some(0) && self.fixed_fps)
             && self
                 .bandwidth
@@ -337,9 +342,11 @@ fn write_workspace(
     // The legacy reader denies unknown fields. A legacy client's write to
     // the main row also clears this sidecar, so a later manual choice wins.
     fields.remove("transport_auto");
-    // The pre-auto workspace reader rejects zero. A downgrade gets the
-    // existing 30 FPS default. A later legacy save supersedes the override.
-    if settings.fps == Some(0) {
+    fields.remove("auto_virtual_display");
+    // v1.0.2 rejects both auto and 120 FPS. Omitting the field gives that
+    // client its 30 FPS default until a legacy save clears the override.
+    let fps_override = settings.fps.filter(|fps| matches!(fps, 0 | 120));
+    if fps_override.is_some() {
         fields.remove("fps");
     }
     let mut keyboard = serde_json::Map::new();
@@ -357,8 +364,14 @@ fn write_workspace(
     if settings.transport_auto {
         write.execute("INSERT INTO workspace_transport_policy VALUES (1)", [])?;
     }
-    if settings.fps == Some(0) {
-        write.execute("INSERT INTO video_fps_overrides VALUES ('workspace',0)", [])?;
+    if settings.auto_virtual_display {
+        write.execute("INSERT INTO workspace_auto_virtual_display VALUES (1)", [])?;
+    }
+    if let Some(fps) = fps_override {
+        write.execute(
+            "INSERT INTO video_fps_overrides VALUES ('workspace',?1)",
+            [fps],
+        )?;
     }
     write.execute(
         "INSERT INTO workspace_keyboard_preferences VALUES (1,?1)
@@ -370,33 +383,36 @@ fn write_workspace(
 
 // Early test builds wrote the extended JSON inline. Only migrate valid rows,
 // and recheck after taking the write lock to avoid overwriting another save.
-pub(super) fn split_inline_keyboard_preferences(db: &Transaction<'_>) -> Result<(), StoreError> {
+pub(super) fn split_inline_workspace_preferences(db: &Transaction<'_>) -> Result<(), StoreError> {
     let saved: Option<String> = db
         .query_row(
-            r#"SELECT json FROM workspace_preferences WHERE id=1 AND
-               (instr(json,'"windows_') OR instr(json,'"map_windows_modifiers"')
-                OR instr(json,'"ignored_shortcuts"'))"#,
+            "SELECT json FROM workspace_preferences WHERE id=1",
             [],
             |row| row.get(0),
         )
         .optional()?;
     let Some(saved) = saved else { return Ok(()) };
-    // The cheap SQL filter can also match a string such as a proxy username.
     let Ok(fields) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&saved)
     else {
         return Ok(());
     };
-    if !KEYBOARD_FIELDS.iter().any(|key| fields.contains_key(*key)) {
+    if !KEYBOARD_FIELDS.iter().any(|key| fields.contains_key(*key))
+        && !fields.contains_key("auto_virtual_display")
+        && !fields.contains_key("transport_auto")
+        && !matches!(
+            fields.get("fps").and_then(serde_json::Value::as_u64),
+            Some(0 | 120)
+        )
+    {
         return Ok(());
     }
-    let Ok(settings) = serde_json::from_str::<WorkspacePreferences>(&saved) else {
-        return Ok(());
-    };
-    if !settings.valid() {
-        return Ok(());
+    // Updating the main row clears its overrides. Merge existing sidecars
+    // first, including the keyboard settings already split by previous builds.
+    match Store::read_workspace(db) {
+        Ok(settings) => write_workspace(db, &settings),
+        Err(StoreError::Invalid) => Ok(()),
+        Err(error) => Err(error),
     }
-    write_workspace(db, &settings)?;
-    Ok(())
 }
 
 impl Store {
@@ -406,25 +422,31 @@ impl Store {
     }
 
     pub fn workspace_preferences(&self) -> Result<WorkspacePreferences, StoreError> {
-        let saved: Option<(String, Option<String>, bool, bool)> = self
-            .db
+        Self::read_workspace(&self.db)
+    }
+
+    fn read_workspace(db: &Connection) -> Result<WorkspacePreferences, StoreError> {
+        let saved = db
             .query_row(
                 "SELECT w.json, k.json, EXISTS(SELECT 1 FROM workspace_transport_policy WHERE id=w.id),
-                        EXISTS(SELECT 1 FROM video_fps_overrides WHERE scope='workspace')
+                        (SELECT fps FROM video_fps_overrides WHERE scope='workspace'),
+                        EXISTS(SELECT 1 FROM workspace_auto_virtual_display WHERE id=w.id)
                  FROM workspace_preferences w
                  LEFT JOIN workspace_keyboard_preferences k ON k.id=w.id WHERE w.id=1",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| Ok((row.get::<_,String>(0)?, row.get::<_,Option<String>>(1)?,
+                    row.get::<_,bool>(2)?, row.get::<_,Option<u16>>(3)?, row.get::<_,bool>(4)?)),
             )
             .optional()?;
-        let Some((main, keyboard, automatic, auto_fps)) = saved else {
+        let Some((main, keyboard, automatic, fps_override, auto_display)) = saved else {
             return Ok(WorkspacePreferences::default());
         };
         let mut settings: WorkspacePreferences =
             serde_json::from_str(&main).map_err(|_| StoreError::Invalid)?;
-        settings.transport_auto = automatic;
-        if auto_fps && settings.fps.is_none() && !settings.fixed_fps {
-            settings.fps = Some(0);
+        settings.transport_auto |= automatic;
+        settings.auto_virtual_display |= auto_display;
+        if settings.fps.is_none() {
+            settings.fps = fps_override;
         }
         if let Some(keyboard) = keyboard {
             let extra: WorkspacePreferences =
@@ -645,6 +667,22 @@ mod tests {
     use super::*;
     use crate::DesktopPreferences;
     use nexdesk_session::pairing::{AccessCode, HostPairing};
+
+    #[test]
+    fn legacy_workspace_echo_does_not_persist_core_capabilities() {
+        let echoed = r#"{"supports_webrtc":true,"save_passwords":false}"#;
+        let prefs: WorkspacePreferences = serde_json::from_str(echoed).unwrap();
+        assert!(!prefs.save_passwords);
+        assert!(
+            serde_json::to_value(prefs)
+                .unwrap()
+                .get("supports_webrtc")
+                .is_none()
+        );
+        for invalid in [r#"{"supports_webrtc":"yes"}"#, r#"{"future_key":true}"#] {
+            assert!(serde_json::from_str::<WorkspacePreferences>(invalid).is_err());
+        }
+    }
 
     #[test]
     fn general_settings_default_off_and_persist_in_workspace() -> Result<(), StoreError> {
@@ -1126,12 +1164,145 @@ mod tests {
         Ok(())
     }
 
+    // Freeze the v1.0.2 field set independently of the current preferences.
+    #[derive(Default, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    struct V102Preferences {
+        theme_preset: IgnoredAny,
+        theme_mode: IgnoredAny,
+        device_cover_style: IgnoredAny,
+        assist_layout: IgnoredAny,
+        devices_layout: IgnoredAny,
+        transport_engine: IgnoredAny,
+        session_window_chrome: IgnoredAny,
+        multi_tab_window: IgnoredAny,
+        tab_show_device_code: IgnoredAny,
+        prevent_sleep: IgnoredAny,
+        auto_open_download_dir: IgnoredAny,
+        show_host_file_transfer_notice: IgnoredAny,
+        fullscreen: IgnoredAny,
+        remember_presets: IgnoredAny,
+        quality: IgnoredAny,
+        actual_pixels: IgnoredAny,
+        fps: Option<u16>,
+        match_local_resolution: IgnoredAny,
+        low_latency: IgnoredAny,
+        chroma_444: IgnoredAny,
+        play_sound: IgnoredAny,
+        clipboard: IgnoredAny,
+        scale_cursor: IgnoredAny,
+        fixed_fps: IgnoredAny,
+        vsync: IgnoredAny,
+        accelerated_rendering: IgnoredAny,
+        hardware_decode: IgnoredAny,
+        bandwidth: IgnoredAny,
+        sharpness: IgnoredAny,
+        forward_shortcuts: IgnoredAny,
+        map_modifiers: IgnoredAny,
+        mac_ctrl_key: IgnoredAny,
+        mac_meta_key: IgnoredAny,
+        mac_alt_key: IgnoredAny,
+        unicode_input: IgnoredAny,
+        remote_ime_mode: IgnoredAny,
+        wheel_speed: IgnoredAny,
+        invert_wheel: IgnoredAny,
+        swap_buttons: IgnoredAny,
+        save_passwords: IgnoredAny,
+        lock_remote_on_disconnect: IgnoredAny,
+        keep_screen_awake_when_controlled: IgnoredAny,
+        shortcuts: IgnoredAny,
+        proxy: IgnoredAny,
+    }
+
+    #[test]
+    fn display_preferences_survive_reopen_and_yield_to_legacy_writes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        Store::open_in(dir.path())?.save_workspace_preferences(WorkspacePreferences {
+            fps: Some(120),
+            fixed_fps: true,
+            auto_virtual_display: true,
+            ..Default::default()
+        })?;
+        let store = Store::open_in(dir.path())?;
+        let current = store.workspace_preferences()?;
+        assert_eq!(current.fps, Some(120));
+        assert!(current.auto_virtual_display && current.fixed_fps);
+        let raw: String = store.db.query_row(
+            "SELECT json FROM workspace_preferences WHERE id=1",
+            [],
+            |row| row.get(0),
+        )?;
+        let fields: serde_json::Value = serde_json::from_str(&raw)?;
+        assert!(fields.get("auto_virtual_display").is_none());
+        assert!(fields.get("fps").is_none());
+        let legacy: V102Preferences = serde_json::from_str(&raw)?;
+        assert_eq!(legacy.fps.unwrap_or(30), 30);
+        store
+            .db
+            .execute(r#"UPDATE workspace_preferences SET json='{"fps":60}'"#, [])?;
+        let restored = store.workspace_preferences()?;
+        assert_eq!(restored.fps, Some(60));
+        assert!(!restored.auto_virtual_display);
+        Ok(())
+    }
+
+    #[test]
+    fn inline_virtual_display_migration_preserves_existing_overrides()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open_in(dir.path())?;
+        store.save_workspace_preferences(WorkspacePreferences {
+            windows_command_key: "win".into(),
+            ..Default::default()
+        })?;
+        store.save_desktop_preferences(DesktopPreferences::default())?;
+        store.db.execute_batch(
+            r#"PRAGMA user_version=5;
+               UPDATE workspace_preferences SET json='{"auto_virtual_display":true}';
+               DROP TRIGGER clear_workspace_display_on_update;
+               DROP TRIGGER clear_workspace_display_on_insert;
+               DROP TABLE workspace_auto_virtual_display;
+               INSERT INTO workspace_transport_policy VALUES (1);
+               DROP TABLE video_fps_overrides;
+               CREATE TABLE video_fps_overrides (
+                 scope TEXT PRIMARY KEY CHECK (scope IN ('desktop','workspace')),
+                 fps INTEGER NOT NULL CHECK (fps=0 OR (scope='desktop' AND fps BETWEEN 61 AND 240))
+               );
+               INSERT INTO video_fps_overrides VALUES ('workspace',0),('desktop',160);"#,
+        )?;
+        drop(store);
+        for fps in [0, 120] {
+            let upgraded = Store::open_in(dir.path())?;
+            let settings = upgraded.workspace_preferences()?;
+            assert!(settings.auto_virtual_display && settings.transport_auto);
+            assert_eq!(settings.windows_command_key, "win");
+            assert_eq!(settings.fps, Some(fps));
+            assert_eq!(upgraded.desktop_preferences()?.fps, 160);
+            let raw: String = upgraded.db.query_row(
+                "SELECT json FROM workspace_preferences WHERE id=1",
+                [],
+                |row| row.get(0),
+            )?;
+            assert!(serde_json::from_str::<V102Preferences>(&raw)?.fps.is_none());
+            if fps == 0 {
+                upgraded.save_workspace_preferences(WorkspacePreferences {
+                    fps: Some(120),
+                    ..settings
+                })?;
+                // Re-running the migration must preserve the new sidecars too.
+                upgraded.db.pragma_update(None, "user_version", 5)?;
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn auto_fps_is_separate_from_receiver_fps_and_safe_for_legacy_readers()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let store = Store::open_in(dir.path())?;
-        for rate in [30, 60, 144, 160, 240, 0] {
+        for rate in [30, 60, 120, 144, 160, 240, 0] {
             store.save_workspace_preferences(WorkspacePreferences {
                 fps: Some(rate),
                 transport_auto: true,
@@ -1153,8 +1324,8 @@ mod tests {
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            let old: WorkspacePreferences = serde_json::from_str(&json)?;
-            assert_eq!(old.fps, (rate != 0).then_some(rate));
+            let old: V102Preferences = serde_json::from_str(&json)?;
+            assert_eq!(old.fps, (!matches!(rate, 0 | 120)).then_some(rate));
             assert_eq!(receiver, 30);
         }
         for (fps, fixed_fps) in [(0, true), (360, false)] {

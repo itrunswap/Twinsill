@@ -13,7 +13,7 @@ directories = "6.0.0"
 nexdesk-core.workspace = true
 nexdesk-directory.workspace = true
 nexdesk-platform.workspace = true
-nexdesk-session = { workspace = true, features = ["native"] }
+nexdesk-session = { workspace = true, features = ["preferences"] }
 ring.workspace = true
 rusqlite = { version = "=0.37.0", features = ["bundled"] }
 serde.workspace = true

@@ -357,6 +357,16 @@ void main() {
       expect(state().onChanged, isNull);
       expect(find.text('未检测到虚拟显示驱动'), findsOneWidget);
       expect(find.text('安装指南'), findsOneWidget);
+      native.info = const DesktopInfo(
+        canInput: true,
+        remoteOs: 'Windows',
+        virtualDisplaySupported: false,
+        virtualDisplayStatus: 'unsupported',
+      );
+      await tester.pump(const Duration(milliseconds: 160));
+      expect(state().onChanged, isNull);
+      expect(find.text('驱动不兼容、签名未验证或没有空闲输出'), findsOneWidget);
+      expect(find.text('安装指南'), findsOneWidget);
       native.info = snapshot(control: false);
       await tester.pump(const Duration(milliseconds: 160));
       expect(state().onChanged, isNull);
@@ -378,17 +388,131 @@ void main() {
       native.info = snapshot(active: 'display-2');
       await tester.pump(const Duration(milliseconds: 160));
       expect(state().value, isTrue);
+      expect(state().onChanged, isNotNull);
+      native.info = snapshot(
+        active: 'display-2',
+        missing: true,
+        control: false,
+      );
+      await tester.pump(const Duration(milliseconds: 160));
+      expect(state().onChanged, isNull);
+      native.info = const DesktopInfo(
+        generation: 1,
+        canInput: true,
+        virtualDisplayActive: 'display-2',
+        virtualDisplaySupported: false,
+        virtualDisplayStatus: 'denied',
+      );
+      await tester.pump(const Duration(milliseconds: 160));
+      expect(state().onChanged, isNull);
+      native.info = snapshot(active: 'display-2', missing: true);
+      await tester.pump(const Duration(milliseconds: 160));
+      expect(state().value, isTrue);
+      expect(state().onChanged, isNotNull);
+      expect(find.text('虚拟屏幕已开启，驱动状态待确认'), findsOneWidget);
+      expect(find.text('安装指南'), findsNothing);
       await _tap(tester, toggle);
+      expect(native.collaboration.virtualRequests, hasLength(2));
       expect(
         native.collaboration.virtualRequests.last.$1,
         'remove_virtual_display',
       );
-      native.info = snapshot();
+      native.info = snapshot(missing: true);
       await tester.pump(const Duration(milliseconds: 160));
       expect(state().value, isFalse);
+      expect(state().onChanged, isNull);
+      expect(find.text('安装指南'), findsOneWidget);
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  testWidgets(
+    'a virtual screen keeps its negotiated size when physical mode matching is enabled',
+    (tester) async {
+      final native = MenuDesktopFixture()
+        ..info = const DesktopInfo(
+          generation: 1,
+          canInput: true,
+          selected: 'virtual',
+          virtualDisplaySupported: true,
+          virtualDisplayActive: 'virtual',
+          displays: [DisplayChoice('virtual', 'Virtual')],
+        );
+      await _open(
+        tester,
+        native,
+        preferences: const WorkspacePreferences().withValue(
+          'match_local_resolution',
+          true,
+        ),
+      );
+      expect(native.collaboration.calls, contains('modes'));
+      expect(native.collaboration.calls, isNot(contains('apply')));
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  for (final outcome in [
+    'missing',
+    'busy',
+    'success',
+    'lost control',
+    'retry',
+    'still busy',
+  ]) {
+    testWidgets('physical preset follows virtual startup: $outcome', (
+      tester,
+    ) async {
+      final native = MenuDesktopFixture()
+        ..info = const DesktopInfo(
+          canInput: true,
+          selected: 'first',
+          generation: 1,
+          virtualDisplayStatus: 'checking',
+        );
+      native.collaboration
+        ..savedMode = fastMode
+        ..failVirtual = outcome == 'busy'
+        ..busyModes = outcome == 'retry'
+            ? 1
+            : outcome == 'still busy'
+            ? 3
+            : 0;
+      await _open(
+        tester,
+        native,
+        preferences: const WorkspacePreferences().withValue(
+          WorkspacePreferences.autoVirtualDisplayKey,
+          true,
+        ),
+      );
+      expect(native.collaboration.calls, isNot(contains('apply')));
+      final virtual = outcome == 'success' || outcome == 'busy';
+      native.info = DesktopInfo(
+        canInput: outcome != 'lost control',
+        selected: 'first',
+        generation: 1,
+        virtualDisplayStatus: virtual ? 'VDD' : 'missing_driver',
+        virtualDisplaySupported: virtual,
+      );
+      for (var tick = 0; tick < 16; tick++) {
+        await tester.pump(const Duration(milliseconds: 150));
+      }
+      expect(native.collaboration.virtualRequests, hasLength(virtual ? 1 : 0));
+      final applied = ['missing', 'busy', 'retry'].contains(outcome);
+      expect(
+        native.collaboration.calls.where((c) => c == 'apply'),
+        hasLength(applied ? 1 : 0),
+      );
+      if (outcome == 'still busy' || outcome == 'retry') {
+        expect(
+          native.collaboration.calls.where((c) => c == 'modes'),
+          hasLength(2),
+        );
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
 
   testWidgets('automatic display requests wait for support and run once', (
     tester,

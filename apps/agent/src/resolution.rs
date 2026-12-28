@@ -7,6 +7,53 @@ use nexdesk_platform::{DisplayMode, Monitor};
 use nexdesk_session::collaboration::{Problem, Reply};
 
 const CONFIRM: Duration = Duration::from_secs(15);
+const MAX_MODES: usize = 128;
+
+fn mode_choices(
+    mut choices: Vec<DisplayMode>,
+    current: DisplayMode,
+    preferred: Option<DisplayMode>,
+) -> Vec<DisplayMode> {
+    let order = |mode: &DisplayMode| (mode.width, mode.height, mode.refresh_millihz);
+    choices.retain(|mode| mode.valid());
+    choices.sort_unstable_by_key(order);
+    choices.dedup();
+    if choices.len() <= MAX_MODES {
+        return choices;
+    }
+
+    // Only select modes enumerated by this monitor. Reserve the current and
+    // remembered entries, then the highest rate at each size (also used by
+    // the controller's size picker), then the common 60/120 Hz alternatives.
+    let mut previous_size = None;
+    let mut ranked: Vec<_> = choices
+        .into_iter()
+        .rev()
+        .map(|mode| {
+            let size = (mode.width, mode.height);
+            let fastest = previous_size.replace(size) != Some(size);
+            let priority = if mode == current || Some(mode) == preferred {
+                0
+            } else if fastest {
+                1
+            } else if matches!((mode.refresh_millihz + 500) / 1000, 60 | 120) {
+                2
+            } else {
+                3
+            };
+            (priority, mode)
+        })
+        .collect();
+    // Keep larger sizes first on ties, then restore the original wire order.
+    ranked.sort_by_key(|(priority, _)| *priority);
+    let mut selected: Vec<_> = ranked
+        .into_iter()
+        .take(MAX_MODES)
+        .map(|(_, mode)| mode)
+        .collect();
+    selected.sort_unstable_by_key(order);
+    selected
+}
 
 struct Change {
     display: Monitor,
@@ -29,14 +76,13 @@ pub(crate) struct Resolution {
 }
 
 impl Resolution {
-    pub fn modes(display: Monitor) -> Result<Reply, Problem> {
+    pub fn modes(display: Monitor, preferred: Option<DisplayMode>) -> Result<Reply, Problem> {
         let current = display.current().map_err(|_| Problem::Unavailable)?;
-        let mut choices = display.modes().map_err(|_| Problem::Unavailable)?;
-        choices.truncate(128);
+        let choices = display.modes().map_err(|_| Problem::Unavailable)?;
         Ok(Reply::Modes {
             display: display.key().to_owned(),
             current,
-            choices,
+            choices: mode_choices(choices, current, preferred),
         })
     }
 
@@ -167,8 +213,10 @@ impl Resolution {
     }
 
     fn finish(&mut self) {
+        if let Some(lease) = self.virtual_screen.take() {
+            lease.finish();
+        }
         self.restore();
-        self.virtual_screen = None;
     }
 
     pub fn restore(&mut self) {
@@ -246,6 +294,83 @@ impl Drop for ResolutionWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mode(width: u32, hz: u32) -> DisplayMode {
+        DisplayMode {
+            width,
+            height: 1080,
+            refresh_millihz: hz * 1000,
+        }
+    }
+
+    #[test]
+    fn mode_inventory_stays_bounded_and_keeps_real_presets() {
+        for count in [127, 128, 129, 384] {
+            let mut modes: Vec<_> = (1..=count).map(|index| mode(1920, index)).collect();
+            let first = modes[0];
+            let last = modes[modes.len() - 1];
+            let saved = mode(1920, 17);
+            let unavailable = mode(1280, 60);
+            modes.extend([first, last, mode(1920, 501)]);
+            modes.reverse();
+            let choices = mode_choices(modes.clone(), first, Some(saved));
+            assert_eq!(choices.len(), MAX_MODES.min(count as usize));
+            assert_eq!(choices.first(), Some(&first));
+            assert_eq!(choices.last(), Some(&last));
+            assert!(choices.contains(&saved));
+            assert!(
+                choices
+                    .windows(2)
+                    .all(|w| w[0].refresh_millihz < w[1].refresh_millihz)
+            );
+            for hint in [None, Some(last), Some(unavailable)] {
+                let choices = mode_choices(modes.clone(), first, hint);
+                assert!(choices.contains(&last));
+                assert!(!choices.contains(&unavailable));
+            }
+            let reply = Reply::Modes {
+                display: "x".repeat(64),
+                current: first,
+                choices,
+            };
+            assert!(
+                nexdesk_session::collaboration::encode(u64::MAX, &Ok::<_, Problem>(reply), vec![])
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn low_rate_hints_survive_the_web_mode_list_boundary() {
+        let saved = mode(1920, 24);
+        let current = mode(1920, 60);
+        for last in [151, 152, 240] {
+            let modes: Vec<_> = (24..=last).map(|hz| mode(1920, hz)).collect();
+            let choices = mode_choices(modes.clone(), current, Some(saved));
+            assert_eq!(choices.len(), MAX_MODES);
+            assert!(choices.contains(&saved));
+            assert!(choices.contains(&current));
+            assert!(choices.contains(&mode(1920, last)));
+            let invalid = mode(1920, 23);
+            assert!(!mode_choices(modes, current, Some(invalid)).contains(&invalid));
+        }
+    }
+
+    #[test]
+    fn mode_inventory_preserves_the_fastest_rate_at_each_size() {
+        let modes: Vec<_> = [1280, 1920, 2560, 3840]
+            .into_iter()
+            .flat_map(|width| (30..=240).map(move |hz| mode(width, hz)))
+            .collect();
+        let choices = mode_choices(modes, mode(1920, 59), Some(mode(1280, 45)));
+        for width in [1280, 1920, 2560, 3840] {
+            for hz in [60, 120, 240] {
+                assert!(choices.contains(&mode(width, hz)));
+            }
+        }
+        assert!(choices.contains(&mode(1920, 59)));
+        assert!(choices.contains(&mode(1280, 45)));
+    }
 
     #[test]
     fn drops_outside_the_runtime_when_the_state_lock_is_poisoned() {

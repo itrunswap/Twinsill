@@ -230,7 +230,7 @@ class _SessionDisplayMenuState extends State<SessionDisplayMenu> {
 
   @override
   Widget build(BuildContext context) {
-    final confirmed = session.appliedQuality;
+    final confirmed = session.effectiveQuality;
     final preferred = session.preferredQuality;
     final quality = confirmed ?? preferred;
     final fixedFps = confirmed?.fixedFps ?? false;

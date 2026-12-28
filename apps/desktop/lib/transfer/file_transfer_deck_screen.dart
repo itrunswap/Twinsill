@@ -202,6 +202,7 @@ class _FileTransferDeckScreenState extends State<FileTransferDeckScreen> {
         changes: Listenable.merge([_history, _tabsChanged]),
         choices: () => recentDeviceChoices(_history, opened: _opened),
       );
+      if (_adding == attempt) _history.cancelChecks();
       if (!mounted ||
           selected == null ||
           !active() ||

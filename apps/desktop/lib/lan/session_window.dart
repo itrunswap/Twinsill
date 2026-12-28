@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/material.dart' show ThemeMode;
 import 'package:flutter/services.dart';
 
@@ -9,6 +10,8 @@ import '../connection/desktop_settings.dart';
 import '../connection/device_id.dart';
 import '../connection/session_permissions.dart';
 import '../connection/transport_engine.dart';
+import '../connection/video_quality.dart';
+import '../session/virtual_display.dart';
 import '../settings/workspace_preferences.dart';
 
 final class SessionWindowLaunch {
@@ -29,6 +32,10 @@ final class SessionWindowLaunch {
     this.syncClipboard = true,
     this.imeModeOverride,
     this.connectedAt,
+    this.virtualStartup,
+    this.sourceGeneration,
+    this.connectionAttempt,
+    this.tabEpoch,
     this.videoEnabled = true,
   });
 
@@ -62,6 +69,11 @@ final class SessionWindowLaunch {
       syncClipboard: data['sync_clipboard'] != false,
       imeModeOverride: RemoteImeMode.tryParse(data['ime_override']),
       videoEnabled: data['video_enabled'] != false,
+      virtualStartup: VirtualStartup.values
+          .asNameMap()[data['virtual_startup']],
+      sourceGeneration: data['source_generation'] as int?,
+      connectionAttempt: data['connection_attempt'] as int?,
+      tabEpoch: data['tab_epoch'] as int?,
       connectedAt: switch (data['connected_at_ms']) {
         final int ms => DateTime.fromMillisecondsSinceEpoch(ms),
         _ => null,
@@ -84,6 +96,9 @@ final class SessionWindowLaunch {
   final bool videoEnabled;
   final SavedSessionPreset preset;
   final DateTime? connectedAt;
+  final VirtualStartup? virtualStartup;
+  final int? sourceGeneration, connectionAttempt;
+  final int? tabEpoch;
 
   TransportEnginePreference get transportEngine =>
       preferences.configuredTransportEngine ?? settings.transportEngine;
@@ -100,7 +115,7 @@ final class SessionWindowLaunch {
   String tabLabel(bool showDeviceCode) => showDeviceCode ? deviceCode : label;
   String get tabTooltip => label == deviceCode ? label : '$label · $deviceCode';
 
-  String encode({bool inDeck = false}) => jsonEncode({
+  String encode({bool inDeck = false, int? tabEpoch}) => jsonEncode({
     if (inDeck) 'in_deck': true,
     'viewer': viewer,
     'address': address,
@@ -122,8 +137,78 @@ final class SessionWindowLaunch {
     if (!syncClipboard) 'sync_clipboard': false,
     'ime_override': ?imeModeOverride?.name,
     if (!videoEnabled) 'video_enabled': false,
+    'virtual_startup': ?virtualStartup?.name,
+    'source_generation': ?sourceGeneration,
+    'connection_attempt': ?connectionAttempt,
+    'tab_epoch': ?(tabEpoch ?? this.tabEpoch),
     'connected_at_ms': ?connectedAt?.millisecondsSinceEpoch,
   });
+}
+
+/// The last state of one tab, sent with the native close notification. The
+/// same viewer can open several successive tabs within one connection.
+final class SessionTabReturn {
+  const SessionTabReturn(
+    this.viewer, {
+    this.tabEpoch,
+    this.connectionAttempt,
+    this.controlPaused = true,
+    this.preferredQuality,
+  });
+
+  final int viewer;
+  final int? tabEpoch, connectionAttempt;
+  final bool controlPaused;
+  final VideoQuality? preferredQuality;
+
+  Object encode() => tabEpoch == null
+      ? viewer
+      : [
+          viewer,
+          {
+            'tab_epoch': tabEpoch,
+            'connection_attempt': ?connectionAttempt,
+            'control_paused': controlPaused,
+            'quality': ?preferredQuality?.toPreference(),
+          },
+        ];
+
+  static SessionTabReturn? decode(Object? data) {
+    // A runner can also close an engine without a final Dart snapshot.
+    if (data is int) return SessionTabReturn(data);
+    if (data case [final int viewer, final Map state]) {
+      final epoch = state['tab_epoch'];
+      if (epoch is! int) return SessionTabReturn(viewer);
+      if (state case {
+        'connection_attempt': final int attempt,
+        'control_paused': final bool paused,
+      }) {
+        return SessionTabReturn(
+          viewer,
+          tabEpoch: epoch,
+          connectionAttempt: attempt,
+          controlPaused: paused,
+          preferredQuality: _quality(state['quality']),
+        );
+      }
+      return SessionTabReturn(viewer, tabEpoch: epoch);
+    }
+    return null;
+  }
+
+  static VideoQuality? _quality(Object? value) {
+    if (value is! Map) return null;
+    try {
+      final quality = VideoQuality.fromPreference(
+        value.cast<String, Object?>(),
+      );
+      // Persistence accepts legacy defaults. A partial window message must
+      // not silently turn an unknown preference into a new 30 FPS request.
+      return mapEquals(value, quality.toPreference()) ? quality : null;
+    } on TypeError {
+      return null;
+    }
+  }
 }
 
 abstract final class SessionWindow {
@@ -149,10 +234,11 @@ abstract final class SessionWindow {
     String title, {
     bool multiTab = true,
     int? inDeck,
+    int? tabEpoch,
   }) => _operation('open', {
     'id': launch.viewer,
     'title': title,
-    'launch': launch.encode(),
+    'launch': launch.encode(tabEpoch: tabEpoch),
     'multiTab': multiTab,
     'inDeck': ?inDeck,
   });
@@ -162,7 +248,8 @@ abstract final class SessionWindow {
   static Future<bool> requestClose(int viewer) =>
       _operation('requestClose', viewer);
 
-  static Future<bool> close() => _operation('close');
+  static Future<bool> close([SessionTabReturn? tab]) =>
+      _operation('close', tab?.encode());
   static Future<bool> pinToWall(int viewer) => _operation('pinToWall', viewer);
   static Future<bool> removeTab(int viewer) => _operation('removeTab', viewer);
   static Future<bool> viewerEnded(int viewer) =>
@@ -176,7 +263,8 @@ abstract final class SessionWindow {
       _operation('savePasswords', enabled);
   static Future<bool> updateImeSettings(WorkspacePreferences preferences) =>
       _operation('imeSettings', preferences.imeSettings);
-  static Future<bool> tabClosed(int tab) => _operation('tabClosed', tab);
+  static Future<bool> tabClosed(SessionTabReturn tab) =>
+      _operation('tabClosed', tab.encode());
   static Future<String?> quickConnectTarget(
     int tab,
     Map<String, Object?> request,
@@ -210,7 +298,7 @@ abstract final class SessionWindow {
   }
 
   static void onClosed(
-    void Function(int)? callback, {
+    void Function(SessionTabReturn)? callback, {
     Future<bool> Function(int)? pinToWall,
     void Function(int)? viewerEnded,
     Future<Map<String, Object?>?> Function(Map<Object?, Object?>)?
@@ -227,8 +315,10 @@ abstract final class SessionWindow {
                   call.arguments is Map) {
                 return displayPreferences?.call(call.arguments as Map);
               }
-              if (call.method == 'closed' && call.arguments is int) {
-                callback(call.arguments as int);
+              if (call.method == 'closed') {
+                if (SessionTabReturn.decode(call.arguments) case final tab?) {
+                  callback(tab);
+                }
               }
               if ((call.method, call.arguments) case (
                 'pinToWall',

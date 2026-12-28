@@ -34,7 +34,7 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
   final ThemeMode Function()? appearance;
   final Future<bool> Function(SessionWindowLaunch)? onPopOut;
   final Future<bool> Function(int viewer)? onFocusDeck;
-  final VoidCallback? onDeckChanged;
+  final void Function({SessionTabReturn? returned})? onDeckChanged;
   final ValueChanged<int>? onConnectionLost;
   final _sessions = <SessionTarget, WallSession>{};
   final _visibleTiles = <WallSession, Object>{};
@@ -48,6 +48,7 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
   WallSession? _fullscreen;
   SessionMediaReport? _lastEndedMedia;
   int _columns = 0;
+  int _nextTabEpoch = 0;
   bool _showing = false, _appVisible = true, _disposed = false;
   bool _syncEnabled = false, _syncInitialized = false;
 
@@ -392,10 +393,18 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
   Future<bool> _focusDeck(int viewer) =>
       (onFocusDeck ?? SessionWindow.focus)(viewer);
 
-  void setDeck(WallSession session, bool active) {
-    if (_disposed ||
-        session.inDeck == active ||
-        _sessions[session.target] != session) {
+  void setDeck(
+    WallSession session,
+    bool active, {
+    int? tabEpoch,
+    SessionTabReturn? returned,
+  }) {
+    if (_disposed || _sessions[session.target] != session) {
+      return;
+    }
+    if (session.inDeck == active) {
+      // An external wall reserves the tile before the home engine opens it.
+      if (active && tabEpoch != null) session.tabEpoch = tabEpoch;
       return;
     }
     if (active) {
@@ -403,7 +412,7 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
       _syncTargets.remove(session.viewer);
       if (_focused == session) _focused = _fullscreen = null;
     }
-    session.setDeck(active);
+    session.setDeck(active, tabEpoch: tabEpoch, returned: returned);
     if (!active && !session.inWall) {
       _remove(session);
       return;
@@ -444,7 +453,7 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
     if (session.inDeck) return _focusDeck(session.viewer);
     if (session.localTile) {
       session.poll(inspectHidden: true);
-      if (!session.ready) return false;
+      if (!session.canHandOff) return false;
     }
     final next =
         launch ??
@@ -457,14 +466,15 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
       // snapshot (including a fast close) always wins over a late open reply.
       setDeck(session, true);
       final opened = await open(next);
-      if (!opened) setDeck(session, false);
+      if (!opened && session.tabEpoch == null) setDeck(session, false);
       return opened;
     }
     // A first tab consumes the connection's initial reference. A second view
     // must acquire its own reference before the destination engine can start.
     final shared = session.inWall;
     if (shared && !session.native.preview.retain(session.viewer)) return false;
-    setDeck(session, true);
+    final epoch = ++_nextTabEpoch;
+    setDeck(session, true, tabEpoch: epoch);
     // Publish before open, without waiting on another engine to respond.
     onDeckChanged?.call();
     final opened = await SessionWindow.open(
@@ -472,21 +482,39 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
       '邻窗 Twinsill · ${next.label}',
       multiTab: next.preferences.multiTabWindow,
       inDeck: tab,
+      tabEpoch: epoch,
     );
     if (!opened) {
       if (shared) session.native.preview.release(session.viewer);
-      if (!_disposed && _sessions[session.target] == session) {
+      if (!_disposed &&
+          _sessions[session.target] == session &&
+          session.tabEpoch == epoch) {
         if (!shared && tab == null) setWall(session, external: false);
         setDeck(session, false);
+        // No tab took ownership. The external tile can reuse its validated
+        // launch state instead of treating this as an unexpected engine exit.
+        onDeckChanged?.call(
+          returned: SessionTabReturn(
+            next.viewer,
+            tabEpoch: epoch,
+            connectionAttempt: next.connectionAttempt,
+            controlPaused: next.controlPaused,
+          ),
+        );
       }
-      onDeckChanged?.call();
     }
     return opened;
   }
 
-  void windowClosed(int viewer) {
-    final session = byViewer(viewer);
-    if (session != null) setDeck(session, false);
+  bool windowClosed(SessionTabReturn returned) {
+    final session = byViewer(returned.viewer);
+    if (_disposed || session == null || !session.inDeck) return false;
+    if (returned.tabEpoch != null && returned.tabEpoch != session.tabEpoch) {
+      return false;
+    }
+    setDeck(session, false, returned: returned);
+    onDeckChanged?.call(returned: returned);
+    return true;
   }
 
   Future<void> disconnect(WallSession session) async {

@@ -59,6 +59,12 @@ pub enum SessionError {
     DeviceOffline,
     #[error("the ID service or its signaling connection did not respond")]
     DirectoryUnavailable,
+    #[error("the ID service is limiting connection requests; wait before retrying")]
+    DirectoryLimited,
+    #[error("the device registry is not ready")]
+    DirectoryNotReady,
+    #[error("the ID service could not forward the request or the host is unavailable")]
+    ForwardUnavailable,
     #[error("this ID session requires an available TURN relay")]
     RelayUnavailable,
     #[error(
@@ -896,6 +902,103 @@ pub async fn connect_desktop<F: Future<Output = bool>>(
     .await
 }
 
+/// Shared fallback policy for an authenticated native attempt. The caller
+/// must still enforce engine choice, feature availability and a single retry.
+pub fn may_switch_to_webrtc(
+    error: &SessionError,
+    finish_sent: bool,
+    directory: bool,
+    known_webrtc: impl FnOnce() -> bool,
+) -> bool {
+    // For a native offer only, TransportMismatch is a protected pre-approval
+    // rejection. A missing reply, ambiguous 403 or media failure is not.
+    match error {
+        SessionError::TransportMismatch => finish_sent,
+        // TURN is available only via authenticated directory pairing. UDP
+        // connectivity checks can fail after Finish, unlike local gathering.
+        SessionError::Native(NativeFallbackReason::UnsupportedTurnTransport) => directory,
+        SessionError::Native(
+            NativeFallbackReason::LocalGatherFailed
+            | NativeFallbackReason::LocalGatherTimeout
+            | NativeFallbackReason::NoCommonCodec,
+        ) => !finish_sent && known_webrtc(),
+        _ => false,
+    }
+}
+
+/// Routed clients without a reconnect loop. A local TURN incompatibility
+/// reuses the verified route. A protected engine mismatch needs a new route
+/// pinned to the same identity, with exactly the same scope and relay policy.
+pub async fn connect_routed_with_fallback(
+    (origin, device): (ServerOrigin, DeviceId),
+    code: ConnectionSecret,
+    trusted_host: Option<HostIdentity>,
+    mut options: DesktopRequest<'_>,
+    automatic: bool,
+    confirm_identity: impl AsyncFnOnce(HostIdentity) -> bool,
+    waiting_for_consent: impl FnOnce(),
+) -> Result<ConnectedDesktop, SessionError> {
+    check_transport(options.transport_engine)?;
+    let directory = DirectoryClient::new(origin.clone()).map_err(directory_error)?;
+    let mut allow_retry = automatic
+        && cfg!(feature = "webrtc")
+        && options.transport_engine == TransportPreference::NativeUdp
+        && options.resume.is_none()
+        && options.file_parent.is_none();
+    let mut verified = None;
+    let mut finish_sent = false;
+    let accepted = &mut verified;
+    let mut result = connect_directory_attempt(
+        (directory, device.clone()),
+        code.clone(),
+        trusted_host,
+        &mut options,
+        |identity| async move {
+            if !confirm_identity(identity).await {
+                return false;
+            }
+            *accepted = Some(identity);
+            true
+        },
+        || {
+            finish_sent = true;
+            waiting_for_consent();
+        },
+        || std::mem::take(&mut allow_retry),
+    )
+    .await;
+    if let Ok(session) = &mut result
+        && session.connection.view.engine() == nexdesk_media::TransportEngine::WebRtc
+        && options.transport_engine == TransportPreference::NativeUdp
+    {
+        session.connection.webrtc_fallback = true;
+        session.connection.native_fallback_reason =
+            Some(NativeFallbackReason::UnsupportedTurnTransport);
+    }
+    let (Err(error), Some(identity)) = (&result, verified) else {
+        return result;
+    };
+    if !allow_retry || !may_switch_to_webrtc(error, finish_sent, true, || false) {
+        return result;
+    }
+    options.transport_engine = TransportPreference::WebRtc;
+    let mut connected = connect_routed(
+        origin,
+        device,
+        code,
+        Some(identity),
+        options,
+        |next| std::future::ready(next == identity),
+        || {},
+    )
+    .await?;
+    connected.connection.webrtc_fallback = true;
+    if let SessionError::Native(reason) = error {
+        connected.connection.native_fallback_reason = Some(*reason);
+    }
+    Ok(connected)
+}
+
 pub async fn connect_routed<F: Future<Output = bool>>(
     origin: ServerOrigin,
     device: DeviceId,
@@ -950,6 +1053,29 @@ pub async fn connect_via_directory_with_fallback<F: Future<Output = bool>>(
     waiting_for_consent: impl FnOnce(),
     switch_to_webrtc: impl FnOnce() -> bool,
 ) -> Result<ConnectedDesktop, SessionError> {
+    connect_directory_attempt(
+        (directory, device),
+        code,
+        trusted_host,
+        &mut options,
+        confirm_identity,
+        waiting_for_consent,
+        switch_to_webrtc,
+    )
+    .await
+}
+
+async fn connect_directory_attempt<F: Future<Output = bool>>(
+    (directory, device): (DirectoryClient, DeviceId),
+    code: impl Into<ConnectionSecret>,
+    trusted_host: Option<HostIdentity>,
+    request: &mut DesktopRequest<'_>,
+    confirm_identity: impl FnOnce(HostIdentity) -> F,
+    waiting_for_consent: impl FnOnce(),
+    switch_to_webrtc: impl FnOnce() -> bool,
+) -> Result<ConnectedDesktop, SessionError> {
+    let mut options = *request;
+    let relay_required = &mut request.force_relay;
     check_transport(options.transport_engine)?;
     let remote = RemoteIdentity::new(directory.origin(), &device);
     let mut route = directory.open(&device).await.map_err(directory_error)?;
@@ -1001,6 +1127,8 @@ pub async fn connect_via_directory_with_fallback<F: Future<Output = bool>>(
         route.ice.clone()
     };
     ice.relay_only |= options.force_relay;
+    // A fresh route may add a restriction but cannot relax the first one.
+    *relay_required = ice.relay_only;
     if !ice.valid_for(directory.origin()) {
         return Err(SessionError::RelayUnavailable);
     }
@@ -1073,6 +1201,10 @@ fn directory_error(error: DirectoryError) -> SessionError {
         DirectoryError::Declined => SessionError::Declined,
         DirectoryError::Rejected => SessionError::Rejected,
         DirectoryError::Busy => SessionError::Busy,
+        DirectoryError::RateLimited => SessionError::DirectoryLimited,
+        DirectoryError::Unavailable => SessionError::DirectoryUnavailable,
+        DirectoryError::NotReady => SessionError::DirectoryNotReady,
+        DirectoryError::ForwardUnavailable => SessionError::ForwardUnavailable,
         DirectoryError::Expired => SessionError::ResumeExpired,
         DirectoryError::UpgradeRequired => SessionError::ProtocolUpgrade,
         DirectoryError::Origin | DirectoryError::InvalidResponse | DirectoryError::BadRequest => {
@@ -1414,6 +1546,30 @@ async fn post<In: Serialize, Out: DeserializeOwned>(
 mod tests {
     use super::*;
     use crate::pairing::HostPairing;
+
+    #[test]
+    fn route_errors_keep_the_server_reason() {
+        assert!(matches!(
+            directory_error(DirectoryError::Busy),
+            SessionError::Busy
+        ));
+        assert!(matches!(
+            directory_error(DirectoryError::RateLimited),
+            SessionError::DirectoryLimited
+        ));
+        assert!(matches!(
+            directory_error(DirectoryError::Unavailable),
+            SessionError::DirectoryUnavailable
+        ));
+        assert!(matches!(
+            directory_error(DirectoryError::ForwardUnavailable),
+            SessionError::ForwardUnavailable
+        ));
+        assert!(matches!(
+            directory_error(DirectoryError::NotReady),
+            SessionError::DirectoryNotReady
+        ));
+    }
 
     #[tokio::test]
     async fn no_local_native_decoder_fails_the_selected_transport() {

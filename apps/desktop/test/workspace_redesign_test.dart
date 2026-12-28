@@ -1296,6 +1296,12 @@ void main() {
       await tester.pumpAndSettle();
       expect(prefs.autoVirtualDisplay, isTrue);
       expect(prefs.forSession()['auto_virtual_display'], isTrue);
+      expect(
+        prefs
+            .withValue(WorkspacePreferences.autoVirtualDisplayKey, false)
+            .toJson(),
+        isNot(contains('auto_virtual_display')),
+      );
       expect(setting('允许远控端创建虚拟屏幕'), findsOneWidget);
       expect(prefs.scaleCursor && prefs.hardwareDecode, isTrue);
       for (final label in ['缩放鼠标', '硬解优先']) {
@@ -1590,6 +1596,21 @@ void main() {
   });
 
   test('diagnostics only export approved fields and values', () {
+    final report = sanitizedDesktopDiagnostics(
+      platform: 'windows',
+      version: null,
+      receiverReady: false,
+      directoryStatus: null,
+      history: null,
+      transferHistoryFailures: {
+        'open': 1,
+        'busy': 2,
+        'write': 'path',
+        'unknown': 6,
+        'read_only': -1,
+      },
+    );
+    expect(report['transfer_history_failures'], {'open': 1, 'busy': 2});
     final result = sanitizedDesktopDiagnostics(
       platform: 'windows',
       version: '0.1.13',

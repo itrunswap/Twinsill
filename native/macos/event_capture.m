@@ -405,9 +405,11 @@ int32_t nexdesk_macos_low_power(void) {
 }
 
 void nexdesk_macos_capture_rate(void *handle, uint32_t fps) {
+  if (!handle || !fps) return;
   if (@available(macOS 12.3, *)) {
     NexDeskStreamOutput *s = (__bridge NexDeskStreamOutput *)handle;
-    dispatch_async(s.queue, ^{
+    dispatch_sync(s.queue, ^{
+      if (!s.stream) return;
       s.config.minimumFrameInterval = CMTimeMake(1, fps);
       [s.stream updateConfiguration:s.config completionHandler:nil];
     });
@@ -419,6 +421,7 @@ void nexdesk_macos_capture_limit(void *handle, uint32_t max_width, uint32_t max_
   if (@available(macOS 12.3, *)) {
     NexDeskStreamOutput *s = (__bridge NexDeskStreamOutput *)handle;
     dispatch_sync(s.queue, ^{
+      if (!s.stream) return;
       s->maxWidth = max_width; s->maxHeight = max_height;
       [s updateSize:s.stream];
     });
@@ -462,10 +465,14 @@ void nexdesk_capture_close(void *handle) {
   @autoreleasepool {
     if (@available(macOS 12.3, *)) {
       NexDeskStreamOutput *output = (__bridge_transfer NexDeskStreamOutput *)handle;
-      SCStream *stream = output.stream;
+      __block SCStream *stream;
+      dispatch_sync(output.queue, ^{
+        stream = output.stream;
+        output.stream = nil;
+      });
       if (output->filtered) atomic_fetch_sub(&filteredStreams, 1);
       atomic_fetch_sub(&streams, 1);
-      output.stream = nil;
+      // Detach outside the callback queue: ScreenCaptureKit can wait for it.
       [stream removeStreamOutput:output type:SCStreamOutputTypeScreen error:NULL];
       [stream stopCaptureWithCompletionHandler:nil];
     }

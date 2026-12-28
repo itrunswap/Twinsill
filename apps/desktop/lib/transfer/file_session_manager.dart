@@ -69,13 +69,15 @@ final class FileSessionManager extends ChangeNotifier {
 
   Iterable<FileSession> get sessions =>
       _sessions.values.followedBy(_deliveries.values);
-  bool get isFull => sessions.length + _pending.length >= maxSessions;
+  int get availableSessions =>
+      maxSessions - _sessions.length - _deliveries.length - _pending.length;
+  bool get isFull => availableSessions <= 0;
   bool owns(FileSession session) =>
       _sessions[session.target] == session ||
       _deliveries[session.viewer] == session ||
       _quick[session.viewer] == session;
 
-  FileSession? quickDelivery(
+  DesktopInfo? quickDeliveryInfo(
     SessionWindowLaunch source,
     int viewer,
     String? expected,
@@ -96,6 +98,18 @@ final class FileSessionManager extends ChangeNotifier {
         source.identity != null && identity != source.identity) {
       return null;
     }
+    return info;
+  }
+
+  FileSession? quickDelivery(
+    SessionWindowLaunch source,
+    int viewer,
+    String? expected,
+  ) {
+    final desktop = native;
+    final info = quickDeliveryInfo(source, viewer, expected);
+    if (desktop == null || info == null) return null;
+    final identity = info.identity;
     final key = sessionTarget(source.origin, source.address, source.port);
     bool valid() {
       if (_disposed || desktop.preview.inspect(viewer).status != 2) {
@@ -200,7 +214,7 @@ final class FileSessionManager extends ChangeNotifier {
     if (_disposed ||
         desktop.preview.inspect(launch.viewer).status != 2 ||
         launch.identity != null && launch.identity != info.identity ||
-        existing == null && sessions.length >= maxSessions ||
+        existing == null && isFull ||
         (delivery
             ? !isFileDelivery(grant)
             : !(canReadFiles(grant) || canWriteFiles(grant)))) {
@@ -301,13 +315,17 @@ final class FileSessionManager extends ChangeNotifier {
       connection,
       requestAccess: requestAccess,
     );
+    if (_pending[target] == connection) notifyListeners();
     try {
       final result = await connection.result;
       if (active != null && !active()) return (session: null, issue: null);
       if (notify && !_disposed && result.issue != null) onEnded(result.issue);
       return result;
     } finally {
-      if (_pending[target] == connection) _pending.remove(target);
+      if (_pending[target] == connection) {
+        _pending.remove(target);
+        if (!_disposed) notifyListeners();
+      }
     }
   }
 
@@ -364,12 +382,20 @@ final class FileSessionManager extends ChangeNotifier {
             sessionTarget(source.origin, source.address, source.port),
           );
           _connectingViewers.remove(viewer);
+          notifyListeners();
           await desktop.preview.stop(viewer);
           return (session: null, issue: null);
         }
         final status = desktop.preview.inspect(viewer).status;
         if (status == 2) {
           _connectingViewers.remove(viewer);
+          // Transfer the reservation before add's synchronous capacity check.
+          final target = sessionTarget(
+            source.origin,
+            source.address,
+            source.port,
+          );
+          if (_pending[target] == connection) _pending.remove(target);
           final session = await add(
             SessionWindowLaunch(
               viewer: viewer,
@@ -384,6 +410,7 @@ final class FileSessionManager extends ChangeNotifier {
               videoEnabled: false,
             ),
           );
+          if (session == null && !_disposed) notifyListeners();
           if (linked && session != null && session.viewer == viewer) {
             session._parentLive = parentLive;
           }

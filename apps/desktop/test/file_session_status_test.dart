@@ -2,6 +2,28 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:twinsill_desktop/lan/session_status.dart';
 
 void main() {
+  test(
+    'rate limiting and temporary directory outages have different recovery',
+    () {
+      expect(sessionFailure(56, byId: true)?.action, FailureAction.close);
+      expect(sessionFailure(57, byId: true)?.action, FailureAction.retry);
+      expect(sessionFailure(56, byId: true)?.title, contains('频繁'));
+      expect(sessionFailure(57, byId: true)?.title, contains('尚未就绪'));
+      expect(sessionFailure(58, byId: true)?.title, contains('转发'));
+      expect(sessionFailure(58, byId: true)?.hint, isNot(contains('未就绪')));
+      expect(
+        connectionDiagnostics(
+          status: 58,
+          byId: true,
+          videoEnabled: true,
+          sending: false,
+          relayOnly: false,
+          attempt: 1,
+        )['阶段'],
+        '转发请求',
+      );
+    },
+  );
   test('TCP or TLS relay failures point to WebRTC for video and files', () {
     for (final video in [true, false]) {
       final failure = sessionFailure(55, byId: true, videoEnabled: video)!;

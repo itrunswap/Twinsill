@@ -230,6 +230,9 @@
     window.matchMedia = media;
     const texts = [];
     const queries = [];
+    const previews = [];
+    const decisions = [];
+    const remembered = [];
     const session = {
       stream: null,
       grant: "control",
@@ -241,13 +244,19 @@
             const entry = { message, resolve, reject };
             if (message.kind === "text") texts.push(entry);
             else if (message.kind === "modes") queries.push(entry);
+            else if (message.kind === "apply") previews.push(entry);
+            else if (["confirm", "rollback"].includes(message.kind))
+              decisions.push(entry);
             else reject(Error(message.kind));
           });
         },
       },
       network: async () => "",
+      onInputReset: () => () => {},
       send: () => true,
+      modesRequest: (display) => ({ kind: "modes", display }),
       rememberedMode: () => null,
+      rememberMode: (display, mode) => remembered.push({ display, mode }),
     };
     const render = (selected, connection = session) =>
       act(() =>
@@ -333,13 +342,64 @@
     await read();
     await reply(2, "A", 1024);
     check(visible(1920) && !visible(1024), "mismatched display accepted");
+    const preview = async (token) => {
+      await act(() => {
+        const select = [
+          ...document.querySelectorAll("#session-menu select"),
+        ].find((element) => element.textContent.includes("1920 ×"));
+        select.value = "0";
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      const { message, resolve } = previews.at(-1);
+      const value = { display: message.display, mode: message.mode };
+      await act(() =>
+        resolve({ value: { ...value, token, expires_ms: 30000 } }),
+      );
+      return { value };
+    };
+    const decide = async (action, kind, token) => {
+      const count = decisions.length;
+      await act(() => {
+        button(action).click();
+        button(action).click();
+        button(action === "保留" ? "恢复" : "保留").click();
+      });
+      const sent = decisions.at(-1);
+      check(
+        button("保留").disabled &&
+          button("恢复").disabled &&
+          decisions.length === count + 1 &&
+          sent.message.kind === kind &&
+          sent.message.token === token,
+        "duplicate display decision",
+      );
+      return sent;
+    };
+    const applied = await preview(1);
+    const failed = await decide("恢复", "rollback", 1);
+    await act(() => failed.reject(Error("retry")));
+    check(
+      !button("保留").disabled && !button("恢复").disabled,
+      "decision stuck",
+    );
+    const kept = await decide("保留", "confirm", 1);
+    await act(() => kept.resolve(applied));
+    check(!button("保留") && remembered.length === 1, "confirmation lost");
+    const next = await preview(2);
+    const restored = await decide("恢复", "rollback", 2);
+    await act(() => restored.resolve(next));
+    check(!button("恢复") && remembered.length === 1, "rollback remembered");
     await read();
+    const stale = await preview(3);
+    const late = await decide("保留", "confirm", 3);
     await render("B", { ...session });
+    await act(() => late.resolve(stale));
+    check(!button("保留") && remembered.length === 1, "stale confirmation");
     await reply(3, "B", 1600);
     check(!visible(1920) && !visible(1600), "stale modes after reconnect");
     await act(() => root.unmount());
     document.body.textContent =
-      "PASS resume, display ownership and text drafts";
+      "PASS resume, display ownership, preview decisions and text drafts";
   } catch (error) {
     document.body.textContent = "FAIL " + error;
     throw error;

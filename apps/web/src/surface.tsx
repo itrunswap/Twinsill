@@ -106,8 +106,6 @@ export function Surface({
   const [decoded, setDecoded] = useState({ width: 0, height: 0 });
   const [ratio, setRatio] = useState(() => window.devicePixelRatio || 1);
   const [viewportSize, setViewportSize] = useState({ x: 0, y: 0 });
-  const pressed = useRef(new Set<number>());
-  const held = useRef(new Set<number>());
   const lastMove = useRef(0);
   const canInput = state?.can_input && session.grant === "control";
   const [soundIssue, setSoundIssue] = useState(false);
@@ -159,12 +157,11 @@ export function Surface({
     player.addEventListener("resize", dimensions);
     player.srcObject = session.stream;
     dimensions();
-    const disconnect = () => {
-      held.current.clear();
-      pressed.current.clear();
-      touch.cancel();
+    const unsubscribe = session.onInputReset(() => {
+      touch.reset();
       setDrag(false);
-    };
+    });
+    const disconnect = () => touch.cancel();
     const hidden = () => {
       if (document.hidden) disconnect();
     };
@@ -173,6 +170,7 @@ export function Surface({
     window.addEventListener("nexdesk:suspend", disconnect);
     document.addEventListener("visibilitychange", hidden);
     return () => {
+      unsubscribe();
       disconnect();
       player.removeEventListener("loadedmetadata", dimensions);
       player.removeEventListener("resize", dimensions);
@@ -185,7 +183,7 @@ export function Surface({
   }, [session, touch]);
 
   useEffect(() => {
-    touch.cancel();
+    touch.reset();
     setDrag(false);
   }, [state?.generation, canInput, touch]);
 
@@ -260,8 +258,8 @@ export function Surface({
       // Trackpad pinch events also set ctrlKey, without a keyboard Control press.
       if (
         event.ctrlKey &&
-        !pressed.current.has(0x0007_00e0) &&
-        !pressed.current.has(0x0007_00e4)
+        !session.keyPressed(0x0007_00e0) &&
+        !session.keyPressed(0x0007_00e4)
       )
         return;
       event.preventDefault();
@@ -277,12 +275,7 @@ export function Surface({
     return () => element.removeEventListener("wheel", wheel);
   }, [canInput, session]);
 
-  const release = () => {
-    pressed.current.clear();
-    held.current.clear();
-    touch.cancel();
-    setDrag(false);
-  };
+  const release = () => touch.cancel();
 
   const point = (position: Point) => {
     const player = video.current;
@@ -294,7 +287,7 @@ export function Surface({
     if (!bounds) return undefined;
     const x = (position.x - bounds.x) / bounds.width;
     const y = (position.y - bounds.y) / bounds.height;
-    if (held.current.size === 0 && (x < 0 || x > 1 || y < 0 || y > 1))
+    if (!session.buttonHeld && (x < 0 || x > 1 || y < 0 || y > 1))
       return undefined;
     return { x: clamp(x * 65535, 65535), y: clamp(y * 65535, 65535) };
   };
@@ -328,34 +321,33 @@ export function Surface({
     if (!canInput || !event.isPrimary) return;
     const xy = point(position(event));
     const code = buttons[event.button];
-    if (xy === undefined || code === undefined) return;
+    if (xy === undefined || code === undefined) {
+      if (!down && session.buttonHeld) release();
+      return;
+    }
     if (down) {
       event.currentTarget.focus({ preventScroll: true });
       event.currentTarget.setPointerCapture(event.pointerId);
     }
-    if (session.send(ActionKind.Button, { ...xy, code, down })) {
-      if (down) held.current.add(code);
-      else held.current.delete(code);
-    }
+    session.send(ActionKind.Button, { ...xy, code, down });
     event.preventDefault();
   };
 
   function key(event: KeyboardEvent, down: boolean) {
-    if (!canInput || event.nativeEvent.isComposing) return;
+    if (!canInput) return;
+    const code = hid(event.code);
+    if (code === undefined) return;
+    if (event.nativeEvent.isComposing && (down || !session.keyPressed(code)))
+      return;
     if (event.code === "Escape" && event.shiftKey) {
       release();
       area.current?.blur();
       event.preventDefault();
       return;
     }
-    const code = hid(event.code);
-    if (code === undefined) return;
     event.preventDefault();
-    if (down && pressed.current.has(code) && !event.repeat) return;
-    if (session.send(ActionKind.Key, { code, down })) {
-      if (down) pressed.current.add(code);
-      else pressed.current.delete(code);
-    }
+    if (down && session.keyPressed(code) && !event.repeat) return;
+    session.send(ActionKind.Key, { code, down });
   }
 
   const marker =
@@ -474,7 +466,12 @@ export function Surface({
           onPointerUp={(e) => click(e, false)}
           onPointerCancel={release}
           onLostPointerCapture={(event) => {
-            if (held.current.size || touch.ownsPointer(event.pointerId))
+            // A touch drag can span several completed pointer gestures.
+            if (
+              touches(event)
+                ? touch.ownsPointer(event.pointerId)
+                : session.buttonHeld
+            )
               release();
           }}
           onPointerMove={(event) => {
@@ -546,9 +543,16 @@ export const chords: Record<string, string[]> = {
 
 export function sendChord(session: RemoteSession, name: string) {
   const keys = chords[name]?.map(hid) ?? [];
-  session.send(ActionKind.Release);
-  for (const code of keys)
-    if (code !== undefined) session.send(ActionKind.Key, { code, down: true });
+  if (!keys.length || !session.send(ActionKind.Release)) return;
+  for (const code of keys) {
+    if (
+      code === undefined ||
+      !session.send(ActionKind.Key, { code, down: true })
+    ) {
+      session.send(ActionKind.Release);
+      return;
+    }
+  }
   for (const code of keys.reverse())
-    if (code !== undefined) session.send(ActionKind.Key, { code, down: false });
+    if (!session.send(ActionKind.Key, { code, down: false })) return;
 }

@@ -307,7 +307,7 @@ void main() {
               host: null,
               devices: [trusted, savedOnly],
               discovered: const [discovered],
-              presence: (device) => device == savedOnly ? '上次查询在线' : null,
+              presence: (device) => device == savedOnly ? true : null,
               onAdd: () {},
               onConnect: (device, mode) => opened = (device, mode),
               onAction: (_, _) {},
@@ -430,7 +430,7 @@ void main() {
               body: DevicesPage(
                 host: null,
                 devices: const [device],
-                presence: (_) => '上次查询在线',
+                presence: (_) => true,
                 onAdd: () {},
                 onConnect: (_, _) {},
                 onAction: (_, _) {},

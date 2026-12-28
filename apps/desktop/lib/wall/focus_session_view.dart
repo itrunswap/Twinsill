@@ -44,7 +44,7 @@ class _FocusSessionViewState extends State<FocusSessionView> {
   late final _updates = Listenable.merge([session, _modes, widget.wall]);
   final _shortcuts = <PhysicalKeyboardKey>{};
   WallSession get session => widget.session;
-  String? _checkedDisplay;
+  bool _scheduled = false;
   bool _menuOpen = false;
   bool _fullscreen = false, _switchingWindowMode = false;
 
@@ -62,23 +62,20 @@ class _FocusSessionViewState extends State<FocusSessionView> {
   }
 
   void _refreshLocalMode() {
-    final display = session.info.selected;
-    if (!_modes.supported ||
+    if (_scheduled ||
+        !_modes.supported ||
         _modes.busy ||
-        _modes.preview != null ||
-        _checkedDisplay == display) {
+        _modes.preview != null) {
       return;
     }
+    _scheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted ||
-          !_modes.supported ||
-          _modes.busy ||
-          _modes.preview != null ||
-          _checkedDisplay == session.info.selected) {
-        return;
-      }
-      _checkedDisplay = session.info.selected;
-      unawaited(_modes.load(autoMatch: View.of(context).display.size));
+      _scheduled = false;
+      if (!mounted) return;
+      _modes.checkStartup(
+        View.of(context).display.size,
+        defer: session.deferPhysicalPreset,
+      );
     });
   }
 

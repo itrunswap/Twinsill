@@ -659,8 +659,10 @@ void main() {
     final source = _launch(77, video: true);
     final first = manager.companion(source, 77);
     final second = manager.companion(source, 77);
+    expect(manager.availableSessions, FileSessionManager.maxSessions - 1);
     preview.statuses[7] = 2;
     final linked = (await first)!;
+    expect(manager.availableSessions, FileSessionManager.maxSessions - 1);
     expect(await second, same(linked));
     linked.inWindow = true;
     manager.windowClosed(7);
@@ -696,6 +698,7 @@ void main() {
     expect(manager.quickDelivery(source, 77, 'different'), isNull);
     final borrowed = manager.quickDelivery(source, 77, 'verified')!;
     expect(manager.quickDelivery(source, 77, 'verified'), same(borrowed));
+    expect(manager.availableSessions, FileSessionManager.maxSessions);
     expect(borrowed.quickAuthorization!(), isTrue);
     desktop.generation++;
     expect(borrowed.quickAuthorization!(), isFalse);

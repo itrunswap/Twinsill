@@ -21,6 +21,63 @@ import '../test_support/session_menu_fixture.dart'
     show menuLocalSystem, menuRemoteSystem;
 
 void main() {
+  test('native ICE stages export only the allowed category', () {
+    for (final entry in const {
+      'local_gather_failed': 'ice_gather',
+      'ice_failed': 'ice_connect',
+      'ice_receive_closed': 'ice_transport',
+      'ice_send_closed': 'ice_transport',
+      'ice_failed private': null,
+      'unknown': null,
+    }.entries) {
+      final report = SessionMediaReport.fromNative({
+        'native_diagnostic': {'code': entry.key, 'detail': 'private'},
+        'session': {
+          'media': {'reliable_unacked_ms': 15},
+        },
+      }, ended: true);
+      expect(report?.toJson(), {
+        'ended': true,
+        'reliable_unacked_ms': 15,
+        'failure_stage': ?entry.value,
+      });
+    }
+  });
+
+  test('timings and failure stages do not disclose native details', () {
+    final report = SessionMediaReport.fromNative({
+      'timings': {
+        'first_frame_ms': 920,
+        'source_switch_ms': 33,
+        'display': 'private',
+      },
+      'native_diagnostic': {
+        'code': 'actor_reliable_timeout',
+        'detail': 'private',
+      },
+      'session': {
+        'media': {'reliable_unacked_ms': 1200},
+      },
+    }, ended: true);
+    expect(report?.toJson(), {
+      'ended': true,
+      'first_frame_ms': 920,
+      'source_switch_ms': 33,
+      'failure_stage': 'transport',
+      'reliable_unacked_ms': 1200,
+    });
+    expect(
+      SessionMediaReport.fromNative({
+        'timings': {'first_frame_ms': -1, 'source_switch_ms': 3600001},
+        'native_diagnostic': {'code': 'private'},
+        'session': {
+          'media': {'reliable_unacked_ms': 30001},
+        },
+      }, ended: false),
+      isNull,
+    );
+  });
+
   test('exports the transport engine from session media', () {
     final report = SessionMediaReport.fromNative({
       'transport_engine': 'webrtc',

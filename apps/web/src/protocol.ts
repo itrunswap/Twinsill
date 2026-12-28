@@ -1,3 +1,11 @@
+import {
+  checkReply,
+  sameMode,
+  validMode,
+  type DisplayMode,
+} from "./replies.ts";
+export type { DisplayMode } from "./replies.ts";
+
 type BrowserCore = typeof import("../public/core/nexdesk_core.js");
 
 let runtime: Promise<BrowserCore> | undefined;
@@ -29,16 +37,11 @@ export function browserCore(): Promise<BrowserCore> {
   return runtime;
 }
 
-export type DisplayMode = {
-  width: number;
-  height: number;
-  refresh_millihz: number;
-};
-
 export type DesktopState = {
   generation: number;
   can_input: boolean;
   selected: string;
+  security?: { display_mode_hint?: boolean };
   displays: { id: string; label: string }[];
   width: number;
   height: number;
@@ -153,15 +156,18 @@ type Action = {
   display: string;
 };
 
-type Packet<T> = { Ok: T } | { Err: string };
 type Reply<T> = { value: T; data: Uint8Array };
 type Waiting = {
+  kind: string;
+  display: unknown;
+  mode: unknown;
   accept: (data: Reply<unknown>) => void;
   fail: (reason: Error) => void;
   timer: number;
   unlisten: () => void;
 };
 
+const controlHighWater = 32 * 1024;
 const channelHighWater = 64 * 1024;
 const channelRequests = 32;
 
@@ -193,14 +199,16 @@ class Channel {
         const serial = packet.id();
         const waiting = this.pending.get(serial);
         if (!waiting) return;
-        const message = JSON.parse(packet.message()) as Packet<unknown>;
-        const result =
-          "Err" in message
-            ? message.Err
-            : { value: message.Ok, data: packet.bytes() };
+        const data = packet.bytes();
+        const result = checkReply(
+          waiting.kind,
+          JSON.parse(packet.message()),
+          data.length,
+          waiting,
+        );
         this.take(serial);
         if (typeof result === "string") waiting.fail(new Error(result));
-        else waiting.accept(result);
+        else waiting.accept({ value: result, data });
       } finally {
         packet.free();
       }
@@ -244,7 +252,7 @@ class Channel {
   };
 
   async request<T>(
-    message: object,
+    message: { kind: string; [key: string]: unknown },
     data = new Uint8Array(),
     signal?: AbortSignal,
   ): Promise<Reply<T>> {
@@ -270,6 +278,9 @@ class Channel {
         if (this.take(serial)) fail(signal?.reason);
       };
       this.pending.set(serial, {
+        kind: message.kind,
+        display: message.display,
+        mode: message.mode,
         accept: (result) => accept(result as Reply<T>),
         fail,
         timer,
@@ -479,8 +490,15 @@ async function post<T>(
         409: "被控端正忙，请稍后重试。",
         410: "协商已过期，请重新连接。",
         426: "两端连接版本不兼容，请更新邻窗并刷新网页。",
-        429: "请求过于频繁，请稍后重试。",
-        503: "服务或设备暂不可用。",
+        429: url.endsWith("/session")
+          ? "请求过于频繁，请稍后重试。"
+          : "被控端正忙，请稍后重试。",
+        503:
+          response.headers.get("x-nexdesk-route-issue") === "registry-not-ready"
+            ? "设备目录尚未就绪，请稍后重试。"
+            : url.endsWith("/session")
+              ? "连接服务暂不可用，请稍后重试。"
+              : "暂时无法转发连接请求，请稍后重试。",
       };
       throw new Error(
         messages[response.status] ?? "连接服务暂时无法完成请求。",
@@ -500,7 +518,10 @@ async function post<T>(
           throw new Error("连接服务返回的数据过大，请稍后重试。");
         raw += decoder.decode(chunk.value, { stream: true });
       }
-      return JSON.parse(raw + decoder.decode()) as T;
+      const result: unknown = JSON.parse(raw + decoder.decode());
+      if (!result || typeof result !== "object" || Array.isArray(result))
+        throw new Error("连接服务返回的数据无效。");
+      return result as T;
     } finally {
       await reader.cancel();
     }
@@ -537,8 +558,10 @@ function checkIce(ice: IceConfiguration) {
     !Array.isArray(ice.servers) ||
     ice.servers.length > 8 ||
     typeof ice.relay_only !== "boolean" ||
-    ice.servers.some(
-      ({ urls, username, credential }) =>
+    ice.servers.some((server) => {
+      if (!server) return true;
+      const { urls, username, credential } = server;
+      return (
         !Array.isArray(urls) ||
         urls.length === 0 ||
         urls.length > 4 ||
@@ -546,8 +569,9 @@ function checkIce(ice: IceConfiguration) {
         typeof username !== "string" ||
         username.length > 256 ||
         typeof credential !== "string" ||
-        credential.length > 256,
-    )
+        credential.length > 256
+      );
+    })
   ) {
     throw new Error("连接服务返回的配置无效，请稍后重试。");
   }
@@ -680,6 +704,10 @@ export class RemoteSession {
   private installed = false;
   private fileReady = false;
   private foreground = true;
+  private readonly keys = new Set<number>();
+  private readonly buttons = new Set<number>();
+  private inputRelease?: "pending" | "sent";
+  private resetInput?: () => void;
 
   private constructor(
     private readonly peer: RTCPeerConnection,
@@ -727,7 +755,14 @@ export class RemoteSession {
           core.decode_control(new Uint8Array(event.data)),
         ) as { state?: DesktopState; ended?: number };
         if (reply.state) {
+          const previous = this.latest;
           this.latest = reply.state;
+          if (
+            previous &&
+            (previous.generation !== reply.state.generation ||
+              (previous.can_input && !reply.state.can_input))
+          )
+            this.send(ActionKind.Release);
           this.publishDesktop();
         } else
           this.close(reply.ended === 1 ? "被控端已撤销授权。" : "会话已结束。");
@@ -883,6 +918,8 @@ export class RemoteSession {
         45_000,
         options.purpose.kind,
       );
+      if (typeof reply.answer !== "string" || !reply.answer)
+        throw new Error("连接服务返回的数据无效。");
       const answer = JSON.parse(context.answer(reply.answer)) as Answer;
       checkAnswer(options, origin, answer);
       options.status(
@@ -943,21 +980,49 @@ export class RemoteSession {
     return this.options.purpose;
   }
 
-  send(kind: ActionKind, fields: Partial<Action> = {}) {
-    if (
-      this.purpose.kind !== "desktop" &&
-      kind !== ActionKind.Heartbeat &&
-      kind !== ActionKind.Close
-    )
-      return false;
-    const releaseOrClose =
-      kind === ActionKind.Release || kind === ActionKind.Close;
+  keyPressed(code: number) {
+    return this.keys.has(code);
+  }
+
+  get buttonHeld() {
+    return this.buttons.size > 0;
+  }
+
+  onInputReset(callback: () => void) {
+    this.resetInput = callback;
+    return () => {
+      if (this.resetInput === callback) this.resetInput = undefined;
+    };
+  }
+
+  send(kind: ActionKind, fields: Partial<Action> = {}): boolean {
     if (
       this.closed ||
-      this.control.readyState !== "open" ||
-      (!releaseOrClose && this.control.bufferedAmount > 32 * 1024)
+      (this.purpose.kind !== "desktop" &&
+        kind !== ActionKind.Heartbeat &&
+        kind !== ActionKind.Close)
     )
       return false;
+    if (kind === ActionKind.Close) return this.writeControl(kind);
+    if (kind === ActionKind.Release) {
+      this.keys.clear();
+      this.buttons.clear();
+      this.resetInput?.();
+      // Coalesce repeated blur and gesture cancellations while backed up.
+      if (
+        this.inputRelease === "sent" &&
+        this.control.bufferedAmount > controlHighWater
+      )
+        return false;
+      this.inputRelease = "pending";
+    }
+    // Keep one release barrier, never a queue of stale user input. The next
+    // heartbeat or input must clear it on the same ordered channel first.
+    if (this.inputRelease === "pending") {
+      if (!this.writeControl(ActionKind.Release)) return false;
+      this.inputRelease = "sent";
+      if (kind === ActionKind.Release) return true;
+    }
     if (
       this.disconnectTimer !== undefined &&
       (kind === ActionKind.Select ||
@@ -970,6 +1035,35 @@ export class RemoteSession {
       (!this.foreground || !this.latest?.can_input || this.grant !== "control")
     )
       return false;
+    // Only a successfully queued down earns a matching up above the watermark.
+    // The encoder limits these sets to the supported HID usages and buttons.
+    const held =
+      kind === ActionKind.Key
+        ? this.keys
+        : kind === ActionKind.Button
+          ? this.buttons
+          : undefined;
+    const code = fields.code ?? 0;
+    if (held && !fields.down) {
+      if (!held.has(code)) return false;
+      if (!this.writeControl(kind, fields)) {
+        this.send(ActionKind.Release);
+        return false;
+      }
+      held.delete(code);
+      return true;
+    }
+    if (this.control.bufferedAmount > controlHighWater) return false;
+    if (!this.writeControl(kind, fields)) return false;
+    if (held) {
+      held.add(code);
+      this.inputRelease = undefined;
+    }
+    return true;
+  }
+
+  private writeControl(kind: ActionKind, fields: Partial<Action> = {}) {
+    if (this.control.readyState !== "open") return false;
     try {
       this.control.send(
         this.core
@@ -1066,12 +1160,38 @@ export class RemoteSession {
     return `nexdesk:quality:v1:${this.options.device}:${this.identity}`;
   }
 
+  private savedMode(display: string): DisplayMode | undefined {
+    const raw = readSaved(this.modeKey(display));
+    if (!raw) return;
+    try {
+      const saved: unknown = JSON.parse(raw);
+      if (validMode(saved)) {
+        // Do not copy extra fields from local storage into a wire request.
+        const { width, height, refresh_millihz } = saved;
+        return { width, height, refresh_millihz };
+      }
+    } catch {
+      // An unreadable preference must not prevent enumeration.
+    }
+  }
+
+  modesRequest(display: string) {
+    const preferred =
+      this.latest?.selected === display &&
+      this.latest.security?.display_mode_hint === true
+        ? this.savedMode(display)
+        : undefined;
+    // Older agents reject unknown request fields.
+    return { kind: "modes", display, ...(preferred && { preferred }) };
+  }
+
   rememberedMode(display: string, choices: DisplayMode[]) {
-    const mode = readSaved(this.modeKey(display));
-    return choices.find((choice) => JSON.stringify(choice) === mode);
+    const saved = this.savedMode(display);
+    return saved && choices.find((choice) => sameMode(choice, saved));
   }
 
   rememberMode(display: string, mode: DisplayMode) {
+    if (!display.trim() || !validMode(mode)) return false;
     try {
       localStorage.setItem(this.modeKey(display), JSON.stringify(mode));
       return true;
@@ -1089,6 +1209,7 @@ export class RemoteSession {
     this.send(ActionKind.Release);
     if (!recover) this.send(ActionKind.Close);
     this.closed = true;
+    this.resetInput = undefined;
     clearInterval(this.heartbeat);
     clearTimeout(this.openTimer);
     clearTimeout(this.disconnectTimer);

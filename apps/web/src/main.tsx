@@ -18,6 +18,7 @@ import {
   type DisplayMode,
   type ResumeGrant,
 } from "./protocol";
+import { sameMode } from "./replies";
 import { fileIntent, type FileIntent } from "./files";
 import {
   FileFields,
@@ -630,7 +631,11 @@ export function Workspace({
   const [preview, setPreview] = useState<{
     token: number;
     expires_ms: number;
+    display: string;
+    mode: DisplayMode;
   }>();
+  const previewInFlight = useRef<typeof preview>(undefined);
+  const [decidingPreview, setDecidingPreview] = useState(false);
   const view = useRef<HTMLDivElement>(null);
   const menuButton = useRef<HTMLButtonElement>(null);
   const filePanel = files?.session === session ? files : undefined;
@@ -649,6 +654,7 @@ export function Workspace({
   useLayoutEffect(() => {
     selectedDisplay.current = state?.selected;
     setModes([]);
+    setPreview(undefined);
     return () => {
       modesRequest.current++;
     };
@@ -663,7 +669,7 @@ export function Workspace({
       const { value } = await session.collaboration.request<{
         display?: string;
         choices: DisplayMode[];
-      }>({ kind: "modes", display: targetDisplay });
+      }>(session.modesRequest(targetDisplay));
       if (
         !current() ||
         (value.display !== undefined && value.display !== targetDisplay)
@@ -714,11 +720,47 @@ export function Workspace({
       clearInterval(timer);
     };
   }, [session]);
-  useEffect(() => {
+  useLayoutEffect(() => {
+    setDecidingPreview(false);
     if (!preview) return;
     const timer = setTimeout(() => setPreview(undefined), preview.expires_ms);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      previewInFlight.current = undefined;
+    };
   }, [preview]);
+
+  async function decidePreview(kind: "confirm" | "rollback") {
+    // Both actions consume the same token, even before React disables the UI.
+    if (!preview || previewInFlight.current) return;
+    previewInFlight.current = preview;
+    setDecidingPreview(true);
+    try {
+      const { value } = await session.collaboration.request<{
+        display: string;
+        mode: DisplayMode;
+      }>({ kind, token: preview.token });
+      if (previewInFlight.current !== preview) return;
+      setPreview((active) => (active === preview ? undefined : active));
+      if (kind === "confirm") {
+        if (
+          value.display !== preview.display ||
+          !sameMode(value.mode, preview.mode)
+        )
+          throw new Error("远端确认的显示模式与预览不一致。");
+        if (rememberMode && !session.rememberMode(value.display, value.mode))
+          throw new Error("当前分辨率已保留。浏览器存储不可用。");
+      }
+      setStatus("");
+    } catch (error) {
+      if (previewInFlight.current === preview) setStatus(errorText(error));
+    } finally {
+      if (previewInFlight.current === preview) {
+        previewInFlight.current = undefined;
+        setDecidingPreview(false);
+      }
+    }
+  }
 
   const run = (operation: () => Promise<unknown>, success = "") => {
     void operation().then(
@@ -1051,11 +1093,14 @@ export function Workspace({
                         const { value } = await session.collaboration.request<{
                           token: number;
                           expires_ms: number;
+                          display: string;
+                          mode: DisplayMode;
                         }>({
                           kind: "apply",
                           display: state.selected,
                           mode,
                         });
+                        if (selectedDisplay.current !== value.display) return;
                         setPreview(value);
                         setMenuOpen(true);
                       });
@@ -1080,6 +1125,7 @@ export function Workspace({
                   <input
                     type="checkbox"
                     checked={rememberMode}
+                    disabled={decidingPreview}
                     onChange={(event) => setRememberMode(event.target.checked)}
                   />
                   记住确认的分辨率
@@ -1087,26 +1133,8 @@ export function Workspace({
                 {(["confirm", "rollback"] as const).map((kind) => (
                   <button
                     key={kind}
-                    onClick={() =>
-                      run(async () => {
-                        const { value } = await session.collaboration.request<{
-                          display: string;
-                          mode: DisplayMode;
-                        }>({
-                          kind,
-                          token: preview.token,
-                        });
-                        setPreview(undefined);
-                        if (
-                          kind === "confirm" &&
-                          rememberMode &&
-                          !session.rememberMode(value.display, value.mode)
-                        )
-                          throw new Error(
-                            "当前分辨率已保留。浏览器存储不可用。",
-                          );
-                      })
-                    }
+                    disabled={decidingPreview}
+                    onClick={() => void decidePreview(kind)}
                   >
                     {kind === "confirm" ? "保留" : "恢复"}
                   </button>
@@ -1142,14 +1170,8 @@ export function Workspace({
                     key={label}
                     aria-label={ariaLabel}
                     onClick={() => {
-                      session.send(ActionKind.Key, {
-                        code,
-                        down: true,
-                      });
-                      session.send(ActionKind.Key, {
-                        code,
-                        down: false,
-                      });
+                      if (session.send(ActionKind.Key, { code, down: true }))
+                        session.send(ActionKind.Key, { code, down: false });
                     }}
                   >
                     {label}

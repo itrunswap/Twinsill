@@ -14,6 +14,7 @@ import 'package:flutter/services.dart';
 
 import '../assist/assist_page.dart';
 import '../assist/mac_permission_panel.dart';
+import '../assist/enrollment_dialog.dart';
 import '../assist/temporary_password_dialog.dart';
 import '../connection/add_device_dialogs.dart';
 import '../connection/desktop_settings.dart';
@@ -59,6 +60,7 @@ import 'workspace_sidebar.dart';
 
 part 'workspace_commands.dart';
 part 'workspace_connections.dart';
+part 'workspace_handoff.dart';
 
 class AppShell extends StatefulWidget {
   const AppShell({
@@ -83,12 +85,19 @@ enum _SessionReuse {
   opened,
   focused,
   pending,
+  unsupportedHandoff,
   failed;
 
   bool get succeeded => this == opened || this == focused;
+
+  String get issue => switch (this) {
+    pending => '正在打开屏幕墙，请稍后重试。',
+    unsupportedHandoff => '当前核心不支持跨窗口交接，请在原屏幕墙中操作或升级客户端和核心库。',
+    _ => '未能打开已有会话，请重试。',
+  };
 }
 
-class _AppShellState extends State<AppShell> {
+class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   late final _version = loadDesktopVersion();
   final _location = ValueNotifier(WorkspaceDestination.assist);
   WorkspaceDestination get _page => _location.value;
@@ -131,7 +140,7 @@ class _AppShellState extends State<AppShell> {
     _transfers,
     onEnded: _sessionEnded,
     localIdentity: () {
-      final device = _host?.directoryDevice;
+      final device = _host?.shareableDirectoryDevice;
       String name;
       try {
         name = Platform.localHostname;
@@ -142,6 +151,8 @@ class _AppShellState extends State<AppShell> {
     },
   );
   Timer? _devicePresenceTimer;
+  bool _presenceVisible = false;
+  String? _presenceOrigin;
   final _liveIdentities = ValueNotifier(<SessionTarget, LiveDeviceIdentity>{});
   Timer? _metadataReload, _windowIdentityPoll;
   bool _saving = false;
@@ -207,10 +218,7 @@ class _AppShellState extends State<AppShell> {
         openSender: _openSender,
       );
       SessionWindow.onClosed(
-        (viewer) {
-          _wall.windowClosed(viewer);
-          _publishDeck();
-        },
+        _wall.windowClosed,
         viewerEnded: _endViewer,
         pinToWall: _pinToWall,
         displayPreferences: _sessionDisplayPreferences,
@@ -226,6 +234,8 @@ class _AppShellState extends State<AppShell> {
       _host = host;
       host.addListener(_hostChanged);
       _history.addListener(_syncPresenceTimer);
+      _presenceVisible = _visible(WidgetsBinding.instance.lifecycleState);
+      WidgetsBinding.instance.addObserver(this);
       _wall.addListener(_syncLiveIdentities);
       _files.addListener(_syncLiveIdentities);
       unawaited(_loadRecent(hostReady: host.initialize()));
@@ -239,6 +249,7 @@ class _AppShellState extends State<AppShell> {
   void dispose() {
     FocusManager.instance.removeEarlyKeyEventHandler(_globalCommandHandler);
     _directoryRequest?.result.complete(false);
+    WidgetsBinding.instance.removeObserver(this);
     _history.dispose();
     _discovery.dispose();
     _devicePresenceTimer?.cancel();
@@ -365,8 +376,12 @@ class _AppShellState extends State<AppShell> {
   void _hostChanged() {
     if (!mounted) return;
     _updateDiscovery();
-    _syncPresenceTimer();
     final host = _host;
+    if (_presenceOrigin != host?.directoryOrigin) {
+      _presenceOrigin = host?.directoryOrigin;
+      _history.cancelChecks(clear: true);
+    }
+    _syncPresenceTimer();
     if (host case final receiver?) {
       final path = receiver.settings.downloadRoot;
       if (_transfers.downloadRoot.value != path) {
@@ -381,11 +396,22 @@ class _AppShellState extends State<AppShell> {
       _consentRequest = null;
       if (current.isActive) navigator.removeRoute(current);
     }
-    if (host != null && request == null && host.shouldShowPermissionGuide) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && host.request == null && host.shouldShowPermissionGuide) {
-          unawaited(showMacPermissionGuide(context, host));
+    if (host != null &&
+        request == null &&
+        !host.enrollmentDialogVisible &&
+        (host.shouldShowPermissionGuide || host.shouldPromptEnrollment)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        if (!mounted || host.request != null || host.enrollmentDialogVisible) {
+          return;
         }
+        if (host.shouldShowPermissionGuide) {
+          await showMacPermissionGuide(context, host);
+        } else if (host.shouldPromptEnrollment) {
+          await showEnrollmentDialog(context, host);
+        } else {
+          return;
+        }
+        if (mounted) _hostChanged();
       });
       WidgetsBinding.instance.ensureVisualUpdate();
     }
@@ -609,12 +635,7 @@ class _AppShellState extends State<AppShell> {
       final launch = remote?.launch;
       if (launch != null) {
         final viewer = remote?.viewer ?? launch.viewer;
-        final expected =
-            recent?.identity ??
-            _history.devices
-                .where((device) => recentTarget(device) == target)
-                .firstOrNull
-                ?.identity;
+        final expected = _deliveryIdentity(target, recent?.identity);
         if (batch.conflict == 'keep_both') {
           final borrowed = _files.quickDelivery(launch, viewer, expected);
           if (borrowed != null) return borrowed;
@@ -775,132 +796,6 @@ class _AppShellState extends State<AppShell> {
     return null;
   }
 
-  void _publishDeck() {
-    if (!mounted) return;
-    unawaited(WallWindow.updateDeck(_wall.deckSessions.map((s) => s.launch)));
-  }
-
-  void _updateExternalWall(int count, List<SessionWindowLaunch> targets) {
-    if (!mounted) return;
-    final viewers = {for (final launch in targets) launch.viewer};
-    for (final session in _wall.sessions.toList()) {
-      if (session.externalWall &&
-          !viewers.contains(session.viewer) &&
-          (!_joiningWall.contains(session.viewer) ||
-              count >= WallController.maxSessions)) {
-        _wall.externalClosed(session);
-      }
-    }
-    for (final launch in targets) {
-      final key = sessionTarget(launch.origin, launch.address, launch.port);
-      final session = _wall.sessionFor(key);
-      if (session == null) {
-        // A queued snapshot must not recreate a viewer that was already ended.
-        final status = widget.desktop?.preview.inspect(launch.viewer).status;
-        if (status == null ||
-            sessionError(status, byId: launch.origin != null) != null) {
-          unawaited(WallWindow.removeSession(launch.viewer));
-          continue;
-        }
-        _wall.add(launch, activate: false, external: true);
-      } else if (session.viewer == launch.viewer && !session.inWall) {
-        _wall.setWall(session, external: true);
-      }
-    }
-    _publishDeck();
-  }
-
-  void _endViewer(int viewer) {
-    final session = _wall.byViewer(viewer);
-    if (session == null) return;
-    _joiningWall.remove(viewer);
-    widget.desktop?.preview.forceDisconnect(viewer);
-    if (session.inDeck) unawaited(SessionWindow.removeTab(viewer));
-    if (session.externalWall) unawaited(WallWindow.removeSession(viewer));
-    _wall.forget(session);
-    _publishDeck();
-  }
-
-  Future<bool> _pinToWall(int viewer) async {
-    final session = _wall.byViewer(viewer);
-    if (session == null || !session.inDeck) return false;
-    return (await _openDeviceSession(
-      session,
-      DeviceConnectionMode.wall,
-    )).succeeded;
-  }
-
-  Future<bool> _joinWall(
-    SessionWindowLaunch launch, {
-    WindowConnection? source,
-    WallSession? existing,
-  }) async {
-    final preview = widget.desktop!.preview;
-    if (_joiningWall.contains(launch.viewer)) return false;
-    final session =
-        existing ?? _wall.add(launch, activate: false, inWall: false);
-    if (session == null) {
-      preview.release(launch.viewer);
-      return false;
-    }
-    if (existing != null && !preview.retain(launch.viewer)) return false;
-    // Reserve the tile before starting the engine. The deck can close while
-    // addSession is pending without dropping the wall's independent reference.
-    _joiningWall.add(launch.viewer);
-    final generation = _wallGeneration;
-    _wall.setWall(session, external: true);
-    final bool? added;
-    try {
-      added = await WallWindow.addSession(launch, inDeck: session.inDeck);
-    } finally {
-      if (generation == _wallGeneration) _joiningWall.remove(launch.viewer);
-    }
-    // A later wall can already be watching the same viewer by the time an
-    // old window replies. Only roll back the old request's unused reference.
-    if (generation != _wallGeneration) {
-      if (added != true) preview.release(launch.viewer);
-      return false;
-    }
-    if (added == true) {
-      if (mounted && _wall.byViewer(launch.viewer) == session) {
-        _publishDeck();
-        return true;
-      }
-      if (mounted) unawaited(WallWindow.removeSession(launch.viewer));
-      return false;
-    }
-    if (mounted &&
-        added == null &&
-        source == null &&
-        _wall.byViewer(launch.viewer) == session) {
-      _wall.setWall(session, external: false);
-      _wall.back();
-      _selectPage(WorkspaceDestination.wall, keepFocus: true);
-      return true;
-    }
-    preview.release(launch.viewer);
-    if (mounted) {
-      _wall.externalClosed(session);
-      if (existing == null) {
-        (source?.report ?? _notice)(
-          _wall.isFull ? '已打开 16 路会话，请先断开一项。' : '屏幕墙未接收该会话。',
-        );
-      }
-    }
-    return false;
-  }
-
-  Future<bool> _popOutFromWall(SessionWindowLaunch launch) async {
-    final session = _wall.byViewer(launch.viewer);
-    if (session == null ||
-        !session.externalWall ||
-        session.target !=
-            sessionTarget(launch.origin, launch.address, launch.port)) {
-      return false;
-    }
-    return _wall.popOut(session, launch: launch);
-  }
-
   Future<CompanionConnectResult> _reuseFileSession(
     SessionTarget target, {
     WindowConnection? source,
@@ -997,21 +892,10 @@ class _AppShellState extends State<AppShell> {
     if (result.succeeded) {
       await _saveConnectionGroup(target, group, _notice);
     } else {
-      _notice(
-        result == _SessionReuse.pending ? '正在打开屏幕墙，请稍后重试。' : '未能打开已有会话，请重试。',
-      );
+      _notice(result.issue);
     }
     // An existing session still owns its target when activation fails.
     return true;
-  }
-
-  Future<_SessionReuse> _reuseDesktopSession(
-    SessionTarget target,
-    DeviceConnectionMode mode,
-  ) async {
-    final session = _wall.sessionFor(target);
-    if (session == null) return _SessionReuse.absent;
-    return _openDeviceSession(session, mode);
   }
 
   static final _fileCapabilities =
@@ -1061,66 +945,26 @@ class _AppShellState extends State<AppShell> {
     );
   }
 
-  Future<_SessionReuse> _openDeviceSession(
-    WallSession session,
-    DeviceConnectionMode mode, {
-    int? tab,
-  }) async {
-    if (mode == DeviceConnectionMode.files) return _SessionReuse.failed;
-    if (mode == DeviceConnectionMode.wall) {
-      if (_joiningWall.contains(session.viewer)) {
-        return _SessionReuse.pending;
-      }
-      if (!session.inWall) {
-        final joined = await _joinWall(
-          session.windowLaunch(
-            workspace: _preferences,
-            theme: _appearance.value,
-          ),
-          existing: session,
-        );
-        return joined ? _SessionReuse.opened : _SessionReuse.failed;
-      }
-      if (session.externalWall) {
-        return await WallWindow.selectSession(session.viewer)
-            ? _SessionReuse.focused
-            : _SessionReuse.failed;
-      }
-      _wall.back();
-      if (!session.inDeck) _wall.select(session);
-      _selectPage(WorkspaceDestination.wall, keepFocus: true);
-      return _SessionReuse.focused;
-    }
-    if (session.inDeck) {
-      return await SessionWindow.focus(session.viewer)
-          ? _SessionReuse.focused
-          : _SessionReuse.failed;
-    }
-    if (session.localTile) session.poll(inspectHidden: true);
-    final launch = session.windowLaunch(
-      workspace: _preferences,
-      theme: _appearance.value,
-      paused: mode == DeviceConnectionMode.view && session.inWall ? true : null,
-    );
-    if (await _wall.popOut(session, tab: tab, launch: launch)) {
-      return _SessionReuse.opened;
-    }
-    if (!mounted || _wall.sessionFor(session.target) != session) {
-      return _SessionReuse.failed;
-    }
-    if (session.externalWall) {
-      return await WallWindow.selectSession(session.viewer)
-          ? _SessionReuse.focused
-          : _SessionReuse.failed;
-    }
-    if (!session.localTile) return _SessionReuse.failed;
-    if (mode == DeviceConnectionMode.view) session.setControlPaused(true);
-    _wall.focus(session);
-    _selectPage(WorkspaceDestination.wall, keepFocus: true);
-    return _SessionReuse.focused;
-  }
-
   Future<void> _quickConnectFromDeck(int tab) => _quickConnect(forDeck: tab);
+
+  String? _deliveryIdentity(SessionTarget target, String? identity) =>
+      identity ??
+      _history.devices
+          .where((device) => recentTarget(device) == target)
+          .firstOrNull
+          ?.identity;
+
+  int? _quickDeliveryViewer(RecentDevice device) {
+    final target = recentTarget(device);
+    final session = _wall.sessionFor(target);
+    if (session == null) return null;
+    final info = _files.quickDeliveryInfo(
+      session.launch,
+      session.viewer,
+      _deliveryIdentity(target, device.identity),
+    );
+    return info == null ? null : session.viewer;
+  }
 
   List<FileCenterDevice> _fileCenterDevices() {
     final nearby = {
@@ -1176,71 +1020,6 @@ class _AppShellState extends State<AppShell> {
     );
   }
 
-  Future<FileSession?> _connectFileAddress(
-    String text,
-    FileCenterBatch? batch,
-  ) async {
-    final validator = widget.validator;
-    if (validator == null) {
-      _notice('当前构建未加载远控核心。');
-      return null;
-    }
-    final value = text.trim();
-    final id = value.replaceAll(RegExp(r'\s+'), '');
-    final isId = RegExp(r'^\d{9}$').hasMatch(id);
-    final endpoint = LanTarget.fromInput(value, validator.defaultLanPort);
-    final isLan =
-        !isId && validator.checkLan(endpoint.address, endpoint.port) == null;
-    final origin = isId ? _host?.directoryOrigin : null;
-    final port = isLan ? int.parse(endpoint.port) : 0;
-    final address = isId ? id : endpoint.address;
-    final target = sessionTarget(origin, address, port);
-    final name = value.toLowerCase();
-    final matching = _fileCenterDevices()
-        .where((item) {
-          if (isId || isLan) return item.target == target;
-          final display = item.display;
-          return display.title.toLowerCase() == name ||
-              display.hostName?.toLowerCase() == name;
-        })
-        .take(2)
-        .toList();
-    if (matching.length > 1) {
-      _notice('有多台设备使用这个名称，请输入设备代码或局域网地址。');
-      return null;
-    }
-    final device = matching.firstOrNull?.device;
-    if (device != null) {
-      return _connect(
-        recent: device,
-        mode: DeviceConnectionMode.files,
-        openFileWindow: false,
-        batch: batch,
-      );
-    }
-    if (!isId && !isLan) {
-      _notice('请输入 9 位设备代码、已知电脑名、别名或局域网地址。');
-      return null;
-    }
-    if ((isId && origin != null && id == _host?.directoryDevice) ||
-        (isLan && endpoint.endpoint == _host?.endpoint)) {
-      _notice('请选择要接收文件的其他设备。');
-      return null;
-    }
-    return _connect(
-      input: (
-        lan: isLan,
-        address: address,
-        port: '$port',
-        code: '',
-        remember: null,
-      ),
-      mode: DeviceConnectionMode.files,
-      openFileWindow: false,
-      batch: batch,
-    );
-  }
-
   List<RecentDeviceChoice> _wallConnectDevices() {
     final saved = <SessionTarget, RecentDevice>{};
     for (final device in _history.devices) {
@@ -1270,11 +1049,7 @@ class _AppShellState extends State<AppShell> {
               _files.sessionFor(target) != null ||
               discovered
           ? true
-          : switch (_devicePresence(device)) {
-              '上次查询在线' => true,
-              '上次查询离线' => false,
-              _ => null,
-            },
+          : _devicePresence(device),
       inDeck: session?.inDeck == true,
       disabledReason: session?.inWall == true ? '已在屏幕墙' : null,
     );
@@ -1457,6 +1232,7 @@ class _AppShellState extends State<AppShell> {
         _host?.syncTransportEngine(_preferences.transportEngine);
         if (reloadProxy) {
           _host?.reloadDirectoryProxy();
+          _history.cancelChecks(clear: true);
           unawaited(_history.refresh());
         }
       }
@@ -1598,9 +1374,31 @@ class _AppShellState extends State<AppShell> {
     FocusManager.instance.primaryFocus?.unfocus();
     if (page != WorkspaceDestination.settings) _finishDirectoryRequest(false);
     if (page == WorkspaceDestination.transfer) _fileCenterVisited = true;
+    _history.cancelChecks();
     _location.value = page;
     _wall.show(page == WorkspaceDestination.wall);
     _trackVisibleDevices();
+  }
+
+  static bool _visible(AppLifecycleState? state) => switch (state) {
+    AppLifecycleState.hidden ||
+    AppLifecycleState.paused ||
+    AppLifecycleState.detached => false,
+    _ => true,
+  };
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final visible = _visible(state);
+    if (_presenceVisible == visible || !mounted) return;
+    _presenceVisible = visible;
+    if (visible) {
+      _trackVisibleDevices();
+      return;
+    }
+    _devicePresenceTimer?.cancel();
+    _devicePresenceTimer = null;
+    _history.cancelChecks();
   }
 
   void _trackVisibleDevices() {
@@ -1614,18 +1412,17 @@ class _AppShellState extends State<AppShell> {
       device.origin != null && device.origin == _host?.directoryOrigin;
 
   void _refreshVisibleDevices() {
+    if (!_presenceVisible) return;
     if (_showsDevices) {
       unawaited(_history.refresh());
       return;
     }
-    for (final device in _recent.where(_inCurrentDirectory)) {
-      unawaited(_history.checkPresence(device));
-    }
+    _history.refreshRecent(_recent.where(_inCurrentDirectory));
   }
 
   void _syncPresenceTimer() {
     final visible = _showsDevices ? _history.devices : _recent;
-    if (!visible.any(_inCurrentDirectory)) {
+    if (!_presenceVisible || !visible.any(_inCurrentDirectory)) {
       _devicePresenceTimer?.cancel();
       _devicePresenceTimer = null;
       return;
@@ -1781,7 +1578,7 @@ class _AppShellState extends State<AppShell> {
   }
 
   bool _isOpen(RecentDevice device) => _wall.contains(recentTarget(device));
-  String? _devicePresence(RecentDevice device) => _history.presence(device);
+  bool? _devicePresence(RecentDevice device) => _history.presence(device);
   bool? _deviceOnline(RecentDevice device, {bool? discovered}) {
     final target = recentTarget(device);
     if (_files.sessionFor(target) != null ||
@@ -1790,11 +1587,7 @@ class _AppShellState extends State<AppShell> {
             _discovery.devices.any((item) => item.target == target))) {
       return true;
     }
-    return switch (_devicePresence(device)) {
-      '上次查询在线' => true,
-      '上次查询离线' => false,
-      _ => null,
-    };
+    return _devicePresence(device);
   }
 
   bool get _online =>
@@ -1804,7 +1597,7 @@ class _AppShellState extends State<AppShell> {
       {
         for (final device in _discovery.devices) device.target,
         for (final device in _history.devices)
-          if (_isOpen(device) || _devicePresence(device) == '上次查询在线')
+          if (_isOpen(device) || _devicePresence(device) == true)
             recentTarget(device),
       }.length;
 
@@ -1814,6 +1607,16 @@ class _AppShellState extends State<AppShell> {
     HostController host when host.peer != null => '本机正在共享',
     HostController host when host.directoryStatus == 'online' =>
       '本机可被控 · ID 在线',
+    HostController host when host.needsEnrollment => '本机 ID 需要注册密钥',
+    HostController host when host.directoryStatus == 'revoked' => '设备已被撤销',
+    HostController host when host.directoryStatus == 'incompatible' =>
+      '请检查 ID 服务版本',
+    HostController host when host.directoryStatus == 'enrollment_limited' =>
+      'ID 注册受限，稍后重试',
+    HostController host when host.directoryStatus == 'enrollment_interrupted' =>
+      '正在确认 ID 注册结果',
+    HostController host when host.directoryStatus == 'directory_unavailable' =>
+      'ID 服务暂未就绪',
     HostController host when host.endpoint != null =>
       '本机可被控 · ${LanTarget.fromInput(host.endpoint!, host.settings.port).port}',
     HostController host when host.loading => '正在准备本机接收',
@@ -1940,7 +1743,8 @@ class _AppShellState extends State<AppShell> {
                         compact: compactSidebar(),
                         online: _online,
                         status: _status,
-                        identity: _host?.directoryDevice ?? _host?.endpoint,
+                        identity:
+                            _host?.shareableDirectoryDevice ?? _host?.endpoint,
                         receiverEnabled: _receiverEnabled,
                         onReceiverChanged: _canToggleReceiver
                             ? _toggleReceiver
@@ -2025,6 +1829,7 @@ class _AppShellState extends State<AppShell> {
                 canRequestFiles: _canRequestFiles,
                 onReceiverChanged: _changeReceiver,
                 onSettings: () => _settings(SettingsCategory.network),
+                onSecurity: () => _settings(SettingsCategory.security),
               ),
             ),
           ),
@@ -2041,6 +1846,7 @@ class _AppShellState extends State<AppShell> {
                   files: _files,
                   transfers: _transfers,
                   devices: _fileCenterDevices(),
+                  quickViewer: _quickDeliveryViewer,
                   active: _page == WorkspaceDestination.transfer,
                   connecting: _connecting.value,
                   connectDevice: (device, {required openWindow, batch}) =>
@@ -2050,7 +1856,9 @@ class _AppShellState extends State<AppShell> {
                         mode: DeviceConnectionMode.files,
                         openFileWindow: openWindow,
                       ),
-                  connectAddress: _connectFileAddress,
+                  validator: widget.validator,
+                  directoryOrigin: _host?.directoryOrigin,
+                  isLocalDevice: _host?.isLocalDevice,
                 ),
               ),
             ),
@@ -2067,6 +1875,7 @@ class _AppShellState extends State<AppShell> {
                 liveIdentities: _liveIdentities.value,
                 discovered: _discovery.devices,
                 presence: _devicePresence,
+                presenceDetail: _history.presenceDetail,
                 sessionFor: (device) => _wall.sessionFor(recentTarget(device)),
                 onExternalWall: (device) =>
                     _wall.sessionFor(recentTarget(device))?.externalWall ==
@@ -2111,8 +1920,11 @@ class _AppShellState extends State<AppShell> {
             ),
             WorkspaceDestination.feedback => ListenableBuilder(
               listenable: _feedbackUpdates,
-              builder: (context, _) =>
-                  FeedbackPage(host: _host, mediaReports: _wall.mediaReports),
+              builder: (context, _) => FeedbackPage(
+                host: _host,
+                mediaReports: _wall.mediaReports,
+                devices: _history,
+              ),
             ),
             WorkspaceDestination.wall => RemoteFileTransferScope(
               request: _requestLocalFiles,

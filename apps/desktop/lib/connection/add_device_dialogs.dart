@@ -108,11 +108,7 @@ List<RecentDeviceChoice> recentDeviceChoices(
               : null,
           online: opened.contains(recentTarget(device))
               ? true
-              : switch (history.presence(device)) {
-                  '上次查询在线' => true,
-                  '上次查询离线' => false,
-                  _ => null,
-                },
+              : history.presence(device),
         ),
   ];
 }

@@ -71,6 +71,7 @@ impl NativeLink {
                 sample.local_loss_rate_permille
             }),
             fec_recovered_shards: Some(sample.fec_recovered_shards),
+            reliable_unacked_ms: Some(sample.reliable_unacked_ms),
             dropped_frames: sample.video_frames_dropped.min(u64::from(u32::MAX)) as u32,
             retransmitted_packets: Some(sample.video_retransmits),
             target_bitrate_bps: sending.then_some(u64::from(sample.target_bps)),

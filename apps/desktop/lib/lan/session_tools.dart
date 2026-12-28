@@ -429,12 +429,15 @@ class SessionToolActions {
 
   bool get canSetVirtualDisplay =>
       session.displayAvailable &&
+      session.allows(CollaborationCapability.display) &&
       session.collaboration != null &&
       session.canControl &&
       session.info.canInput &&
       !session.switchingDisplay &&
       !session.info.mediaInterrupted &&
-      session.info.virtualDisplaySupported == true;
+      session.info.virtualDisplayStatus != 'denied' &&
+      (session.info.virtualDisplayActive != null ||
+          session.info.virtualDisplaySupported == true);
 
   Future<void> setVirtualDisplay(bool enabled) => _run((backend, viewer) async {
     if (!canSetVirtualDisplay ||

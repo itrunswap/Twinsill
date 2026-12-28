@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart' show ThemeMode, VoidCallback;
@@ -7,6 +8,8 @@ import '../connection/window_connection.dart';
 import '../devices/device_history.dart';
 import '../lan/session_window.dart';
 import '../settings/workspace_preferences.dart';
+
+typedef DeckTarget = ({int viewer, int? epoch});
 
 final class WallWindowLaunch {
   const WallWindowLaunch({
@@ -67,11 +70,12 @@ abstract final class WallWindow {
   static Future<bool?> addSession(
     SessionWindowLaunch session, {
     bool inDeck = false,
+    int? tabEpoch,
   }) async {
     try {
       return await _channel.invokeMethod<bool>(
             'addSession',
-            session.encode(inDeck: inDeck),
+            session.encode(inDeck: inDeck, tabEpoch: tabEpoch),
           ) ??
           false;
     } on MissingPluginException {
@@ -83,10 +87,21 @@ abstract final class WallWindow {
 
   static Future<bool> focusDeckTab(int viewer) =>
       _operation('focusDeckTab', viewer);
-  static Future<bool> updateDeck(Iterable<SessionWindowLaunch> tabs) =>
-      _operation('deckState', [
-        for (final tab in tabs) [tab.origin, tab.address, tab.port, tab.viewer],
-      ]);
+
+  // Return the state and drop the owner in one ordered message. A separate
+  // notification would let the wall send input between those two operations.
+  static int _deckRevision = 0;
+  static Future<bool> updateDeck(
+    Iterable<(SessionWindowLaunch, int?)> tabs, {
+    SessionTabReturn? returned,
+  }) => _operation('deckState', {
+    'revision': ++_deckRevision,
+    'tabs': [
+      for (final (tab, epoch) in tabs)
+        [tab.origin, tab.address, tab.port, tab.viewer, epoch],
+    ],
+    'returned': ?returned?.encode(),
+  });
 
   static Future<bool> close() => _operation('close');
   static Future<bool> ready() => _operation('wallReady');
@@ -108,6 +123,34 @@ abstract final class WallWindow {
 
   static Future<bool> selectSession(int viewer, {bool? viewOnly}) =>
       _operation('selectSession', {'viewer': viewer, 'viewOnly': ?viewOnly});
+  // Use the existing native forwarding path. A closed or outdated window
+  // cannot supply a current launch, so never reuse the initial addSession JSON.
+  static Future<SessionWindowLaunch?> snapshot(
+    int viewer, {
+    required bool viewOnly,
+  }) async {
+    try {
+      final data = await _channel
+          .invokeMethod<Object>('snapshotSession', {
+            'viewer': viewer,
+            'viewOnly': viewOnly,
+          })
+          .timeout(const Duration(seconds: 3));
+      if (data is String) return SessionWindowLaunch.decode(data);
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    } on TimeoutException {
+      return null;
+    } on FormatException {
+      return null;
+    } on TypeError {
+      return null;
+    }
+    return null;
+  }
+
   static Future<bool> removeSession(int viewer) =>
       _operation('removeSession', viewer);
 
@@ -130,15 +173,17 @@ abstract final class WallWindow {
   static void onEvents({
     ConnectionPrompt? prompt,
     bool Function(SessionWindowLaunch, bool)? addSession,
-    void Function(Map<SessionTarget, int>)? deckState,
+    void Function(Map<SessionTarget, DeckTarget>, SessionTabReturn?)? deckState,
     Future<bool> Function(bool exiting)? requestClose,
     Future<bool> Function(int, bool?)? selectSession,
+    SessionWindowLaunch? Function(int, bool)? snapshot,
     Future<void> Function(int)? removeSession,
     void Function(bool)? tabShowDeviceCode,
     void Function(WorkspacePreferences)? onImeSettings,
     void Function(bool)? onSavePasswords,
     void Function(bool)? fullscreenChanged,
   }) {
+    var deckRevision = 0;
     _channel.setMethodCallHandler(
       addSession == null
           ? null
@@ -152,21 +197,53 @@ abstract final class WallWindow {
                     SessionWindowLaunch.fromJson(data),
                     data['in_deck'] == true,
                   );
-                case ('deckState', final List tabs):
-                  final active = <SessionTarget, int>{};
+                case ('deckState', final Object state):
+                  final List tabs;
+                  final int nextRevision;
+                  SessionTabReturn? returned;
+                  if (state case {
+                    'revision': final int revision,
+                    'tabs': final List entries,
+                  }) {
+                    if (revision <= deckRevision) return false;
+                    nextRevision = revision;
+                    tabs = entries;
+                    returned = SessionTabReturn.decode(state['returned']);
+                  } else if (state is List && deckRevision == 0) {
+                    nextRevision = 0;
+                    tabs = state;
+                  } else {
+                    return false;
+                  }
+                  final active = <SessionTarget, DeckTarget>{};
                   for (final tab in tabs) {
                     if (tab case [
                       final String? origin,
                       final String address,
                       final int port,
                       final int viewer,
+                      ...final rest,
                     ]) {
-                      active[sessionTarget(origin, address, port)] = viewer;
+                      final epoch = rest.firstOrNull;
+                      if (rest.length > 1 || epoch is! int?) {
+                        return false;
+                      }
+                      active[sessionTarget(origin, address, port)] = (
+                        viewer: viewer,
+                        epoch: epoch,
+                      );
+                    } else {
+                      return false;
                     }
                   }
-                  deckState?.call(active);
+                  deckRevision = nextRevision;
+                  deckState?.call(active, returned);
                 case ('requestCloseWindow', _):
                   return requestClose?.call(call.arguments == true);
+                case ('snapshotSession', {'viewer': final int viewer}):
+                  return snapshot
+                      ?.call(viewer, call.arguments['viewOnly'] == true)
+                      ?.encode();
                 case ('selectSession', {'viewer': final int viewer}):
                   return selectSession?.call(
                     viewer,

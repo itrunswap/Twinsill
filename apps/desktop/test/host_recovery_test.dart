@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:twinsill_desktop/assist/assist_page.dart';
+import 'package:twinsill_desktop/assist/enrollment_dialog.dart';
 import 'package:twinsill_desktop/assist/mac_permission_panel.dart';
 import 'package:twinsill_desktop/connection/desktop_maintenance.dart';
 import 'package:twinsill_desktop/connection/desktop_settings.dart';
@@ -14,18 +15,41 @@ import 'package:twinsill_desktop/lan/host_controller.dart';
 import 'package:twinsill_desktop/lan/native_desktop.dart';
 import 'package:twinsill_desktop/lan/receiver_diagnostics.dart';
 import 'package:twinsill_desktop/settings/feedback_page.dart';
+import 'package:twinsill_desktop/settings/settings_page.dart';
+import 'package:twinsill_desktop/settings/workspace_preferences.dart';
+import 'package:twinsill_desktop/ui/components/nd_components.dart';
 import 'package:twinsill_desktop/ui/host_file_access_bar.dart';
 import 'package:twinsill_desktop/ui/theme/nd_theme.dart';
 
 class _Desktop extends Fake implements NativeDesktop {
   Map<String, Object?> settings = const DesktopSettings().toJson();
   final trusted = <Map<String, Object?>>[];
+  String? healthyDirectory;
+  bool reviewPending = false;
+  bool failDismiss = false;
+  final filePeerCodes = <String>[];
+  Future<void> Function(String)? writeFilePeer;
 
   @override
   bool get supportsDirectory => true;
 
   @override
   Future<Object?> local(Map<String, Object?> request) async {
+    if (request['operation'] == 'access_review_pending') return reviewPending;
+    if (request['operation'] == 'acknowledge_access_review') {
+      if (failDismiss) throw StateError('write failed');
+      reviewPending = false;
+      return null;
+    }
+    if (request['operation'] == 'set_file_transfer_peer') {
+      final code = request['code'] as String;
+      await writeFilePeer?.call(code);
+      filePeerCodes.add(code);
+      return null;
+    }
+    if (request['operation'] == 'directory_health') {
+      return request['origin'] == healthyDirectory ? 'ready' : 'unreachable';
+    }
     if (request['operation'] == 'trusted_devices') return trusted;
     if (request['operation'] == 'revoke_trusted_device') {
       trusted.removeWhere(
@@ -87,6 +111,10 @@ class _Receiver extends Fake implements Process {
   final applied = <Map<String, Object?>>[];
   final statusQueries = <int>[];
   final refreshed = <String>[];
+  int? directoryGeneration;
+  final enrollments = <Map<String, Object?>>[];
+  bool delayEnrollmentPresence = false;
+  void Function()? beforeEnrollmentReply;
   bool delaySave = false;
   Completer<MacPermissionStatus>? nextPermissionCheck;
 
@@ -141,6 +169,21 @@ class _Receiver extends Fake implements Process {
         'recording': permissions?.recording,
         'accessibility': permissions?.accessibility,
       });
+    } else if (command['command'] == 'enroll_directory') {
+      expect(command['request'], isA<int>());
+      enrollments.add(command);
+      beforeEnrollmentReply?.call();
+      emit({
+        'event': 'settings_result',
+        'request': command['request'],
+        'ok': true,
+      });
+      if (delayEnrollmentPresence) return;
+      emit({
+        'event': 'directory',
+        'generation': directoryGeneration,
+        'status': 'connecting',
+      });
     } else if (command['command'] == 'settings_status') {
       statusQueries.add(command['request'] as int);
     } else if (command['command'] == 'refresh_source') {
@@ -158,6 +201,7 @@ class _Receiver extends Fake implements Process {
         'event': 'settings_result',
         'request': config['request'],
         'settings': config['settings'],
+        'generation': directoryGeneration,
         'endpoint': '127.0.0.1:53980',
       });
     }
@@ -165,6 +209,200 @@ class _Receiver extends Fake implements Process {
 }
 
 void main() {
+  test(
+    'managed receiver excludes enrollment keys and preserves its environment',
+    () {
+      const parent = {
+        'NEXDESK_ENROLLMENT_KEY': 'directory-a-marker',
+        'NexDesk_Enrollment_Key': 'mixed-case-marker',
+        'PATH': '/bin',
+        'NEXDESK_DATA_DIR': 'test-data',
+      };
+      const expected = {'PATH': '/bin', 'NEXDESK_DATA_DIR': 'test-data'};
+      expect(HostController.managedEnvironment(parent), expected);
+      expect(HostController.managedEnvironment(expected), expected);
+      expect(HostController.managedEnvironment(const {}), isEmpty);
+    },
+  );
+
+  testWidgets('first-use review shows the current grants until acknowledged', (
+    tester,
+  ) async {
+    final desktop = _Desktop()..reviewPending = true;
+    final host = HostController.withReceiver(
+      desktop,
+      platform: 'windows',
+      startReceiver: () async => _Receiver(),
+    );
+    await host.initialize();
+    await tester.binding.setSurfaceSize(const Size(560, 520));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    var opened = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildNexDeskTheme(Brightness.light),
+        home: Scaffold(
+          body: ListenableBuilder(
+            listenable: host,
+            builder: (_, _) => AssistPage(
+              host: host,
+              validator: null,
+              connecting: false,
+              active: true,
+              onConnect: (_, _) async {},
+              onReceiverChanged: (_) async {},
+              onSettings: () {},
+              onSecurity: () => opened = true,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    for (final text in ['无需本机再次同意', '允许控制键鼠', '全部目录', '覆盖、改名和删除', '远程终端已关闭']) {
+      expect(find.textContaining(text), findsOneWidget);
+    }
+    await tester.tap(find.text('调整来访权限'));
+    expect(opened, isTrue);
+    expect(desktop.reviewPending, isTrue);
+    desktop.failDismiss = true;
+    expect(await host.acknowledgeAccessReview(), isFalse);
+    expect(host.showAccessReview, isTrue);
+    desktop.failDismiss = false;
+    expect(
+      await host.saveSettings(
+        const DesktopSettings(
+          approvalPolicy: ApprovalPolicy.trustedDevices,
+          permissions: DesktopPermissions(incoming: SessionPermissions.viewing),
+        ),
+      ),
+      isNull,
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('文件管理已关闭'), findsOneWidget);
+    expect(find.textContaining('不允许控制键鼠'), findsOneWidget);
+    expect(find.textContaining('全部目录'), findsNothing);
+    expect(find.textContaining('无需本机再次同意'), findsNothing);
+    final saved = desktop.settings;
+    await tester.tap(find.text('知道了'));
+    await tester.pumpAndSettle();
+    expect(find.text('调整来访权限'), findsNothing);
+    expect(desktop.reviewPending, isFalse);
+    expect(desktop.settings, saved);
+    await tester.pumpWidget(const SizedBox.shrink());
+    host.dispose();
+    await tester.pump();
+  });
+
+  for (final status in [
+    'enrollment_required',
+    'enrollment_invalid',
+    'enrollment_retry',
+  ]) {
+    testWidgets('enrollment acknowledgement consumes $status before presence', (
+      tester,
+    ) async {
+      const origin = 'https://a.test';
+      final receiver = _Receiver()
+        ..directoryGeneration = 1
+        ..delayEnrollmentPresence = true;
+      final host = HostController.withReceiver(
+        _Desktop(),
+        platform: 'windows',
+        defaultDirectory: origin,
+        startReceiver: () async => receiver,
+      );
+      await host.initialize();
+      await tester.pump();
+      void presence(String value) => receiver.emit({
+        'event': 'directory',
+        'status': value,
+        'origin': origin,
+        'generation': 1,
+      });
+      presence(status);
+      await tester.pump();
+      expect(host.shouldPromptEnrollment, isTrue);
+      var prompts = 0;
+      host.addListener(() {
+        if (host.shouldPromptEnrollment) prompts++;
+      });
+      final submitted = host.enrollDirectory(origin, 'first-marker');
+      expect(await host.enrollDirectory(origin, 'duplicate-marker'), isNotNull);
+      expect(await submitted, isNull);
+      expect(host.enrolling, isFalse);
+      expect(host.needsEnrollment, isFalse);
+      expect(host.shouldPromptEnrollment, isFalse);
+      expect(host.registrationIssue, isNull);
+      expect(host.directoryStatus, 'connecting');
+      presence('connecting');
+      await tester.pump();
+      expect(prompts, 0);
+      expect(receiver.enrollments.single['key'], 'first-marker');
+
+      // The next attempt can instead get its new challenge before the ACK.
+      presence(status);
+      await tester.pump();
+      receiver.beforeEnrollmentReply = () {
+        presence('connecting');
+        presence('enrollment_invalid');
+      };
+      expect(await host.enrollDirectory(origin, 'retry-marker'), isNull);
+      expect(host.directoryStatus, 'enrollment_invalid');
+      expect(host.registrationIssue, isNotNull);
+      expect(host.needsEnrollment, isTrue);
+      expect(receiver.enrollments, hasLength(2));
+      host.dispose();
+      await tester.pump();
+    });
+  }
+
+  testWidgets('changing directories discards a waiting enrollment', (
+    tester,
+  ) async {
+    const first = 'https://a.test';
+    const second = 'https://b.test';
+    final receiver = _Receiver()..directoryGeneration = 1;
+    final host = HostController.withReceiver(
+      _Desktop()..healthyDirectory = second,
+      platform: 'windows',
+      defaultDirectory: first,
+      startReceiver: () async => receiver,
+    );
+    await host.initialize();
+    await tester.pump();
+    expect(host.directoryStatus, 'connecting');
+    final pending = host.enrollDirectory(first, 'first-marker');
+    receiver.directoryGeneration = 2;
+    expect(
+      await host.saveSettings(
+        const DesktopSettings(useSelfHosted: true, directory: second),
+      ),
+      isNull,
+    );
+    expect(await pending, contains('已切换'));
+    expect(receiver.enrollments, isEmpty);
+    for (final (origin, generation) in [(first, 1), (second, 2)]) {
+      receiver.emit({
+        'event': 'directory',
+        'status': 'enrollment_required',
+        'origin': origin,
+        'generation': generation,
+      });
+      await tester.pump();
+      expect(host.needsEnrollment, generation == 2);
+    }
+    expect(await host.enrollDirectory(first, 'first-marker'), isNotNull);
+    expect(await host.enrollDirectory(second, 'second-marker'), isNull);
+    final sent = receiver.enrollments.single;
+    expect(sent['origin'], second);
+    expect(sent['generation'], 2);
+    expect(sent['key'], 'second-marker');
+    expect(jsonEncode(receiver.applied), isNot(contains('-marker')));
+    host.dispose();
+    await tester.pump();
+  });
+
   test('overlay addresses are eligible for manual LAN binding', () {
     for (final ip in [
       '100.64.0.1',
@@ -181,6 +419,463 @@ void main() {
       );
     }
   });
+
+  group('file peer publication', () {
+    const origin = 'https://directory.example.test';
+    const next = 'https://other.example.test';
+    const firstId = '012345678';
+    const nextId = '987654321';
+    late _Receiver receiver;
+    late _Desktop desktop;
+    late HostController host;
+
+    Future<void> start(
+      WidgetTester tester, {
+      String platform = 'windows',
+    }) async {
+      receiver = _Receiver()..directoryGeneration = 7;
+      desktop = _Desktop()..healthyDirectory = next;
+      host = HostController.withReceiver(
+        desktop,
+        platform: platform,
+        defaultDirectory: origin,
+        startReceiver: () async => receiver,
+        onFileTransfer: (_) {},
+      );
+      await host.initialize();
+      await tester.pump();
+    }
+
+    Future<void> status(WidgetTester tester, String state) async {
+      final current = receiver.directoryGeneration == 7;
+      receiver.emit({
+        'event': 'directory',
+        'status': state,
+        'generation': receiver.directoryGeneration,
+        'origin': current ? origin : next,
+        if (state == 'online') 'device': current ? firstId : nextId,
+      });
+      await tester.pump();
+    }
+
+    for (final platform in ['windows', 'macos']) {
+      testWidgets('$platform retries a failed clear after revocation', (
+        tester,
+      ) async {
+        await start(tester, platform: platform);
+        await status(tester, 'online');
+        expect(desktop.filePeerCodes.last, firstId);
+        final writes = <String>[];
+        desktop.writeFilePeer = (code) async {
+          writes.add(code);
+          if (writes.length == 1) throw LocalSettingsIssue('unavailable');
+        };
+        await status(tester, 'revoked');
+        expect(host.shareableDirectoryDevice, isNull);
+        await status(tester, 'revoked');
+        expect(writes, ['']);
+        await tester.pump(const Duration(seconds: 1));
+        expect(desktop.filePeerCodes.last, isEmpty);
+        await status(tester, 'revoked');
+        expect(writes, ['', '']);
+        host.dispose();
+      });
+    }
+
+    testWidgets('delayed old writes cannot overwrite a new directory', (
+      tester,
+    ) async {
+      await start(tester);
+      final gate = Completer<void>();
+      final requests = <String>[];
+      desktop.writeFilePeer = (code) async {
+        requests.add(code);
+        if (code == firstId) await gate.future;
+      };
+      await status(tester, 'online');
+      await status(tester, 'revoked');
+      receiver.directoryGeneration = 8;
+      expect(
+        await host.saveSettings(
+          const DesktopSettings(useSelfHosted: true, directory: next),
+        ),
+        isNull,
+      );
+      await status(tester, 'online');
+      expect(host.shareableDirectoryDevice, nextId);
+      gate.complete();
+      await tester.pump();
+      expect(requests, [firstId, nextId]);
+      expect(desktop.filePeerCodes.last, nextId);
+      host.dispose();
+    });
+
+    testWidgets('a retry never clears a replacement or outlives the host', (
+      tester,
+    ) async {
+      await start(tester);
+      await status(tester, 'online');
+      var clears = 0;
+      desktop.writeFilePeer = (code) async {
+        if (code.isEmpty) {
+          clears++;
+          throw LocalSettingsIssue('unavailable');
+        }
+      };
+      await status(tester, 'revoked');
+      receiver.directoryGeneration = 8;
+      await host.saveSettings(
+        const DesktopSettings(useSelfHosted: true, directory: next),
+      );
+      await status(tester, 'online');
+      await tester.pump(const Duration(seconds: 5));
+      expect(desktop.filePeerCodes.last, nextId);
+      expect(clears, 1);
+      await status(tester, 'revoked');
+      host.dispose();
+      await tester.pump(const Duration(seconds: 5));
+      expect(clears, 2);
+    });
+
+    for (final unsupported in [true, false]) {
+      testWidgets('bounds failures with unsupported=$unsupported', (
+        tester,
+      ) async {
+        await start(tester);
+        var attempts = 0;
+        desktop.writeFilePeer = (code) async {
+          attempts++;
+          throw LocalSettingsIssue(
+            unsupported ? 'invalid_request' : 'unavailable',
+          );
+        };
+        await status(tester, 'online');
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(const Duration(seconds: 1));
+        }
+        expect(attempts, unsupported ? 1 : 3);
+        expect(host.shareableDirectoryDevice, firstId);
+        host.dispose();
+      });
+    }
+  });
+
+  for (final platform in ['windows', 'macos']) {
+    testWidgets(
+      '$platform directory revocation retires all sharing until a new generation',
+      (tester) async {
+        const origin = 'https://directory.example.test';
+        const next = 'https://other.example.test';
+        final receiver = _Receiver()..directoryGeneration = 7;
+        final desktop = _Desktop()..healthyDirectory = next;
+        final host = HostController.withReceiver(
+          desktop,
+          platform: platform,
+          defaultDirectory: origin,
+          startReceiver: () async => receiver,
+          onFileTransfer: (_) {},
+        );
+        await host.initialize();
+        host.directoryCode = 'sample';
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildNexDeskTheme(Brightness.light),
+            home: Scaffold(
+              body: ListenableBuilder(
+                listenable: host,
+                builder: (_, _) => AssistPage(
+                  host: host,
+                  validator: null,
+                  connecting: false,
+                  active: true,
+                  onConnect: (_, _) async {},
+                  onReceiverChanged: (_) async {},
+                  onSettings: () {},
+                ),
+              ),
+            ),
+          ),
+        );
+        Future<void> status(
+          String value, {
+          int generation = 7,
+          String source = origin,
+          String? device,
+        }) async {
+          receiver.emit({
+            'event': 'directory',
+            'status': value,
+            'generation': generation,
+            'origin': source,
+            'device': device,
+          });
+          await tester.pumpAndSettle();
+        }
+
+        bool sharing() =>
+            tester
+                .widget<NdButton>(find.byKey(const ValueKey('assist-copy')))
+                .onPressed !=
+            null;
+        await status('online', device: '012345678');
+        expect(sharing(), isTrue);
+        expect(desktop.filePeerCodes.last, '012345678');
+        await status('offline');
+        expect(host.directoryDevice, '012345678');
+        expect(sharing(), isFalse);
+        expect(desktop.filePeerCodes.last, isEmpty);
+        await status('online', device: '012345678');
+        await status('revoked', generation: 6);
+        await status('revoked', source: next);
+        expect(sharing(), isTrue);
+        await status('revoked', device: '012345678');
+        await status('online', device: '012345678');
+        expect(host.directoryStatus, 'revoked');
+        expect(host.directoryDevice, isNull);
+        expect(host.shareableDirectoryDevice, isNull);
+        expect(sharing(), isFalse);
+        expect(desktop.filePeerCodes.last, isEmpty);
+        expect(host.endpoint, '127.0.0.1:53980');
+        receiver.directoryGeneration = 8;
+        expect(
+          await host.saveSettings(
+            const DesktopSettings(useSelfHosted: true, directory: next),
+          ),
+          isNull,
+        );
+        await status('online', device: '012345678');
+        expect(sharing(), isFalse);
+        await status(
+          'online',
+          source: next,
+          generation: 8,
+          device: '987654321',
+        );
+        expect(sharing(), isTrue);
+        expect(host.shareableDirectoryDevice, '987654321');
+        expect(desktop.filePeerCodes.last, '987654321');
+        await tester.pumpWidget(const SizedBox.shrink());
+        host.dispose();
+        await tester.pump();
+      },
+    );
+
+    testWidgets(
+      '$platform same-directory receiver replacement retires the old enrollment dialog',
+      (tester) async {
+        const origin = 'https://directory.example.test';
+        final receiver = _Receiver()..directoryGeneration = 7;
+        final host = HostController.withReceiver(
+          _Desktop(),
+          platform: platform,
+          defaultDirectory: origin,
+          startReceiver: () async => receiver,
+        );
+        await host.initialize();
+        final nav = GlobalKey<NavigatorState>();
+        await tester.pumpWidget(
+          MaterialApp(
+            navigatorKey: nav,
+            theme: buildNexDeskTheme(Brightness.light),
+            home: const Scaffold(),
+          ),
+        );
+        void require(int generation) => receiver.emit({
+          'event': 'directory',
+          'generation': generation,
+          'status': 'enrollment_required',
+          'origin': origin,
+        });
+        require(7);
+        await tester.pump();
+        unawaited(showEnrollmentDialog(nav.currentContext!, host));
+        await tester.pumpAndSettle();
+        final field = find.byKey(const ValueKey('directory-enrollment-key'));
+        await tester.enterText(field, 'unsent-marker');
+        receiver.directoryGeneration = 8;
+        expect(
+          await host.saveSettings(host.settings.withLanListener(port: 54002)),
+          isNull,
+        );
+        require(8);
+        await tester.pumpAndSettle();
+        expect(field, findsNothing);
+        expect(receiver.enrollments, isEmpty);
+        expect(host.needsEnrollment, isTrue);
+        host.dispose();
+        await tester.pump();
+      },
+    );
+
+    testWidgets(
+      '$platform registration prompts once, retries invalid key and never stores it',
+      (tester) async {
+        const origin = 'https://directory.example.test';
+        final receiver = _Receiver()..directoryGeneration = 7;
+        final desktop = _Desktop();
+        if (platform == 'macos') {
+          desktop.settings = const DesktopSettings(
+            useSelfHosted: true,
+            directory: origin,
+          ).toJson();
+        }
+        final host = HostController.withReceiver(
+          desktop,
+          platform: platform,
+          defaultDirectory: platform == 'windows'
+              ? origin
+              : 'https://default.example.test',
+          startReceiver: () async => receiver,
+        );
+        await host.initialize();
+        final nav = GlobalKey<NavigatorState>();
+        await tester.pumpWidget(
+          MaterialApp(
+            navigatorKey: nav,
+            theme: buildNexDeskTheme(Brightness.light),
+            home: Scaffold(
+              body: ListenableBuilder(
+                listenable: host,
+                builder: (_, _) => SettingsPage(
+                  category: SettingsCategory.network,
+                  onCategory: (_) {},
+                  host: host,
+                  preferences: const WorkspacePreferences(),
+                  saving: false,
+                  onSave: (_) async {},
+                  onReceiverChanged: (_) async {},
+                  onResetPresets: () {},
+                  onSaveProxy: (_, _) async => false,
+                  onTemporaryPassword: () {},
+                ),
+              ),
+            ),
+          ),
+        );
+        Future<void> status(String value, {int generation = 7}) async {
+          receiver.emit({
+            'event': 'directory',
+            'status': value,
+            'generation': generation,
+            'origin': origin,
+            if (value == 'online') 'device': '012345678',
+          });
+          await tester.pumpAndSettle();
+        }
+
+        for (final (state, message) in [
+          ('enrollment_limited', '注册名额'),
+          ('directory_unavailable', '暂未就绪'),
+          ('enrollment_interrupted', '不会自动重发'),
+        ]) {
+          await status(state);
+          expect(find.textContaining(message), findsOneWidget);
+          expect(host.shouldPromptEnrollment, isFalse);
+          expect(
+            await host.enrollDirectory(origin, 'not-submitted'),
+            contains(message),
+          );
+          expect(receiver.enrollments, isEmpty);
+        }
+        await status('enrollment_retry');
+        expect(find.textContaining('上次注册未完成'), findsOneWidget);
+        expect(host.shouldPromptEnrollment, isTrue);
+        await status('connecting');
+        await status('enrollment_required', generation: 6);
+        expect(host.shouldPromptEnrollment, isFalse);
+        await status('enrollment_required');
+        if (platform == 'macos') {
+          host.setPermissionGuideVisible(true);
+          expect(host.shouldPromptEnrollment, isFalse);
+          host.setPermissionGuideVisible(false);
+        }
+        expect(host.shouldPromptEnrollment, isTrue);
+        void open() =>
+            unawaited(showEnrollmentDialog(nav.currentContext!, host));
+        open();
+        open();
+        await tester.pumpAndSettle();
+        expect(find.text('注册这台设备'), findsOneWidget);
+        await tester.tap(find.text('稍后设置'));
+        await tester.pumpAndSettle();
+        await status('enrollment_required');
+        expect(host.shouldPromptEnrollment, isFalse);
+        expect(host.needsEnrollment, isTrue);
+        final input = find.byKey(const ValueKey('directory-enrollment-key'));
+        if (host.settings.useSelfHosted) {
+          const marker = '  optional-marker  ';
+          for (final key in ['  ', marker]) {
+            final edit = find.text('编辑地址');
+            await tester.ensureVisible(edit);
+            await tester.pumpAndSettle();
+            await tester.tap(edit);
+            await tester.pumpAndSettle();
+            await tester.enterText(input, key);
+            await tester.tap(find.text('确认'));
+            await tester.pumpAndSettle();
+          }
+          expect(receiver.enrollments.single['key'], marker);
+          expect(
+            jsonEncode(receiver.applied),
+            isNot(contains('optional-marker')),
+          );
+          await status('enrollment_required');
+        }
+        final manual = find.text('填写密钥');
+        await tester.ensureVisible(manual);
+        await tester.pumpAndSettle();
+        await tester.tap(manual);
+        await tester.pumpAndSettle();
+        expect(find.text('注册这台设备'), findsOneWidget);
+        expect(tester.widget<TextField>(input).obscureText, isTrue);
+        await tester.enterText(input, '   ');
+        await tester.tap(find.text('注册设备'));
+        await tester.pumpAndSettle();
+        expect(find.text('请输入注册密钥。'), findsOneWidget);
+        for (final key in ['wrong', '  correct  ']) {
+          await tester.enterText(input, key);
+          await tester.tap(find.text('注册设备'));
+          await tester.pumpAndSettle();
+          expect(tester.widget<TextField>(input).controller!.text, isEmpty);
+          expect(receiver.enrollments.last, containsPair('generation', 7));
+          expect(receiver.enrollments.last, containsPair('origin', origin));
+          expect(receiver.enrollments.last, containsPair('key', key));
+          if (key == 'wrong') {
+            await status('enrollment_invalid');
+            final invalid = find.text('注册密钥错误，请重新输入。');
+            expect(
+              find.descendant(of: find.byType(Dialog), matching: invalid),
+              findsOneWidget,
+            );
+            expect(
+              find.descendant(of: find.byType(SettingsPage), matching: invalid),
+              findsOneWidget,
+            );
+          }
+        }
+        await status('online');
+        expect(find.text('注册这台设备'), findsNothing);
+        expect(host.directoryDevice, '012345678');
+        expect(find.text('本机已注册，无需再次填写。'), findsOneWidget);
+        expect(host.shouldPromptEnrollment, isFalse);
+        expect(jsonEncode(host.settings.toJson()), isNot(contains('correct')));
+        expect(jsonEncode(receiver.applied), isNot(contains('correct')));
+        await host.enrollDirectory(origin, 'unused');
+        await status('revoked');
+        expect(host.directoryDevice, isNull);
+        expect(find.text('设备已被撤销，请联系管理员。'), findsOneWidget);
+        expect(host.shouldPromptEnrollment, isFalse);
+        expect(await host.enrollDirectory(origin, 'unused'), contains('撤销'));
+        expect(
+          receiver.enrollments,
+          hasLength(host.settings.useSelfHosted ? 3 : 2),
+        );
+        host.dispose();
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
 
   const neither = (recording: false, accessibility: false);
   const screenOnly = (recording: true, accessibility: false);

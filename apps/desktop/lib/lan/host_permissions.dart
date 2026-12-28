@@ -23,12 +23,7 @@ const _recordingNotApplied = '录屏权限仍未生效。请检查邻窗的系�
 
 // A newly started helper does not inherit the main process's cached TCC denial.
 Future<MacPermissionStatus> _probeFreshPermissions() async {
-  final result = await Process.run(
-    HostController._executable,
-    ['permissions', 'status'],
-    stdoutEncoding: utf8,
-    stderrEncoding: utf8,
-  ).timeout(const Duration(seconds: 6));
+  final result = await HostController._probeAgent(['permissions', 'status']);
   if (result.exitCode != 0) throw StateError('Permission helper unavailable');
   return _parsePermissions(jsonDecode(result.stdout as String));
 }

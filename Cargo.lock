@@ -2083,6 +2083,7 @@ dependencies = [
  "nexdesk-service",
  "nexdesk-session",
  "nexdesk-store",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

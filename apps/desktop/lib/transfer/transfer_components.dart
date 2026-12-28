@@ -198,6 +198,7 @@ class _QuickAddressCard extends StatelessWidget {
     required this.controller,
     required this.busy,
     required this.duplicate,
+    required this.issue,
     required this.onChanged,
     required this.onSubmitted,
     required this.onPaste,
@@ -205,6 +206,7 @@ class _QuickAddressCard extends StatelessWidget {
 
   final TextEditingController controller;
   final bool busy, duplicate;
+  final String? issue;
   final VoidCallback onChanged, onSubmitted, onPaste;
 
   @override
@@ -245,9 +247,13 @@ class _QuickAddressCard extends StatelessWidget {
             ),
           ),
           Text(
-            duplicate ? '已匹配下方勾选设备，发送时自动去重' : '支持与下方勾选的设备同时发送',
+            issue ?? (duplicate ? '已匹配下方勾选设备，发送时自动去重' : '支持与下方勾选的设备同时发送'),
             style: NdTextStyle.caption.copyWith(
-              color: duplicate ? p.accentText : p.textMuted,
+              color: issue != null
+                  ? p.dangerText
+                  : duplicate
+                  ? p.accentText
+                  : p.textMuted,
             ),
           ),
         ],

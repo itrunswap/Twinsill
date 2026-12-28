@@ -35,6 +35,7 @@ extension _WorkspaceCommands on _AppShellState {
     );
     if (!mounted) return;
     _paletteOpen = false;
+    if (!_showsDevices) _history.cancelChecks();
     _updateDiscovery();
     selected?.run();
   }
@@ -55,7 +56,7 @@ extension _WorkspaceCommands on _AppShellState {
       }
       for (final online in [true, false]) {
         for (final device in recent.values) {
-          final active = _isOpen(device) || _devicePresence(device) == '上次查询在线';
+          final active = _isOpen(device) || _devicePresence(device) == true;
           if (active == online && seen.add(recentTarget(device))) {
             devices.add(_deviceCommand(device, active ? '在线设备' : '近期设备'));
           }

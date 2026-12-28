@@ -103,6 +103,8 @@ pub struct TransportStats {
     pub keyframe_requests_received: u64,
     pub keyframe_requests_sent: u64,
     pub reliable_retransmits: u64,
+    /// Longest current wait for ACK progress, excluding unsent records.
+    pub reliable_unacked_ms: u32,
     pub input_redundant_packets: u64,
     pub min_rtt_us: u32,
     pub srtt_us: u32,

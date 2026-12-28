@@ -43,6 +43,12 @@ const FRAME_SPREAD: Duration = Duration::from_millis(6);
 const VIDEO_DATAGRAM_BYTES: usize = HEADER_LEN + TIMESTAMP_LEN + VIDEO_PAYLOAD + TAG_LEN;
 pub const MAX_INPUT_PAYLOAD: usize = MAX_PAYLOAD - 8;
 
+// Use the same monotonic clock for packet ages and sleep_until deadlines,
+// including when a test advances the runtime clock.
+fn io_now() -> Instant {
+    tokio::time::Instant::now().into_std()
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct EndpointConfig {
     pub initial_mbps: u8,
@@ -261,7 +267,7 @@ impl Endpoint {
                 rx: ReceiveWindow::default(),
             }
         });
-        let now = Instant::now();
+        let now = io_now();
         let controller = Controller::new(
             now,
             u32::from(config.initial_mbps) * 1_000_000,
@@ -314,6 +320,7 @@ impl Endpoint {
                 pending_datagram: None,
                 streams: stream_io,
                 bulk_cursor: 0,
+                last_bulk_repair: None,
                 stat_out,
                 stats: initial,
                 report_frame: false,
@@ -349,7 +356,7 @@ impl Endpoint {
         self.input_send
             .send(Some(Arc::new(TimedPayload {
                 data,
-                queued_at: Instant::now(),
+                queued_at: io_now(),
             })))
             .map_err(|_| Error::Closed)?;
         self.wake.notify_one();
@@ -367,7 +374,7 @@ impl Endpoint {
         self.audio_send
             .try_send(TimedPayload {
                 data,
-                queued_at: Instant::now(),
+                queued_at: io_now(),
             })
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => Error::QueueFull,
@@ -522,12 +529,12 @@ async fn encode_video(
         let (frame, pending) = tokio::select! {
             changed = stats.changed() => {
                 if changed.is_err() { return; }
-                policy.observe(stats.borrow_and_update().loss_rate_permille, Instant::now());
+                policy.observe(stats.borrow_and_update().loss_rate_permille, io_now());
                 continue;
             }
             frame = frames.recv() => match frame { Some(frame) => frame, None => return }
         };
-        let now = Instant::now();
+        let now = io_now();
         policy.observe(stats.borrow_and_update().loss_rate_permille, now);
         let k = frame.data.len().div_ceil(SHARD_PAYLOAD) as u16;
         let m = policy.shards(k, frame.flags.key_frame, low_latency_fec, now);
@@ -710,6 +717,7 @@ struct Actor {
     pending_datagram: Option<SealedDatagram>,
     streams: [StreamIo; StreamId::ALL.len()],
     bulk_cursor: usize,
+    last_bulk_repair: Option<Instant>,
     stat_out: watch::Sender<TransportStats>,
     stats: TransportStats,
     report_frame: bool,
@@ -738,7 +746,8 @@ impl Actor {
         });
         match &result {
             Err(Error::ReliableTimeout) => {
-                let reason = if self.last_packet.elapsed() >= ACK_TIMEOUT {
+                let age = io_now() - self.last_packet;
+                let reason = if age >= ACK_TIMEOUT {
                     "no authenticated peer packets"
                 } else {
                     "reliable stream ACKs stopped progressing"
@@ -747,7 +756,7 @@ impl Actor {
                     "actor_reliable_timeout",
                     format!(
                         "{reason}; last authenticated packet {} ms ago",
-                        self.last_packet.elapsed().as_millis()
+                        age.as_millis()
                     ),
                 );
             }
@@ -782,7 +791,7 @@ impl Actor {
                     Ok(size) => {
                         received += 1;
                         if let Ok(packet) = self.crypto.open(&mut read[..size]) {
-                            self.receive(packet, size, Instant::now());
+                            self.receive(packet, size, io_now());
                         }
                     }
                     Err(error) if error.kind() == ErrorKind::WouldBlock => break,
@@ -791,7 +800,7 @@ impl Actor {
                     Err(error) => return Err(error.into()),
                 }
             }
-            let now = Instant::now();
+            let now = io_now();
             if now - self.last_packet >= ACK_TIMEOUT
                 || StreamId::ALL
                     .into_iter()
@@ -984,6 +993,31 @@ impl Actor {
                 now,
             );
         }
+        // Pacing or congestion may keep bulk closed for longer than an ACK
+        // budget. Allow one already-sent gap through an idle feedback queue,
+        // behind input. Never promote new bytes or extend the ACK deadline.
+        if self.pending_datagram.is_none()
+            && self.mux.len(Priority::Feedback) == 0
+            && self
+                .last_bulk_repair
+                .is_none_or(|at| now - at >= Duration::from_millis(250))
+        {
+            let ids = &StreamId::ALL[2..];
+            for offset in 0..ids.len() {
+                let index = (self.bulk_cursor + offset) % ids.len();
+                let id = ids[index];
+                if let Some(seq) = self.streams[id as usize].tx.reserve_stalled_repair(now) {
+                    self.mux.remove(Priority::Bulk, |packet| {
+                        matches!(packet, Packet::Stream(stream, queued) if *stream == id && *queued == seq)
+                    });
+                    self.mux
+                        .push(Priority::Feedback, Packet::Stream(id, seq), now);
+                    self.last_bulk_repair = Some(now);
+                    self.bulk_cursor = (index + 1) % ids.len();
+                    break;
+                }
+            }
+        }
         if self.mux.len(Priority::Bulk) == 0 && self.controller.allow_bulk() {
             let ids = &StreamId::ALL[2..];
             for offset in 0..ids.len() {
@@ -1102,6 +1136,12 @@ impl Actor {
             self.stats.srtt_us = report.srtt_us;
             self.stats.min_rtt_us = report.min_rtt_us;
             self.stats.video_frames_dropped = self.reassembler.dropped;
+            self.stats.reliable_unacked_ms = self
+                .streams
+                .iter()
+                .map(|stream| stream.tx.unacked_for(now).as_millis() as u32)
+                .max()
+                .unwrap_or_default();
             self.stat_out.send_replace(self.stats);
         }
     }
@@ -1282,7 +1322,7 @@ impl Actor {
             mut packet,
             ..
         } = datagram;
-        let sent_at = Instant::now();
+        let sent_at = io_now();
         match &mut packet {
             Packet::Input {
                 payload, redundant, ..
@@ -1344,6 +1384,9 @@ impl Actor {
         Ok(true)
     }
 }
+
+#[cfg(test)]
+mod bulk_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1423,6 +1466,100 @@ mod tests {
         })
         .await
         .unwrap();
+        endpoint.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn paused_bulk_repairs_only_the_lost_head_and_resumes_after_recovery() {
+        let (peer_send, incoming) = mpsc::channel(16);
+        let (outgoing, mut peer_recv) = mpsc::channel(64);
+        let key = MasterKey::new([5; 32]);
+        let mut peer = SessionCrypto::new(key.clone(), 17, Role::Controller).unwrap();
+        let endpoint = Endpoint::connect_datagrams(
+            incoming,
+            outgoing,
+            key,
+            17,
+            Role::Host,
+            EndpointConfig::default(),
+        )
+        .unwrap();
+        let files = endpoint.open_stream(StreamId::Files).unwrap();
+        let controls = endpoint.open_stream(StreamId::ControlInput).unwrap();
+        files.send(vec![1]).await.unwrap();
+        let mut acknowledgements = [None; StreamId::ALL.len()];
+        let mut paused = false;
+        let mut lost_at = None;
+        let mut control_delivered = false;
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                let mut datagram = peer_recv.recv().await.unwrap();
+                let packet = peer.open(&mut datagram).unwrap();
+                if packet.header.kind != PacketType::ReliableStream {
+                    continue;
+                }
+                let (id, sequence, bytes) = reliable::segment(packet.payload).unwrap();
+                match (id, sequence) {
+                    (StreamId::Files, 1) if lost_at.is_none() => {
+                        lost_at = Some(Instant::now());
+                        paused = true;
+                    }
+                    (StreamId::ControlInput, 1) => {
+                        assert_eq!(bytes, [3]);
+                        control_delivered = true;
+                    }
+                    (StreamId::Files, 1) => {
+                        assert!(control_delivered);
+                        assert!(lost_at.unwrap().elapsed() >= Duration::from_millis(950));
+                        paused = false;
+                    }
+                    (StreamId::Files, 2) => {
+                        assert!(!paused);
+                        assert_eq!(bytes, [2]);
+                        break;
+                    }
+                    _ => panic!("unexpected stream or sequence"),
+                }
+                if !paused || id == StreamId::ControlInput {
+                    acknowledgements[id as usize] = Some(reliable::Ack {
+                        stream: id,
+                        through: sequence,
+                        mask: 0,
+                    });
+                }
+                let report = Feedback {
+                    report: Some(ReceiverReport {
+                        owd_gradient_ms: if paused { 1 } else { 0 },
+                        ..Default::default()
+                    }),
+                    acks: acknowledgements,
+                    ..Default::default()
+                };
+                let mut output = [0; MTU];
+                let len = peer
+                    .seal(
+                        PacketType::ControlFeedback,
+                        0,
+                        0,
+                        &report.encode(),
+                        &mut output,
+                    )
+                    .unwrap();
+                peer_send.send(output[..len].to_vec()).await.unwrap();
+                if paused && id == StreamId::Files {
+                    endpoint
+                        .subscribe_stats()
+                        .wait_for(|s| s.owd_gradient_ms == 1)
+                        .await
+                        .unwrap();
+                    files.send(vec![2]).await.unwrap();
+                    controls.send(vec![3]).await.unwrap();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!endpoint.is_closed());
         endpoint.close().await.unwrap();
     }
 

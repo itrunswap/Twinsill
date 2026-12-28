@@ -52,9 +52,9 @@ Future<void> main(List<String> arguments) async {
   final navigator = GlobalKey<NavigatorState>();
   final wall = WallController(native, onEnded: (_) {});
   final closed = <int>[];
-  SessionWindow.onClosed((viewer) {
-    closed.add(viewer);
-    wall.windowClosed(viewer);
+  SessionWindow.onClosed((tab) {
+    closed.add(tab.viewer);
+    wall.windowClosed(tab);
   });
   wall.show(true);
   runApp(

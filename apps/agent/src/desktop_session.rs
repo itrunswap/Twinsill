@@ -22,8 +22,9 @@ use nexdesk_session::{
     DesktopAnswer, DesktopOffer, FileTransferPeer,
     collaboration::{Capabilities, Problem},
     control::{
-        Action, ActionKind, ControlMessage, DesktopState, Display, EndReason, Grant, INPUT_SILENCE,
-        LEGACY_DESKTOP_DIMENSION, MAX_DESKTOP_DIMENSION, RECOVERY_GRACE, SessionSecurity,
+        Action, ActionKind, ControlMessage, DesktopState, Display, DisplayRate, EndReason, Grant,
+        INPUT_SILENCE, LEGACY_DESKTOP_DIMENSION, MAX_DESKTOP_DIMENSION, RECOVERY_GRACE,
+        SessionSecurity,
     },
     ice_options,
     native_ice::{NativeDiagnostics, PendingNative},
@@ -37,6 +38,7 @@ use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 mod input;
+mod sources;
 use input::{DispatchError, SessionInput, TextInput};
 
 use crate::{
@@ -1068,6 +1070,7 @@ async fn run(session: DesktopSession) {
         virtual_display_supported: Some(false),
         virtual_display_active: None,
         virtual_display_status: None,
+        display_mode_hint: capabilities.includes(Capabilities::DISPLAY).then_some(true),
         privacy_capabilities: Some(0),
         privacy_active: Some(0),
         power_actions: video_enabled.then_some(true),
@@ -1089,6 +1092,10 @@ async fn run(session: DesktopSession) {
     collaboration.quick = quick.clone();
     let mut cursor = peer.cursor.as_deref().cloned();
     let mut desktop = RemoteDesktop::new(target, input, can_switch_displays, dimension_limit);
+    if video_enabled {
+        let fps = peer.fps();
+        desktop.report_display_rate(fps, fps);
+    }
     if video_enabled && let Some(notice) = owner.input_notice(is_screen(target), input_restriction)
     {
         desktop.state.notice = notice.into();
@@ -1175,6 +1182,7 @@ async fn run(session: DesktopSession) {
                     match desktop.update(&peer, collaboration.display_busy()) {
                         Ok(Some(choice)) => collaboration.select(choice, "display_changed", &peer, &mut desktop),
                         Ok(None) => {}
+                        Err(()) if collaboration.recover_virtual(&peer,&mut desktop) => continue,
                         Err(()) => break (EndReason::CaptureUnavailable, false, "desktop capture unavailable"),
                     }
                 }
@@ -1287,8 +1295,11 @@ async fn run(session: DesktopSession) {
     }
     desktop.release();
     collaboration.cancel();
-    collaboration.restore().await;
     let _ = files_stop.send(true);
+    // Prevent an in-flight switch or a virtual display lease from starting
+    // another capture while resolution restoration is waiting for the driver.
+    peer.finish_capture().await;
+    collaboration.restore().await;
     if let Some(mut file_task) = file_task {
         // Let FileService retire visible transfers before the session ends.
         if tokio::time::timeout(Duration::from_millis(200), &mut file_task)
@@ -1307,7 +1318,6 @@ async fn run(session: DesktopSession) {
     if let Some(shell_task) = shell_task {
         let _ = tokio::time::timeout(Duration::from_secs(2), shell_task).await;
     }
-    peer.stop_capture();
     // Reconnecting sessions can acquire the display while this release is queued.
     drop(display_awake);
     // A failed attempt to reconnect leaves the original expiry in charge.
@@ -1432,132 +1442,6 @@ impl RemoteDesktop {
             input_suspended: false,
             changing_display: false,
             region: None,
-        }
-    }
-
-    fn update(&mut self, peer: &HostPeer, display_busy: bool) -> Result<Option<Choice>, ()> {
-        if self.changing_display {
-            return Ok(None);
-        }
-        if !display_busy && is_screen(self.target) {
-            if let Some(Ok(Ok(choices))) = self.enumeration.try_join_next()
-                && let Some(target) = self.refresh_displays(choices)?
-            {
-                return Ok(Some(target));
-            }
-            if self.enumeration.is_empty() && Instant::now() >= self.next_refresh {
-                self.next_refresh = Instant::now() + Duration::from_secs(2);
-                self.enumeration.spawn_blocking(display_choices);
-            }
-        }
-        let status = peer.status();
-        self.state.capture_zero_copy = status.zero_copy;
-        self.state.h264_profile_idc = status.h264_profile_idc;
-        self.state.hardware_encoding = if status.mf_software_fallback
-            || status.mf_native_software
-            || status.videotoolbox_software
-        {
-            Some(false)
-        } else {
-            (status.hardware_encoded > 0).then_some(true)
-        };
-        peer.refresh_quality(status);
-        if status.unavailable {
-            return Err(());
-        }
-        if status.submitted == 0 {
-            if status.paused {
-                self.selected_since = Instant::now();
-            } else if self.selected_since.elapsed() > CONNECT_TIME {
-                return Err(());
-            }
-        }
-        if let Some(capture) = status.region {
-            self.apply_region(capture);
-        }
-        self.privacy_backend = status.capture_backend.filter(|_| is_screen(self.target));
-        self.refresh_privacy();
-        Ok(None)
-    }
-
-    fn refresh_displays(&mut self, mut choices: Vec<Choice>) -> Result<Option<Choice>, ()> {
-        let CaptureTarget::Source { id, .. } = self.target else {
-            return Err(());
-        };
-        let selected = choices
-            .iter()
-            .find(|choice| {
-                if self.state.selected.is_empty() {
-                    choice.source_id == id
-                } else {
-                    choice.display.id == self.state.selected
-                }
-            })
-            .ok_or(())?;
-        self.state.selected.clone_from(&selected.display.id);
-        let next = (selected.source_id != id).then(|| selected.clone());
-        if !self.can_switch_displays {
-            choices.retain(|choice| choice.display.id == self.state.selected);
-        }
-        self.state.displays = choices
-            .iter()
-            .map(|choice| choice.display.clone())
-            .collect();
-        self.choices = choices;
-        Ok(next)
-    }
-
-    pub(crate) fn end_mode_change(&mut self, selected: Option<(Choice, &str)>, success: bool) {
-        self.changing_display = false;
-        if let Some((choice, notice)) = selected {
-            // A monitor refresh must not turn a blocked view into a session
-            // that appears eligible to request control.
-            let input_restricted = self.state.notice.starts_with("input_");
-            if success {
-                self.target = choice.target();
-                self.state.selected = choice.display.id;
-                if !input_restricted {
-                    self.state.notice = notice.into();
-                }
-            } else {
-                if !input_restricted {
-                    self.state.notice = "capture_unavailable".into();
-                }
-                self.next_refresh = Instant::now();
-            }
-        }
-    }
-
-    fn selection(&self, action: &Action) -> Option<Choice> {
-        if !self.can_switch_displays
-            || action.generation != self.state.generation
-            || action.display == self.state.selected
-        {
-            return None;
-        }
-        self.choices
-            .iter()
-            .find(|choice| choice.display.id == action.display)
-            .cloned()
-    }
-
-    pub(crate) fn lookup_monitor(&self, display: String) -> Option<MonitorLookup> {
-        let choice = self
-            .choices
-            .iter()
-            .find(|choice| choice.display.id == self.state.selected)?;
-        Some(MonitorLookup {
-            source: choice.source_id,
-            platform: choice.platform_id,
-            selected: self.state.selected == display,
-            display,
-        })
-    }
-
-    pub(crate) fn refresh_source(&self) -> RefreshSource {
-        RefreshSource {
-            display: self.lookup_monitor(self.state.selected.clone()),
-            capture: self.target,
         }
     }
 
@@ -2090,6 +1974,43 @@ mod recovery_tests {
             desktop.refresh_source().refresh_rate(),
             u16::try_from((mode.refresh_millihz + 500) / 1000).ok()
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn source_switch_requires_a_new_picture_before_input_resumes() {
+        let mut session = RemoteDesktop::new(
+            CaptureTarget::Pattern,
+            Some(NativeInput::open().unwrap()),
+            false,
+            4096,
+        );
+        let picture = CaptureRegion {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let region = Region {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        session.selected_since = Instant::now() - Duration::from_secs(1);
+        session.update_input_region(picture, Some(region));
+        assert!(session.can_input());
+        let old = session.state.generation;
+        session.begin_mode_change();
+        assert!(!session.has_picture() && !session.can_input());
+        assert!(session.take_text_input(old).is_err());
+        session.end_mode_change(None, true);
+        assert!(!session.can_input());
+        session.selected_since = Instant::now() - Duration::from_secs(1);
+        session.update_input_region(picture, Some(region));
+        assert!(session.has_picture() && session.can_input());
+        assert!(session.take_text_input(old).is_err());
+        assert_eq!(session.state.generation, old + 1);
     }
 
     #[cfg(target_os = "windows")]

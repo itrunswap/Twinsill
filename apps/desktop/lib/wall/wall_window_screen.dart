@@ -55,7 +55,7 @@ class _WallWindowScreenState extends State<WallWindowScreen> {
     onPopOut: WallWindow.popOutSession,
     onFocusDeck: WallWindow.focusDeckTab,
   );
-  final _deck = ValueNotifier(<SessionTarget, int>{});
+  final _deck = ValueNotifier(<SessionTarget, DeckTarget>{});
   List<int>? _reported;
   bool _confirming = false, _closing = false;
 
@@ -78,10 +78,23 @@ class _WallWindowScreenState extends State<WallWindowScreen> {
       addSession: _add,
       requestClose: _close,
       selectSession: _select,
-      deckState: (active) {
+      snapshot: _snapshot,
+      deckState: (active, returned) {
         _deck.value = active;
         for (final tile in _wall.tiles) {
-          _wall.setDeck(tile, active[tile.target] == tile.viewer);
+          final tab = active[tile.target];
+          if (tab?.viewer == tile.viewer) {
+            _wall.setDeck(tile, true, tabEpoch: tab?.epoch);
+          } else if (tile.inDeck) {
+            _wall.windowClosed(
+              returned != null &&
+                      returned.viewer == tile.viewer &&
+                      (returned.tabEpoch == null ||
+                          returned.tabEpoch == tile.tabEpoch)
+                  ? returned
+                  : SessionTabReturn(tile.viewer),
+            );
+          }
         }
       },
       removeSession: (viewer) async {
@@ -159,6 +172,7 @@ class _WallWindowScreenState extends State<WallWindowScreen> {
           deck: _deck.value.keys.toSet(),
         ),
       );
+      if (_adding == attempt) _history.cancelChecks();
       if (!mounted || selection == null || !active()) return;
       if (selection.recent.length >
           WallController.maxSessions - _wall.tiles.length) {
@@ -191,11 +205,25 @@ class _WallWindowScreenState extends State<WallWindowScreen> {
       return true;
     }
     if (_wall.isFull || _session(launch.viewer) != null) return false;
-    return _wall.add(
-          launch,
-          inDeck: inDeck || _deck.value[target] == launch.viewer,
-        ) !=
-        null;
+    final tab = _deck.value[target];
+    final shared = tab?.viewer == launch.viewer;
+    final session = _wall.add(launch, inDeck: inDeck || shared);
+    if (session != null && shared) session.tabEpoch = tab?.epoch;
+    return session != null;
+  }
+
+  SessionWindowLaunch? _snapshot(int viewer, bool viewOnly) {
+    final session = _session(viewer);
+    if (_closing || _confirming || session == null || session.inDeck) {
+      return null;
+    }
+    session.poll(inspectHidden: true);
+    if (!session.canHandOff) return null;
+    return session.windowLaunch(
+      paused: viewOnly ? true : null,
+      theme: _preferences.themeMode,
+      workspace: _preferences,
+    );
   }
 
   Future<bool> _select(int viewer, bool? viewOnly) async {

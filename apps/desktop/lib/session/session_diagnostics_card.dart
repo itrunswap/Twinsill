@@ -390,7 +390,7 @@ class _SessionDiagnosticsCardState extends State<SessionDiagnosticsCard> {
     final session = widget.session;
     final sender = _map(_remote['media']);
     final quality =
-        session?.appliedQuality ??
+        session?.effectiveQuality ??
         (info['quality'] is Map
             ? VideoQuality.fromJson(_map(info['quality']))
             : null);

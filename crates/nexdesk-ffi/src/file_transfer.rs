@@ -1042,6 +1042,7 @@ impl Files {
     }
 
     pub fn cancel_all(&self) {
+        let generation = history::generation();
         let mut records = Vec::new();
         if let Ok(jobs) = self.jobs.lock() {
             records.extend(jobs.values().filter_map(|job| {
@@ -1057,7 +1058,7 @@ impl Files {
             }));
         }
         if let Some(target) = &self.target {
-            persist_history(target.clone(), records);
+            persist_history(generation, target.clone(), records);
         }
     }
 
@@ -1300,10 +1301,11 @@ impl Files {
             .run()
             .await;
             // finish is the sole terminal transition, also for a queued cancellation.
+            let generation = history::generation();
             if let Some(record) = job.finish(result.err(), target.as_ref())
                 && let Some(target) = target
             {
-                persist_history(target, vec![record]);
+                persist_history(generation, target, vec![record]);
             }
             if let (Ok(true), Some(directory)) = (result, download_directory)
                 && job
@@ -1318,34 +1320,9 @@ impl Files {
     }
 }
 
-fn persist_history(target: Target, records: Vec<TransferHistoryRecord>) {
-    if records.is_empty() {
-        return;
-    }
-    let Ok(runtime) = Handle::try_current() else {
-        return;
-    };
-    // Keep SQLite off the connection loop. Blocking jobs finish even if the viewer runtime closes.
-    runtime.spawn_blocking(move || {
-        let Ok(store) = Store::open() else { return };
-        let label = target.history_device_label(&store, &records[0].device_id);
-        append_history(&store, records, label);
-    });
-}
-
-fn append_history(store: &Store, records: Vec<TransferHistoryRecord>, label: Option<String>) {
-    let label = label.filter(|label| !label.is_empty());
-    let mut changed = false;
-    for mut record in records {
-        if let Some(label) = &label {
-            record.device_label.clone_from(label);
-        }
-        changed |= store.append_transfer_history(&record).is_ok();
-    }
-    if changed {
-        notify_transfer_history();
-    }
-}
+mod history;
+use history::persist_history;
+pub(crate) use history::{clear_history, history_status};
 
 fn default_upload(page: &Page) -> Option<RelativePath> {
     if page.scope == Some(nexdesk_files::FileAccessScope::FullSystem) {
@@ -2602,47 +2579,7 @@ mod picked_path_tests {
 }
 
 #[cfg(test)]
-mod history_tests {
-    use super::*;
-
-    fn record(target: &Target) -> TransferHistoryRecord {
-        let device_id = target.history_device_id();
-        TransferHistoryRecord {
-            timestamp_secs: 1,
-            direction: "upload".into(),
-            file_name: "sample.bin".into(),
-            device_label: device_id.clone(),
-            device_id,
-            size_bytes: 1,
-            elapsed_secs: 0,
-            status: "complete".into(),
-            local_path: String::new(),
-            remote_path: String::new(),
-        }
-    }
-
-    #[test]
-    fn empty_saved_label_preserves_the_history_device_id() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let directory = tempfile::tempdir()?;
-        let store = Store::open_in(directory.path())?;
-        let target = Target::Lan("127.0.0.1:53980".parse()?);
-        append_history(&store, vec![record(&target)], Some(String::new()));
-        append_history(&store, vec![record(&target)], Some("书房电脑".into()));
-        let entries = store.list_transfer_history(None, 2)?;
-        assert_eq!(entries[0].record.device_label, "书房电脑");
-        assert_eq!(entries[1].record.device_label, entries[1].record.device_id);
-        Ok(())
-    }
-
-    #[test]
-    fn finishing_history_outside_tokio_does_not_panic() {
-        let target = Target::Lan("127.0.0.1:53980".parse().unwrap());
-        assert!(Handle::try_current().is_err());
-        persist_history(target.clone(), vec![record(&target)]);
-    }
-}
-
+mod contract_tests;
 #[cfg(test)]
 mod reliability_tests;
 

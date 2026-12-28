@@ -314,8 +314,14 @@ void main() {
             matching: inbox,
           ),
         );
-        final source = find.text(filename).first;
+        // Both panes contain the same name and finish listing independently.
+        // Wait for the actual conflict and drag only the local row.
+        final source = find.byKey(const ValueKey('file-row-false-$filename'));
         await _waitForWidget(tester, source);
+        await _waitForWidget(
+          tester,
+          find.byKey(const ValueKey('file-row-true-$filename')),
+        );
         final destination = tester.getCenter(find.text('被控端'));
         final origin = tester.getCenter(source);
         await tester.dragFrom(origin, destination - origin);

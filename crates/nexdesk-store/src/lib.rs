@@ -46,7 +46,7 @@ use zeroize::Zeroizing;
 const HOST_ACCOUNT: &str = "local-host-v2";
 const DIRECTORY_HOST_ACCOUNT: &str = "local-id-host-v1";
 const PROFILE_VERSION: u8 = 1;
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 6;
 
 // Keep successive connections to a profile ordered even when no Store is open
 // between callbacks. In-memory databases each get their own order book.
@@ -721,6 +721,17 @@ pub enum StoreError {
     Controller(#[from] nexdesk_session::controller::ControllerError),
 }
 
+impl StoreError {
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::Database(error) if matches!(error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)))
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        matches!(self, Self::Database(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ReadOnly))
+    }
+}
+
 #[derive(Serialize)]
 pub struct RecentDevice {
     pub endpoint: String,
@@ -934,6 +945,18 @@ impl Store {
             [],
             |row| row.get(0),
         )?;
+        // SQLite cannot widen a CHECK constraint in place. Rename only after
+        // removing the triggers, otherwise SQLite retargets them to the backup.
+        let rebuild_fps = db.table_exists(None, "video_fps_overrides")?;
+        if rebuild_fps {
+            db.execute_batch(
+                "DROP TRIGGER IF EXISTS clear_workspace_fps_on_update;
+                 DROP TRIGGER IF EXISTS clear_workspace_fps_on_insert;
+                 DROP TRIGGER IF EXISTS clear_desktop_fps_on_update;
+                 DROP TRIGGER IF EXISTS clear_desktop_fps_on_insert;
+                 ALTER TABLE video_fps_overrides RENAME TO previous_video_fps_overrides;",
+            )?;
+        }
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS lan_recent (
                 endpoint TEXT PRIMARY KEY, label TEXT NOT NULL, identity TEXT NOT NULL,
@@ -982,6 +1005,9 @@ impl Store {
              CREATE TABLE IF NOT EXISTS desktop_first_run (
                 id INTEGER PRIMARY KEY CHECK(id=1)
              );
+             CREATE TABLE IF NOT EXISTS desktop_access_review (
+                id INTEGER PRIMARY KEY CHECK(id=1)
+             );
              CREATE TABLE IF NOT EXISTS desktop_virtual_display (
                 id INTEGER PRIMARY KEY CHECK(id=1), allowed INTEGER NOT NULL CHECK(allowed IN (0,1))
              );
@@ -1019,12 +1045,22 @@ impl Store {
              CREATE TRIGGER IF NOT EXISTS clear_workspace_transport_on_insert
                 AFTER INSERT ON workspace_preferences
                 BEGIN DELETE FROM workspace_transport_policy WHERE id=NEW.id; END;
+             CREATE TABLE IF NOT EXISTS workspace_auto_virtual_display (
+                id INTEGER PRIMARY KEY CHECK (id=1)
+             );
+             CREATE TRIGGER IF NOT EXISTS clear_workspace_display_on_update
+                AFTER UPDATE ON workspace_preferences
+                BEGIN DELETE FROM workspace_auto_virtual_display WHERE id=NEW.id; END;
+             CREATE TRIGGER IF NOT EXISTS clear_workspace_display_on_insert
+                AFTER INSERT ON workspace_preferences
+                BEGIN DELETE FROM workspace_auto_virtual_display WHERE id=NEW.id; END;
              CREATE TABLE IF NOT EXISTS workspace_keyboard_preferences (
                 id INTEGER PRIMARY KEY CHECK (id=1), json TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS video_fps_overrides (
                 scope TEXT PRIMARY KEY CHECK (scope IN ('desktop','workspace')),
-                fps INTEGER NOT NULL CHECK (fps=0 OR (scope='desktop' AND fps BETWEEN 61 AND 240))
+                fps INTEGER NOT NULL CHECK (fps=0 OR (scope='workspace' AND fps=120)
+                    OR (scope='desktop' AND fps BETWEEN 61 AND 240))
              );
              CREATE TRIGGER IF NOT EXISTS clear_workspace_fps_on_update
                 AFTER UPDATE ON workspace_preferences
@@ -1094,6 +1130,12 @@ impl Store {
                 service TEXT NOT NULL, account TEXT NOT NULL, PRIMARY KEY(service, account)
              );",
         )?;
+        if rebuild_fps {
+            db.execute_batch(
+                "INSERT INTO video_fps_overrides SELECT scope,fps FROM previous_video_fps_overrides;
+                 DROP TABLE previous_video_fps_overrides;",
+            )?;
+        }
         for table in ["lan_recent", "id_recent"] {
             ensure_column(db, table, "mac_address", "TEXT")?;
             ensure_column(db, table, "mac_manual", "INTEGER NOT NULL DEFAULT 0")?;
@@ -1108,7 +1150,7 @@ impl Store {
             "INTEGER NOT NULL DEFAULT 0 CHECK (ask_version IN (0,1))",
         )?;
         preferences::initialize_file_access(db, fresh)?;
-        workspace::split_inline_keyboard_preferences(db)?;
+        workspace::split_inline_workspace_preferences(db)?;
         Ok(())
     }
 

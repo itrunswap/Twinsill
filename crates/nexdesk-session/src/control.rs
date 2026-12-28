@@ -139,6 +139,19 @@ pub struct DesktopState {
     #[prost(string, optional, tag = "16")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_name: Option<String>,
+    /// Hosts that track the active display report the effective capture cap
+    /// separately from both the user's request and measured decode FPS.
+    #[prost(message, optional, tag = "17")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_rate: Option<DisplayRate>,
+}
+
+#[derive(Clone, Copy, PartialEq, Message, Serialize)]
+pub struct DisplayRate {
+    #[prost(uint32, tag = "1")]
+    pub requested: u32,
+    #[prost(uint32, tag = "2")]
+    pub effective: u32,
 }
 
 #[derive(Clone, PartialEq, Message, Serialize)]
@@ -197,6 +210,10 @@ pub struct SessionSecurity {
     #[prost(string, optional, tag = "13")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mac_address: Option<String>,
+    /// Legacy hosts reject additional fields on the Modes request.
+    #[prost(bool, optional, tag = "14")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_mode_hint: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Enumeration, Serialize)]
@@ -350,6 +367,11 @@ mod tests {
         assert_eq!(state.capture_zero_copy, None);
         assert_eq!(state.h264_profile_idc, None);
         assert_eq!(state.security, None);
+        assert_eq!(state.display_rate, None);
+        state.display_rate = Some(DisplayRate {
+            requested: 120,
+            effective: 60,
+        });
         for lock_on_disconnect in [None, Some(false), Some(true)] {
             state.security = Some(Box::new(SessionSecurity {
                 lock_on_disconnect,
@@ -358,6 +380,7 @@ mod tests {
                 clipboard_sync: Some(true),
                 clipboard_media: Some(true),
                 clipboard_text_variant: Some(true),
+                display_mode_hint: Some(true),
                 ..SessionSecurity::default()
             }));
             let packet = ControlMessage::State(state.clone());
@@ -397,6 +420,7 @@ mod tests {
     fn wake_capability_and_address_are_optional_authenticated_fields() {
         let legacy = SessionSecurity::decode(&[0x30, 0x03][..]).unwrap();
         assert_eq!((legacy.wol_relay, legacy.mac_address), (None, None));
+        assert_eq!(legacy.display_mode_hint, None);
         let security = SessionSecurity {
             wol_relay: Some(true),
             mac_address: Some("02:00:00:00:00:01".into()),

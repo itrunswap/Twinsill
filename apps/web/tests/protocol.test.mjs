@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { checkReply } from "../src/replies.ts";
 import init, * as core from "../public/core/nexdesk_core.js";
 import {
+  RemoteSession,
   buildOffer,
   checkAnswer,
   checkTarget,
@@ -67,6 +69,7 @@ async function pair(
     assert.equal((options.body + url).includes(password), false);
     const reply = replies.shift();
     assert.notEqual(reply, undefined, "unexpected extra request");
+    if (reply instanceof Response) return reply;
     return typeof reply === "number"
       ? new Response("untrusted error", { status: reply })
       : Response.json(reply);
@@ -102,6 +105,18 @@ test("pairing uses the route version before starting and never guesses on a fail
       (e) => !e.message.includes("untrusted"),
     );
   }
+  await assert.rejects(pair(t, [503]), /连接服务暂不可用/);
+  await assert.rejects(pair(t, [route("a"), 503]), /转发连接请求/);
+  await assert.rejects(
+    pair(t, [
+      route("a"),
+      new Response(null, {
+        status: 503,
+        headers: { "x-nexdesk-route-issue": "registry-not-ready" },
+      }),
+    ]),
+    /目录尚未就绪/,
+  );
   await assert.rejects(pair(t, [route("a"), {}]), /验证版本/);
   await assert.rejects(
     pair(t, [route("a"), 400, { id: "b".repeat(43) }]),
@@ -283,4 +298,128 @@ test("signed offers keep desktop, inbox and file manager intents separate", () =
   assert.throws(() =>
     buildOffer(browse, origin, answer.sdp + "m=audio 9 UDP 124\r\n"),
   );
+});
+
+test("WASM display replies enforce limits and bind the requested screen and mode", () => {
+  const mode = { width: 8192, height: 4320, refresh_millihz: 500000 };
+  const display = "screen";
+  const expected = { display, mode };
+  const check = (kind, value) => {
+    const packet = core.decode_collaboration(
+      core.collaboration_packet(
+        1,
+        JSON.stringify({ Ok: value }),
+        new Uint8Array(),
+      ),
+    );
+    try {
+      return checkReply(
+        kind,
+        JSON.parse(packet.message()),
+        packet.bytes().length,
+        expected,
+      );
+    } finally {
+      packet.free();
+    }
+  };
+  const preview = { kind: "preview", token: 1, expires_ms: 15000, ...expected };
+  assert.deepEqual(check("apply", preview), preview);
+  check("confirm", { kind: "confirmed", ...expected });
+  check("modes", { kind: "modes", choices: [mode] });
+  check("rollback", {
+    kind: "restored",
+    current: { width: 320, height: 200, refresh_millihz: 0 },
+  });
+  for (const change of [
+    { width: 0 },
+    { width: 8193 },
+    { height: 199 },
+    { height: 4321 },
+    { refresh_millihz: 500001 },
+  ]) {
+    const invalid = { ...mode, ...change };
+    assert.throws(() => check("modes", { kind: "modes", choices: [invalid] }));
+    assert.throws(() =>
+      check("modes", { kind: "modes", choices: [], current: invalid }),
+    );
+    assert.throws(() =>
+      check("rollback", { kind: "restored", current: invalid }),
+    );
+    assert.throws(() =>
+      check("confirm", { kind: "confirmed", display, mode: invalid }),
+    );
+    assert.throws(() => check("apply", { ...preview, mode: invalid }));
+  }
+  for (const field of [
+    { token: 0 },
+    { expires_ms: 0 },
+    { expires_ms: 15001 },
+    { display: "" },
+    { display: "other" },
+    { mode: { ...mode, width: 800 } },
+  ]) {
+    assert.throws(() => check("apply", { ...preview, ...field }));
+  }
+  assert.throws(() =>
+    check("modes", { kind: "modes", choices: Array(129).fill(mode) }),
+  );
+  assert.throws(() =>
+    check("modes", { kind: "modes", display: "other", choices: [] }),
+  );
+});
+
+test("only the selected hint-capable display receives its bounded preference", (t) => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  let saved;
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      setItem: (key, value) => {
+        saved = [key, value];
+      },
+      getItem: (key) => (saved?.[0] === key ? saved[1] : null),
+    },
+  });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "localStorage", original);
+    else delete globalThis.localStorage;
+  });
+  const session = Object.assign(Object.create(RemoteSession.prototype), {
+    options: { device },
+    identity: "peer",
+  });
+  const mode = { width: 1920, height: 1080, refresh_millihz: 24000 };
+  const legacy = { kind: "modes", display: "A" };
+  assert.equal(session.rememberMode("A", mode), true);
+  assert.deepEqual(session.modesRequest("A"), legacy);
+  for (const hint of [undefined, false, true]) {
+    session.latest = { selected: "A", security: { display_mode_hint: hint } };
+    assert.deepEqual(
+      session.modesRequest("A"),
+      hint ? { ...legacy, preferred: mode } : legacy,
+    );
+    assert.deepEqual(session.modesRequest("B"), {
+      kind: "modes",
+      display: "B",
+    });
+  }
+  session.latest.selected = "B";
+  assert.deepEqual(session.modesRequest("A"), legacy);
+  session.latest.selected = "A";
+  saved[1] = JSON.stringify({
+    extra: "private",
+    refresh_millihz: 24000,
+    height: 1080,
+    width: 1920,
+  });
+  assert.deepEqual(session.modesRequest("A"), { ...legacy, preferred: mode });
+  assert.equal(session.rememberedMode("A", [mode]), mode);
+  assert.equal(session.rememberedMode("A", []), undefined);
+  assert.equal(session.rememberMode("A", { ...mode, width: 0 }), false);
+  for (const raw of ["{", "null", JSON.stringify({ ...mode, height: 99999 })]) {
+    saved[1] = raw;
+    assert.deepEqual(session.modesRequest("A"), legacy);
+    assert.equal(session.rememberedMode("A", [mode]), undefined);
+  }
 });

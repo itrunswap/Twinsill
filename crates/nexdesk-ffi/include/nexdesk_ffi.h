@@ -157,6 +157,8 @@ bool nexdesk_m1_copy_bgra(uint64_t id, uint32_t width, uint32_t height,
  * Status 20 means the local device authorization key could not be loaded or created.
  * Status 21 means the OS password store is unavailable. Status 22 requires a protocol upgrade.
  * Statuses 23 and 24 mean engine mismatch and WebRTC unavailable respectively.
+ * Statuses 56, 57 and 58 identify directory rate limiting, an unready registry
+ * and a temporary forwarding or host failure, respectively.
  * Statuses 52 and 53 identify explicit desktop denial and approval timeout.
  * Status 10 remains an ambiguous refusal when the peer provides no reason.
  * Statuses 25–36 identify Native UDP failures. Status 37 means engine settings are unavailable.

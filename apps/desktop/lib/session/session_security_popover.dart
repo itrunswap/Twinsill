@@ -216,12 +216,17 @@ class _SessionSecurityPopoverState extends State<SessionSecurityPopover> {
   Widget _virtualDisplay(SessionToolActions tools) {
     final info = _session.info;
     final status = info.virtualDisplayStatus;
-    final missing = status == 'missing_driver';
+    final active = info.virtualDisplayActive != null;
+    final needsDriver =
+        status == 'missing_driver' ||
+        status == 'unsupported' && info.remoteOs == 'Windows';
     final message = switch (status) {
+      'denied' => '被控端未允许或当前会话无控制权',
+      _ when active && info.virtualDisplaySupported != true =>
+        '虚拟屏幕已开启，驱动状态待确认',
       'missing_driver' => '未检测到虚拟显示驱动',
       'checking' => '正在检测显示驱动…',
-      'denied' => '被控端未允许或当前会话无控制权',
-      'unsupported' when info.remoteOs == 'Windows' => '无法验证驱动或没有可用的空闲输出',
+      'unsupported' when info.remoteOs == 'Windows' => '驱动不兼容、签名未验证或没有空闲输出',
       'unsupported' => '被控系统暂不支持虚拟屏幕',
       _ when info.virtualDisplaySupported == null => '被控端未声明虚拟屏幕能力',
       _ when !tools.canSetVirtualDisplay => '等待被控端就绪并启用键鼠控制',
@@ -237,7 +242,7 @@ class _SessionSecurityPopoverState extends State<SessionSecurityPopover> {
           NdSwitch(
             key: const ValueKey('session-virtual-display'),
             label: '虚拟屏幕',
-            value: info.virtualDisplayActive != null,
+            value: active,
             onChanged: !tools.canSetVirtualDisplay || _settingVirtual
                 ? null
                 : (enabled) async {
@@ -263,8 +268,7 @@ class _SessionSecurityPopoverState extends State<SessionSecurityPopover> {
                 color: context.nd.textSecondary,
               ),
             ),
-            if (missing ||
-                status == 'unsupported' && info.remoteOs == 'Windows')
+            if (!active && needsDriver)
               NdButton(
                 variant: NdButtonVariant.secondary,
                 size: NdButtonSize.sm,

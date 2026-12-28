@@ -67,7 +67,7 @@ Widget _page({
   WallSession? session,
   bool Function(RecentDevice)? onExternalWall,
   bool Function(RecentDevice)? fileConnected,
-  String? Function(RecentDevice)? presence,
+  bool? Function(RecentDevice)? presence,
   VoidCallback? onAdd,
   void Function(RecentDevice, DeviceConnectionMode)? onConnect,
   void Function(RecentDevice, RecentAction)? onAction,
@@ -88,8 +88,7 @@ Widget _page({
         host: host,
         devices: devices ?? [_office, _saved],
         discovered: const [_nearby],
-        presence:
-            presence ?? (device) => device == _office ? '上次查询在线' : '上次查询离线',
+        presence: presence ?? (device) => device == _office,
         sessionFor: (device) => device == _office ? session : null,
         onExternalWall: onExternalWall,
         fileConnected: fileConnected,
@@ -528,6 +527,24 @@ void _workbenchTests() {
       expect(clipboard, ['471572429', '471572429\nAb12Cd']);
       host.directoryStatus = 'offline';
       await tester.pumpWidget(page());
+      expect(tester.widget<NdButton>(_button('复制邀请信息')).onPressed, isNull);
+      host
+        ..directoryStatus = 'revoked'
+        ..endpoint = '192.168.1.9:53980'
+        ..code = 'LAN123';
+      await tester.pumpWidget(page());
+      expect(_within(_banner, find.text('471 572 429')), findsNothing);
+      expect(_within(_banner, find.textContaining('局域网地址')), findsOneWidget);
+      await _tap(tester, find.byTooltip('复制局域网地址'));
+      await _tap(tester, _button('复制邀请信息'));
+      expect(clipboard.skip(2), [
+        '192.168.1.9:53980',
+        '192.168.1.9:53980\nLAN123',
+      ]);
+      host
+        ..directoryStatus = 'offline'
+        ..endpoint = null;
+      await tester.pumpWidget(page());
       for (final filter in ['online', 'lan']) {
         await _tap(tester, find.byKey(ValueKey('devices-filter-$filter')));
         expect(_within(_banner, find.text('正在访问本机')), findsOneWidget);
@@ -611,11 +628,7 @@ void _workbenchTests() {
         List<RecentDevice>? devices,
         bool online = true,
         DevicesLayout layout = DevicesLayout.list,
-      }) => _page(
-        layout: layout,
-        devices: devices,
-        presence: (_) => online ? '上次查询在线' : '上次查询离线',
-      );
+      }) => _page(layout: layout, devices: devices, presence: (_) => online);
       await tester.pumpWidget(page());
       await _tap(tester, find.byKey(const ValueKey('devices-filter-online')));
       await _tap(tester, find.text(_office.label));
@@ -804,9 +817,7 @@ void main() {
     await _tap(tester, _button('唤醒'));
     expect(action, RecentAction.wake);
     expect(find.text(device.macAddress!), findsOneWidget);
-    await tester.pumpWidget(
-      _page(devices: [device], presence: (_) => '上次查询在线'),
-    );
+    await tester.pumpWidget(_page(devices: [device], presence: (_) => true));
     await tester.pumpAndSettle();
     expect(_button('唤醒'), findsNothing);
   });

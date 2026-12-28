@@ -60,6 +60,7 @@ class MenuDesktopFixture extends Fake implements NativeDesktop {
          powerActionsSupported: powerActionsSupported,
          selected: 'first',
          generation: 1,
+         connectionAttempt: 1,
          sourceWidth: 1920,
          sourceHeight: 1080,
          displays: const [
@@ -264,6 +265,9 @@ class MenuCollaborationFixture extends Fake implements NativeCollaboration {
       pendingRollback;
   Completer<VideoQuality>? pendingQuality;
   bool remembered = false;
+  bool failVirtual = false;
+  int busyModes = 0;
+  PhysicalDisplayMode? savedMode;
   @override
   ToolbarState toolbarState(int viewer) => (grant: grant, volume: volume);
   @override
@@ -316,6 +320,7 @@ class MenuCollaborationFixture extends Fake implements NativeCollaboration {
       case 'create_virtual_display':
       case 'remove_virtual_display':
         virtualRequests.add((kind, fields));
+        if (failVirtual) throw const CollaborationIssue('busy');
         return const {
           'ok': {'kind': 'ok'},
         };
@@ -345,7 +350,12 @@ class MenuCollaborationFixture extends Fake implements NativeCollaboration {
           },
         };
       case 'modes':
+        if (busyModes > 0) {
+          busyModes--;
+          throw const CollaborationIssue('busy');
+        }
         return {
+          'remembered': ?savedMode?.toJson(),
           'ok': {
             'current': slowMode.toJson(),
             'choices': [

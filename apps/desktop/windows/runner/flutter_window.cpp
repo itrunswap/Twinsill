@@ -562,7 +562,8 @@ void FlutterWindow::RegisterWallChannel() {
           wall_window_->SendDeckCall(method, copy(), std::move(result));
           return;
         }
-      } else if (method == "selectSession" || method == "removeSession" ||
+      } else if (method == "selectSession" || method == "snapshotSession" ||
+                 method == "removeSession" ||
                  method == "deckState" || method == "close") {
         if (!wall_window_ || !wall_window_->GetHandle() || wall_window_->closing_wall_) {
           result->Success(Value(false));
@@ -721,7 +722,7 @@ void FlutterWindow::RegisterSessionChannel() {
         return;
       }
     } else if (home_ && method == "tabClosed") {
-      success = EndTab(SessionId(call.arguments()));
+      success = EndTab(call.arguments());
     } else if (home_ && method == "quickConnect") {
       const auto* target = call.arguments()
           ? std::get_if<flutter::EncodableList>(call.arguments()) : nullptr;
@@ -884,7 +885,11 @@ bool FlutterWindow::SendDeckCall(
   return true;
 }
 
-bool FlutterWindow::EndTab(int64_t id) {
+bool FlutterWindow::EndTab(const flutter::EncodableValue* arguments) {
+  const auto* state = !file_deck_ && arguments
+      ? std::get_if<flutter::EncodableList>(arguments) : nullptr;
+  const auto id = state && state->size() == 2
+      ? SessionId(&state->front()) : SessionId(arguments);
   if (!deck_tabs_.count(id)) return false;
   // Reply while the engine is alive. A new tab can arrive before destruction.
   const HWND handle = GetHandle();
@@ -892,16 +897,17 @@ bool FlutterWindow::EndTab(int64_t id) {
     return false;
   }
   deck_tabs_.erase(id);
-  NotifyTabEnded(id);
+  NotifyTabEnded(id, arguments);
   return true;
 }
 
-void FlutterWindow::NotifyTabEnded(int64_t id) {
+void FlutterWindow::NotifyTabEnded(int64_t id, const flutter::EncodableValue* state) {
   if (!home_) return;
   auto* channel = file_deck_ ? home_->file_channel_.get() : home_->session_channel_.get();
   if (!channel) return;
   using Value = flutter::EncodableValue;
-  channel->InvokeMethod("closed", std::make_unique<Value>(id));
+  channel->InvokeMethod("closed", state ? std::make_unique<Value>(*state)
+                                       : std::make_unique<Value>(id));
 }
 
 bool FlutterWindow::ConfigureTray(bool enabled) {

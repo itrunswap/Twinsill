@@ -286,6 +286,7 @@ class SessionWindows {
     gint64 id;
     FlMethodChannel* channel;
     bool ready = false;
+    std::unique_ptr<FlValue, decltype(&fl_value_unref)> returned{nullptr, fl_value_unref};
   };
 
   static void SendSetting(Child* child, const char* name, FlValue* value) {
@@ -295,11 +296,20 @@ class SessionWindows {
 
   bool UpdateSetting(const char* name, FlValue* settings) {
     const bool ime = g_strcmp0(name, "imeSettings") == 0;
-    const auto type = ime ? FL_VALUE_TYPE_MAP : FL_VALUE_TYPE_BOOL;
-    if (!settings || fl_value_get_type(settings) != type) return false;
+    const bool theme = g_strcmp0(name, "themeMode") == 0;
+    if (theme) {
+      const auto* mode = bounded_string(settings, 6);
+      if (!mode || (g_strcmp0(mode, "system") != 0 && g_strcmp0(mode, "light") != 0 &&
+                    g_strcmp0(mode, "dark") != 0)) {
+        return false;
+      }
+    } else {
+      const auto type = ime ? FL_VALUE_TYPE_MAP : FL_VALUE_TYPE_BOOL;
+      if (!settings || fl_value_get_type(settings) != type) return false;
+    }
     // Method call arguments are borrowed. Keep only the latest settings for
     // windows still loading their Dart handler and windows opened later.
-    auto& cached = ime ? ime_settings_ : save_passwords_;
+    auto& cached = theme ? theme_mode_ : (ime ? ime_settings_ : save_passwords_);
     cached.reset(fl_value_ref(settings));
     for (const auto& entry : windows_) {
       auto* child = static_cast<Child*>(
@@ -382,7 +392,8 @@ class SessionWindows {
       auto* child = static_cast<Child*>(
           g_object_get_data(G_OBJECT(window->second), "nexdesk-session-child"));
       Forward(child->channel, call, fl_value_get_list_value(args, 2));
-    } else if (g_strcmp0(name, "imeSettings") == 0 || g_strcmp0(name, "savePasswords") == 0) {
+    } else if (g_strcmp0(name, "imeSettings") == 0 || g_strcmp0(name, "savePasswords") == 0 ||
+               g_strcmp0(name, "themeMode") == 0) {
       respond(call, self->UpdateSetting(name, args));
     } else if (g_strcmp0(name, "removeTab") == 0) {
       // The home engine has already force-disconnected this viewer.
@@ -406,6 +417,7 @@ class SessionWindows {
         child->ready = true;
         SendSetting(child, "imeSettings", child->owner->ime_settings_.get());
         SendSetting(child, "savePasswords", child->owner->save_passwords_.get());
+        SendSetting(child, "themeMode", child->owner->theme_mode_.get());
       }
       respond(call, true);
       return;
@@ -448,6 +460,17 @@ class SessionWindows {
       fl_method_call_respond_not_implemented(call, nullptr);
       return;
     }
+    // CloseLater destroys the standalone view after this method returns.
+    // Keep the borrowed state alive until the owner receives ChildClosed.
+    auto* args = fl_method_call_get_args(call);
+    if (args && fl_value_get_type(args) == FL_VALUE_TYPE_LIST) {
+      if (fl_value_get_length(args) != 2 ||
+          session_id(fl_value_get_list_value(args, 0)) != child->id) {
+        respond(call, false);
+        return;
+      }
+      child->returned.reset(fl_value_ref(args));
+    }
     respond(call, true);
     CloseLater(GTK_WIDGET(data));
   }
@@ -476,8 +499,9 @@ class SessionWindows {
     owner->windows_.erase(child->id);
     if (!owner->closing_) {
       g_autoptr(FlValue) id = fl_value_new_int(child->id);
-      fl_method_channel_invoke_method(owner->channel_, "closed", id,
-                                      nullptr, nullptr, nullptr);
+      fl_method_channel_invoke_method(
+          owner->channel_, "closed", child->returned ? child->returned.get() : id,
+          nullptr, nullptr, nullptr);
     }
   }
 
@@ -491,6 +515,7 @@ class SessionWindows {
   FlMethodChannel* channel_;
   std::unique_ptr<FlValue, decltype(&fl_value_unref)> ime_settings_{nullptr, fl_value_unref};
   std::unique_ptr<FlValue, decltype(&fl_value_unref)> save_passwords_{nullptr, fl_value_unref};
+  std::unique_ptr<FlValue, decltype(&fl_value_unref)> theme_mode_{nullptr, fl_value_unref};
   std::map<gint64, GtkWindow*> windows_;
   bool closing_ = false;
 };

@@ -103,13 +103,31 @@ function chord(key: string): number[] {
     : [...usages, usage].map((value) => 0x70000 + value);
 }
 
-function launch(origin: string, device: string, control: boolean): Bridge {
+type Engine = "auto" | "native" | "webrtc";
+
+export function bridgeArgs(
+  origin: string,
+  device: string,
+  control: boolean,
+  engine: Engine,
+) {
+  const args = ["bridge", origin, device];
+  if (control) args.push("--control");
+  if (engine !== "auto") args.push("--engine", engine);
+  return args;
+}
+
+function launch(
+  origin: string,
+  device: string,
+  control: boolean,
+  engine: Engine,
+): Bridge {
   const executable =
     process.env.TWINSILL_CLI ??
     process.env.NEXDESK_CLI ??
     (process.platform === "win32" ? "twinsill-cli.exe" : "twinsill-cli");
-  const args = ["bridge", origin, device];
-  if (control) args.push("--control");
+  const args = bridgeArgs(origin, device, control, engine);
   const env = Object.fromEntries(
     environment.map((name) => [name, process.env[name]]),
   );
@@ -144,6 +162,7 @@ export class DesktopComponent {
     private readonly device: string,
     private readonly control: boolean,
     private readonly done: (result: string) => void,
+    private readonly engine: Engine = "auto",
   ) {}
 
   get focused() {
@@ -157,7 +176,7 @@ export class DesktopComponent {
   private start() {
     this.mode = "waiting";
     this.status = "正在连接设备";
-    const child = launch(this.origin, this.device, this.control);
+    const child = launch(this.origin, this.device, this.control, this.engine);
     this.child = child;
     child.stdin.on("error", () => this.finish("终端连接进程已关闭。"));
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
@@ -453,8 +472,13 @@ export default function twinsill(pi: ExtensionAPI) {
   pi.on("session_shutdown", () => active?.finish("会话已关闭。"));
   const connect: Parameters<ExtensionAPI["registerCommand"]>[1] = {
     description: "通过本地 Twinsill CLI 查看和控制远程桌面",
-    handler: async (_args, ctx) => {
+    handler: async (args, ctx) => {
       if (!ctx.hasUI || ctx.mode !== "tui" || active) return;
+      const engine = args.trim() || "auto";
+      if (engine !== "auto" && engine !== "native" && engine !== "webrtc") {
+        ctx.ui.notify("可用传输方式为 auto、native、webrtc。", "warning");
+        return;
+      }
       const origin = await ctx.ui.input(
         "自托管目录地址",
         "https://desk.example.org",
@@ -473,6 +497,7 @@ export default function twinsill(pi: ExtensionAPI) {
               device,
               mode === "键鼠控制",
               done,
+              engine,
             );
             return active;
           },

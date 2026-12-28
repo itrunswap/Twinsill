@@ -508,6 +508,38 @@ final class TransferCenter extends ChangeNotifier {
     return task;
   }
 
+  bool _uploadPending(int viewer, String file, List<String> folder) =>
+      tasksFor(viewer).any(
+        (task) =>
+            !task.terminal &&
+            task.uploadPath == file &&
+            listEquals(task.destination, folder) &&
+            task.quickBatch?.authorized() != false,
+      );
+
+  // A null viewer needs a dedicated consent and cannot share any prior job.
+  // This is an estimate only. uploadPaths validates the final batch atomically.
+  ({int added, int available}) planUploads(
+    Iterable<String> paths,
+    Iterable<int?> viewers,
+  ) {
+    final files = paths.toSet();
+    final seen = <int>{};
+    final available = maxJobs - _activeUploads;
+    var added = 0;
+    if (files.isEmpty) return (added: 0, available: available);
+    for (final viewer in viewers) {
+      if (viewer == null) {
+        added += files.length;
+      } else if (seen.add(viewer)) {
+        added += files
+            .where((file) => !_uploadPending(viewer, file, const []))
+            .length;
+      }
+    }
+    return (added: added, available: available);
+  }
+
   void uploadPaths(
     Iterable<String> paths,
     Iterable<TransferTarget> targets, {
@@ -542,13 +574,7 @@ final class TransferCenter extends ChangeNotifier {
     final added = [
       for (final target in peers.values)
         for (final file in files)
-          if (!tasksFor(target.viewer).any(
-            (task) =>
-                !task.terminal &&
-                task.uploadPath == file &&
-                task.quickBatch?.authorized() != false &&
-                listEquals(task.destination, folder),
-          ))
+          if (!_uploadPending(target.viewer, file, folder))
             TransferTask._(
               target,
               _epoch(target.viewer),

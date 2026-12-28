@@ -5,6 +5,51 @@ import 'package:twinsill_desktop/lan/native_collaboration.dart';
 import 'package:twinsill_desktop/transfer/transfer_center.dart';
 
 void main() {
+  testWidgets('capacity counts only new paths on reusable authorized viewers', (
+    tester,
+  ) async {
+    final center = TransferCenter.withTransport(
+      (_, _) async => {
+        'ok': {'task': 1},
+      },
+      (_) => const {},
+    );
+    addTearDown(center.dispose);
+    final targets = [
+      for (var i = 1; i <= 5; i++) (viewer: i, label: 'device $i'),
+    ];
+    center.setSessions(center, targets);
+    var allowed = true;
+    center.uploadPaths(['/a'], [targets.first], authorized: () => allowed);
+    expect(center.planUploads(['/a', '/a', '/b'], [1, 1, null, null]), (
+      added: 5,
+      available: 127,
+    ));
+    allowed = false;
+    expect(center.planUploads(['/a', '/b'], [1]), (added: 2, available: 127));
+    final paths = List.generate(32, (i) => '/batch/$i');
+    expect(center.planUploads(paths, [null, null, null]), (
+      added: 96,
+      available: 127,
+    ));
+    center.uploadPaths(paths, targets.take(3));
+    // Another sender used the advertised capacity during approval.
+    expect(center.planUploads(paths, [null]), (added: 32, available: 31));
+    expect(
+      () => center.uploadPaths(paths, [targets.last]),
+      throwsA(
+        isA<CollaborationIssue>().having(
+          (error) => error.code,
+          'code',
+          'limit',
+        ),
+      ),
+    );
+    expect(center.tasksFor(targets.last.viewer), isEmpty);
+    center.setSessions(center, const []);
+    await tester.pump();
+  });
+
   testWidgets(
     'pane path confirmations preserve unrelated names and explicit center policy',
     (tester) async {

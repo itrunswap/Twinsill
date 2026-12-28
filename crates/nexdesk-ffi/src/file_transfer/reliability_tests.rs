@@ -43,10 +43,14 @@ struct Fixture {
 
 impl Fixture {
     async fn new(v2: bool) -> Result<Self, FileError> {
+        Self::with_target(v2, None).await
+    }
+
+    async fn with_target(v2: bool, target: Option<Target>) -> Result<Self, FileError> {
         let local = tempfile::tempdir()?;
         let remote = tempfile::tempdir()?;
         let root = Root::open(remote.path())?;
-        let (context, _commands) = Context::new(None);
+        let (context, _commands) = Context::new(target);
         let (pipe, peer) = pair(PIPELINE_DEPTH);
         context.set_test_file_profile(
             pipe,
@@ -188,6 +192,32 @@ impl Fixture {
             self.respond(packet).await?;
         }
     }
+}
+
+pub(super) async fn verify_upload_after_history(
+    target: Target,
+    wait_for_history: impl FnOnce() -> TestResult,
+) -> TestResult {
+    let mut f = Fixture::with_target(true, Some(target.clone())).await?;
+    fs::write(f.local.path().join("published.txt"), b"published")?;
+    let id = f.start(Direction::Upload, &["published.txt"])?;
+    f.drive(id, Phase::Complete).await?;
+    wait_for_history()?;
+
+    // A late failure or session teardown must not republish the terminal job.
+    let files = &f.context.files;
+    let job = files.jobs.lock().unwrap()[&id].clone();
+    assert!(job.finish(Some(FileError::Io), Some(&target)).is_none());
+    files.cancel_all();
+    let status = &files.snapshot()[0];
+    assert_eq!(status.phase, Phase::Complete);
+    assert_eq!(status.error, None);
+    assert_eq!(status.verified_files, 1);
+    assert_eq!(
+        fs::read(f.remote.path().join("published.txt"))?,
+        b"published"
+    );
+    Ok(())
 }
 
 #[tokio::test]

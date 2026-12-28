@@ -4,7 +4,11 @@ use std::{
     io,
     net::IpAddr,
     path::Path,
-    sync::{Mutex, RwLock},
+    sync::{
+        Mutex, RwLock,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use super::HEARTBEAT;
@@ -19,11 +23,13 @@ const NEW_DEVICES_PER_HOUR: u32 = 10;
 pub(crate) struct Registry {
     database: Mutex<Connection>,
     cache: RwLock<DeviceCache>,
+    refresh_failures: AtomicU64,
 }
 
 struct DeviceCache {
     version: i64,
-    checked: std::time::Instant,
+    checked: Instant,
+    checked_at: SystemTime,
     // Keep active IDs too so a revoked row pruned between polls stays denied.
     revoked: HashMap<DeviceId, bool>,
 }
@@ -39,7 +45,8 @@ impl DeviceCache {
         Ok(Self {
             version,
             revoked,
-            checked: std::time::Instant::now(),
+            checked: Instant::now(),
+            checked_at: SystemTime::now(),
         })
     }
 
@@ -48,9 +55,19 @@ impl DeviceCache {
     }
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct Readiness {
+    pub ok: bool,
+    pub protocol: u16,
+    cache_age_ms: Option<u128>,
+    last_refresh_unix_ms: Option<u128>,
+    refresh_failures: u64,
+}
+
 pub(crate) enum Enrollment {
     Registered(DeviceId),
     Denied,
+    KeyRequired,
     Limited,
 }
 
@@ -87,6 +104,7 @@ impl Registry {
         Ok(Self {
             database: Mutex::new(database),
             cache: RwLock::new(cache),
+            refresh_failures: AtomicU64::new(0),
         })
     }
 
@@ -125,23 +143,28 @@ impl Registry {
         }
         let size: u32 =
             transaction.query_row("SELECT COUNT(*) FROM device", [], |row| row.get(0))?;
-        if !can_enroll || size >= 10_000 {
-            return Ok(Enrollment::Denied);
+        if size >= 10_000 {
+            return Ok(Enrollment::Limited);
         }
         // Charge only new identities, atomically with insertion, even across restarts.
         let source = rate_limit_key(source).to_string();
-        transaction.execute(
-            "DELETE FROM enrollment_log WHERE created_at <= unixepoch()-3600",
-            [],
-        )?;
+        // Return the quota even on the keyless retry after a lost reply.
+        // Do not request a new one-shot key until a slot is available.
         let recent: u32 = transaction.query_row(
-            "SELECT COUNT(*) FROM enrollment_log WHERE source=?1",
+            "SELECT COUNT(*) FROM enrollment_log WHERE source=?1 AND created_at > unixepoch()-3600",
             [&source],
             |row| row.get(0),
         )?;
         if recent >= NEW_DEVICES_PER_HOUR {
             return Ok(Enrollment::Limited);
         }
+        if !can_enroll {
+            return Ok(Enrollment::KeyRequired);
+        }
+        transaction.execute(
+            "DELETE FROM enrollment_log WHERE created_at <= unixepoch()-3600",
+            [],
+        )?;
         let random = SystemRandom::new();
         for _ in 0..16 {
             let mut bytes = [0; 8];
@@ -175,6 +198,34 @@ impl Registry {
         Ok(Enrollment::Registered(device))
     }
 
+    pub fn ready(&self) -> bool {
+        self.cache
+            .read()
+            .is_ok_and(|value| value.checked.elapsed() < HEARTBEAT)
+    }
+
+    #[cfg(test)]
+    pub fn expire(&self) {
+        self.cache.write().unwrap().checked -= HEARTBEAT;
+    }
+
+    pub fn readiness(&self) -> Readiness {
+        // Avoid the SQLite mutex. A blocked refresh must itself make the
+        // readiness check fail once the heartbeat budget expires.
+        let cache = self.cache.read().ok();
+        let age = cache.as_ref().map(|value| value.checked.elapsed());
+        Readiness {
+            ok: age.is_some_and(|value| value < HEARTBEAT),
+            protocol: nexdesk_directory::PROTOCOL_VERSION,
+            cache_age_ms: age.map(|value| value.as_millis()),
+            last_refresh_unix_ms: cache
+                .as_ref()
+                .and_then(|value| value.checked_at.duration_since(UNIX_EPOCH).ok())
+                .map(|value| value.as_millis()),
+            refresh_failures: self.refresh_failures.load(Relaxed),
+        }
+    }
+
     pub fn allowed(&self, device: &DeviceId) -> io::Result<bool> {
         let cache = self
             .cache
@@ -189,6 +240,12 @@ impl Registry {
     // SQLite changes data_version only for commits made by another connection.
     // Serialize reloads with local writes, but never hold the cache lock over SQL.
     pub fn refresh(&self) -> Result<()> {
+        self.refresh_cache().inspect_err(|_| {
+            self.refresh_failures.fetch_add(1, Relaxed);
+        })
+    }
+
+    fn refresh_cache(&self) -> Result<()> {
         let database = self
             .database
             .lock()
@@ -200,7 +257,8 @@ impl Registry {
                 .write()
                 .map_err(|_| io::Error::other("cache unavailable"))?;
             if cache.version == version {
-                cache.checked = std::time::Instant::now();
+                cache.checked = Instant::now();
+                cache.checked_at = SystemTime::now();
                 return Ok(());
             }
         }
@@ -286,6 +344,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn enrollment_is_only_required_for_new_devices() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let registry = Registry::open(&tmp.path().join("registry.db"))?;
+        let ip = "127.0.0.1".parse()?;
+        assert!(matches!(
+            registry.register("key", "pin", false, ip)?,
+            Enrollment::KeyRequired
+        ));
+        let Enrollment::Registered(id) = registry.register("key", "pin", true, ip)? else {
+            panic!("registration failed")
+        };
+        assert!(
+            matches!(registry.register("key", "pin", false, ip)?, Enrollment::Registered(known) if known == id)
+        );
+        assert!(matches!(
+            registry.register("key", "different", true, ip)?,
+            Enrollment::Denied
+        ));
+        registry.revoke(&id)?;
+        for valid in [false, true] {
+            assert!(matches!(
+                registry.register("key", "pin", valid, ip)?,
+                Enrollment::Denied
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn heartbeat_tracks_admin_commits_and_pruned_ids_without_sql() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("registry.db");
@@ -323,6 +410,41 @@ mod tests {
     }
 
     #[test]
+    fn failed_refresh_keeps_the_last_success_only_until_expiration() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("registry.db");
+        let registry = Registry::open(&path)?;
+        let source = "127.0.0.1".parse()?;
+        let Enrollment::Registered(device) = registry.register("key", "pin", true, source)? else {
+            panic!("registration failed")
+        };
+        let original = registry.readiness();
+        assert!(original.ok && original.last_refresh_unix_ms.is_some());
+        let admin = Connection::open(&path)?;
+        admin.execute(
+            "INSERT INTO device (id, registration_key, fingerprint) VALUES ('bad', 'bad', 'bad')",
+            [],
+        )?;
+        assert!(registry.refresh().is_err());
+        assert!(registry.allowed(&device)?);
+        registry.expire();
+        assert!(registry.refresh().is_err());
+        let stale = registry.readiness();
+        assert!(!stale.ok && !registry.ready());
+        assert_eq!(stale.refresh_failures, 2);
+        assert!(stale.cache_age_ms.unwrap() >= HEARTBEAT.as_millis());
+        assert_eq!(stale.last_refresh_unix_ms, original.last_refresh_unix_ms);
+        assert!(registry.allowed(&device).is_err());
+        admin.execute("DELETE FROM device WHERE id='bad'", [])?;
+        registry.refresh()?;
+        assert!(registry.ready() && registry.allowed(&device)?);
+        assert!(
+            matches!(registry.register("key", "pin", false, source)?, Enrollment::Registered(same) if same == device)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn enrollment_budget_survives_restart_and_exempts_reconnects() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("registry.db");
@@ -342,6 +464,10 @@ mod tests {
             Enrollment::Limited
         ));
         assert!(matches!(
+            registry.register("extra", "pin", false, ip)?,
+            Enrollment::Limited
+        ));
+        assert!(matches!(
             registry.register("1", "pin", false, ip)?,
             Enrollment::Registered(_)
         ));
@@ -354,6 +480,10 @@ mod tests {
             .lock()
             .unwrap()
             .execute("UPDATE enrollment_log SET created_at=unixepoch()-3600", [])?;
+        assert!(matches!(
+            registry.register("extra", "pin", false, ip)?,
+            Enrollment::KeyRequired
+        ));
         assert!(matches!(
             registry.register("extra", "pin", true, ip)?,
             Enrollment::Registered(_)

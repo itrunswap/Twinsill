@@ -115,6 +115,23 @@ const recoveryStageLabels = {
 
 /// Construct an export from known fields only. Native inspection also contains
 /// identities and file-transfer details and must never be retained verbatim.
+String? _failureStage(String code) => switch (code) {
+  'local_gather_failed' => 'ice_gather',
+  'ice_failed' => 'ice_connect',
+  'ice_receive_closed' || 'ice_send_closed' => 'ice_transport',
+  'actor_reliable_timeout' || 'actor_io' || 'actor_failed' => 'transport',
+  'first_frame_no_packets' ||
+  'first_frame_incomplete' ||
+  'first_frame_rejected' ||
+  'first_frame_needs_keyframe' ||
+  'first_frame_no_output' ||
+  'first_frame_decode_error' ||
+  'first_frame_decoder_unavailable' ||
+  'first_frame_closed' ||
+  'first_frame_activation_failed' => 'first_frame',
+  _ => null,
+};
+
 final class SessionMediaReport {
   const SessionMediaReport._(this._fields);
   final Map<String, Object?> _fields;
@@ -133,7 +150,17 @@ final class SessionMediaReport {
       final fallback = snapshot['native_fallback_reason'];
       final decoded = snapshot['decoded_frame'];
       final events = info['recovery'];
+      final timings = snapshot['timings'];
       final fields = <String, Object?>{
+        if (timings is Map)
+          for (final key in const ['first_frame_ms', 'source_switch_ms'])
+            if (timings[key] case final int ms when ms >= 0 && ms <= 3600000)
+              key: ms,
+        if (media case {'reliable_unacked_ms': final int wait}
+            when wait >= 0 && wait <= 30000)
+          'reliable_unacked_ms': wait,
+        if (snapshot['native_diagnostic'] case {'code': final String code})
+          'failure_stage': ?_failureStage(code),
         if (media case {'still_rgb': final bool available}) ...{
           'static_rgb_negotiated': available,
           'showing_static_rgb': media['color_conversion'] == 'RGB · 静止画面无损',

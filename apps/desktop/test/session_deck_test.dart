@@ -18,6 +18,7 @@ import 'package:twinsill_desktop/preview/native_preview.dart';
 import 'package:twinsill_desktop/session/cascading_menu.dart';
 import 'package:twinsill_desktop/session/session_control_bar.dart';
 import 'package:twinsill_desktop/session/session_controller.dart';
+import 'package:twinsill_desktop/session/virtual_display.dart';
 import 'package:twinsill_desktop/settings/workspace_preferences.dart';
 import 'package:twinsill_desktop/ui/components/nd_components.dart';
 import 'package:twinsill_desktop/ui/components/nd_popover.dart';
@@ -203,6 +204,135 @@ class _RevisionDesktop extends MenuDesktopFixture {
 }
 
 void main() {
+  testWidgets(
+    'virtual display request respects the pixel budget on large and odd windows',
+    (tester) async {
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.view.devicePixelRatio = 4;
+      for (final size in [
+        const Size(8192, 8192),
+        const Size(8193, 4321),
+        const Size(1001, 701),
+        const Size(12000, 640),
+      ]) {
+        tester.view.physicalSize = size;
+        final spec = virtualDisplaySpec(tester.view);
+        final width = spec['width'] as int;
+        final height = spec['height'] as int;
+        expect(width * height, lessThanOrEqualTo(8192 * 4320));
+        expect(width.isEven && height.isEven, isTrue);
+        expect(width, inInclusiveRange(640, 8192));
+        expect(height, inInclusiveRange(640, 8192));
+        expect(spec['scale_percent'], 300);
+      }
+    },
+  );
+
+  testWidgets(
+    'virtual display follows the connection, not a change of controlling view',
+    (tester) async {
+      final native = MenuDesktopFixture()
+        ..info = const DesktopInfo(
+          canInput: true,
+          virtualDisplaySupported: true,
+        );
+      final session = SessionController(native, byId: false)..attach(7);
+      session.refresh(autoVirtualDisplay: false);
+      session.refresh(autoVirtualDisplay: true);
+      expect(native.collaboration.virtualRequests, isEmpty);
+      session.attach(7, connectedAt: DateTime.now());
+      session.refresh(autoVirtualDisplay: true);
+      expect(native.collaboration.virtualRequests, isEmpty);
+      session.attach(8);
+      native.collaboration.grant = 0;
+      session.refresh(autoVirtualDisplay: true);
+      expect(native.collaboration.virtualRequests, isEmpty);
+      native.collaboration.grant = CollaborationCapability.display.bit;
+      session.refresh(autoVirtualDisplay: true);
+      session.refresh(autoVirtualDisplay: true);
+      expect(native.collaboration.virtualRequests, hasLength(1));
+      session.clear();
+    },
+  );
+
+  testWidgets('an unseen reconnect resets virtual startup exactly once', (
+    tester,
+  ) async {
+    final native = MenuDesktopFixture();
+    DesktopInfo picture(int attempt) => DesktopInfo(
+      canInput: true,
+      virtualDisplaySupported: true,
+      generation: 1,
+      connectionAttempt: attempt,
+    );
+    final previous = DateTime.fromMillisecondsSinceEpoch(4242);
+    native.info = picture(2);
+    final session = SessionController(native, byId: false)
+      ..attach(
+        7,
+        connectedAt: previous,
+        connectionAttempt: 1,
+        virtualStartup: VirtualStartup.active,
+      );
+    // The connection changed after the snapshot but before the first poll.
+    expect(session.refresh(autoVirtualDisplay: true).reconnecting, isTrue);
+    expect(session.connectedAt, isNot(previous));
+    await tester.pump();
+    expect(native.collaboration.virtualRequests, hasLength(1));
+    expect(session.refresh(autoVirtualDisplay: true).reconnecting, isFalse);
+    // A suspended wall may miss status 11 and see two ready pictures.
+    native.info = picture(3);
+    final change = session.refresh(autoVirtualDisplay: true);
+    expect(change.reconnecting, isTrue);
+    expect(change.releaseInput, isTrue);
+    await tester.pump();
+    expect(session.refresh(autoVirtualDisplay: true).reconnecting, isFalse);
+    expect(native.collaboration.virtualRequests, hasLength(2));
+    session.attach(
+      7,
+      connectedAt: previous,
+      connectionAttempt: 3,
+      virtualStartup: VirtualStartup.active,
+    );
+    expect(session.refresh(autoVirtualDisplay: true).reconnecting, isFalse);
+    expect(session.connectedAt, previous);
+    expect(native.collaboration.virtualRequests, hasLength(2));
+    session.clear();
+  });
+
+  testWidgets('hidden tile checks the newly connected display before startup', (
+    tester,
+  ) async {
+    final native = _RevisionDesktop()
+      ..info = const DesktopInfo(
+        generation: 1,
+        connectionAttempt: 1,
+        virtualDisplayActive: 'virtual',
+      );
+    final session = SessionController(native, byId: false)..attach(7);
+    session.refresh(autoVirtualDisplay: true);
+    expect(session.virtualStartup, VirtualStartup.active);
+    final picture = native.preview.state;
+    native.preview.state = const PreviewState(status: 11);
+    session.refresh(details: false, autoVirtualDisplay: true);
+    native.preview.state = picture;
+    native.info = const DesktopInfo(
+      generation: 1,
+      connectionAttempt: 2,
+      canInput: true,
+      virtualDisplaySupported: true,
+    );
+    native.revision = 2;
+    session.refresh(details: false, autoVirtualDisplay: true);
+    await tester.pump();
+    session.refresh(details: false, autoVirtualDisplay: true);
+    session.refresh(autoVirtualDisplay: true);
+    expect(native.collaboration.virtualRequests, hasLength(1));
+    expect(native.reads, 2);
+    session.clear();
+  });
+
   test(
     'viewer snapshots follow revisions and fall back for older libraries',
     () {

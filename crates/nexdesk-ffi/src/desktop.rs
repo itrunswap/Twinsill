@@ -21,6 +21,7 @@ use nexdesk_session::{
         RECOVERY_GRACE, RESUME_TIME,
     },
     controller::{ControllerIdentity, ControllerKey},
+    may_switch_to_webrtc,
     native_ice::{NativeDiagnostic, NativeDiagnostics, NativeStartupStage},
     pairing::{ConnectionSecret, CredentialKind, HostIdentity, PairingError},
     transport::{FileSessionIssue, NativeFallbackReason},
@@ -42,6 +43,12 @@ use crate::{
 };
 
 static FILE_TRANSFER_PEER: Mutex<Option<FileTransferPeer>> = Mutex::new(None);
+
+mod recovery;
+use recovery::{
+    ReconnectBudget, VideoLiveness, recently_used_webrtc, remember_webrtc, retryable_resume_error,
+    webrtc_decode_stalled,
+};
 
 const WAITING_CONSENT: u32 = 9;
 const DECLINED: u32 = 10;
@@ -90,6 +97,9 @@ const DESKTOP_DECLINED: u32 = 52;
 const DESKTOP_APPROVAL_TIMEOUT: u32 = 53;
 pub(crate) const PAIRING_DOWNGRADE: u32 = 54;
 const UNSUPPORTED_TURN_TRANSPORT: u32 = 55;
+const DIRECTORY_LIMITED: u32 = 56;
+const DIRECTORY_NOT_READY: u32 = 57;
+const FORWARD_UNAVAILABLE: u32 = 58;
 const MAX_OUTPUT: usize = 64 * 1024;
 const DEVICE_AUTHORIZATION: u32 = 8;
 const AUTO_CONFIRM_IDENTITY: u32 = 16;
@@ -146,6 +156,13 @@ impl DesktopContext {
             .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
     }
 
+    pub(crate) fn timings(&self) -> SessionTimings {
+        self.info
+            .lock()
+            .map(|info| info.timings.clone())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn transport_status(
         &self,
     ) -> (
@@ -168,8 +185,41 @@ impl DesktopContext {
     }
 }
 
+#[derive(Clone, Default, Serialize)]
+pub(crate) struct SessionTimings {
+    #[serde(skip)]
+    started: Option<Instant>,
+    #[serde(skip)]
+    selection: Option<(Instant, String, u64)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_frame_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_switch_ms: Option<u64>,
+}
+
+impl SessionTimings {
+    fn first_frame(&mut self, now: Instant) {
+        self.first_frame_ms = self
+            .started
+            .take()
+            .map(|start| (now - start).as_millis() as u64);
+    }
+
+    fn observe(&mut self, next: &DesktopState, now: Instant) {
+        if let Some((start, display, generation)) = &self.selection
+            && *generation != next.generation
+        {
+            self.source_switch_ms =
+                (*display == next.selected).then(|| (now - *start).as_millis() as u64);
+            self.selection = None;
+        }
+    }
+}
+
 #[derive(Default, Serialize)]
 struct DesktopInfo {
+    #[serde(skip)]
+    timings: SessionTimings,
     #[serde(skip)]
     revision: crate::Revision,
     connection_attempt: u32,
@@ -202,6 +252,10 @@ impl DesktopInfo {
 
     fn begin_attempt(&mut self, diagnostics: Option<NativeDiagnostics>) {
         self.revision.changed();
+        self.timings = SessionTimings {
+            started: Some(Instant::now()),
+            ..Default::default()
+        };
         self.connection_attempt = self.connection_attempt.saturating_add(1);
         self.attempted_engine = Some(if diagnostics.is_some() {
             TransportPreference::NativeUdp
@@ -997,6 +1051,9 @@ async fn run(viewer: &Viewer, options: ConnectOptions, commands: Commands) -> u3
         UNREACHABLE => "unreachable",
         DEVICE_OFFLINE => "device_offline",
         DIRECTORY_UNAVAILABLE => "directory_unavailable",
+        DIRECTORY_LIMITED => "directory_limited",
+        DIRECTORY_NOT_READY => "directory_not_ready",
+        FORWARD_UNAVAILABLE => "forward_unavailable",
         RELAY_UNAVAILABLE => "relay_unavailable",
         PROTOCOL_UPGRADE | PAIRING_DOWNGRADE => "protocol_upgrade",
         DEVICE_KEY_UNAVAILABLE => "device_authorization_unavailable",
@@ -1168,6 +1225,10 @@ async fn persist_metadata(
     }
 }
 
+fn current_file_transfer_peer() -> Option<FileTransferPeer> {
+    FILE_TRANSFER_PEER.lock().ok().and_then(|peer| peer.clone())
+}
+
 async fn run_session(
     viewer: &Viewer,
     options: ConnectOptions,
@@ -1203,7 +1264,6 @@ async fn run_session(
         Ok(Err(status)) => return status,
         Err(_) => return MEDIA_FAILED,
     };
-    let file_transfer_peer = FILE_TRANSFER_PEER.lock().ok().and_then(|peer| peer.clone());
     let mut resume = None;
     let mut fallback_reason = None;
     let mut retries = ReconnectBudget::default();
@@ -1222,6 +1282,9 @@ async fn run_session(
         }
         let trusted = &mut commands.trusted;
         let connection = async {
+            // A viewer can outlive revocation or a directory change. Snapshot
+            // the current card for each request without holding a lock over I/O.
+            let file_transfer_peer = current_file_transfer_peer();
             let request = DesktopRequest {
                 file_parent: options.file_parent,
                 input: control,
@@ -1496,143 +1559,6 @@ enum InteractiveUpdate {
     Frame(Result<Option<nexdesk_media::PixelFrame>, nexdesk_media::MediaError>),
 }
 
-struct VideoLiveness {
-    picture: Instant,
-    evidence: Instant,
-    last_probe: Option<Instant>,
-    sender: Option<(Instant, u32)>,
-}
-
-impl VideoLiveness {
-    fn new(now: Instant) -> Self {
-        Self {
-            picture: now,
-            evidence: now,
-            last_probe: None,
-            sender: None,
-        }
-    }
-
-    fn probe_due(&self, now: Instant) -> bool {
-        now.duration_since(self.picture) >= Duration::from_millis(750)
-            && self
-                .last_probe
-                .is_none_or(|sent| now.duration_since(sent) >= Duration::from_millis(1500))
-    }
-
-    fn observe_sender(&mut self, sampled: Instant, frames: u32) -> bool {
-        if sampled < self.picture {
-            return false;
-        }
-        let previous = self.sender.replace((sampled, frames));
-        let idle = previous.is_some_and(|(then, count)| {
-            count == frames && sampled.duration_since(then) <= INPUT_SILENCE
-        });
-        if idle {
-            self.evidence = sampled;
-        }
-        idle
-    }
-}
-
-// Keep capability hints only for recently established, authenticated peers.
-// A hint never grants access or skips the new handshake.
-static WEBRTC_PEERS: Mutex<Vec<(HostIdentity, Instant)>> = Mutex::new(Vec::new());
-
-fn remember_webrtc(identity: HostIdentity) {
-    if let Ok(mut peers) = WEBRTC_PEERS.lock() {
-        peers.retain(|(peer, _)| *peer != identity);
-        if peers.len() >= 32 {
-            peers.remove(0);
-        }
-        peers.push((identity, Instant::now()));
-    }
-}
-
-fn recently_used_webrtc(identity: HostIdentity) -> bool {
-    WEBRTC_PEERS.lock().is_ok_and(|peers| {
-        peers
-            .iter()
-            .any(|(peer, at)| *peer == identity && at.elapsed() < Duration::from_mins(10))
-    })
-}
-
-fn may_switch_to_webrtc(
-    error: &SessionError,
-    finish_sent: bool,
-    directory: bool,
-    known_webrtc: impl FnOnce() -> bool,
-) -> bool {
-    // For a native offer only, TransportMismatch is a protected pre-approval
-    // rejection. A missing reply, ambiguous 403 or media failure is not.
-    match error {
-        SessionError::TransportMismatch => finish_sent,
-        // TURN is available only via authenticated directory pairing. UDP
-        // connectivity checks can fail after Finish, unlike local gathering.
-        SessionError::Native(NativeFallbackReason::UnsupportedTurnTransport) => directory,
-        SessionError::Native(
-            NativeFallbackReason::LocalGatherFailed
-            | NativeFallbackReason::LocalGatherTimeout
-            | NativeFallbackReason::NoCommonCodec,
-        ) => !finish_sent && known_webrtc(),
-        _ => false,
-    }
-}
-
-fn retryable_resume_error(error: &SessionError, finish_sent: bool) -> bool {
-    // A lost Finish reply can hide a successful token consumption. Never
-    // resubmit the token, even if the underlying error looks transient.
-    !finish_sent
-        && matches!(
-            error,
-            SessionError::Native(
-                NativeFallbackReason::LocalGatherFailed | NativeFallbackReason::LocalGatherTimeout,
-            ) | SessionError::Busy
-                | SessionError::Unreachable
-                | SessionError::DeviceOffline
-                | SessionError::DirectoryUnavailable
-                | SessionError::RelayUnavailable
-                | SessionError::Media(nexdesk_media::MediaError::IceTimeout)
-        )
-}
-
-#[derive(Default)]
-struct ReconnectBudget {
-    attempts: usize,
-    frames: Option<(Instant, Instant)>,
-}
-
-impl ReconnectBudget {
-    fn next_delay(&mut self) -> Option<Duration> {
-        self.frames = None;
-        let delay = *[650, 1500, 3200, 4600].get(self.attempts)?;
-        self.attempts += 1;
-        Some(Duration::from_millis(delay))
-    }
-
-    fn frame(&mut self, now: Instant) {
-        if self.attempts == 0 {
-            return;
-        }
-        let (first, previous) = self.frames.get_or_insert((now, now));
-        if now.duration_since(*previous) >= INPUT_SILENCE {
-            *first = now;
-        }
-        *previous = now;
-        if now.duration_since(*first) >= Duration::from_secs(5) {
-            *self = Self::default();
-        }
-    }
-}
-
-fn webrtc_decode_stalled(stats: &MediaStats) -> bool {
-    stats.received_video_frames > 0
-        && stats.video_frames == 0
-        && stats.video_codec.as_deref().is_some_and(|mime| {
-            mime.eq_ignore_ascii_case("video/H264") || mime.eq_ignore_ascii_case("video/H265")
-        })
-}
-
 fn resume_media(
     link: PeerConnectionState,
     ready: bool,
@@ -1798,7 +1724,11 @@ async fn drive(
                             feature.note_session_security(next.security.as_deref().cloned());
                         }
                         commands.metadata.send_if_modified(|metadata| metadata.observe(&next));
-                        if let Ok(mut info) = context.info.lock() && info.desktop != next { info.desktop = next.clone(); info.revision.changed(); }
+                        if let Ok(mut info) = context.info.lock() && info.desktop != next {
+                            info.timings.observe(&next, Instant::now());
+                            info.desktop = next.clone();
+                            info.revision.changed();
+                        }
                         state = next;
                     }
                     Some(ControlMessage::End(reason)) => {
@@ -1920,7 +1850,13 @@ async fn drive(
                     let now = Instant::now();
                     video = VideoLiveness::new(now);
                     if !viewer.publish(frame) { return Outcome::Done(MEDIA_FAILED); }
-                    if !rendered { rendered = true; record(RecoveryStage::FirstFrame); }
+                    if !rendered {
+                        rendered = true;
+                        if let Ok(mut info) = context.info.lock() {
+                            info.timings.first_frame(now);
+                        }
+                        record(RecoveryStage::FirstFrame);
+                    }
                     if let Some(stage) = resume_media(view.connection_state(), true, &mut stalled, &context.info) {
                         record(stage);
                     }
@@ -1936,8 +1872,15 @@ async fn drive(
                     if video_visible && !stalled && video.evidence.elapsed() < INPUT_SILENCE
                         && let Some(action) = action && action.generation == state.generation
                         && (action.kind() == ActionKind::Select || (state.can_input && !release_pending))
-                        && !input.send(action, &channel, pointer.as_ref()) {
-                        release_pending = true;
+                    {
+                        let select = (action.kind() == ActionKind::Select)
+                            .then(|| (Instant::now(), action.display.clone(), action.generation));
+                        if !input.send(action, &channel, pointer.as_ref()) {
+                            release_pending = true;
+                        } else if let Some(selection) = select && let Ok(mut info) = context.info.lock() {
+                            info.timings.selection = Some(selection);
+                            info.timings.source_switch_ms = None;
+                        }
                     }
                 }
             }
@@ -1967,6 +1910,9 @@ fn status(error: SessionError) -> u32 {
         SessionError::Unreachable => UNREACHABLE,
         SessionError::DeviceOffline => DEVICE_OFFLINE,
         SessionError::DirectoryUnavailable => DIRECTORY_UNAVAILABLE,
+        SessionError::DirectoryLimited => DIRECTORY_LIMITED,
+        SessionError::DirectoryNotReady => DIRECTORY_NOT_READY,
+        SessionError::ForwardUnavailable => FORWARD_UNAVAILABLE,
         SessionError::RelayUnavailable => RELAY_UNAVAILABLE,
         SessionError::ProtocolUpgrade => PROTOCOL_UPGRADE,
         SessionError::PairingDowngrade => PAIRING_DOWNGRADE,
@@ -2060,6 +2006,8 @@ enum LocalOperation {
     },
     DesktopPreferences,
     ClaimMacPermissionSetup,
+    AccessReviewPending,
+    AcknowledgeAccessReview,
     SaveDesktopPreferences {
         settings: DesktopPreferences,
     },
@@ -2105,6 +2053,7 @@ enum LocalOperation {
         limit: Option<u16>,
     },
     TransferHistoryCount,
+    TransferHistoryFailures,
     ClearTransferHistory,
 }
 
@@ -2177,8 +2126,28 @@ fn workspace_snapshot(settings: WorkspacePreferences) -> Value {
     value
 }
 
+fn recent_target(origin: Option<&str>, target: &str) -> Result<(String, String), StoreError> {
+    let Some(origin) = origin.filter(|value| !value.is_empty()) else {
+        let endpoint = target
+            .trim()
+            .parse::<SocketAddr>()
+            .map_err(|_| StoreError::Invalid)?;
+        return Ok((String::new(), endpoint.to_string()));
+    };
+    let origin = origin
+        .parse::<ServerOrigin>()
+        .map_err(|_| StoreError::Invalid)?;
+    let device = target
+        .parse::<DeviceId>()
+        .map_err(|_| StoreError::Invalid)?;
+    Ok((origin.as_str().to_owned(), device.to_string()))
+}
+
 fn local_operation(operation: LocalOperation) -> Result<Value, StoreError> {
     // Read-only system diagnostics must not open a user profile or vault.
+    if matches!(operation, LocalOperation::TransferHistoryFailures) {
+        return Ok(crate::file_transfer::history_status());
+    }
     if matches!(operation, LocalOperation::ServiceStatus) {
         return Ok(json!(nexdesk_service::status().as_str()));
     }
@@ -2253,6 +2222,9 @@ fn local_operation(operation: LocalOperation) -> Result<Value, StoreError> {
                 .await
         }) {
             Ok(presence) => Ok(json!(presence)),
+            Err(nexdesk_directory::DirectoryError::RateLimited) => {
+                Ok(json!({"online":null,"issue":"rate_limited"}))
+            }
             Err(_) => Ok(json!({"online":null})),
         };
     }
@@ -2264,6 +2236,7 @@ fn local_operation(operation: LocalOperation) -> Result<Value, StoreError> {
     };
     match operation {
         LocalOperation::BuildInfo
+        | LocalOperation::TransferHistoryFailures
         | LocalOperation::ServiceStatus
         | LocalOperation::DirectoryPresence { .. }
         | LocalOperation::DirectoryHealth { .. }
@@ -2282,7 +2255,8 @@ fn local_operation(operation: LocalOperation) -> Result<Value, StoreError> {
                 .map(|s| s.parse())
                 .transpose()
                 .map_err(|_| StoreError::Invalid)?;
-            store.set_device_mac(origin.as_deref().unwrap_or_default(), &target, mac)?;
+            let (origin, target) = recent_target(origin.as_deref(), &target)?;
+            store.set_device_mac(&origin, &target, mac)?;
             Ok(Value::Null)
         }
         LocalOperation::Recent => Ok(json!(store.recent()?)),
@@ -2292,17 +2266,8 @@ fn local_operation(operation: LocalOperation) -> Result<Value, StoreError> {
             target,
             name,
         } => {
-            if let Some(origin) = origin {
-                let origin = origin
-                    .parse::<ServerOrigin>()
-                    .map_err(|_| StoreError::Invalid)?;
-                let device = target
-                    .parse::<DeviceId>()
-                    .map_err(|_| StoreError::Invalid)?;
-                store.set_recent_group(origin.as_str(), &device.to_string(), &name)?;
-            } else {
-                store.set_recent_group("", &address(target)?.to_string(), &name)?;
-            }
+            let (origin, target) = recent_target(origin.as_deref(), &target)?;
+            store.set_recent_group(&origin, &target, &name)?;
             Ok(Value::Null)
         }
         LocalOperation::DirectoryRename {
@@ -2342,6 +2307,11 @@ fn local_operation(operation: LocalOperation) -> Result<Value, StoreError> {
         }
         LocalOperation::HostPreferences => Ok(json!(store.host_preferences()?)),
         LocalOperation::ClaimMacPermissionSetup => Ok(json!(store.claim_mac_permission_setup()?)),
+        LocalOperation::AccessReviewPending => Ok(json!(store.access_review_pending()?)),
+        LocalOperation::AcknowledgeAccessReview => {
+            store.acknowledge_access_review()?;
+            Ok(Value::Null)
+        }
         LocalOperation::DesktopPreferences => Ok(json!(store.desktop_preferences()?)),
         LocalOperation::SaveDesktopPreferences { settings } => {
             let saved = store.save_desktop_preferences(settings)?;
@@ -2406,7 +2376,7 @@ fn local_operation(operation: LocalOperation) -> Result<Value, StoreError> {
         }
         LocalOperation::TransferHistoryCount => Ok(json!(store.transfer_history_count()?)),
         LocalOperation::ClearTransferHistory => {
-            store.clear_transfer_history()?;
+            crate::file_transfer::clear_history(&store)?;
             crate::file_transfer::notify_transfer_history();
             Ok(Value::Null)
         }
@@ -2444,6 +2414,23 @@ pub(crate) unsafe fn write_json(value: &impl Serialize, output: *mut u8, capacit
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_mac_and_group_use_the_same_canonical_recent_key() {
+        assert_eq!(
+            recent_target(Some("https://OFFICE.Test/"), " 001234567 ").unwrap(),
+            ("https://office.test".into(), "001234567".into())
+        );
+        for origin in [None, Some("")] {
+            assert_eq!(
+                recent_target(origin, " [2001:db8:0:0::1]:53980 ").unwrap(),
+                (String::new(), "[2001:db8::1]:53980".into())
+            );
+            assert!(recent_target(origin, "001234567").is_err());
+        }
+        assert!(recent_target(Some("https://office.test/path"), "001234567").is_err());
+        assert!(recent_target(Some("https://office.test"), "127.0.0.1:53980").is_err());
+    }
 
     #[test]
     fn service_diagnostics_are_read_only_and_report_a_known_state() {
@@ -2862,43 +2849,6 @@ mod tests {
     }
 
     #[test]
-    fn software_retry_requires_received_pictures_with_no_decoded_output() {
-        let mut stats = MediaStats {
-            video_codec: Some("video/H264".into()),
-            ..MediaStats::default()
-        };
-        assert!(!webrtc_decode_stalled(&stats));
-        stats.received_video_frames = 3;
-        assert!(webrtc_decode_stalled(&stats));
-        stats.video_frames = 1;
-        assert!(!webrtc_decode_stalled(&stats));
-        stats.video_frames = 0;
-        stats.video_codec = Some("video/VP8".into());
-        assert!(!webrtc_decode_stalled(&stats));
-    }
-
-    #[test]
-    fn a_static_sender_can_prove_liveness_but_a_missing_picture_cannot() {
-        let start = Instant::now();
-        let at = |second| start + Duration::from_secs(second);
-        let mut watch = VideoLiveness::new(start);
-        assert!(!watch.probe_due(start));
-        for second in (2..=22).step_by(2) {
-            assert_eq!(watch.observe_sender(at(second), 35), second != 2);
-        }
-        assert_eq!(watch.evidence, at(22));
-        assert!(!watch.observe_sender(at(24), 42));
-        assert!(!watch.observe_sender(at(28), 42));
-        for second in 30..=40 {
-            assert!(!watch.observe_sender(at(second), 50 + second as u32));
-        }
-        assert!(at(40).duration_since(watch.evidence) >= RECOVERY_GRACE);
-        let mut renewed = VideoLiveness::new(at(45));
-        assert!(!renewed.observe_sender(at(44), 51));
-        assert!(renewed.sender.is_none());
-    }
-
-    #[test]
     fn automatic_turn_fallback_is_directory_only_and_needs_no_history() {
         for sent in [false, true] {
             let error = SessionError::Native(NativeFallbackReason::UnsupportedTurnTransport);
@@ -2951,6 +2901,43 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_timings_require_a_matching_source_and_reset_on_reconnect() {
+        let mut info = DesktopInfo::default();
+        info.begin_attempt(None);
+        let start = info.timings.started.unwrap();
+        let end = start + Duration::from_millis(42);
+        info.timings.first_frame(end);
+        info.timings.selection = Some((start, "secret".into(), 1));
+        let mut state = DesktopState {
+            selected: "other".into(),
+            generation: 2,
+            ..Default::default()
+        };
+        info.timings.observe(&state, end);
+        assert_eq!(json!(info.timings), json!({"first_frame_ms":42}));
+        info.timings.selection = Some((start, "secret".into(), 2));
+        state.selected = "secret".into();
+        info.timings.observe(&state, end);
+        assert!(info.timings.source_switch_ms.is_none());
+        state.generation = 3;
+        info.timings.observe(&state, end);
+        assert_eq!(
+            json!(info.timings),
+            json!({"first_frame_ms":42,"source_switch_ms":42})
+        );
+        info.begin_attempt(None);
+        assert_eq!(json!(info.timings), json!({}));
+    }
+
+    #[test]
+    fn route_statuses_do_not_blame_the_device_for_directory_errors() {
+        assert_eq!(status(SessionError::Busy), BUSY);
+        assert_eq!(status(SessionError::DirectoryLimited), 56);
+        assert_eq!(status(SessionError::DirectoryNotReady), 57);
+        assert_eq!(status(SessionError::ForwardUnavailable), 58);
+    }
+
+    #[test]
     fn file_approval_errors_have_distinct_non_retryable_statuses() {
         for (issue, expected) in [
             (FileSessionIssue::ShareUnavailable, 45),
@@ -2972,61 +2959,6 @@ mod tests {
             status(SessionError::Media(nexdesk_media::MediaError::IceTimeout)),
             UNREACHABLE
         );
-    }
-
-    #[test]
-    fn resume_retries_local_gather_only_before_finish() {
-        for error in [
-            SessionError::Native(NativeFallbackReason::LocalGatherFailed),
-            SessionError::Native(NativeFallbackReason::LocalGatherTimeout),
-            SessionError::Busy,
-            SessionError::Unreachable,
-            SessionError::DeviceOffline,
-            SessionError::DirectoryUnavailable,
-            SessionError::RelayUnavailable,
-            SessionError::Media(nexdesk_media::MediaError::IceTimeout),
-        ] {
-            assert!(retryable_resume_error(&error, false));
-            assert!(!retryable_resume_error(&error, true));
-        }
-        for error in [
-            SessionError::Rejected,
-            SessionError::Declined,
-            SessionError::Unconfirmed,
-            SessionError::Media(nexdesk_media::MediaError::CodecUnavailable),
-            SessionError::ResumeExpired,
-            SessionError::Native(NativeFallbackReason::RemoteGatherFailed),
-            SessionError::Native(NativeFallbackReason::IceTimeout),
-        ] {
-            assert!(!retryable_resume_error(&error, false));
-            assert!(!retryable_resume_error(&error, true));
-        }
-    }
-
-    #[test]
-    fn stable_video_renews_the_retry_budget_for_independent_outages() {
-        let mut budget = ReconnectBudget::default();
-        let start = Instant::now();
-        for cycle in 0..6 {
-            assert_eq!(budget.next_delay(), Some(Duration::from_millis(650)));
-            for second in 0..=5 {
-                budget.frame(start + Duration::from_secs(cycle * 20 + second));
-            }
-        }
-    }
-
-    #[test]
-    fn isolated_frames_with_long_gaps_cannot_enable_unlimited_retries() {
-        let mut budget = ReconnectBudget::default();
-        let start = Instant::now();
-        for (n, ms) in [650, 1500, 3200, 4600].into_iter().enumerate() {
-            assert_eq!(budget.next_delay(), Some(Duration::from_millis(ms)));
-            let now = start + Duration::from_secs(30 * n as u64);
-            for second in [0, 1, 8, 9] {
-                budget.frame(now + Duration::from_secs(second));
-            }
-        }
-        assert_eq!(budget.next_delay(), None);
     }
 
     #[test]
@@ -3053,6 +2985,65 @@ mod tests {
         assert_eq!(info.native_startup_stage(WAITING_CONSENT), None);
         info.begin_attempt(None);
         assert_eq!(info.native_startup_stage(WAITING_CONSENT), None);
+    }
+
+    #[test]
+    fn file_peer_snapshots_reflect_revocation_and_new_registration() {
+        let publish = |code: &str| {
+            local_operation(LocalOperation::SetFileTransferPeer {
+                label: "Office".into(),
+                code: code.into(),
+            })
+            .unwrap();
+            current_file_transfer_peer().unwrap()
+        };
+        let first = publish("012345678");
+        let revoked = publish("");
+        let registered = publish("987654321");
+        *FILE_TRANSFER_PEER.lock().unwrap() = None;
+
+        assert_eq!(first.code, "012345678");
+        assert_eq!(revoked.label, "Office");
+        assert!(revoked.code.is_empty());
+        assert_eq!(registered.code, "987654321");
+    }
+
+    #[test]
+    fn shared_viewer_snapshot_distinguishes_reconnects_from_source_changes() {
+        let (context, _, _) = DesktopContext::for_visibility_test();
+        let info = context.info.clone();
+        info.lock().unwrap().revision = context.info_revision.clone();
+        let (id, viewer) = Viewer::create(Some(context), oneshot::channel().0).unwrap();
+        let snapshot = || desktop_snapshot(id, |s| serde_json::to_value(s).unwrap()).unwrap();
+        assert_eq!(snapshot()["connection_attempt"], 0);
+        assert!(preview::nexdesk_m2_retain_viewer(id));
+
+        // The remote capture generation starts at one again on a new link.
+        // Both owners still observe the same viewer and its local attempt.
+        for (attempt, native) in [(1, true), (2, true), (3, false)] {
+            let revision = nexdesk_m2_info_revision(id);
+            {
+                let mut info = info.lock().unwrap();
+                info.begin_attempt(native.then(NativeDiagnostics::default));
+                info.desktop.generation = 1;
+            }
+            assert_ne!(nexdesk_m2_info_revision(id), revision);
+            viewer.set_status(preview::STREAMING);
+            let ready = snapshot();
+            assert_eq!(ready["connection_attempt"], attempt);
+            assert_eq!(ready["desktop"]["generation"], 1);
+
+            info.lock().unwrap().desktop.generation = 2;
+            let switched = snapshot();
+            assert_eq!(switched["connection_attempt"], attempt);
+            assert_eq!(switched["desktop"]["generation"], 2);
+            viewer.set_status(RECONNECTING);
+            assert_eq!(snapshot()["connection_attempt"], attempt);
+        }
+        assert!(!preview::nexdesk_m2_release_viewer(id));
+        assert_eq!(snapshot()["connection_attempt"], 3);
+        assert!(preview::nexdesk_m2_release_viewer(id));
+        assert_eq!(nexdesk_m2_info_revision(id), 0);
     }
 
     #[test]

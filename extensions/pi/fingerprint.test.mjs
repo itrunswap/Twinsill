@@ -1,7 +1,7 @@
 // node --experimental-transform-types --test fingerprint.test.mjs
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DesktopComponent } from "./index.ts";
+import { bridgeArgs, DesktopComponent } from "./index.ts";
 
 const fingerprint = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefg";
 
@@ -95,4 +95,18 @@ test("resize and replacement identity require another full render", () => {
   assert.equal(view.render(40).slice(2).join(""), "A".repeat(43));
   view.handleInput("\r");
   assert.equal(commands.length, 1);
+});
+
+test("bridge preserves scope and only overrides the selected engine", () => {
+  for (const engine of ["auto", "native", "webrtc"]) {
+    for (const control of [true, false]) {
+      assert.deepEqual(bridgeArgs("host", "123456789", control, engine), [
+        "bridge",
+        "host",
+        "123456789",
+        ...(control ? ["--control"] : []),
+        ...(engine === "auto" ? [] : ["--engine", engine]),
+      ]);
+    }
+  }
 });

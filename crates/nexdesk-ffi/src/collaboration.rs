@@ -10,6 +10,7 @@ use std::{
 
 use nexdesk_files::{Conflict, FileError, RelativePath};
 use nexdesk_media::{DesktopPipes, MediaStats, Quality, SoundStatus};
+use nexdesk_platform::DisplayMode;
 use nexdesk_session::{
     collaboration::{Capabilities, Problem, Reply, Request},
     control::SessionSecurity,
@@ -75,6 +76,7 @@ pub(crate) struct Link {
     wol_relay: Arc<AtomicBool>,
     power_actions: Arc<AtomicBool>,
     virtual_display: Arc<AtomicBool>,
+    display_mode_hint: Arc<AtomicBool>,
     privacy: Arc<AtomicU32>,
     clipboard_sync: Arc<AtomicBool>,
     clipboard_media: Arc<AtomicBool>,
@@ -83,6 +85,10 @@ pub(crate) struct Link {
 }
 
 impl Link {
+    fn mode_hint(&self, remembered: Option<DisplayMode>) -> Option<DisplayMode> {
+        remembered.filter(|mode| self.display_mode_hint.load(Relaxed) && mode.valid())
+    }
+
     /// Only queried when the viewer stops receiving pictures. Missing stats
     /// cannot establish that a static desktop is still reachable.
     pub async fn sender_frames(&self, id: u64) -> Option<u32> {
@@ -375,6 +381,7 @@ impl Context {
             wol_relay: Arc::new(AtomicBool::new(false)),
             power_actions: Arc::new(AtomicBool::new(false)),
             virtual_display: Arc::default(),
+            display_mode_hint: Arc::default(),
             privacy: Arc::default(),
             clipboard_sync: Arc::new(AtomicBool::new(false)),
             quick_files: Arc::default(),
@@ -390,6 +397,10 @@ impl Context {
             let security = security.as_ref();
             link.virtual_display.store(
                 security.and_then(|s| s.virtual_display_supported) == Some(true),
+                Relaxed,
+            );
+            link.display_mode_hint.store(
+                security.and_then(|s| s.display_mode_hint) == Some(true),
                 Relaxed,
             );
             let quick = match security.and_then(|s| s.quick_files) {
@@ -617,6 +628,7 @@ impl Context {
                         wol_relay: Arc::new(AtomicBool::new(false)),
                         power_actions: Arc::new(AtomicBool::new(false)),
                         virtual_display: Arc::default(),
+                        display_mode_hint: Arc::default(),
                         privacy: Arc::default(),
                         clipboard_sync: Arc::new(AtomicBool::new(false)),
                         quick_files: Arc::default(),
@@ -780,7 +792,7 @@ impl Context {
         &self,
         id: u64,
         link: Link,
-        request: Request,
+        mut request: Request,
         remember: bool,
         epoch: u64,
     ) -> Value {
@@ -796,9 +808,17 @@ impl Context {
         if matches!(
             request,
             Request::CreateVirtualDisplay { .. } | Request::RemoveVirtualDisplay
-        ) && !link.virtual_display.load(Relaxed)
-        {
-            return json!({"error": Problem::Unsupported});
+        ) {
+            // A transient probe failure can hide support while a lease is
+            // still active. The agent owns that lease and decides removal.
+            if matches!(request, Request::CreateVirtualDisplay { .. })
+                && !link.virtual_display.load(Relaxed)
+            {
+                return json!({"error": Problem::Unsupported});
+            }
+            if !link.capabilities.includes(Capabilities::DISPLAY) {
+                return json!({"error": Problem::Denied});
+            }
         }
         if let Request::SetPrivacyControl { feature, .. } = request
             && link.privacy.load(Relaxed) & feature as u32 == 0
@@ -859,6 +879,29 @@ impl Context {
         if needs_session_security && !link.session_security.load(Relaxed) {
             return json!({"error":"unsupported"});
         }
+        let remembered = if let Request::Modes { display, preferred } = &mut request {
+            if !link.capabilities.includes(Capabilities::DISPLAY) {
+                return json!({"error": Problem::Denied});
+            }
+            // Resolve the hint locally for this authenticated host. Never
+            // forward a field from the UI to an unadvertised legacy peer.
+            let identity = link.identity;
+            let key = display.clone();
+            let saved = tokio::task::spawn_blocking(move || {
+                Store::open()
+                    .ok()?
+                    .display_mode(identity, &key)
+                    .ok()
+                    .flatten()
+            })
+            .await
+            .ok()
+            .flatten();
+            *preferred = link.mode_hint(saved);
+            saved
+        } else {
+            None
+        };
         let deadline = match request {
             Request::Diagnostics {
                 include_devices: false,
@@ -917,18 +960,10 @@ impl Context {
                     Reply::Modes {
                         display, choices, ..
                     } => {
-                        let display = display.clone();
-                        let remembered = tokio::task::spawn_blocking(move || {
-                            Store::open()
-                                .ok()?
-                                .display_mode(link.identity, &display)
-                                .ok()
-                                .flatten()
-                        })
-                        .await
-                        .ok()
-                        .flatten()
-                        .filter(|mode| choices.contains(mode));
+                        let remembered = remembered.filter(|mode| {
+                            matches!(&request, Request::Modes { display: asked, .. } if asked == display)
+                                && choices.contains(mode)
+                        });
                         return json!({"ok":reply, "remembered":remembered});
                     }
                     _ => {}
@@ -1235,6 +1270,7 @@ struct CollaborationSnapshot<'a> {
     native_fallback_reason: Option<nexdesk_session::transport::NativeFallbackReason>,
     native_diagnostic: Option<nexdesk_session::native_ice::NativeDiagnostic>,
     render_backend: Option<&'static str>,
+    timings: crate::desktop::SessionTimings,
     decoded_frame: FrameDimensions,
     tasks: Vec<crate::file_transfer::Progress>,
     local_root: Option<String>,
@@ -1246,6 +1282,7 @@ fn info_snapshot<T>(id: u64, read: impl FnOnce(&CollaborationSnapshot<'_>) -> T)
     let desktop = viewer.desktop.as_ref()?;
     let context = viewer_context(id)?;
     let size = crate::preview::nexdesk_m1_frame_size(id);
+    let timings = desktop.timings();
     let (transport_engine, native_fallback_reason, native_diagnostic) = desktop.transport_status();
     let (render_backend, _) = viewer.render_metrics();
     // system_info is backed by the platform's process-wide OnceLock.
@@ -1260,6 +1297,7 @@ fn info_snapshot<T>(id: u64, read: impl FnOnce(&CollaborationSnapshot<'_>) -> T)
         native_fallback_reason,
         native_diagnostic,
         render_backend,
+        timings,
         decoded_frame: FrameDimensions {
             width: (size >> 32) as u32,
             height: size as u32,
@@ -1461,7 +1499,85 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn virtual_display_requires_an_explicit_capability_and_roundtrips() {
+    async fn only_advertised_mode_queries_include_the_preset() {
+        let (context, _commands) = Context::new(None);
+        let (rpc, _peer) = crate::rpc::test_pipe::pair(1);
+        context.set_test_files(rpc, Capabilities::DISPLAY);
+        let saved = DisplayMode {
+            width: 1920,
+            height: 1080,
+            refresh_millihz: 60_000,
+        };
+        for bit in [None, Some(false), Some(true), None] {
+            context.note_session_security(Some(SessionSecurity {
+                display_mode_hint: bit,
+                ..Default::default()
+            }));
+            let link = context.link().unwrap();
+            let request = Request::Modes {
+                display: "screen".into(),
+                preferred: link.mode_hint(Some(saved)),
+            };
+            let wire = json!(request);
+            if bit == Some(true) {
+                assert_eq!(wire["preferred"], json!(saved));
+            } else {
+                assert_eq!(wire, json!({"kind":"modes","display":"screen"}));
+            }
+            assert!(
+                link.mode_hint(Some(DisplayMode { width: 1, ..saved }))
+                    .is_none()
+            );
+            assert!(matches!(
+                serde_json::from_value::<Request>(wire),
+                Ok(Request::Modes { .. })
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn virtual_display_advertisement_cannot_override_the_display_grant() {
+        let (context, _commands) = Context::new(None);
+        let (rpc, mut peer) = crate::rpc::test_pipe::pair(1);
+        context.set_test_files(rpc, Capabilities::default());
+        context.note_session_security(Some(SessionSecurity {
+            virtual_display_supported: Some(true),
+            ..Default::default()
+        }));
+        let result = context
+            .remote(
+                context.next(),
+                context.link().unwrap(),
+                Request::CreateVirtualDisplay {
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    scale_percent: 100,
+                },
+                false,
+                0,
+            )
+            .await;
+        assert_eq!(result, json!({"error":"denied"}));
+        context.note_session_security(Some(SessionSecurity {
+            virtual_display_supported: Some(false),
+            ..Default::default()
+        }));
+        let remove = context
+            .remote(
+                context.next(),
+                context.link().unwrap(),
+                Request::RemoveVirtualDisplay,
+                false,
+                0,
+            )
+            .await;
+        assert_eq!(remove, json!({"error":"denied"}));
+        assert!(peer.requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn virtual_display_probe_blocks_creation_but_never_blocks_removal() {
         let (context, _commands) = Context::new(None);
         let (rpc, mut peer) = crate::rpc::test_pipe::pair(1);
         context.set_test_files(rpc, Capabilities::DISPLAY);
@@ -1483,25 +1599,24 @@ mod tests {
                     0,
                 )
             };
-            for bit in [None, Some(false)] {
+            for bit in [None, Some(false), Some(true)] {
                 context.note_session_security(Some(SessionSecurity {
                     virtual_display_supported: bit,
                     ..Default::default()
                 }));
-                assert_eq!(call().await, json!({"error":"unsupported"}));
-                assert!(peer.requests.try_recv().is_err());
+                if matches!(request, Request::CreateVirtualDisplay { .. }) && bit != Some(true) {
+                    assert_eq!(call().await, json!({"error":"unsupported"}));
+                    assert!(peer.requests.try_recv().is_err());
+                    continue;
+                }
+                let (reply, ()) = tokio::join!(call(), async {
+                    let (id, req, _) = peer.request::<Request>().await;
+                    assert_eq!(json!(req), json!(request));
+                    peer.respond(id, &Ok::<_, Problem>(Reply::Ok), Vec::new())
+                        .await;
+                });
+                assert_eq!(reply["ok"]["kind"], "ok");
             }
-            context.note_session_security(Some(SessionSecurity {
-                virtual_display_supported: Some(true),
-                ..Default::default()
-            }));
-            let (reply, ()) = tokio::join!(call(), async {
-                let (id, req, _) = peer.request::<Request>().await;
-                assert_eq!(json!(req), json!(request));
-                peer.respond(id, &Ok::<_, Problem>(Reply::Ok), Vec::new())
-                    .await;
-            });
-            assert_eq!(reply["ok"]["kind"], "ok");
         }
     }
 

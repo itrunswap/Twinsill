@@ -18,6 +18,7 @@ import 'native_collaboration.dart'
 import 'native_desktop.dart';
 import 'receiver_diagnostics.dart';
 
+part 'host_enrollment.dart';
 part 'host_permissions.dart';
 
 enum QuickFiles {
@@ -216,7 +217,9 @@ final class HostController extends ChangeNotifier {
   final String defaultDirectory;
   final ValueChanged<HostTransferActivity>? onFileTransfer;
   final ValueChanged<int?>? onFileSessionEnded;
-  String? _publishedFilePeerCode;
+  String? _publishedFilePeerCode, _requestedFilePeerCode;
+  bool _publishingFilePeer = false;
+  Timer? _filePeerRetry;
   List<String> interfaces = const ['127.0.0.1'];
   List<HostSource> sources = const [];
   DesktopSettings settings = const DesktopSettings();
@@ -238,6 +241,7 @@ final class HostController extends ChangeNotifier {
   static const _confirmingSettings = '更新接收设置超时，正在确认实际接收状态。';
   bool _reloadAfterExit = false;
   bool _settingsLoaded = false;
+  bool _accessReviewPending = false;
   bool _disposed = false;
   bool _rechecking = false;
   int _nextRequest = 0;
@@ -281,6 +285,9 @@ final class HostController extends ChangeNotifier {
   bool _incomingStarting = false;
   final _approvals = <int, ({bool directory, Timer timer})>{};
   int? _directoryGeneration;
+  int _presenceRevision = 0;
+  bool _enrolling = false, _enrollmentDialog = false;
+  String? _dismissedEnrollment;
   bool? _activeDirectory;
   Timer? _networkTimer;
   _HostProcess? _starting;
@@ -407,8 +414,31 @@ final class HostController extends ChangeNotifier {
         : current;
   }
 
-  static Future<Process> _startManaged() =>
-      Process.start(_executable, ['host', '--managed']);
+  @visibleForTesting
+  static Map<String, String> managedEnvironment(Map<String, String> parent) => {
+    // A managed receiver can change directories. Never pass a process-wide
+    // enrollment key, including to older agents and on case-insensitive hosts.
+    for (final entry in parent.entries)
+      if (entry.key.toUpperCase() != 'NEXDESK_ENROLLMENT_KEY')
+        entry.key: entry.value,
+  };
+
+  static Future<Process> _startManaged() => Process.start(
+    _executable,
+    ['host', '--managed'],
+    environment: managedEnvironment(Platform.environment),
+    includeParentEnvironment: false,
+  );
+
+  static Future<ProcessResult> _probeAgent(List<String> arguments) =>
+      Process.run(
+        _executable,
+        arguments,
+        environment: managedEnvironment(Platform.environment),
+        includeParentEnvironment: false,
+        stdoutEncoding: utf8,
+        stderrEncoding: utf8,
+      ).timeout(const Duration(seconds: 6));
 
   Future<String?>? _serviceStatus;
 
@@ -428,6 +458,39 @@ final class HostController extends ChangeNotifier {
       return null;
     } on Exception {
       return null;
+    }
+  }
+
+  bool get showAccessReview =>
+      _accessReviewPending && !loading && _receiving(settings);
+
+  Future<void> _loadAccessReview() async {
+    try {
+      final pending = await native.local({
+        'operation': 'access_review_pending',
+      });
+      if (_disposed || pending != true) return;
+      _accessReviewPending = true;
+      _notify();
+    } on StateError {
+      // Older cores do not expose the first-use marker.
+    } on Exception {
+      // Leave the persistent marker intact for the next launch.
+    }
+  }
+
+  Future<bool> acknowledgeAccessReview() async {
+    if (_disposed || !_accessReviewPending) return false;
+    try {
+      await native.local({'operation': 'acknowledge_access_review'});
+      if (_disposed) return false;
+      _accessReviewPending = false;
+      _notify();
+      return true;
+    } on StateError {
+      return false;
+    } on Exception {
+      return false;
     }
   }
 
@@ -453,6 +516,7 @@ final class HostController extends ChangeNotifier {
       loading = false;
       _notify();
       if (!_disposed) {
+        if (_settingsLoaded) unawaited(_loadAccessReview());
         if (supportsMacPermissions) _observeMacPermissions();
         // Never queue a service query ahead of starting the receiver.
         if (defaultTargetPlatform == TargetPlatform.windows) {
@@ -708,12 +772,7 @@ final class HostController extends ChangeNotifier {
     final sources = <HostSource>[];
     final bool denied;
     try {
-      final result = await Process.run(
-        _executable,
-        ['sources', 'screen'],
-        stdoutEncoding: utf8,
-        stderrEncoding: utf8,
-      ).timeout(const Duration(seconds: 6));
+      final result = await _probeAgent(['sources', 'screen']);
       if (result.exitCode != 0) return null;
       denied = const LineSplitter()
           .convert(result.stderr as String)
@@ -763,10 +822,11 @@ final class HostController extends ChangeNotifier {
       });
       return switch (result) {
         'ready' => null,
+        'not_ready' => '目录服务暂未就绪，请稍后重试或联系管理员检查注册表。',
         'timeout' => '目录响应超时。请检查域名、端口和网络。',
         'tls' => 'HTTPS 握手失败。请核对域名和证书信任。',
         'proxy' => '无法读取代理配置或系统凭据。',
-        'incompatible' => '目录服务和当前客户端的协议版本不兼容。',
+        'incompatible' => '目录协议或就绪检查不兼容，请核对地址并升级目录服务。',
         'invalid_response' => '该地址没有返回 邻窗 Twinsill 目录健康状态。',
         _ => '无法访问目录服务。请检查域名、端口和网络。',
       };
@@ -1282,13 +1342,6 @@ final class HostController extends ChangeNotifier {
     );
   }
 
-  void _setPresence(Map<String, Object?> event) {
-    if (event['generation'] == _directoryGeneration) {
-      directoryStatus = event['status'] as String?;
-      directoryDevice = event['device'] as String? ?? directoryDevice;
-    }
-  }
-
   String _controlNotice(Object? reason, bool displays) {
     if (reason == 'input_view_only') {
       return '本机仅授权此设备观看画面。';
@@ -1530,28 +1583,6 @@ final class HostController extends ChangeNotifier {
     }
   }
 
-  void _publishFilePeer() {
-    if (onFileTransfer == null) return;
-    final code = directoryDevice ?? '';
-    if (code == _publishedFilePeerCode) return;
-    _publishedFilePeerCode = code;
-    unawaited(_setFilePeer(code));
-  }
-
-  Future<void> _setFilePeer(String code) async {
-    try {
-      await native.local({
-        'operation': 'set_file_transfer_peer',
-        'label': Platform.localHostname,
-        'code': code,
-      });
-    } on StateError {
-      // Older libraries use the session address for the transfer notice.
-    } on OSError {
-      // A sandbox can restrict hostname lookup.
-    }
-  }
-
   static String _settingsError(String error) => switch (error) {
     'port_in_use' => '该 IP 和端口已被占用，请选择其他端口。',
     'address' || 'listen' => '无法监听所选地址，请检查网卡和端口。',
@@ -1577,6 +1608,7 @@ final class HostController extends ChangeNotifier {
     _permissionChannel?.setMethodCallHandler(null);
     _lifecycle?.dispose();
     _networkTimer?.cancel();
+    _filePeerRetry?.cancel();
     _retryTimer?.cancel();
     _stableTimer?.cancel();
     _clearApprovals();

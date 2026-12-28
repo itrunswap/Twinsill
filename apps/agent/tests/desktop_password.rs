@@ -14,6 +14,53 @@ use nexdesk_session::{
 };
 use serde_json::json;
 
+#[tokio::test]
+async fn directory_admission_keeps_rate_limits_distinct_from_host_capacity()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nexdesk_directory::{
+        DirectoryClient, DirectoryError, PairStep, REGISTRY_NOT_READY, ROUTE_ISSUE_HEADER,
+        SessionRoute,
+    };
+    let route: SessionRoute =
+        serde_json::from_value(json!({"id": "A".repeat(43), "ice": {"servers": []}}))?;
+    for (code, issue) in [
+        (409, ""),
+        (429, ""),
+        (503, ""),
+        (503, "other"),
+        (503, REGISTRY_NOT_READY),
+    ] {
+        let handler = post(move || async move {
+            let mut headers = axum::http::HeaderMap::new();
+            if !issue.is_empty() {
+                headers.insert(ROUTE_ISSUE_HEADER, issue.parse().unwrap());
+            }
+            (StatusCode::from_u16(code).unwrap(), headers)
+        });
+        let app = Router::new()
+            .route("/api/v1/devices/{device}/session", handler.clone())
+            .route("/api/v1/sessions/{id}/finish", handler);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = DirectoryClient::new(format!("http://{addr}").parse()?)?;
+        let admitted = client.open(&"123456789".parse()?).await;
+        let forwarded = client
+            .pair::<_, serde_json::Value>(&route, PairStep::Finish, &json!({}))
+            .await;
+        server.abort();
+        use DirectoryError::*;
+        assert!(matches!(
+            (code, issue, admitted, forwarded),
+            (409, _, Err(Busy), Err(Busy))
+                | (429, _, Err(RateLimited), Err(Busy))
+                | (503, REGISTRY_NOT_READY, Err(NotReady), Err(NotReady))
+                | (503, "" | "other", Err(Unavailable), Err(ForwardUnavailable))
+        ));
+    }
+    Ok(())
+}
+
 fn file_request() -> DesktopRequest<'static> {
     DesktopRequest {
         file_parent: None,

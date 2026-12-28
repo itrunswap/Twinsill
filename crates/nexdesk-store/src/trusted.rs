@@ -1,8 +1,8 @@
 use nexdesk_directory::ServerOrigin;
 use nexdesk_files::{FileAccessScope, Root};
 use nexdesk_session::{
-    collaboration::{Capabilities, QuickFiles},
     controller::{ControllerIdentity, ControllerKey},
+    preferences::{Capabilities, QuickFiles},
 };
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
@@ -489,6 +489,9 @@ impl Store {
                     | "busy"
                     | "device_offline"
                     | "directory_unavailable"
+                    | "directory_limited"
+                    | "directory_not_ready"
+                    | "forward_unavailable"
                     | "relay_unavailable"
                     | "protocol_upgrade"
                     | "device_authorization_unavailable"

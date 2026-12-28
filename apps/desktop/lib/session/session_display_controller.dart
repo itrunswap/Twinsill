@@ -117,6 +117,20 @@ extension SessionControlState on SessionDisplayController {
 }
 
 extension SessionDisplayMetrics on SessionDisplayController {
+  // The host can adjust the cap without a new quality RPC. Only use the
+  // rate for the active request, never for editing or saving a preference.
+  VideoQuality? get effectiveQuality {
+    final applied = appliedQuality;
+    final rate = info.displayRate;
+    if (applied == null ||
+        rate == null ||
+        rate.requested != preferredQuality.fps ||
+        rate.effective == applied.fps) {
+      return applied;
+    }
+    return applied.withCaps(fps: rate.effective);
+  }
+
   String get engineLabel => switch (info.transportEngine) {
     'native-udp-v1' => 'Native UDP',
     'webrtc' => 'WebRTC',

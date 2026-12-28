@@ -387,7 +387,7 @@ private final class SessionWindows {
       guard !wall.closingWall else { reply(false); return }
       wall.show()
       wall.send(call.method, arguments: launch, reply: reply)
-    case "selectSession", "removeSession", "deckState":
+    case "selectSession", "snapshotSession", "removeSession", "deckState":
       guard let wallWindow, !wallWindow.closingWall else { reply(false); return }
       if call.method == "selectSession" { wallWindow.show() }
       wallWindow.send(call.method, arguments: call.arguments, reply: reply)
@@ -724,10 +724,12 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
       else { reply(false); return }
       homeChannel.invokeMethod(call.method, arguments: id, result: reply)
     case "tabClosed":
-      guard let id = (call.arguments as? NSNumber)?.int64Value,
+      let state = files ? nil : call.arguments as? [Any]
+      let viewer = state?.count == 2 ? state?.first : call.arguments
+      guard let id = (viewer as? NSNumber)?.int64Value,
             tabs.remove(id) != nil
       else { reply(false); return }
-      homeChannel.invokeMethod("closed", arguments: id)
+      homeChannel.invokeMethod("closed", arguments: call.arguments)
       reply(true)
       scheduleClose()
     default:

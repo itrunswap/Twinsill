@@ -108,7 +108,6 @@ void main() {
                   files: files,
                   transfers: center,
                   devices: const [_centerDevice],
-                  connectAddress: (_, _) async => null,
                   connectDevice: (device, {required openWindow, batch}) async {
                     expect(openWindow, isTrue);
                     final existing = files.sessionFor(recentTarget(device));
@@ -205,8 +204,13 @@ void main() {
       await tester.pumpAndSettle();
       final input = find.byKey(const ValueKey('file-center-target'));
       final send = find.byKey(const ValueKey('file-center-confirm-send'));
-      await tester.enterText(input, '192.168.0.7:53980');
+      await tester.tap(
+        find.byKey(ValueKey(('file-center-select', _centerDevice.target))),
+      );
+      await tester.enterText(input, '192.168.0.7：53980');
       await tester.pumpAndSettle();
+      expect(find.text('1 项 → 1 台设备'), findsOneWidget);
+      expect(find.text('已匹配下方勾选设备，发送时自动去重'), findsOneWidget);
       expect(find.byType(NdDeviceCollection), findsOneWidget);
       expect(find.byType(NdViewModeToggle), findsOneWidget);
 
@@ -270,6 +274,7 @@ void main() {
       backend.grant = CollaborationCapability.fileDrop.bit;
       await connect();
       expect(native.connections, 3);
+      expect(native.endpoints, List.filled(3, _centerDevice.target));
       expect(
         backend.requests.where((item) => item['operation'] == 'upload_path'),
         [containsPair('path', selectedPath)],
@@ -277,6 +282,74 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  testWidgets('a bare IP does not borrow the saved password for another port', (
+    tester,
+  ) async {
+    selectedPath = File('pubspec.yaml').absolute.path;
+    final backend = _FileBackend()..grant = 0;
+    final native = _FileOnlyDesktop(backend)
+      ..recent = [
+        {
+          ..._recentJson,
+          'port': 60000,
+          'endpoint': '192.168.0.7:60000',
+          'remembered': true,
+        },
+      ];
+    await tester.binding.setSurfaceSize(const Size(1060, 700));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (_, child) => NdToastOverlay(child: child!),
+        home: AppShell(
+          validator: _LanValidator(),
+          desktop: native,
+          defaultDirectory: '',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('workspace-nav-transfer')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('添加文件'));
+    await tester.pumpAndSettle();
+    final saved = sessionTarget(null, '192.168.0.7', 60000);
+    final tile = find.byKey(ValueKey(('file-center-select', saved)));
+    await tester.tap(tile);
+    await tester.enterText(
+      find.byKey(const ValueKey('file-center-target')),
+      '192.168.0.7',
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('1 项 → 2 台设备'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('file-center-confirm-send')));
+    final password = find.byKey(const ValueKey('connection-password'));
+    for (var i = 0; i < 30 && password.evaluate().isEmpty; i++) {
+      await tester.runAsync(() => File(selectedPath).readAsString());
+      await tester.pump(const Duration(milliseconds: 150));
+    }
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(native.endpoints, [saved]);
+    expect(native.stored, [true]);
+    expect(password, findsOneWidget);
+    backend.grant = CollaborationCapability.fileDrop.bit;
+    await tester.enterText(password, 'A1b2C3');
+    await tester.pump();
+    await tester.tap(find.text('确认连接'));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pumpAndSettle();
+    expect(native.endpoints, [saved, _centerDevice.target]);
+    expect(native.stored, [true, false]);
+    expect(
+      backend.requests.where((r) => r['operation'] == 'upload_path'),
+      hasLength(1),
+    );
+    expect(tester.widget<Semantics>(tile).properties.selected, isTrue);
+    expect(find.text('1 项 → 1 台设备'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets('only the window requesting files shows the viewer limit', (
     tester,
@@ -419,8 +492,9 @@ void main() {
     );
     await tester.tap(find.byKey(const ValueKey('workspace-nav-devices')));
     await tester.pumpAndSettle();
-    tester.widget<DevicesPage>(find.byType(DevicesPage)).host!.directoryDevice =
-        '123456789';
+    tester.widget<DevicesPage>(find.byType(DevicesPage)).host!
+      ..directoryStatus = 'online'
+      ..directoryDevice = '123456789';
     await tester.tap(find.text(_target.label));
     await tester.pumpAndSettle();
     final files = find.descendant(
@@ -504,7 +578,6 @@ void main() {
                   ),
                 ],
                 connectDevice: (_, {required openWindow, batch}) async => null,
-                connectAddress: (_, _) async => null,
               ),
             ),
           ),
@@ -706,7 +779,6 @@ void main() {
                     (s) => s.target == recentTarget(device),
                   );
                 },
-                connectAddress: (_, _) async => null,
               ),
             ),
           ),
@@ -1336,6 +1408,8 @@ class _FileOnlyDesktop extends MenuDesktopFixture {
   List<(String, int?)> manifest = [];
   int? requestedCapabilities;
   int connections = 0;
+  final endpoints = <SessionTarget>[];
+  final stored = <bool>[];
   int companionViewer = 0;
   bool full = false;
   @override
@@ -1372,6 +1446,8 @@ class _FileOnlyDesktop extends MenuDesktopFixture {
     List<(String, int?)> delivery = const [],
   }) {
     connections++;
+    endpoints.add(sessionTarget(origin, address, port));
+    stored.add(password.stored);
     manifest = delivery;
     requestedVideo = videoEnabled;
     requestedCapabilities = password.capabilities;
@@ -1385,7 +1461,9 @@ class _LanValidator extends Fake implements TargetValidator {
 
   @override
   TargetIssue? checkLan(String address, String port) =>
-      address == '192.168.0.7' && port == '53980' ? null : TargetIssue.address;
+      address == '192.168.0.7' && (port == '53980' || port == '60000')
+      ? null
+      : TargetIssue.address;
 }
 
 class _QuickSession extends _FileSession {

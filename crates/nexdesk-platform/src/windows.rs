@@ -404,10 +404,10 @@ pub fn sync_input_desktop() -> bool {
                 if unsafe { SetThreadDesktop(input.0) } == 0 {
                     return false;
                 }
-                *slot = Some(WorkerDesktop {
-                    input,
-                    previous: current,
-                });
+                // Replacing a binding closes its owned handle. Only the first
+                // borrowed desktop remains valid for the worker's final restore.
+                let previous = slot.as_ref().map_or(current, |old| old.previous);
+                *slot = Some(WorkerDesktop { input, previous });
                 true
             })
             .unwrap_or(false),

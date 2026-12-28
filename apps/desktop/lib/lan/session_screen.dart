@@ -173,7 +173,6 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   VideoQuality? _applied;
   ToolbarState get _toolbar => _session.toolbar;
   late SessionDisplayModes _modes;
-  String? _checkedDisplay;
   bool get _switching => _session.switchingDisplay;
   late SurfaceScale _scale =
       SurfaceScale.values[widget.launch.preset.scale?.clamp(
@@ -211,6 +210,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   bool get _videoVisible => _active && _appVisible;
   bool _confirmingClose = false;
   bool _closing = false;
+  SessionTabReturn? _tabReturn;
   bool _pinning = false;
   static const _transitionTimeout = Duration(seconds: 3);
   bool _restoreFocus = false;
@@ -290,6 +290,8 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     _session.attach(
       widget.launch.viewer,
       connectedAt: widget.launch.connectedAt,
+      virtualStartup: widget.launch.virtualStartup,
+      connectionAttempt: widget.launch.connectionAttempt,
     );
     _startModes();
     unawaited(_attach(widget.launch.viewer));
@@ -417,7 +419,6 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   }
 
   void _startModes() {
-    _checkedDisplay = null;
     _modes = SessionDisplayModes(this)..addListener(_modesChanged);
   }
 
@@ -491,15 +492,15 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   void _refresh(int id) {
     if (_viewer != id) return;
     final update = _session.refresh(
-      autoVirtualDisplay: _preferences.autoVirtualDisplay,
+      autoVirtualDisplay: !_controlPaused && _preferences.autoVirtualDisplay,
       enableDefaultLock: _preferences.lockRemoteOnDisconnect,
     );
-    if (update.reconnecting) {
+    if (update.reconnecting || update.lostReady) {
       _resetQualityDefaults();
+      _defaultRequest = null;
       _applied = null;
-      _modes.leaveView();
-      _checkedDisplay = null;
     }
+    if (update.reconnecting) _modes.newConnection();
     if (_session.issue case final error?) {
       if (_frames.status == 14) _canUseSaved = false;
       // The home engine removes every view of a terminal session.
@@ -520,13 +521,11 @@ class _LanSessionScreenState extends State<LanSessionScreen>
       setState(() {});
       _notifyDeck();
     }
-    if (_active &&
-        _modes.supported &&
-        !_modes.busy &&
-        _modes.preview == null &&
-        _checkedDisplay != _info.selected) {
-      _checkedDisplay = _info.selected;
-      unawaited(_modes.load(autoMatch: View.of(context).display.size));
+    if (_active) {
+      _modes.checkStartup(
+        View.of(context).display.size,
+        defer: _session.deferPhysicalPreset,
+      );
     }
   }
 
@@ -714,6 +713,18 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   Future<void> _finishClose({String? issue, bool disconnect = false}) async {
     if (_closing) return;
     _closing = true;
+    // _stop clears the controller before the runner can remove the tab.
+    // A failed close can be retried after the viewer has been released.
+    final returned = _tabReturn ??= SessionTabReturn(
+      launch.viewer,
+      tabEpoch: launch.tabEpoch,
+      connectionAttempt: _session.ready ? _info.connectionAttempt : null,
+      // The host may cap an accepted request. Only return its original
+      // preference, never the negotiated cap or an outstanding choice.
+      preferredQuality: _applied == null ? null : _videoQuality,
+      controlPaused:
+          _controlPaused || !_info.canInput || _info.mediaInterrupted,
+    );
     try {
       await _stop(
         issue: issue,
@@ -727,8 +738,8 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     var closed = false;
     try {
       final close = tab == null
-          ? SessionWindow.close()
-          : SessionWindow.tabClosed(launch.viewer);
+          ? SessionWindow.close(returned)
+          : SessionWindow.tabClosed(returned);
       closed = await close.timeout(_transitionTimeout);
     } catch (_) {
       // Leave the close action available for a retry.
@@ -1265,11 +1276,16 @@ class _LanSessionScreenState extends State<LanSessionScreen>
       return Future.error(const CollaborationIssue('disconnected'));
     }
     final id = viewer;
+    final owner = _session.quality.owner;
     setState(() => ++_manualQualityRequests);
     _notifyDeck();
     final task = _session.quality.run(() async {
       final backend = collaboration;
-      if (!mounted || viewer != id || !displayAvailable || backend == null) {
+      if (!mounted ||
+          viewer != id ||
+          !displayAvailable ||
+          backend == null ||
+          owner != _session.quality.owner) {
         throw const CollaborationIssue('disconnected');
       }
       // A launch/default request already sent to the host must finish before a manual change.
@@ -1289,12 +1305,16 @@ class _LanSessionScreenState extends State<LanSessionScreen>
       if (!mounted ||
           epoch != _session.quality.revision ||
           viewer != id ||
-          !displayAvailable) {
+          !displayAvailable ||
+          !_session.ownsQuality(owner)) {
         throw const CollaborationIssue('disconnected');
       }
       try {
         final applied = await backend.setQuality(id, quality);
-        if (!mounted || epoch != _session.quality.revision || viewer != id) {
+        if (!mounted ||
+            epoch != _session.quality.revision ||
+            viewer != id ||
+            !_session.ownsQuality(owner)) {
           throw const CollaborationIssue('disconnected');
         }
         setState(() {

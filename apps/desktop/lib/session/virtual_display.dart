@@ -1,6 +1,9 @@
 import 'dart:math' as math;
 import 'dart:ui';
 
+/// Per connection. A successful reply can precede the first virtual frame.
+enum VirtualStartup { waiting, creating, created, active, failed, skipped }
+
 /// Window dimensions are physical pixels. Send their logical scale separately.
 Map<String, Object?> virtualDisplaySpec(FlutterView view) {
   final window = view.physicalSize;

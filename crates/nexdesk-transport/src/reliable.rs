@@ -126,6 +126,11 @@ impl SendWindow {
         !self.pending.is_empty()
     }
 
+    pub(crate) fn unacked_for(&self, now: Instant) -> Duration {
+        self.unacknowledged_since
+            .map_or(Duration::ZERO, |since| now - since)
+    }
+
     pub(crate) fn ack_timed_out(&self, now: Instant, stream: StreamId) -> bool {
         let timeout = match stream {
             StreamId::ControlInput => ACK_TIMEOUT,
@@ -139,6 +144,17 @@ impl SendWindow {
         let segment = self.pending.iter_mut().find(|s| s.due(now, rto))?;
         segment.queued = true;
         Some(segment.sequence)
+    }
+
+    // Only the oldest hole can hold up ordered delivery. A reserved packet
+    // may still be waiting in the bulk queue when the path becomes congested.
+    pub(crate) fn reserve_stalled_repair(&mut self, now: Instant) -> Option<u32> {
+        let first = self.pending.front_mut()?;
+        if now - first.sent? < MAX_RETRANSMIT_INTERVAL {
+            return None;
+        }
+        first.queued = true;
+        Some(first.sequence)
     }
 
     pub(crate) fn write(&self, stream: StreamId, sequence: u32, out: &mut [u8]) -> Option<usize> {
@@ -348,6 +364,29 @@ mod tests {
         }
         assert!(!window.has_capacity());
         assert!(!window.ack_timed_out(start + ACK_TIMEOUT, StreamId::ControlInput));
+    }
+
+    #[test]
+    fn stalled_head_can_leave_a_paused_bulk_queue_without_renewing_the_deadline() {
+        let start = Instant::now();
+        let mut window = SendWindow::default();
+        window.push(vec![1]).unwrap();
+        window.push(vec![2]).unwrap();
+        let rto = Duration::from_millis(60);
+        assert_eq!(window.reserve(start, rto), Some(1));
+        assert_eq!(
+            window.reserve_stalled_repair(start + Duration::from_secs(60)),
+            None
+        );
+        window.sent(1, start);
+        assert_eq!(window.reserve(start + rto, rto), Some(1));
+        assert_eq!(window.reserve_stalled_repair(start + rto), None);
+        for sec in 1..=30 {
+            let now = start + Duration::from_secs(sec);
+            assert_eq!(window.reserve_stalled_repair(now), Some(1));
+            assert!(window.sent(1, now));
+            assert_eq!(window.ack_timed_out(now, StreamId::Files), sec == 30);
+        }
     }
 
     #[test]

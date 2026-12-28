@@ -119,13 +119,19 @@ void main() {
         expect(session, isNotNull);
         for (final input in inputs) {
           expect(
-            await page.connectAddress(input, null),
+            await page.connectDevice(
+              page.resolveAddress(input).device!,
+              openWindow: false,
+            ),
             same(session),
             reason: input,
           );
         }
       }
-      expect(await page.connectAddress('shared', null), isNull);
+      await tester.enterText(
+        find.byKey(const ValueKey('file-center-target')),
+        'shared',
+      );
       await tester.pumpAndSettle();
       expect(find.textContaining('有多台设备使用这个名称'), findsOneWidget);
       await tester.pumpWidget(const SizedBox.shrink());
@@ -568,6 +574,70 @@ void main() {
       await mouse.moveTo(Offset.zero);
       await tester.pump();
       expect(tester.widget<NdDeviceCard>(card).hovered, isFalse);
+    },
+  );
+
+  testWidgets(
+    'stale directory replies cannot update the file page or a resumed device page',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1060, 730));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final native = _RecentDesktop();
+      native.directory.complete([
+        {
+          'device': '471572429',
+          'label': 'Example',
+          'origin': 'https://example.test',
+          'connected_at': 12,
+        },
+      ]);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildNexDeskTheme(
+            Brightness.light,
+            platform: TargetPlatform.windows,
+          ),
+          home: AppShell(validator: _Targets(), desktop: native),
+        ),
+      );
+      await tester.pumpAndSettle();
+      Future<void> go(String page) async {
+        await tester.tap(find.byKey(ValueKey('workspace-nav-$page')));
+        await tester.pumpAndSettle();
+      }
+
+      DevicesPage page() =>
+          tester.widget<DevicesPage>(find.byType(DevicesPage));
+      await go('devices');
+      final device = page().devices.singleWhere((d) => d.origin != null);
+      final first = native.probe = Completer<Object?>();
+      page().onAction(device, RecentAction.presence);
+      expect(native.presenceChecks, 1);
+      await go('transfer');
+      first.complete({'online': false});
+      await tester.pumpAndSettle();
+      final recipient = tester
+          .widget<TransferPage>(find.byType(TransferPage))
+          .devices
+          .singleWhere((d) => d.device.origin != null);
+      expect(recipient.online, isNull);
+      expect(recipient.canSelect, isTrue);
+      await go('devices');
+      final second = native.probe = Completer<Object?>();
+      page().onAction(device, RecentAction.presence);
+      expect(native.presenceChecks, 2);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      native.probe = null;
+      page().onAction(device, RecentAction.presence);
+      await tester.pumpAndSettle();
+      expect(page().presence(device), isTrue);
+      second.complete({'online': false});
+      await tester.pumpAndSettle();
+      expect(page().presence(device), isTrue);
+      await tester.pumpWidget(const SizedBox.shrink());
     },
   );
 
@@ -1022,6 +1092,7 @@ class _RecentDesktop extends MenuDesktopFixture {
   int recentReads = 0;
   final directory = Completer<List<Map<String, Object>>>();
   int presenceChecks = 0;
+  Completer<Object?>? probe;
 
   @override
   bool get supportsDirectory => true;
@@ -1035,6 +1106,7 @@ class _RecentDesktop extends MenuDesktopFixture {
         return directory.future;
       case 'directory_presence':
         presenceChecks++;
+        if (probe case final pending?) return pending.future;
         return {'online': true};
       case 'recent':
         recentReads++;

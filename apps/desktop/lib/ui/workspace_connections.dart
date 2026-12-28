@@ -112,7 +112,7 @@ extension _WorkspaceConnections on _AppShellState {
       if (session != null) {
         if (mode == DeviceConnectionMode.wall && session.inWall) return '已在屏幕墙';
         final result = await _openDeviceSession(session, mode, tab: source.tab);
-        return result.succeeded ? null : '未能打开已有会话，请重试。';
+        return result.succeeded ? null : result.issue;
       }
       if (request['reuseOnly'] == true) return '远控会话已结束，请重新选择设备。';
     }
@@ -207,6 +207,7 @@ extension _WorkspaceConnections on _AppShellState {
         changes: _devicesUpdates,
       );
       if (!mounted) return;
+      if (forWall && !_showsDevices) _history.cancelChecks();
       if (selected == null) {
         if (forDeck != null) await SessionWindow.focus(forDeck);
         return;

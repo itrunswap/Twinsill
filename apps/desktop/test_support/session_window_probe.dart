@@ -43,7 +43,7 @@ Future<void> _verify(NativeDesktop native) async {
     const settings = DesktopSettings();
     final handles = <int>[];
     final closed = <int>[];
-    SessionWindow.onClosed(closed.add);
+    SessionWindow.onClosed((tab) => closed.add(tab.viewer));
     for (final remote in [lan, id]) {
       final request = ConnectionPassword.request(
         permissions: settings.permissions,

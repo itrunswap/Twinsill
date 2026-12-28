@@ -12,6 +12,7 @@ import '../devices/device_history.dart' show recentTarget;
 import '../devices/device_identity.dart';
 import '../devices/devices_page.dart' show DeviceConnectionMode;
 import '../lan/host_controller.dart';
+import '../lan/native_collaboration.dart' show canReadFiles, canWriteFiles;
 import '../lan/native_desktop.dart' show RecentDevice;
 import '../settings/workspace_preferences.dart';
 import '../ui/components/nd_components.dart';
@@ -55,6 +56,7 @@ class AssistPage extends StatefulWidget {
     this.canRequestFiles = false,
     required this.onReceiverChanged,
     required this.onSettings,
+    this.onSecurity,
     this.rememberPasswords = true,
   });
 
@@ -71,6 +73,7 @@ class AssistPage extends StatefulWidget {
   final bool canRequestFiles;
   final Future<void> Function(DesktopSettings) onReceiverChanged;
   final VoidCallback onSettings;
+  final VoidCallback? onSecurity;
 
   @override
   State<AssistPage> createState() => _AssistPageState();
@@ -281,6 +284,15 @@ class _AssistPageState extends State<AssistPage> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               spacing: gap,
               children: [
+                if (widget.host case final host? when host.showAccessReview)
+                  _AccessReview(
+                    settings: host.settings,
+                    onSecurity: widget.onSecurity,
+                    onDismiss: () async {
+                      final saved = await host.acknowledgeAccessReview();
+                      if (mounted && !saved) _notice('未能保存，请重试。');
+                    },
+                  ),
                 if (sideBySide)
                   IntrinsicHeight(
                     child: Row(
@@ -363,6 +375,7 @@ class _AssistPageState extends State<AssistPage> {
         settings != null &&
         (_lan ? settings.lanAllowed : !settings.idReceiveDisabled);
     final endpoint = _lan ? host?.endpoint : host?.directoryDevice;
+    final shareable = _lan ? host?.endpoint : host?.shareableDirectoryDevice;
     final securityOnly =
         host?.passwordMode(!_lan) == ConnectionPasswordMode.security;
     final code = enabled && !securityOnly
@@ -392,7 +405,7 @@ class _AssistPageState extends State<AssistPage> {
         _credentialAction(
           NdGlyph.copy,
           '复制$label',
-          endpoint == null ? null : () => _copy(endpoint, label),
+          shareable == null ? null : () => _copy(shareable, label),
         ),
         _credentialAction(
           _localAddressVisible ? NdGlyph.eyeOff : NdGlyph.eye,
@@ -447,6 +460,7 @@ class _AssistPageState extends State<AssistPage> {
         : _lan
         ? host?.lanIssue ?? host?.issue
         : host?.issue ??
+              host?.registrationIssue ??
               (host != null && host.directoryOrigin == null
                   ? '尚未配置 ID 服务'
                   : null);
@@ -490,11 +504,11 @@ class _AssistPageState extends State<AssistPage> {
         size: NdButtonSize.sm,
         variant: sideBySide ? NdButtonVariant.secondary : NdButtonVariant.ghost,
         glyph: NdGlyph.copy,
-        onPressed: endpoint == null || !securityOnly && code == null
+        onPressed: shareable == null || !securityOnly && code == null
             ? null
             : () => securityOnly
-                  ? _copy(endpoint, label)
-                  : _copy('$endpoint\n$code', '$label和密码'),
+                  ? _copy(shareable, label)
+                  : _copy('$shareable\n$code', '$label和密码'),
         child: const Text('复制邀请信息'),
       ),
       settings: host != null && (_lan || host.directoryOrigin == null)

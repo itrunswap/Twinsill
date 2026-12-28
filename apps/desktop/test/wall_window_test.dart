@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -8,6 +9,7 @@ import 'package:twinsill_desktop/connection/add_device_dialogs.dart';
 import 'package:twinsill_desktop/connection/desktop_settings.dart';
 import 'package:twinsill_desktop/connection/target_validator.dart';
 import 'package:twinsill_desktop/connection/transport_engine.dart';
+import 'package:twinsill_desktop/connection/video_quality.dart';
 import 'package:twinsill_desktop/connection/window_connection.dart';
 import 'package:twinsill_desktop/devices/device_history.dart';
 import 'package:twinsill_desktop/lan/connection_password.dart';
@@ -44,6 +46,14 @@ SessionWindowLaunch _launch(int id) => SessionWindowLaunch(
   settings: const DesktopSettings(),
   saved: true,
 );
+
+String _wallSnapshot(String launch, {int attempt = 1}) => jsonEncode({
+  ...jsonDecode(launch) as Map,
+  'connection_attempt': attempt,
+  'source_generation': 1,
+  'connected_at_ms': 4242,
+  'virtual_startup': 'active',
+});
 
 Future<Object?> _event(
   WidgetTester tester,
@@ -515,7 +525,7 @@ void main() {
       call,
     ) async {
       calls.add(call);
-      return call.method != 'selectSession';
+      return call.method != 'snapshotSession';
     });
     await _mount(
       tester,
@@ -542,7 +552,10 @@ void main() {
     await tester.pump();
     await tester.tap(find.text('添加并连接'));
     await tester.pumpAndSettle();
-    expect(calls.where((call) => call.method == 'selectSession'), hasLength(1));
+    expect(
+      calls.where((call) => call.method == 'snapshotSession'),
+      hasLength(1),
+    );
     expect(
       native.localCalls.where((op) => op['operation'] == 'set_recent_group'),
       isEmpty,
@@ -730,11 +743,27 @@ void main() {
         'count': 1,
         'targets': [existing],
       });
-      expect(await _event(tester, 'popOutSession', existing), isTrue);
+      expect(
+        await _event(tester, 'popOutSession', _wallSnapshot(existing)),
+        isFalse,
+      );
       native.preview.state = const PreviewState(
         status: 2,
         width: 1920,
         height: 1080,
+      );
+      expect(await _event(tester, 'popOutSession', existing), isFalse);
+      expect(
+        await _event(
+          tester,
+          'popOutSession',
+          _wallSnapshot(existing, attempt: 2),
+        ),
+        isFalse,
+      );
+      expect(
+        await _event(tester, 'popOutSession', _wallSnapshot(existing)),
+        isTrue,
       );
       await tester.pump(const Duration(milliseconds: 200));
       await tester.pumpAndSettle();
@@ -873,7 +902,10 @@ void main() {
         'count': 1,
         'targets': [launch],
       });
-      expect(await _event(tester, 'popOutSession', launch), isTrue);
+      expect(
+        await _event(tester, 'popOutSession', _wallSnapshot(launch)),
+        isTrue,
+      );
       await tester.pumpAndSettle();
       final currentPage = _sidebar(tester).destination;
       final request = _event(tester, 'quickConnect', [
@@ -1263,7 +1295,10 @@ void main() {
         'targets': [launch],
       };
       await _event(tester, 'wallCountChanged', snapshot);
-      expect(await _event(tester, 'popOutSession', launch), isTrue);
+      expect(
+        await _event(tester, 'popOutSession', _wallSnapshot(launch)),
+        isTrue,
+      );
       native.preview.status[7] = 11;
       await tester.pump(const Duration(seconds: 1));
       expect(_sidebar(tester).sessions, 1);
@@ -1277,7 +1312,10 @@ void main() {
       await _event(tester, 'wallCountChanged', snapshot);
       await tester.pumpAndSettle();
       expect(_sidebar(tester).sessions, 0);
-      expect(await _event(tester, 'popOutSession', launch), isFalse);
+      expect(
+        await _event(tester, 'popOutSession', _wallSnapshot(launch)),
+        isFalse,
+      );
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
@@ -1305,7 +1343,10 @@ void main() {
       'count': 1,
       'targets': [launch],
     });
-    expect(await _event(tester, 'popOutSession', launch), isTrue);
+    expect(
+      await _event(tester, 'popOutSession', _wallSnapshot(launch)),
+      isTrue,
+    );
     native.preview.release(7);
     await _event(tester, 'wallClosed');
     final first = _event(tester, 'pinToWall', 7, _deck);
@@ -1426,6 +1467,368 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('external wall exports live state and a view-only launch', (
+    tester,
+  ) async {
+    final native = MenuDesktopFixture(control: true);
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      _wall,
+      (call) async => true,
+    );
+    await _mount(
+      tester,
+      WallWindowScreen(
+        native: native,
+        initial: WallWindowLaunch(sessions: [_launch(7)]),
+      ),
+    );
+    await tester.pump(const Duration(seconds: 2));
+    final response = await _event(tester, 'snapshotSession', {
+      'viewer': 7,
+
+      'viewOnly': true,
+    });
+    final snapshot = SessionWindowLaunch.decode(response as String);
+    expect(snapshot.viewer, 7);
+    expect(snapshot.sourceGeneration, native.info.generation);
+    expect(snapshot.connectionAttempt, 1);
+    expect(snapshot.connectedAt, isNotNull);
+    expect(snapshot.controlPaused, isTrue);
+    expect(snapshot.virtualStartup, isNotNull);
+    expect(await _event(tester, 'snapshotSession', {'viewer': 8}), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  for (final attempt in <int?>[null, 0]) {
+    testWidgets('unverified wall attempt $attempt never opens a tab', (
+      tester,
+    ) async {
+      final native = _HomeDesktop()
+        ..info = DesktopInfo(generation: 1, connectionAttempt: attempt);
+      final messenger = tester.binding.defaultBinaryMessenger;
+      var snapshots = 0, opened = 0;
+      messenger.setMockMethodCallHandler(_wall, (call) async {
+        if (call.method == 'snapshotSession') snapshots++;
+        return true;
+      });
+      messenger.setMockMethodCallHandler(_deck, (call) async {
+        if (call.method == 'open') opened++;
+        return true;
+      });
+      await _mount(
+        tester,
+        AppShell(
+          desktop: native,
+          validator: _Validator(),
+          defaultDirectory: '',
+        ),
+      );
+      await tester.tap(find.byKey(const ValueKey('workspace-nav-devices')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(NdTappable, '工作站'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(NdButton, '加入屏幕墙'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(NdButton, '远程控制'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 220));
+      expect(snapshots, 0);
+      expect(opened, 0);
+      expect(
+        find.textContaining('当前核心不支持跨窗口交接'),
+        attempt == null ? findsOneWidget : findsNothing,
+      );
+      expect(
+        find.textContaining('未能打开已有会话'),
+        attempt == null ? findsNothing : findsOneWidget,
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets(
+    'home requests a fresh wall snapshot before opening a shared tab',
+    (tester) async {
+      final native = _HomeDesktop();
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final opened = <SessionWindowLaunch>[];
+      String? initial;
+      var snapshots = 0;
+      messenger.setMockMethodCallHandler(_wall, (call) async {
+        if (call.method == 'addSession') initial = call.arguments;
+        if (call.method == 'snapshotSession') {
+          snapshots++;
+          expect(call.arguments['viewer'], 7);
+          if (snapshots == 1) return false;
+          return jsonEncode({
+            ...jsonDecode(initial!) as Map,
+            'connected_at_ms': 4242,
+            'virtual_startup': snapshots == 2 ? 'creating' : 'active',
+            'source_generation': snapshots == 3 ? 0 : 1,
+            if (snapshots != 4) 'connection_attempt': snapshots == 5 ? 2 : 1,
+            'sync_clipboard': false,
+          });
+        }
+        return true;
+      });
+      messenger.setMockMethodCallHandler(_deck, (call) async {
+        if (call.method == 'open') {
+          opened.add(SessionWindowLaunch.decode(call.arguments['launch']));
+        }
+        return true;
+      });
+      await _mount(
+        tester,
+        AppShell(
+          desktop: native,
+          validator: _Validator(),
+          defaultDirectory: '',
+        ),
+      );
+      await tester.tap(find.byKey(const ValueKey('workspace-nav-devices')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(NdTappable, '工作站'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(NdButton, '加入屏幕墙'));
+      await tester.pumpAndSettle();
+      expect(initial, isNotNull);
+      for (var i = 1; i <= 6; i++) {
+        await tester.tap(find.widgetWithText(NdButton, '远程控制'));
+        await tester.pumpAndSettle();
+        expect(opened, hasLength(i == 6 ? 1 : 0));
+      }
+      expect(snapshots, 6);
+      expect(opened.single.connectionAttempt, 1);
+      expect(opened.single.viewer, 7);
+      expect(opened.single.connectedAt!.millisecondsSinceEpoch, 4242);
+      expect(opened.single.syncClipboard, isFalse);
+      expect(opened.single.virtualStartup?.name, 'active');
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  for (final epoch in <int?>[null, 2]) {
+    testWidgets(
+      'empty deck retires a pop-out with unknown return epoch ($epoch)',
+      (tester) async {
+        final native = MenuDesktopFixture(control: true);
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          _wall,
+          (call) async => true,
+        );
+        final initial = _launch(7);
+        await _mount(
+          tester,
+          WallWindowScreen(
+            native: native,
+            initial: WallWindowLaunch(sessions: [initial]),
+          ),
+        );
+        final wall = tester.widget<WallPage>(find.byType(WallPage)).wall;
+        final tile = wall.tiles.single;
+        final quality = tile.preferredQuality;
+        expect(tile.canControl, isTrue);
+        expect(await wall.popOut(tile), isTrue);
+        if (epoch != null) {
+          await _event(tester, 'deckState', {
+            'revision': 1,
+            'tabs': [
+              [null, initial.address, initial.port, initial.viewer, epoch],
+            ],
+          });
+        }
+        expect(tile.inDeck, isTrue);
+        expect(tile.tabEpoch, epoch);
+        final returned = SessionTabReturn(
+          7,
+          tabEpoch: 9,
+          connectionAttempt: 1,
+          controlPaused: false,
+          preferredQuality: SessionQualityPreset.high.at(30).withMaxMbps(3),
+        );
+        await _event(tester, 'deckState', {
+          'revision': 2,
+          'tabs': [],
+          'returned': returned.encode(),
+        });
+        expect(tile.inDeck, isFalse);
+        expect(tile.controlPaused, isTrue);
+        expect(tile.canControl, isFalse);
+        expect(tile.preferredQuality, quality);
+        expect(await wall.popOut(tile), isTrue);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
+
+  testWidgets('home forwards the tab return in the wall ownership update', (
+    tester,
+  ) async {
+    final native = _HomeDesktop()
+      ..info = MenuDesktopFixture(control: true).info;
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final states = <Object>[];
+    late SessionWindowLaunch opened;
+    messenger.setMockMethodCallHandler(_wall, (call) async {
+      if (call.method == 'deckState') states.add(call.arguments);
+      return true;
+    });
+    messenger.setMockMethodCallHandler(_deck, (call) async {
+      if (call.method == 'open') {
+        opened = SessionWindowLaunch.decode(call.arguments['launch']);
+      }
+      return true;
+    });
+    await _mount(
+      tester,
+      AppShell(desktop: native, validator: _Validator(), defaultDirectory: ''),
+    );
+    final initial = _launch(7);
+    await _event(tester, 'wallCountChanged', {
+      'count': 1,
+      'targets': [initial.encode()],
+    });
+    expect(
+      await _event(tester, 'popOutSession', _wallSnapshot(initial.encode())),
+      isTrue,
+    );
+    final active = states.last;
+    expect(opened.tabEpoch, isNotNull);
+    final returned = SessionTabReturn(
+      7,
+      tabEpoch: opened.tabEpoch,
+      connectionAttempt: 1,
+      controlPaused: true,
+      preferredQuality: SessionQualityPreset.high.at(30).withMaxMbps(3),
+    );
+    final before = states.length;
+    await _event(tester, 'closed', returned.encode(), _deck);
+    expect(states, hasLength(before + 1));
+    final closed = states.last;
+    await _event(tester, 'closed', returned.encode(), _deck);
+    expect(states, hasLength(before + 1));
+    await tester.pumpWidget(const SizedBox.shrink());
+
+    // A separate engine consumes the actual serialized home messages.
+    await _mount(
+      tester,
+      WallWindowScreen(
+        native: native,
+        initial: WallWindowLaunch(sessions: [initial]),
+      ),
+    );
+    final wall = tester.widget<WallPage>(find.byType(WallPage)).wall;
+    final tile = wall.tiles.single;
+    expect(tile.canControl, isTrue);
+    await _event(tester, 'deckState', active);
+    expect(tile.inDeck, isTrue);
+    expect(tile.canControl, isFalse);
+    expect(tile.tabEpoch, opened.tabEpoch);
+    expect(
+      await _event(tester, 'deckState', {
+        'revision': (closed as Map)['revision'],
+        'tabs': [
+          [null, initial.address, initial.port, initial.viewer, 'bad'],
+        ],
+      }),
+      isFalse,
+    );
+    expect(tile.inDeck, isTrue);
+    await _event(tester, 'deckState', closed);
+    expect(tile.inDeck, isFalse);
+    expect(tile.controlPaused, isTrue);
+    expect(tile.canControl, isFalse);
+    final snapshot = SessionWindowLaunch.decode(
+      await _event(tester, 'snapshotSession', {'viewer': 7}) as String,
+    );
+    expect(snapshot.controlPaused, isTrue);
+    expect(
+      snapshot.preset.quality!.toPreference(),
+      returned.preferredQuality!.toPreference(),
+    );
+    tile.toggleControl();
+    expect(tile.canControl, isTrue);
+    expect(await _event(tester, 'deckState', active), isFalse);
+    expect(await _event(tester, 'deckState', closed), isFalse);
+    expect(tile.canControl, isTrue);
+    expect(tile.preferredQuality.maxMbps, 3);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  for (final scenario in ['reconnected', 'new reply', 'timeout', 'closed']) {
+    testWidgets('wall rejects a pending snapshot after $scenario', (
+      tester,
+    ) async {
+      final preview = _ConnectionPreview();
+      final native = _HomeDesktop(preview: preview)
+        ..info = const DesktopInfo(generation: 1, connectionAttempt: 1);
+      final completion = Completer<void>();
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final opened = <SessionWindowLaunch>[];
+      String? initial;
+      var snapshots = 0;
+      messenger.setMockMethodCallHandler(_wall, (call) async {
+        if (call.method == 'addSession') initial = call.arguments;
+        if (call.method == 'snapshotSession') {
+          snapshots++;
+          expect(call.arguments['viewer'], 7);
+          await completion.future;
+          return _wallSnapshot(
+            initial!,
+            attempt: scenario == 'new reply' ? 2 : 1,
+          );
+        }
+        return true;
+      });
+      messenger.setMockMethodCallHandler(_deck, (call) async {
+        if (call.method == 'open') {
+          opened.add(SessionWindowLaunch.decode(call.arguments['launch']));
+        }
+        return true;
+      });
+      await _mount(
+        tester,
+        AppShell(
+          desktop: native,
+          validator: _Validator(),
+          defaultDirectory: '',
+        ),
+      );
+      await tester.tap(find.byKey(const ValueKey('workspace-nav-devices')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(NdTappable, '工作站'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(NdButton, '加入屏幕墙'));
+      await tester.pumpAndSettle();
+      expect(initial, isNotNull);
+      await tester.tap(find.widgetWithText(NdButton, '远程控制'));
+      await tester.pump();
+      expect(snapshots, 1);
+      switch (scenario) {
+        case 'reconnected':
+        case 'new reply':
+          if (scenario == 'reconnected') {
+            preview.status[7] = 11;
+            await tester.pump(const Duration(milliseconds: 1100));
+            preview.status[7] = 2;
+          }
+          // The first picture of the new connection also has generation 1.
+          native.info = const DesktopInfo(generation: 1, connectionAttempt: 2);
+          await tester.pump();
+        case 'timeout':
+          await tester.pump(const Duration(milliseconds: 3250));
+        case 'closed':
+          await _event(tester, 'wallClosed');
+          await tester.pump();
+      }
+      completion.complete();
+      await tester.pumpAndSettle();
+      expect(opened, isEmpty);
+      expect(native.preview.retained, isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
   testWidgets(
     'a device shares one viewer with the deck and force disconnect clears both views',
     (tester) async {
@@ -1480,7 +1883,10 @@ void main() {
         files.singleWhere((call) => call.method == 'open').arguments['id'],
         107,
       );
-      expect(await _event(tester, 'popOutSession', launch.encode()), isTrue);
+      expect(
+        await _event(tester, 'popOutSession', _wallSnapshot(launch.encode())),
+        isTrue,
+      );
       expect(
         deck.singleWhere((call) => call.method == 'open').arguments['id'],
         7,

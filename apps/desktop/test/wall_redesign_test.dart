@@ -12,6 +12,7 @@ import 'package:twinsill_desktop/connection/target_validator.dart';
 import 'package:twinsill_desktop/connection/transport_engine.dart';
 import 'package:twinsill_desktop/connection/video_quality.dart';
 import 'package:twinsill_desktop/lan/connection_password.dart';
+import 'package:twinsill_desktop/lan/physical_display_mode.dart';
 import 'package:twinsill_desktop/lan/media_diagnostics.dart';
 import 'package:twinsill_desktop/lan/native_collaboration.dart';
 import 'package:twinsill_desktop/lan/native_desktop.dart';
@@ -25,6 +26,7 @@ import 'package:twinsill_desktop/ui/app_shell.dart';
 import 'package:twinsill_desktop/ui/nexdesk_theme.dart';
 import 'package:twinsill_desktop/session/cascading_menu.dart';
 import 'package:twinsill_desktop/session/session_control_bar.dart';
+import 'package:twinsill_desktop/session/session_display_controller.dart';
 import 'package:twinsill_desktop/session/session_display_menu.dart';
 import 'package:twinsill_desktop/settings/workspace_preferences.dart';
 import 'package:twinsill_desktop/ui/window_title_bar.dart';
@@ -335,6 +337,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(wall.tiles, [inside, outside]);
       expect(wall.deckSessions, isEmpty);
+      expect(outside.controlPaused, isTrue);
       expect(find.text('独立窗控制中'), findsNothing);
       expect(native.preview.stopped, isEmpty);
       await wall.disconnect(outside);
@@ -492,7 +495,14 @@ void main() {
         expect(native.preview.refs[7], 2);
         if (deckFirst) {
           expect(native.preview.release(7), isFalse);
-          wall.windowClosed(7);
+          wall.windowClosed(
+            SessionTabReturn(
+              7,
+              tabEpoch: session.tabEpoch,
+              connectionAttempt: native.info.connectionAttempt,
+              controlPaused: false,
+            ),
+          );
           expect(session.inDeck, isFalse);
           expect(session.canControl, isTrue);
           expect(session.texture, texture);
@@ -504,7 +514,7 @@ void main() {
           expect(wall.deckSessions.single, session);
           expect(native.preview.stopped, isEmpty);
           expect(native.preview.release(7), isTrue);
-          wall.windowClosed(7);
+          wall.windowClosed(const SessionTabReturn(7));
         }
         expect(native.preview.stopped, [7]);
         expect(wall.sessions, isEmpty);
@@ -1137,6 +1147,157 @@ void main() {
       } finally {
         await tester.pumpWidget(const SizedBox.shrink());
         wall.dispose();
+      }
+    },
+  );
+
+  for (final (width, height) in [(1365, 768), (1366, 767), (1365, 767)]) {
+    testWidgets(
+      'physical preview only accepts upward even padding $width x $height',
+      (tester) async {
+        final native = MenuDesktopFixture();
+        final session = _session(native);
+        final modes = session.displayModes;
+        try {
+          await modes.load();
+          final mode = PhysicalDisplayMode(width, height, 60000);
+          native.collaboration.pendingApply = Completer()
+            ..complete({
+              'ok': {'token': 42, 'mode': mode.toJson(), 'expires_ms': 15000},
+            });
+          await modes.apply(mode);
+          bool check(
+            int w,
+            int h, {
+            int generation = 2,
+            String selected = 'first',
+          }) {
+            session.info = DesktopInfo(
+              selected: selected,
+              generation: generation,
+              sourceWidth: w,
+              sourceHeight: h,
+            );
+            return modes.canConfirm;
+          }
+
+          expect(check(width, height), isTrue);
+          expect(check(1366, 768), isTrue);
+          expect(check(width - 1, height), isFalse);
+          expect(check(width, height - 1), isFalse);
+          expect(check(width + 2, height), isFalse);
+          expect(check(1366, 768, generation: 1), isFalse);
+          expect(check(1366, 768, generation: 0), isFalse);
+          expect(check(1366, 768, selected: 'second'), isFalse);
+          expect(check(1366, 768), isTrue);
+          await tester.pump(const Duration(seconds: 15));
+          expect(modes.canConfirm, isFalse);
+        } finally {
+          session.dispose();
+        }
+      },
+    );
+  }
+
+  testWidgets(
+    'wall focus retries the physical preset once after failed virtual creation',
+    (tester) async {
+      final native = MenuDesktopFixture()
+        ..info = const DesktopInfo(
+          canInput: true,
+          selected: 'first',
+          generation: 1,
+          virtualDisplaySupported: true,
+        );
+      native.collaboration
+        ..failVirtual = true
+        ..savedMode = fastMode;
+      final session = WallSession(
+        native,
+        SessionWindowLaunch(
+          viewer: 1,
+          address: '192.168.1.1',
+          port: 53980,
+          origin: null,
+          settings: const DesktopSettings(),
+          saved: false,
+          preferences: const WorkspacePreferences().withValue(
+            WorkspacePreferences.autoVirtualDisplayKey,
+            true,
+          ),
+        ),
+      );
+      try {
+        session.poll(inspectHidden: true);
+        session.displayModes.checkStartup(
+          const Size(1920, 1080),
+          defer: session.deferPhysicalPreset,
+        );
+        await tester.pump();
+        session.poll(inspectHidden: true);
+        session.displayModes.checkStartup(
+          const Size(1920, 1080),
+          defer: session.deferPhysicalPreset,
+        );
+        await tester.pump();
+        expect(native.collaboration.virtualRequests, hasLength(1));
+        expect(
+          native.collaboration.calls.where((c) => c == 'apply'),
+          hasLength(1),
+        );
+      } finally {
+        session.dispose();
+      }
+    },
+  );
+
+  testWidgets('manual mode selection survives late physical startup', (
+    tester,
+  ) async {
+    final native = MenuDesktopFixture(control: true);
+    native.collaboration.savedMode = fastMode;
+    final session = _session(native);
+    final modes = session.displayModes;
+    try {
+      await modes.load();
+      await modes.apply(fastMode);
+      await modes.finish(confirm: false);
+      modes.checkStartup(const Size(1920, 1080), defer: false);
+      await tester.pump();
+      expect(
+        native.collaboration.calls.where((c) => c == 'apply'),
+        hasLength(1),
+      );
+      expect(modes.preview, isNull);
+    } finally {
+      session.dispose();
+    }
+  });
+
+  testWidgets(
+    'first controllable picture gets the deferred physical preset once',
+    (tester) async {
+      final native = MenuDesktopFixture();
+      native.collaboration.savedMode = fastMode;
+      final session = _session(native);
+      final modes = session.displayModes;
+      try {
+        modes.checkStartup(const Size(1920, 1080), defer: false);
+        await tester.pump();
+        expect(native.collaboration.calls, isNot(contains('apply')));
+        session.info = const DesktopInfo(
+          selected: 'first',
+          generation: 2,
+          canInput: true,
+        );
+        modes.checkStartup(const Size(1920, 1080), defer: false);
+        await tester.pump();
+        expect(
+          native.collaboration.calls.where((c) => c == 'apply'),
+          hasLength(1),
+        );
+      } finally {
+        session.dispose();
       }
     },
   );
@@ -2061,6 +2222,51 @@ void main() {
         session.present(WallPresentation.thumbnail);
         await tester.pump(const Duration(seconds: 32));
         expect(native.collaboration.qualityCalls, 4);
+      } finally {
+        session.dispose();
+      }
+    },
+  );
+
+  testWidgets(
+    'display-aware hosts update the effective cap without replaying quality',
+    (tester) async {
+      final native = MenuDesktopFixture();
+      final session = _session(native);
+      try {
+        session.preferredQuality = session.preferredQuality.withCaps(fps: 120);
+        final response = native.collaboration.pendingQuality = Completer();
+        session.present(WallPresentation.full);
+        await tester.pump();
+        response.complete(session.preferredQuality.withCaps(fps: 60));
+        await tester.pump();
+        DesktopInfo report(int requested, int effective) =>
+            DesktopInfo.fromJson({
+              'desktop': {
+                'generation': 2,
+                'selected': 'second',
+                'width': 2560,
+                'height': 1440,
+                'display_rate': {
+                  'requested': requested,
+                  'effective': effective,
+                },
+              },
+            });
+        expect(report(120, 60).matches(report(120, 120)), isFalse);
+        expect(report(120, 144).displayRate, isNull);
+        expect(report(0, 0).displayRate, isNull);
+        for (final fps in [120, 60, 120]) {
+          native.info = report(120, fps);
+          session.poll();
+          await tester.pump();
+          expect(session.effectiveQuality?.fps, fps);
+          expect(session.preferredQuality.fps, 120);
+          expect(native.collaboration.qualityCalls, 1);
+        }
+        native.info = report(0, 144);
+        session.poll();
+        expect(session.effectiveQuality?.fps, 60);
       } finally {
         session.dispose();
       }

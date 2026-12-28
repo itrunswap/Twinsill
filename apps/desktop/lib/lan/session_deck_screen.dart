@@ -191,7 +191,9 @@ class _SessionDeckScreenState extends State<SessionDeckScreen> {
   Future<void> _close(_Tab tab, {required bool confirmed}) async {
     if (tab.controller.session != null) {
       await tab.controller.close(confirmed: confirmed);
-    } else if (await SessionWindow.tabClosed(tab.id) &&
+    } else if (await SessionWindow.tabClosed(
+          SessionTabReturn(tab.id, tabEpoch: tab.launch.tabEpoch),
+        ) &&
         mounted &&
         _find(tab.id) == tab) {
       // A queued close can beat the first frame that mounts the session.
@@ -314,6 +316,7 @@ class _SessionDeckScreenState extends State<SessionDeckScreen> {
         changes: Listenable.merge([_history, _tabsChanged]),
         choices: () => recentDeviceChoices(_history, opened: _opened),
       );
+      if (_adding == attempt) _history.cancelChecks();
       if (!mounted ||
           selection == null ||
           !active() ||

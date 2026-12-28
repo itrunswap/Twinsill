@@ -55,17 +55,22 @@ enum Command {
 
 pub(crate) async fn run(target: Target) -> Result<()> {
     let (send, mut commands) = mpsc::channel(32);
+    let (closed, cancel) = tokio::sync::oneshot::channel();
     thread::Builder::new()
         .name("nexdesk-bridge-input".into())
         .spawn(move || {
             let mut terminal = io::stdin().lock();
             let mut bytes = Zeroizing::new(Vec::with_capacity(INPUT_LIMIT as usize));
             while let Some(command) = read_command(&mut terminal, &mut bytes).transpose() {
+                if matches!(command, Ok(Command::Close)) {
+                    break;
+                }
                 let terminate = command.is_err();
                 if send.blocking_send(command).is_err() || terminate {
                     break;
                 }
             }
+            let _ = closed.send(());
         })?;
     emit(json!({"event":"ready","version":VERSION}))?;
     let start = tokio::time::timeout(Duration::from_secs(30), commands.recv())
@@ -84,8 +89,10 @@ pub(crate) async fn run(target: Target) -> Result<()> {
     let secret = crate::parse_password(&code)?;
     drop(code);
     let mut trust_error = None;
-    let connected = target
-        .connect(
+    let connected = tokio::select! {
+        biased;
+        _ = cancel => return Ok(()),
+        result = target.connect(
             secret,
             async |identity| {
                 let decision = async {
@@ -104,8 +111,8 @@ pub(crate) async fn run(target: Target) -> Result<()> {
             || {
                 let _ = emit(json!({"event":"waiting"}));
             },
-        )
-        .await;
+        ) => result,
+    };
     if let Some(error) = trust_error {
         return Err(error.into());
     }

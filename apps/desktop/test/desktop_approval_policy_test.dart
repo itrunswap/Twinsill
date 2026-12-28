@@ -478,6 +478,8 @@ void main() {
       await _tap(tester, confirm);
       expect(find.text('请输入有效的服务器地址和端口。'), findsOneWidget);
       expect(changes, isEmpty);
+      final key = find.byKey(const ValueKey('directory-enrollment-key'));
+      expect(tester.widget<TextField>(key).obscureText, isTrue);
       await tester.enterText(port, '8443');
       await _tap(tester, confirm);
       expect(changes, hasLength(1));
@@ -492,20 +494,31 @@ void main() {
 
       await _tap(tester, find.widgetWithText(NdButton, '测试连接'));
       expect(native.checkedOrigins, ['http://127.0.0.1:8443']);
-      expect(find.text('邻窗 Twinsill 目录可达，协议版本兼容。'), findsOneWidget);
+      expect(find.text('邻窗 Twinsill 目录已就绪，协议版本兼容。'), findsOneWidget);
+      for (final (status, hint) in [
+        ('not_ready', '目录服务暂未就绪'),
+        ('incompatible', '核对地址并升级目录服务'),
+      ]) {
+        native.health = status;
+        await _tap(tester, find.widgetWithText(NdButton, '测试连接'));
+        expect(find.textContaining(hint), findsOneWidget);
+      }
+      native.health = 'ready';
+      await _tap(tester, find.widgetWithText(NdButton, '测试连接'));
 
       await _tap(tester, find.widgetWithText(NdButton, '编辑地址'));
       expect(
         tester.widget<TextField>(server).controller!.text,
         'http://127.0.0.1',
       );
+      expect(tester.widget<TextField>(key).controller!.text, isEmpty);
       expect(tester.widget<TextField>(port).controller!.text, '8443');
       await tester.enterText(port, '9443');
       await _tap(tester, confirm);
       expect(changes, hasLength(3));
       expect(changes.last.useSelfHosted, isTrue);
       expect(find.text('http://127.0.0.1:9443'), findsOneWidget);
-      expect(find.text('邻窗 Twinsill 目录可达，协议版本兼容。'), findsNothing);
+      expect(find.text('邻窗 Twinsill 目录已就绪，协议版本兼容。'), findsNothing);
       expect(tester.takeException(), isNull);
     },
   );
@@ -617,12 +630,13 @@ Widget _settings(
 
 class _DirectoryHealthDesktop extends MenuDesktopFixture {
   final checkedOrigins = <String>[];
+  String health = 'ready';
 
   @override
   Future<Object?> local(Map<String, Object?> request) async {
     if (request['operation'] == 'directory_health') {
       checkedOrigins.add(request['origin'] as String);
-      return 'ready';
+      return health;
     }
     return super.local(request);
   }

@@ -16,6 +16,7 @@ import '../session/session_clipboard.dart';
 import '../session/session_controller.dart';
 import '../session/session_display_controller.dart';
 import '../session/session_display_modes.dart';
+import '../session/virtual_display.dart';
 
 enum WallPresentation { hidden, synchronized, thumbnail, full }
 
@@ -77,7 +78,12 @@ final class WallSession extends ChangeNotifier
   DesktopInfo get info => _session.info;
   set info(DesktopInfo value) => _session.info = value;
   late final _session = SessionController(native, byId: launch.origin != null)
-    ..attach(viewer, connectedAt: launch.connectedAt);
+    ..attach(
+      viewer,
+      connectedAt: launch.connectedAt,
+      virtualStartup: launch.virtualStartup,
+      connectionAttempt: launch.connectionAttempt,
+    );
   @override
   VideoQuality preferredQuality;
   @override
@@ -107,22 +113,44 @@ final class WallSession extends ChangeNotifier
   bool _disposed = false;
   bool _changingTexture = false;
   bool inDeck = false;
+  late int? tabEpoch = launch.tabEpoch;
   bool inWall = true;
   bool externalWall = false;
   bool get localTile => inWall && !externalWall;
 
-  void setDeck(bool active) {
+  void setDeck(bool active, {int? tabEpoch, SessionTabReturn? returned}) {
     if (_disposed || inDeck == active) return;
     if (active && localTile) {
       release();
       clipboard.cancelManual();
     }
+    if (!active && localTile && returned != null) {
+      // Keep input gated until the tile has sampled the current connection.
+      // A missing snapshot (e.g. an engine exit) requires an explicit resume.
+      poll(inspectHidden: true);
+      final current =
+          ready &&
+          returned.viewer == viewer &&
+          (returned.tabEpoch ?? 0) > 0 &&
+          returned.tabEpoch == this.tabEpoch &&
+          (returned.connectionAttempt ?? 0) > 0 &&
+          returned.connectionAttempt == info.connectionAttempt;
+      controlPaused =
+          !current ||
+          returned.controlPaused ||
+          !info.canInput ||
+          info.mediaInterrupted;
+      if (returned.preferredQuality case final quality? when current) {
+        preferredQuality = quality;
+      }
+    }
+    this.tabEpoch = active ? tabEpoch : null;
     inDeck = active;
-    _session.quality.invalidate();
+    _session.quality.changeOwner();
     _sentQuality = null;
     appliedQuality = null;
     if (!active && localTile) {
-      poll(inspectHidden: true);
+      if (returned == null) poll(inspectHidden: true);
       _syncQuality();
     }
     notifyListeners();
@@ -135,6 +163,37 @@ final class WallSession extends ChangeNotifier
   int _manualQualityRequests = 0;
   @override
   bool get changingQuality => _manualQualityRequests != 0;
+  bool get canHandOff =>
+      ready &&
+      !switchingDisplay &&
+      _session.virtualStartup != VirtualStartup.creating;
+
+  // A reconnect can reuse both the viewer and the source generation.
+  // Read the shared native viewer even when the other window owns polling.
+  DesktopInfo? get liveWallInfo {
+    if (!externalWall || native.preview.inspect(viewer).status != 2) {
+      return null;
+    }
+    return native.inspect(viewer);
+  }
+
+  bool matchesSnapshot(SessionWindowLaunch snapshot) {
+    if (viewer != snapshot.viewer ||
+        target !=
+            sessionTarget(snapshot.origin, snapshot.address, snapshot.port) ||
+        snapshot.connectedAt == null ||
+        snapshot.virtualStartup == null ||
+        snapshot.virtualStartup == VirtualStartup.creating) {
+      return false;
+    }
+    final current = liveWallInfo;
+    return current != null &&
+        (current.connectionAttempt ?? 0) > 0 &&
+        current.connectionAttempt == snapshot.connectionAttempt &&
+        current.generation == snapshot.sourceGeneration;
+  }
+
+  bool get deferPhysicalPreset => _session.deferPhysicalPreset;
   SessionDisplayModes? _displayModes;
   SessionDisplayModes get displayModes =>
       _displayModes ??= SessionDisplayModes(this);
@@ -223,12 +282,15 @@ final class WallSession extends ChangeNotifier
     final update = _session.refresh(
       details: visible || inspectHidden,
       autoVirtualDisplay:
-          !inDeck && launch.videoEnabled && preferences.autoVirtualDisplay,
+          !inDeck &&
+          !controlPaused &&
+          launch.videoEnabled &&
+          preferences.autoVirtualDisplay,
       enableDefaultLock:
           !inDeck && launch.videoEnabled && preferences.lockRemoteOnDisconnect,
     );
+    if (update.reconnecting) _displayModes?.newConnection();
     if (update.lostReady) {
-      _session.quality.invalidate();
       _sentQuality = null;
       appliedQuality = null;
     }
@@ -241,6 +303,8 @@ final class WallSession extends ChangeNotifier
       final sourceChanged =
           _presentation == WallPresentation.full &&
           update.sourceChanged &&
+          // Legacy hosts only re-evaluate the ceiling on an explicit request.
+          info.displayRate == null &&
           (preferredQuality.fps == 0 || preferredQuality.fps > 60);
       if (update.gainedGrant || sourceChanged) {
         _session.quality.invalidate();
@@ -431,30 +495,31 @@ final class WallSession extends ChangeNotifier
     if (!displayAvailable) {
       return Future.error(const CollaborationIssue('disconnected'));
     }
+    final owner = _session.quality.owner;
     ++_manualQualityRequests;
     notifyListeners();
     return _session.quality
         .run(() async {
-          if (_disposed || !ready || inDeck) {
+          if (!displayAvailable || !_session.ownsQuality(owner)) {
             throw const CollaborationIssue('disconnected');
           }
           final revision = _session.quality.revision;
           final applied = await _requestQuality(requested);
-          if (!_disposed && !inDeck) {
-            _session.quality.resetRetry();
-            preferredQuality = requested;
-            if (ready &&
-                revision == _session.quality.revision &&
-                _presentation == WallPresentation.full) {
-              _sentQuality = requested;
-              appliedQuality = applied;
-            } else {
-              _sentQuality = null;
-              _syncQuality();
-            }
-            remember();
-            notifyListeners();
+          if (!displayAvailable || !_session.ownsQuality(owner)) {
+            throw const CollaborationIssue('disconnected');
           }
+          _session.quality.resetRetry();
+          preferredQuality = requested;
+          if (revision == _session.quality.revision &&
+              _presentation == WallPresentation.full) {
+            _sentQuality = requested;
+            appliedQuality = applied;
+          } else {
+            _sentQuality = null;
+            _syncQuality();
+          }
+          remember();
+          notifyListeners();
           return applied;
         })
         .whenComplete(() {
@@ -581,6 +646,9 @@ final class WallSession extends ChangeNotifier
       syncClipboard: clipboard.enabled,
       imeModeOverride: imeModeOverride,
       connectedAt: connectedAt,
+      virtualStartup: _session.virtualStartup,
+      sourceGeneration: info.generation,
+      connectionAttempt: info.connectionAttempt,
     );
   }
 

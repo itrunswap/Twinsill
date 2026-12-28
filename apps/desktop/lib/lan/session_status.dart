@@ -110,7 +110,7 @@ SessionFailure? sessionFailure(
     ),
     16 => const SessionFailure('对方暂时无法共享屏幕', '请对方确认要共享的显示器可用，并检查屏幕共享权限。'),
     17 => const SessionFailure('对方电脑暂时不在线', '请确认对方电脑已开机、联网，并打开了邻窗。', retry),
-    18 => const SessionFailure('暂时联系不上连接服务', '请检查本机网络，稍后再试。', retry),
+    18 => const SessionFailure('暂时联系不上连接服务', '请检查本机网络或稍后重试。', retry),
     19 => const SessionFailure(
       '帮助两台电脑连接的服务暂时不可用',
       '请稍后重试。如果一直失败，请把问题详情发给管理员。',
@@ -195,6 +195,9 @@ SessionFailure? sessionFailure(
       '请提醒对方查看邻窗里的连接请求。',
       FailureAction.requestAgain,
     ),
+    56 => const SessionFailure('连接请求过于频繁', '请等待一段时间后再连接，避免连续重试。'),
+    57 => const SessionFailure('连接服务尚未就绪', '请等待设备目录恢复后重试。', retry),
+    58 => const SessionFailure('暂时无法转发连接请求', '连接服务或被控端暂不可用，请稍后重试。', retry),
     55 => SessionFailure.guide(
       '当前网络无法通过 UDP 连接',
       supportsAuto
@@ -279,7 +282,8 @@ Map<String, Object> connectionDiagnostics({
     '阶段': switch (status) {
       4 || 5 || 14 || 20 || 21 || 54 => '验证身份',
       10 || 47 || 48 || 49 || 50 || 52 || 53 => '对方授权',
-      17 || 18 => '寻找设备',
+      17 || 18 || 56 || 57 => '寻找设备',
+      58 => '转发请求',
       27 || 28 || 29 || 30 || 32 || 33 || 19 || 55 => '连接线路',
       34 || 35 => videoEnabled ? '打开画面' : '打开文件',
       36 || 13 => '恢复连接',

@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../connection/desktop_settings.dart';
+import '../connection/target_validator.dart';
 import '../devices/device_history.dart';
 import '../devices/device_identity.dart';
 import '../lan/native_collaboration.dart';
@@ -64,6 +66,8 @@ typedef FileCenterConnect = Future<FileSession?> Function(
   FileCenterBatch? batch,
 });
 
+typedef FileCenterAddress = ({RecentDevice? device, String? issue});
+
 /// A fresh user action, including a second request for the same device.
 final class FileRecipientRequest {
   FileRecipientRequest(this.target);
@@ -86,7 +90,10 @@ class TransferPage extends StatefulWidget {
     required this.transfers,
     required this.devices,
     required this.connectDevice,
-    required this.connectAddress,
+    this.quickViewer,
+    this.validator,
+    this.directoryOrigin,
+    this.isLocalDevice,
     this.recipient,
     this.active = true,
     this.connecting = false,
@@ -97,9 +104,81 @@ class TransferPage extends StatefulWidget {
   final TransferCenter transfers;
   final List<FileCenterDevice> devices;
   final FileCenterConnect connectDevice;
+  final int? Function(RecentDevice)? quickViewer;
   final FileRecipientRequest? recipient;
-  final Future<FileSession?> Function(String, FileCenterBatch?) connectAddress;
+  final TargetValidator? validator;
+  final String? directoryOrigin;
+  final bool Function(RecentDevice)? isLocalDevice;
   final bool active, connecting;
+
+  // Resolve before asking any recipient for approval. A device ID belongs to
+  // the active directory, even if the same digits appear in another history.
+  FileCenterAddress resolveAddress(String text) {
+    final value = text.trim();
+    if (value.isEmpty) return (device: null, issue: null);
+    final core = validator;
+    if (core == null) return (device: null, issue: '当前构建未加载远控核心。');
+    final name = value.toLowerCase();
+    final key = name.replaceAll(RegExp(r'\s+'), '');
+    final RecentDevice device;
+    if (RegExp(r'^\d{9}$').hasMatch(key)) {
+      final origin = directoryOrigin;
+      if (origin == null) return (device: null, issue: '请先在设置中配置 ID 服务。');
+      if (core.checkDeviceId(key) != null) {
+        return (device: null, issue: '请核对对方识别码。');
+      }
+      device = _endpoint(sessionTarget(origin, key, 0));
+    } else {
+      final lan = LanTarget.fromInput(value, core.defaultLanPort);
+      if (core.checkLan(lan.address, lan.port) == null) {
+        device = _endpoint(
+          sessionTarget(null, lan.address, int.parse(lan.port)),
+        );
+      } else {
+        var matching = devices
+            .where((item) {
+              final display = item.display;
+              return display.manualAlias?.toLowerCase() == name ||
+                  display.hostName?.toLowerCase() == name;
+            })
+            .take(2)
+            .toList();
+        // Keep the spaced host-name shortcut without merging distinct aliases.
+        if (matching.isEmpty && key != name) {
+          matching = devices
+              .where((item) => item.hostName?.toLowerCase() == key)
+              .take(2)
+              .toList();
+        }
+        if (matching.isEmpty) {
+          return (device: null, issue: '请输入 9 位设备代码、已知电脑名、别名或局域网地址。');
+        }
+        if (matching.length > 1) {
+          return (device: null, issue: '有多台设备使用这个名称，请输入设备代码或局域网地址。');
+        }
+        device = matching.single.device;
+      }
+    }
+    if (isLocalDevice?.call(device) == true) {
+      return (device: null, issue: '请选择要接收文件的其他设备。');
+    }
+    return (device: device, issue: null);
+  }
+
+  RecentDevice _endpoint(SessionTarget target) {
+    for (final item in devices) {
+      if (item.target == target) return item.device;
+    }
+    final (origin, address, port) = target;
+    return RecentDevice(
+      endpoint: origin == null ? LanTarget(address, '$port').endpoint : address,
+      address: address,
+      port: port,
+      origin: origin,
+      label: '',
+      remembered: false,
+    );
+  }
 
   @override
   State<TransferPage> createState() => _TransferPageState();
@@ -117,6 +196,7 @@ class _TransferPageState extends State<TransferPage> {
   String _conflict = 'keep_both';
   bool _showHistory = false;
   bool _sending = false;
+  FileCenterAddress _resolved = (device: null, issue: null);
 
   bool get _busy => _sending || widget.connecting;
 
@@ -144,6 +224,7 @@ class _TransferPageState extends State<TransferPage> {
       return;
     }
     _address.clear();
+    _resolveAddress();
     _filter = _DeviceFilter.all;
     _queueOpen = false;
     _showHistory = false;
@@ -158,6 +239,16 @@ class _TransferPageState extends State<TransferPage> {
   void didUpdateWidget(TransferPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.recipient != oldWidget.recipient) _applyRecipient();
+    // An ID service change or reassigned alias must never redirect a draft.
+    // Require a new edit before allowing a different target, even on retry.
+    if (_resolved.device case final previous?) {
+      final updated = widget.resolveAddress(_address.text);
+      final device = updated.device;
+      _resolved =
+          device != null && recentTarget(device) != recentTarget(previous)
+          ? (device: null, issue: '接收设备已变化，请重新输入地址。')
+          : updated;
+    }
     if (_selected.isNotEmpty) {
       _selected.retainAll(
         widget.devices
@@ -234,12 +325,14 @@ class _TransferPageState extends State<TransferPage> {
 
   Future<void> _pasteAddress() async {
     final recipient = widget.recipient;
+    final origin = widget.directoryOrigin;
     try {
       final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text
           ?.trim();
       if (!mounted ||
           _busy ||
           widget.recipient != recipient ||
+          widget.directoryOrigin != origin ||
           _address.text.isNotEmpty ||
           text == null ||
           text.isEmpty) {
@@ -250,79 +343,97 @@ class _TransferPageState extends State<TransferPage> {
           text: text,
           selection: TextSelection.collapsed(offset: text.length),
         );
+        _resolveAddress();
       });
     } on PlatformException {
       _notice('无法读取剪贴板。');
     }
   }
 
-  Iterable<FileCenterDevice> get _recipients => widget.devices.where(
-    (item) => item.canSelect && _selected.contains(item.target),
-  );
-
   String get _trimmedAddress => _address.text.trim();
 
-  FileCenterDevice? get _matchingRecipient {
-    final input = _trimmedAddress.toLowerCase();
-    if (input.isEmpty || _selected.isEmpty) return null;
-    final whitespace = RegExp(r'\s+');
-    String compact(String value) =>
-        value.replaceAll(whitespace, '').toLowerCase();
-    final address = compact(input);
-    final names = {input, address};
-    for (final item in _recipients) {
-      final display = item.display;
-      if (compact(item.device.address) == address ||
-          compact(display.code) == address ||
-          names.contains(display.title.toLowerCase()) ||
-          names.contains(display.hostName?.toLowerCase())) {
-        return item;
-      }
-    }
-    return null;
+  void _resolveAddress() {
+    _resolved = widget.resolveAddress(_address.text);
   }
 
-  bool get _addressDuplicate => _matchingRecipient != null;
-  bool get _hasUniqueAddress =>
-      _trimmedAddress.isNotEmpty && !_addressDuplicate;
-  int get _targetCount => _selected.length + (_hasUniqueAddress ? 1 : 0);
+  SessionTarget? get _addressTarget {
+    final device = _resolved.device;
+    return device == null ? null : recentTarget(device);
+  }
+
+  Map<SessionTarget, RecentDevice> get _recipients => {
+    for (final item in widget.devices)
+      if (item.canSelect && _selected.contains(item.target))
+        item.target: item.device,
+    ?_addressTarget: ?_resolved.device,
+  };
+
+  ({int added, int available, int connections, int slots}) _plan(
+    Iterable<RecentDevice> devices,
+  ) {
+    // Only an authorized video viewer can bypass a new delivery session.
+    final viewers = [
+      for (final device in devices)
+        _paths.isNotEmpty && _conflict == 'keep_both'
+            ? widget.quickViewer?.call(device)
+            : null,
+    ];
+    final uploads = widget.transfers.planUploads(_paths.keys, viewers);
+    return (
+      added: uploads.added,
+      available: uploads.available,
+      connections: viewers.where((viewer) => viewer == null).length,
+      slots: widget.files.availableSessions,
+    );
+  }
 
   bool get _canSend =>
       !_busy &&
       widget.transfers.available &&
       _paths.isNotEmpty &&
-      _targetCount > 0;
+      _resolved.issue == null &&
+      (_selected.isNotEmpty || _resolved.device != null);
 
   Future<void> _send() async {
     if (!_canSend) return;
-    final recipients = _recipients.toList();
-    final address = _hasUniqueAddress ? _trimmedAddress : null;
-    final matched = address == null ? _matchingRecipient : null;
-    final expected = recipients.length + (address == null ? 0 : 1);
+    final recipients = _recipients;
+    final plan = _plan(recipients.values);
+    if (plan.added == 0) {
+      _notice('这些文件已在发送队列中，未重复添加。');
+      return;
+    }
+    if (plan.added > plan.available) {
+      _notice('预计新增 ${plan.added} 项，队列剩余 ${plan.available} 项。请减少文件或接收设备，分批发送。');
+      return;
+    }
+    if (plan.connections > plan.slots) {
+      _notice('需新建 ${plan.connections} 个文件连接，剩余 ${plan.slots} 个。请断开空闲连接或分批发送。');
+      return;
+    }
+    final addressTarget = _addressTarget;
     final batch = (
       paths: Map<String, bool>.unmodifiable(_paths),
       conflict: _conflict,
     );
     final sessions = <FileSession>[];
-    FileSession? addressSession;
     final manager = widget.files;
     setState(() => _sending = true);
     try {
-      for (final item in recipients) {
+      for (final MapEntry(key: target, value: device) in recipients.entries) {
+        if (target == addressTarget && _resolved.issue != null) continue;
         final session = await widget.connectDevice(
-          item.device,
+          device,
           openWindow: false,
           batch: batch,
         );
-        if (session != null) sessions.add(session);
-        // A matching input shares the selected device's result on retry.
-        if (item == matched) addressSession = session;
-        if (!mounted) return;
-      }
-      if (address != null) {
-        final session = await widget.connectAddress(address, batch);
-        addressSession = session;
-        if (session != null) sessions.add(session);
+        if (session != null) {
+          if (session.target == target) {
+            sessions.add(session);
+          } else {
+            manager.finishDispatch(session);
+            _notice('接收设备已变化，请重新选择。');
+          }
+        }
         if (!mounted) return;
       }
 
@@ -349,17 +460,18 @@ class _TransferPageState extends State<TransferPage> {
             session.viewer: ?session.quickAuthorization,
         },
       );
+      // Presence refreshes can uncheck a recipient while approval is pending.
+      // Only the original batch can tell us whether every target is covered.
+      final delivered = ready.map((session) => session.target).toSet();
+      final remaining = recipients.length - delivered.length;
       setState(() {
-        _selected.removeAll(ready.map((session) => session.target));
-        if (addressSession != null && ready.contains(addressSession)) {
+        _selected.removeAll(delivered);
+        if (delivered.contains(addressTarget)) {
           _address.clear();
+          _resolveAddress();
         }
-        if (_selected.isEmpty &&
-            (address == null || _trimmedAddress != address)) {
-          _paths.clear();
-        }
+        if (remaining == 0) _paths.clear();
       });
-      final remaining = expected - ready.length;
       _notice(
         remaining == 0
             ? '已向 ${ready.length} 台设备添加发送任务。'
@@ -517,9 +629,9 @@ class _TransferPageState extends State<TransferPage> {
       final width = size.maxWidth;
       final inset = fileCenterInset(width);
       final contentWidth = width - 2 * inset;
-      final targetCount = _targetCount;
+      final targetCount = _recipients.length;
       return ListenableBuilder(
-        listenable: widget.transfers,
+        listenable: Listenable.merge([widget.transfers, widget.files]),
         child: Padding(
           padding: EdgeInsets.symmetric(horizontal: inset),
           child: _compose(contentWidth, size.maxHeight),
@@ -603,8 +715,9 @@ class _TransferPageState extends State<TransferPage> {
     final address = _QuickAddressCard(
       controller: _address,
       busy: _busy,
-      duplicate: _addressDuplicate,
-      onChanged: () => setState(() {}),
+      duplicate: _selected.contains(_addressTarget),
+      issue: _resolved.issue,
+      onChanged: () => setState(_resolveAddress),
       onSubmitted: _send,
       onPaste: _pasteAddress,
     );
@@ -742,17 +855,38 @@ class _TransferPageState extends State<TransferPage> {
             : (value) => setState(() => _conflict = value ?? 'keep_both'),
       ),
     );
+    final plan = _plan(_recipients.values);
+    final sessionsFull = plan.connections > plan.slots;
+    final full = plan.added > plan.available || sessionsFull;
     final summary = Align(
       alignment: Alignment.centerRight,
       child: targetCount == 0
           ? null
-          : Text(
-              '${_paths.length} 项 → $targetCount 台设备',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: NdTextStyle.caption
-                  .merge(NdTextStyle.tnum)
-                  .copyWith(color: p.textSecondary),
+          : FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Text(
+                    '${_paths.length} 项 → $targetCount 台设备',
+                    style: NdTextStyle.caption
+                        .merge(NdTextStyle.tnum)
+                        .copyWith(color: p.textSecondary),
+                  ),
+                  if (_paths.isNotEmpty)
+                    Text(
+                      sessionsFull && plan.added <= plan.available
+                          ? '需连接 ${plan.connections} · 剩余 ${plan.slots} · 请分批发送'
+                          : '新增 ${plan.added} · 剩余 ${plan.available}${full ? ' · 请分批发送' : ''}',
+                      style: NdTextStyle.caption
+                          .merge(NdTextStyle.tnum)
+                          .copyWith(
+                            color: full ? p.dangerText : p.textSecondary,
+                          ),
+                    ),
+                ],
+              ),
             ),
     );
     final send = NdButton(

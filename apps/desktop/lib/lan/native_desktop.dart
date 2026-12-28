@@ -11,6 +11,8 @@ import '../preview/native_preview.dart';
 import 'connection_password.dart';
 import '../connection/password_policy.dart';
 import '../connection/transport_engine.dart';
+import '../connection/video_quality.dart';
+import 'local_requests.dart';
 import 'native_collaboration.dart';
 import 'native_json.dart';
 
@@ -548,12 +550,19 @@ extension NativeDesktopTransferHistory on NativeDesktop {
   }
 }
 
-// Each Flutter engine lazily starts one worker. Calls share the library and
-// symbol bindings. No native handles or credential buffers cross isolates.
+// Workers and their scheduling policy are shared per library and Flutter
+// engine. No native handles or credential buffers cross isolates.
 final class _LocalWorker {
-  static final _workers = <String, _LocalWorker>{};
-  static _LocalWorker forPath(String path) =>
-      _workers.putIfAbsent(path, () => _LocalWorker(path));
+  static final _queues = <String, LocalRequests>{};
+  static final _workers = <(String, int), _LocalWorker>{};
+  static LocalRequests forPath(String path) => _queues.putIfAbsent(
+    path,
+    () => LocalRequests(
+      (lane, request) => _workers
+          .putIfAbsent((path, lane), () => _LocalWorker(path, lane))
+          .request(request),
+    ),
+  );
 
   final _ready = Completer<SendPort>();
   final _pending = <int, Completer<Object?>>{};
@@ -561,11 +570,11 @@ final class _LocalWorker {
   int _next = 0;
   bool _closed = false;
 
-  _LocalWorker(String path) {
+  _LocalWorker(String path, int lane) {
     void close() {
       if (_closed) return;
       _closed = true;
-      _workers.remove(path);
+      _workers.remove((path, lane));
       _events.close();
       final error = LocalSettingsIssue('unavailable');
       if (!_ready.isCompleted) _ready.completeError(error);
@@ -596,7 +605,7 @@ final class _LocalWorker {
         (path, _events.sendPort),
         onExit: _events.sendPort,
         onError: _events.sendPort,
-        debugName: 'twinsill-local',
+        debugName: 'twinsill-local-$lane',
       ).then<void>((_) {}, onError: (Object _) => close()),
     );
   }
@@ -740,6 +749,7 @@ final class DesktopInfo {
     this.notice = '',
     this.sourceWidth = 0,
     this.sourceHeight = 0,
+    this.displayRate,
     this.route,
     this.transportEngine,
     this.connectionAttempt,
@@ -844,6 +854,16 @@ final class DesktopInfo {
       notice: data['notice'] as String? ?? '',
       sourceWidth: data['width'] as int? ?? 0,
       sourceHeight: data['height'] as int? ?? 0,
+      displayRate: switch (data['display_rate']) {
+        {'requested': final int requested, 'effective': final int effective}
+            when (requested == 0 ||
+                    requested >= 10 && requested <= VideoQuality.maxFps) &&
+                effective >= 10 &&
+                effective <= VideoQuality.maxFps &&
+                (requested == 0 || effective <= requested) =>
+          (requested: requested, effective: effective),
+        _ => null,
+      },
       route: json['route'] as String?,
       transportEngine: json['transport_engine'] as String?,
       connectionAttempt: json['connection_attempt'] as int?,
@@ -885,6 +905,7 @@ final class DesktopInfo {
   final String? identity;
   final int generation;
   final int sourceWidth, sourceHeight;
+  final ({int requested, int effective})? displayRate;
   final String? route, transportEngine, nativeDiagnosticCode;
   final int? connectionAttempt;
   final String? attemptedEngine;
@@ -956,6 +977,7 @@ final class DesktopInfo {
       notice == other.notice &&
       sourceWidth == other.sourceWidth &&
       sourceHeight == other.sourceHeight &&
+      displayRate == other.displayRate &&
       route == other.route &&
       transportEngine == other.transportEngine &&
       connectionAttempt == other.connectionAttempt &&

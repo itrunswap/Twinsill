@@ -213,11 +213,15 @@ export class TouchInput {
     return this.points.has(id);
   }
 
-  cancel() {
+  reset() {
     this.points.clear();
     this.tap = undefined;
     this.pinch = undefined;
     this.drag = false;
+  }
+
+  cancel() {
+    this.reset();
     this.actions.release();
   }
 }

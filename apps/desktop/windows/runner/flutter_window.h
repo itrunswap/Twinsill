@@ -57,8 +57,8 @@ class FlutterWindow : public Win32Window {
                     std::unique_ptr<flutter::EncodableValue> arguments = nullptr,
                     Reply reply = nullptr);
   void FlushDeckCalls();
-  bool EndTab(int64_t id);
-  void NotifyTabEnded(int64_t id);
+  bool EndTab(const flutter::EncodableValue* arguments);
+  void NotifyTabEnded(int64_t id, const flutter::EncodableValue* state = nullptr);
   // The project to run.
   flutter::DartProject project_;
 
