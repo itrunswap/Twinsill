@@ -59,12 +59,14 @@ final class SessionDeckTab extends ChangeNotifier {
     required this.fullscreen,
     required this.setFullscreen,
     required this.onRemoved,
+    this.onViewerChanged,
   });
 
   final SessionPopoverController popovers;
   final ValueListenable<bool> fullscreen;
   final Future<void> Function(bool) setFullscreen;
   final VoidCallback onRemoved;
+  final ValueChanged<int>? onViewerChanged;
   _LanSessionScreenState? _screen;
   bool _active = false;
   final _carriedKeys = <PhysicalKeyboardKey>{};
@@ -148,6 +150,8 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   final _surfaceKey = GlobalKey();
   late final _transfers = widget.transfers ?? TransferCenter(widget.native);
   int? _viewer, _texture;
+  late int _tabViewer = widget.launch.viewer;
+  Future<void>? _replacing;
   final _poller = SessionPoller();
   late final _session = SessionController(
     widget.native,
@@ -362,7 +366,11 @@ class _LanSessionScreenState extends State<LanSessionScreen>
   }
 
   bool get _canReconnect =>
-      _active && !_closing && !_confirmingClose && _viewer == null;
+      _active &&
+      !_closing &&
+      !_confirmingClose &&
+      _viewer == null &&
+      _replacing == null;
 
   Future<void> _reconnect() async {
     if (!_canReconnect || _askingPassword) return;
@@ -407,6 +415,26 @@ class _LanSessionScreenState extends State<LanSessionScreen>
       });
       return;
     }
+    try {
+      await (_replacing = _replaceViewer(id));
+    } finally {
+      _replacing = null;
+    }
+  }
+
+  Future<void> _replaceViewer(int id) async {
+    final preview = widget.native.preview;
+    final registered = await SessionWindow.replaceViewer(_tabViewer, id);
+    if (!mounted || !registered) {
+      preview.release(id);
+      if (mounted) {
+        setState(() => _issue = '当前窗口无法更新会话，请关闭此标签后重新连接。');
+      }
+      return;
+    }
+    _tabViewer = id;
+    _tabReturn = null;
+    widget.deckTab?.onViewerChanged?.call(id);
     setState(() {
       _viewer = id;
       _issue = null;
@@ -415,7 +443,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
       _volumeApplied = false;
     });
     _startModes();
-    await _attach(id);
+    unawaited(_attach(id));
   }
 
   void _startModes() {
@@ -503,8 +531,8 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     if (update.reconnecting) _modes.newConnection();
     if (_session.issue case final error?) {
       if (_frames.status == 14) _canUseSaved = false;
-      // The home engine removes every view of a terminal session.
-      unawaited(SessionWindow.viewerEnded(id));
+      // Keep the tab registered for a manual reconnect. Only an explicit
+      // disconnect ends all views of a shared viewer.
       unawaited(_stop(issue: error));
       return;
     }
@@ -671,7 +699,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     if (viewer != null) {
       if (disconnect) {
         widget.native.preview.forceDisconnect(viewer);
-        unawaited(SessionWindow.viewerEnded(viewer));
+        unawaited(SessionWindow.viewerEnded(_tabViewer));
       } else {
         widget.native.preview.release(viewer);
       }
@@ -689,6 +717,10 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     _focus.unfocus();
     _release();
     try {
+      if (_replacing case final pending?) {
+        await pending;
+        if (!mounted || _closing) return;
+      }
       final viewer = _viewer;
       if (!confirmed &&
           viewer != null &&
@@ -716,7 +748,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     // _stop clears the controller before the runner can remove the tab.
     // A failed close can be retried after the viewer has been released.
     final returned = _tabReturn ??= SessionTabReturn(
-      launch.viewer,
+      _tabViewer,
       tabEpoch: launch.tabEpoch,
       connectionAttempt: _session.ready ? _info.connectionAttempt : null,
       // The host may cap an accepted request. Only return its original
@@ -759,7 +791,7 @@ class _LanSessionScreenState extends State<LanSessionScreen>
     if (id == null || !_canPin || _confirmingClose) return;
     _pinning = true;
     try {
-      final shown = await SessionWindow.pinToWall(id);
+      final shown = await SessionWindow.pinToWall(_tabViewer);
       if (!shown && mounted && _viewer == id && !_closing) {
         NdToastOverlay.show(context, '未能在屏幕墙中显示，当前远控不受影响。');
       }

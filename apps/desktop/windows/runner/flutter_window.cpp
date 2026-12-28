@@ -714,6 +714,29 @@ void FlutterWindow::RegisterSessionChannel() {
     } else if (home_ && method == "deckReady") {
       FlushDeckCalls();
       success = true;
+    } else if (home_ && !file_deck_ && method == "replaceViewer") {
+      const auto* args = call.arguments()
+          ? std::get_if<flutter::EncodableList>(call.arguments()) : nullptr;
+      if (args && args->size() == 2 && home_->session_channel_ && home_->GetHandle()) {
+        const auto previous = SessionId(&args->front());
+        const auto viewer = SessionId(&args->back());
+        auto& standalone = home_->standalone_windows_;
+        if (previous > 0 && viewer > 0 && previous != viewer &&
+            deck_tabs_.count(previous) && !deck_tabs_.count(viewer) &&
+            !home_->SessionFor(viewer) && !home_->SessionFor(viewer, true) &&
+            !standalone.count(viewer)) {
+          auto window = standalone.find(previous);
+          if (window != standalone.end() && window->second.get() == this) {
+            standalone.emplace(viewer, std::move(window->second));
+            standalone.erase(window);
+          }
+          deck_tabs_.erase(previous);
+          deck_tabs_.insert(viewer);
+          home_->session_channel_->InvokeMethod(
+              method, std::make_unique<flutter::EncodableValue>(*args));
+          success = true;
+        }
+      }
     } else if (home_ && !file_deck_ && (method == "pinToWall" || method == "viewerEnded")) {
       const auto id = SessionId(call.arguments());
       if (deck_tabs_.count(id) && home_->session_channel_ && home_->GetHandle()) {

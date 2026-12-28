@@ -506,6 +506,22 @@ final class WallController extends ChangeNotifier with WidgetsBindingObserver {
     return opened;
   }
 
+  bool replaceViewer(int previousViewer, int viewer) {
+    final previous = byViewer(previousViewer);
+    if (_disposed ||
+        previous == null ||
+        !previous.inDeck ||
+        viewer <= 0 ||
+        byViewer(viewer) != null) {
+      return false;
+    }
+    // A routing record owns no preview reference. Recreate its controller
+    // and discard the old connection state before notifying listeners.
+    final next = previous.launch.reconnected(viewer, epoch: previous.tabEpoch);
+    _remove(previous, notify: false);
+    return add(next, activate: false, inWall: false, inDeck: true) != null;
+  }
+
   bool windowClosed(SessionTabReturn returned) {
     final session = byViewer(returned.viewer);
     if (_disposed || session == null || !session.inDeck) return false;

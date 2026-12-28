@@ -13,6 +13,7 @@ import '../ui/components/nd_components.dart';
 import 'clipboard_transfer.dart';
 import 'local_clipboard_media.dart';
 import 'native_collaboration.dart';
+import 'native_desktop.dart';
 import 'session_terminal.dart';
 
 const windowsSecurityKeys = [0x000700e0, 0x000700e2, 0x0007004c];
@@ -460,12 +461,31 @@ class SessionToolActions {
   String? privacyHint(PrivacyFeature feature) {
     final info = session.info;
     final bits = info.privacyCapabilities;
-    if (bits == null) return '被控端未声明隐私控制能力，请检查版本。';
     if (!info.canInput || !session.canControl) return '需要已启用的键鼠控制权限。';
+    if (bits == null) return '被控端未声明隐私控制能力，请检查版本。';
     if (!session.displayAvailable || session.collaboration == null) {
       return '当前会话不可用。';
     }
     if (bits & feature.bit != 0) return null;
+    final reason = switch (feature) {
+      PrivacyFeature.privacyScreen => info.privacyScreenReason,
+      PrivacyFeature.localMute => info.localMuteReason,
+      PrivacyFeature.blockLocalInput => null,
+    };
+    final screen = feature == PrivacyFeature.privacyScreen;
+    switch (reason) {
+      case PrivacyAvailabilityReason.unsupported:
+        return screen ? '被控端系统不支持隐私屏。' : '被控端系统不支持本地静音。';
+      case PrivacyAvailabilityReason.deniedByHost:
+        return screen ? '被控端未在「连接设置」中允许远控端开启隐私屏。' : '被控端未在「连接设置」中允许远控端静音本机扬声器。';
+      case PrivacyAvailabilityReason.escapedLocally:
+        return '被控端已通过快捷键退出隐私控制，本次会话已锁定。';
+      case PrivacyAvailabilityReason.captureUnfiltered when screen:
+        return '当前采集方式未启用窗口过滤，暂无法遮罩屏幕。';
+      default:
+        // An explanatory field alone never enables a privacy RPC.
+        break;
+    }
     if (info.remoteOs == 'Linux') return 'Linux 被控端暂不支持隐私控制。';
     return switch (feature) {
       PrivacyFeature.blockLocalInput => '无法保证本机退出热键可用，暂不支持禁用键鼠。',

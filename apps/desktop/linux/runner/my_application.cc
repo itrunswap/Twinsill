@@ -445,6 +445,30 @@ class SessionWindows {
       Forward(child->owner->channel_, call, fl_method_call_get_args(call));
       return;
     }
+    if (g_strcmp0(name, "replaceViewer") == 0) {
+      auto* args = fl_method_call_get_args(call);
+      auto* owner = child->owner;
+      if (!owner || owner->closing_ || child->returned || !args ||
+          fl_value_get_type(args) != FL_VALUE_TYPE_LIST || fl_value_get_length(args) != 2) {
+        respond(call, false);
+        return;
+      }
+      const auto previous = session_id(fl_value_get_list_value(args, 0));
+      const auto viewer = session_id(fl_value_get_list_value(args, 1));
+      const auto window = owner->windows_.find(previous);
+      if (previous <= 0 || viewer <= 0 || previous == viewer || child->id != previous ||
+          window == owner->windows_.end() || window->second != GTK_WINDOW(data) ||
+          owner->windows_.count(viewer)) {
+        respond(call, false);
+        return;
+      }
+      owner->windows_.erase(window);
+      owner->windows_.emplace(viewer, GTK_WINDOW(data));
+      child->id = viewer;
+      fl_method_channel_invoke_method(owner->channel_, name, args, nullptr, nullptr, nullptr);
+      respond(call, true);
+      return;
+    }
     const bool pin = g_strcmp0(name, "pinToWall") == 0;
     if (pin || g_strcmp0(name, "viewerEnded") == 0) {
       auto* args = fl_method_call_get_args(call);

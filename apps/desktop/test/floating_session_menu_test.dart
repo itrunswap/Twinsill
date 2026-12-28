@@ -542,6 +542,68 @@ void main() {
   });
 
   testWidgets(
+    'privacy explanations follow the active grant without enabling disabled RPCs',
+    (tester) async {
+      DesktopInfo reported(Object? screen, Object? mute, {bool input = true}) =>
+          DesktopInfo.fromJson({
+            'desktop': {
+              'generation': 1,
+              'width': 1920,
+              'height': 1080,
+              'can_input': input,
+              'security': {
+                'privacy_capabilities': 0,
+                'privacy_screen_reason': screen,
+                'local_mute_reason': mute,
+              },
+            },
+          });
+      final native = MenuDesktopFixture()
+        ..info = reported('denied_by_host', 'unsupported');
+      await _open(tester, native);
+      await _tap(tester, _ball);
+      await _tap(tester, _branch('安全'));
+      await _tap(tester, find.text('隐私与安全详情'));
+      expect(find.text('被控端未在「连接设置」中允许远控端开启隐私屏。'), findsOneWidget);
+      expect(find.text('被控端系统不支持本地静音。'), findsOneWidget);
+      for (final (screen, mute, first, second) in [
+        (
+          'capture_unfiltered',
+          'denied_by_host',
+          '当前采集方式未启用窗口过滤，暂无法遮罩屏幕。',
+          '被控端未在「连接设置」中允许远控端静音本机扬声器。',
+        ),
+        (
+          'escaped_locally',
+          'available',
+          '被控端已通过快捷键退出隐私控制，本次会话已锁定。',
+          '被控端未允许，或系统不支持本地静音。',
+        ),
+        (null, 'future_reason', '被控端未允许，或当前采集方式无法排除遮罩。', '被控端未允许，或系统不支持本地静音。'),
+      ]) {
+        native.info = reported(screen, mute);
+        await tester.pump(const Duration(milliseconds: 180));
+        expect(find.text(first), findsOneWidget);
+        expect(find.text(second), findsOneWidget);
+        for (final key in ['privacy_screen', 'local_mute']) {
+          expect(
+            tester
+                .widget<NdSwitch>(find.byKey(ValueKey('session-$key')))
+                .onChanged,
+            isNull,
+          );
+        }
+      }
+      native.info = reported('denied_by_host', 'escaped_locally', input: false);
+      await tester.pump(const Duration(milliseconds: 180));
+      expect(find.text('需要已启用的键鼠控制权限。'), findsNWidgets(3));
+      expect(find.textContaining('本次会话已锁定'), findsNothing);
+      expect(native.collaboration.privacyRequests, isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
     'privacy switches require both host capabilities and control, and follow host state',
     (tester) async {
       DesktopInfo snapshot(int bits, int active, {bool control = true}) =>

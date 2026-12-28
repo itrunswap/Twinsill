@@ -723,6 +723,35 @@ String? _optionalText(Object? value) {
   return text.isEmpty ? null : text;
 }
 
+enum PrivacyAvailabilityReason {
+  unsupported('unsupported'),
+  deniedByHost('denied_by_host'),
+  escapedLocally('escaped_locally'),
+  captureUnfiltered('capture_unfiltered'),
+  available('available');
+
+  const PrivacyAvailabilityReason(this.wire);
+  final String wire;
+
+  static PrivacyAvailabilityReason? tryParse(Object? value) =>
+      values.where((reason) => reason.wire == value).firstOrNull;
+}
+
+enum DisplayRateCapReason {
+  none('none'),
+  monitorRefresh('monitor_refresh'),
+  lowPowerMode('low_power_mode'),
+  bandwidthLimit('bandwidth_limit'),
+  platformLimit('platform_limit'),
+  unknownRefresh('unknown_refresh');
+
+  const DisplayRateCapReason(this.wire);
+  final String wire;
+
+  static DisplayRateCapReason? tryParse(Object? value) =>
+      values.where((reason) => reason.wire == value).firstOrNull;
+}
+
 final class DesktopInfo {
   const DesktopInfo({
     this.identity,
@@ -735,6 +764,8 @@ final class DesktopInfo {
     this.virtualDisplayActive,
     this.virtualDisplayStatus,
     this.privacyCapabilities,
+    this.privacyScreenReason,
+    this.localMuteReason,
     this.privacyActive = 0,
     this.wolRelay = false,
     this.powerActionsSupported = false,
@@ -811,6 +842,12 @@ final class DesktopInfo {
           ? security['virtual_display_active'] as String
           : null,
       privacyCapabilities: privacyMask('privacy_capabilities'),
+      privacyScreenReason: PrivacyAvailabilityReason.tryParse(
+        security is Map ? security['privacy_screen_reason'] : null,
+      ),
+      localMuteReason: PrivacyAvailabilityReason.tryParse(
+        security is Map ? security['local_mute_reason'] : null,
+      ),
       privacyActive: privacyMask('privacy_active') ?? 0,
       wolRelay: security is Map && security['wol_relay'] == true,
       powerActionsSupported:
@@ -861,7 +898,13 @@ final class DesktopInfo {
                 effective >= 10 &&
                 effective <= VideoQuality.maxFps &&
                 (requested == 0 || effective <= requested) =>
-          (requested: requested, effective: effective),
+          (
+            requested: requested,
+            effective: effective,
+            capReason: DisplayRateCapReason.tryParse(
+              data['display_rate']['cap_reason'],
+            ),
+          ),
         _ => null,
       },
       route: json['route'] as String?,
@@ -905,7 +948,8 @@ final class DesktopInfo {
   final String? identity;
   final int generation;
   final int sourceWidth, sourceHeight;
-  final ({int requested, int effective})? displayRate;
+  final ({int requested, int effective, DisplayRateCapReason? capReason})?
+  displayRate;
   final String? route, transportEngine, nativeDiagnosticCode;
   final int? connectionAttempt;
   final String? attemptedEngine;
@@ -939,6 +983,7 @@ final class DesktopInfo {
   final bool? virtualDisplaySupported;
   final String? virtualDisplayActive, virtualDisplayStatus;
   final int? privacyCapabilities;
+  final PrivacyAvailabilityReason? privacyScreenReason, localMuteReason;
   final int privacyActive;
   final bool wolRelay;
   final bool powerActionsSupported;
@@ -962,6 +1007,8 @@ final class DesktopInfo {
       virtualDisplayActive == other.virtualDisplayActive &&
       virtualDisplayStatus == other.virtualDisplayStatus &&
       privacyCapabilities == other.privacyCapabilities &&
+      privacyScreenReason == other.privacyScreenReason &&
+      localMuteReason == other.localMuteReason &&
       privacyActive == other.privacyActive &&
       wolRelay == other.wolRelay &&
       powerActionsSupported == other.powerActionsSupported &&

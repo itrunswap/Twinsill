@@ -447,14 +447,27 @@ private final class SessionWindows {
         reply(deck.addTab(id, launch: launch))
         return
       }
+      var windowKey = id
       let deck = SessionFlutterWindow(
         initialTab: id, title: title, launch: launch, screen: homeWindow?.screen,
         homeChannel: files ? fileChannel : channel, files: files,
         fileChannel: fileChannel, showHome: { [weak self] in self?.showHome() },
+        replaceViewer: { [weak self] previous, viewer in
+          guard let self, self.sessionFor(viewer) == nil,
+                self.fileDeck?.containsTab(viewer) != true,
+                self.standaloneWindows[viewer] == nil else { return false }
+          if !multiTab && windowKey == previous {
+            guard let window = self.standaloneWindows.removeValue(forKey: previous)
+            else { return false }
+            self.standaloneWindows[viewer] = window
+            windowKey = viewer
+          }
+          return true
+        },
         onClosed: { [weak self] in
           if files { self?.fileDeck = nil }
           else if multiTab { self?.sessionDeck = nil }
-          else { self?.standaloneWindows.removeValue(forKey: id) }
+          else { self?.standaloneWindows.removeValue(forKey: windowKey) }
         })
       if files { fileDeck = deck }
       else if multiTab { sessionDeck = deck }
@@ -589,6 +602,7 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
   private(set) var closingWall = false
   private let files: Bool
   private let showHome: () -> Void
+  private let replaceViewer: ((Int64, Int64) -> Bool)?
   private let onClosed: () -> Void
   private var remoteTexture: RemoteTextureChannel?
   private var tabs: Set<Int64>
@@ -601,6 +615,7 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
        homeChannel: FlutterMethodChannel, files: Bool, fileChannel: FlutterMethodChannel,
        homeWall: FlutterMethodChannel? = nil,
        showHome: @escaping () -> Void,
+       replaceViewer: ((Int64, Int64) -> Bool)? = nil,
        onClosed: @escaping () -> Void) {
     let project = FlutterDartProject()
     let deckArgument = files ? "--nexdesk-file-transfer-deck" : "--nexdesk-session-deck"
@@ -617,6 +632,7 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
     self.fileChannel = fileChannel
     self.files = files
     self.showHome = showHome
+    self.replaceViewer = replaceViewer
     self.onClosed = onClosed
     tabs = initialTab.map { Set([$0]) } ?? []
     let messenger = controller.engine.binaryMessenger
@@ -718,6 +734,18 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate, NSDragging
       else { reply(false); return }
       showHome()
       homeChannel.invokeMethod(call.method, arguments: call.arguments)
+      reply(true)
+    case "replaceViewer" where !files:
+      guard let ids = call.arguments as? [NSNumber], ids.count == 2,
+            ids.allSatisfy({ ["i", "q"].contains(String(cString: $0.objCType)) })
+      else { reply(false); return }
+      let previous = ids[0].int64Value, viewer = ids[1].int64Value
+      guard previous > 0, viewer > 0, previous != viewer,
+            tabs.contains(previous), !tabs.contains(viewer),
+            replaceViewer?(previous, viewer) == true else { reply(false); return }
+      tabs.remove(previous)
+      tabs.insert(viewer)
+      homeChannel.invokeMethod(call.method, arguments: ids)
       reply(true)
     case "pinToWall" where !files, "viewerEnded" where !files:
       guard let id = (call.arguments as? NSNumber)?.int64Value, tabs.contains(id)

@@ -325,7 +325,15 @@ class _SessionSecurityPopoverState extends State<SessionSecurityPopover> {
                     }
                   },
           ),
-          if (hint != null) _hint(hint),
+          if (hint != null)
+            Flexible(
+              child: Text(
+                hint,
+                style: NdTextStyle.caption.copyWith(
+                  color: context.nd.textSecondary,
+                ),
+              ),
+            ),
         ],
       ),
     );

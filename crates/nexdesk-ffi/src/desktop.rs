@@ -2416,6 +2416,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn desktop_snapshot_exposes_supported_reasons_without_changing_the_abi() {
+        use nexdesk_session::control::{
+            DisplayRate, DisplayRateCapReason, PrivacyAvailabilityReason, SessionSecurity,
+        };
+        let samples: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tools/contracts/protocol.json")).unwrap();
+        let mut info = DesktopInfo::default();
+        info.desktop.security = Some(Box::new(SessionSecurity {
+            privacy_capabilities: Some(0),
+            privacy_screen_reason: Some(PrivacyAvailabilityReason::CaptureUnfiltered as i32),
+            local_mute_reason: Some(PrivacyAvailabilityReason::DeniedByHost as i32),
+            ..Default::default()
+        }));
+        info.desktop.display_rate = Some(DisplayRate {
+            requested: 120,
+            effective: 60,
+            cap_reason: Some(DisplayRateCapReason::MonitorRefresh as i32),
+        });
+        let snapshot = serde_json::to_value(info).unwrap();
+        for key in ["security", "display_rate"] {
+            assert_eq!(snapshot["desktop"][key], samples["desktop"][key]);
+        }
+    }
+
+    #[test]
     fn device_mac_and_group_use_the_same_canonical_recent_key() {
         assert_eq!(
             recent_target(Some("https://OFFICE.Test/"), " 001234567 ").unwrap(),

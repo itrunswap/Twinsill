@@ -129,10 +129,16 @@ impl RemoteDesktop {
         })
     }
 
-    pub(crate) fn report_display_rate(&mut self, requested: u16, effective: u16) {
+    pub(crate) fn report_display_rate(
+        &mut self,
+        requested: u16,
+        effective: u16,
+        reason: Option<DisplayRateCapReason>,
+    ) {
         self.state.display_rate = Some(DisplayRate {
             requested: requested.into(),
             effective: effective.into(),
+            cap_reason: reason.map(|reason| reason as i32),
         });
     }
 

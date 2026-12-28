@@ -130,15 +130,24 @@ class _SessionDeckScreenState extends State<SessionDeckScreen> {
     super.dispose();
   }
 
-  _Tab _newTab(SessionWindowLaunch launch) => _Tab(
-    launch,
-    SessionDeckTab(
-      popovers: _popovers,
-      fullscreen: _fullscreen,
-      setFullscreen: _setFullscreen,
-      onRemoved: () => _removeTab(launch.viewer),
-    ),
-  );
+  _Tab _newTab(SessionWindowLaunch launch) {
+    late final _Tab tab;
+    tab = _Tab(
+      launch,
+      SessionDeckTab(
+        popovers: _popovers,
+        fullscreen: _fullscreen,
+        setFullscreen: _setFullscreen,
+        onRemoved: () => _removeTab(tab.id),
+        onViewerChanged: (viewer) {
+          if (_adding?.tab == tab.id) _adding?.cancel();
+          setState(() => tab.launch = tab.launch.reconnected(viewer));
+          _tabsChanged.value++;
+        },
+      ),
+    );
+    return tab;
+  }
 
   _Tab? _find(int id) => _tabs.where((tab) => tab.id == id).firstOrNull;
 
@@ -489,7 +498,7 @@ class _SessionDeckScreenState extends State<SessionDeckScreen> {
                         children: [
                           for (final tab in _tabs)
                             Offstage(
-                              key: ValueKey(tab.id),
+                              key: ObjectKey(tab),
                               offstage: tab != _active,
                               child: LanSessionScreen(
                                 native: native,
@@ -553,7 +562,7 @@ class _SessionDeckScreenState extends State<SessionDeckScreen> {
 class _Tab {
   _Tab(this.launch, this.controller);
 
-  final SessionWindowLaunch launch;
+  SessionWindowLaunch launch;
   final SessionDeckTab controller;
   final anchor = GlobalKey();
 

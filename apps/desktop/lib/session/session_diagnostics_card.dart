@@ -475,16 +475,7 @@ class _SessionDiagnosticsCardState extends State<SessionDiagnosticsCard> {
           case final picture?)
         ('画面质量', picture),
       if (session != null)
-        (
-          '目标帧率',
-          _joined([
-            VideoQuality.frameRateLabel(session.preferredQuality.fps),
-            if (quality != null &&
-                quality.fps > 0 &&
-                quality.fps != session.preferredQuality.fps)
-              '被控端确认 ${quality.fps} FPS',
-          ])!,
-        ),
+        ('目标帧率', _targetRate(session.preferredQuality.fps, quality?.fps)),
       if (session != null)
         (
           '画面呈现',
@@ -519,6 +510,25 @@ class _SessionDiagnosticsCardState extends State<SessionDiagnosticsCard> {
           decodeMs < .1 ? '<0.1 ms' : '${decodeMs.toStringAsFixed(1)} ms',
         ),
     ];
+  }
+
+  String _targetRate(int requested, int? applied) {
+    final rate = _info.displayRate;
+    final current = rate?.requested == requested ? rate : null;
+    final effective = current?.effective ?? applied;
+    final target = VideoQuality.frameRateLabel(requested);
+    if (effective == null || effective <= 0 || effective == requested) {
+      return target;
+    }
+    final reason = switch (current?.capReason) {
+      DisplayRateCapReason.monitorRefresh => '受限于显示器刷新率',
+      DisplayRateCapReason.lowPowerMode => '被控端低电量模式',
+      DisplayRateCapReason.bandwidthLimit => '手动带宽限制',
+      DisplayRateCapReason.platformLimit => '平台或编码上限',
+      DisplayRateCapReason.unknownRefresh => '未读取到刷新率',
+      DisplayRateCapReason.none || null => null,
+    };
+    return '$target · 被控端确认 $effective FPS${reason == null ? '' : '（$reason）'}';
   }
 
   List<(String, String)> _systemDetails() {

@@ -1251,18 +1251,30 @@ impl HostPeer {
         quality: Quality,
         refresh_rate: Option<u16>,
     ) -> Result<Quality, MediaError> {
+        self.set_quality_with_limit(quality, refresh_rate)
+            .map(|(applied, _)| applied)
+    }
+
+    pub fn set_quality_with_limit(
+        &self,
+        quality: Quality,
+        refresh_rate: Option<u16>,
+    ) -> Result<(Quality, Option<crate::CaptureRateLimit>), MediaError> {
         let feed = self.feed.as_ref().ok_or(MediaError::CaptureUnavailable)?;
         if !quality.valid() {
             return Err(MediaError::InvalidFrame);
         }
         #[cfg(target_os = "macos")]
-        let limit = quality.macos_capture_limit(
+        let (quality, reason) = quality.macos_capture_limit(
             refresh_rate,
             crate::event_capture::macos_capture::low_power(),
         );
         #[cfg(not(target_os = "macos"))]
-        let limit = refresh_rate.unwrap_or(60);
-        let quality = quality.at_capture_limit(limit);
+        let (quality, reason) = quality.for_display(
+            refresh_rate,
+            Quality::MAX_FPS,
+            crate::CaptureRateLimit::PlatformLimit,
+        );
         let mut applied = self
             .applied_quality
             .lock()
@@ -1274,7 +1286,7 @@ impl HostPeer {
             .as_ref()
             .is_some_and(|state| state.quality == quality && state.bitrate == bitrate)
         {
-            return Ok(quality);
+            return Ok((quality, reason));
         }
         self.apply_quality(quality, bitrate)?;
         #[cfg(feature = "webrtc")]
@@ -1283,7 +1295,7 @@ impl HostPeer {
         }
         feed.settings.set(quality);
         *applied = Some(AppliedQuality::updated(applied.as_ref(), quality, bitrate));
-        Ok(quality)
+        Ok((quality, reason))
     }
 
     pub fn refresh_quality(&self, capture: CaptureStatus) {

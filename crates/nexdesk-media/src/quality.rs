@@ -97,6 +97,17 @@ pub struct Quality {
     pub chroma_444: Option<bool>,
 }
 
+/// The constraint that actually reduced a capture request. This is local
+/// media state, not a field in the negotiated quality request or reply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CaptureRateLimit {
+    MonitorRefresh,
+    LowPowerMode,
+    BandwidthLimit,
+    PlatformLimit,
+    UnknownRefresh,
+}
+
 impl Quality {
     pub const MAX_FPS: u16 = 240;
 
@@ -122,9 +133,43 @@ impl Quality {
     }
 
     #[cfg(any(target_os = "macos", test))]
-    pub(crate) fn macos_capture_limit(self, refresh: Option<u16>, low_power: bool) -> u16 {
-        let high_rate = self.fps >= 120 && !low_power && self.max_mbps.is_none_or(|mbps| mbps >= 4);
-        refresh.unwrap_or(60).min(if high_rate { 120 } else { 60 })
+    pub(crate) fn macos_capture_limit(
+        self,
+        refresh: Option<u16>,
+        low_power: bool,
+    ) -> (Self, Option<CaptureRateLimit>) {
+        use CaptureRateLimit::*;
+        let (ceiling, reason) = if self.fps < 120 {
+            (60, PlatformLimit)
+        } else if low_power {
+            (60, LowPowerMode)
+        } else if self.max_mbps.is_some_and(|mbps| mbps < 4) {
+            (60, BandwidthLimit)
+        } else {
+            (120, PlatformLimit)
+        };
+        self.for_display(refresh, ceiling, reason)
+    }
+
+    pub(crate) fn for_display(
+        self,
+        refresh: Option<u16>,
+        ceiling: u16,
+        constraint: CaptureRateLimit,
+    ) -> (Self, Option<CaptureRateLimit>) {
+        let refresh = refresh.filter(|hz| *hz >= 10);
+        let rate = refresh.unwrap_or(60);
+        let applied = self.at_capture_limit(rate.min(ceiling));
+        let reason = if self.fps == applied.fps {
+            None
+        } else if refresh.is_none() {
+            Some(CaptureRateLimit::UnknownRefresh)
+        } else if rate > ceiling {
+            Some(constraint)
+        } else {
+            (self.fps != 0).then_some(CaptureRateLimit::MonitorRefresh)
+        };
+        (applied, reason)
     }
 
     pub(crate) fn at_capture_limit(self, limit: u16) -> Self {
@@ -198,16 +243,25 @@ mod tests {
 
     #[test]
     fn macos_high_refresh_requires_requested_rate_display_power_and_bandwidth() {
-        let mut q = Quality::new(Preset::Clear, 120);
-        assert_eq!(q.macos_capture_limit(Some(144), false), 120);
-        assert_eq!(q.macos_capture_limit(Some(60), false), 60);
-        assert_eq!(q.macos_capture_limit(None, false), 60);
-        assert_eq!(q.macos_capture_limit(Some(120), true), 60);
-        q.max_mbps = Some(3);
-        assert_eq!(q.macos_capture_limit(Some(120), false), 60);
-        q.max_mbps = None;
-        q.fps = 0;
-        assert_eq!(q.macos_capture_limit(Some(120), false), 60);
+        use CaptureRateLimit::*;
+        for (fps, hz, low, mbps, effective, reason) in [
+            (120, Some(144), false, None, 120, None),
+            (120, Some(60), false, None, 60, Some(MonitorRefresh)),
+            (120, None, false, None, 60, Some(UnknownRefresh)),
+            (120, Some(120), true, None, 60, Some(LowPowerMode)),
+            (120, Some(120), false, Some(3), 60, Some(BandwidthLimit)),
+            (120, Some(120), false, Some(4), 120, None),
+            (120, Some(50), true, Some(3), 50, Some(MonitorRefresh)),
+            (240, Some(165), false, None, 120, Some(PlatformLimit)),
+            (0, Some(120), false, None, 60, Some(PlatformLimit)),
+            (0, Some(60), false, None, 60, None),
+            (30, None, true, Some(3), 30, None),
+        ] {
+            let mut q = Quality::new(Preset::Clear, fps);
+            q.max_mbps = mbps;
+            let (applied, actual) = q.macos_capture_limit(hz, low);
+            assert_eq!((applied.fps, actual), (effective, reason));
+        }
     }
 
     #[test]

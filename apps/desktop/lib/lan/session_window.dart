@@ -100,6 +100,27 @@ final class SessionWindowLaunch {
   final int? sourceGeneration, connectionAttempt;
   final int? tabEpoch;
 
+  // Keep tab identity, never carry timing, display or connection generations
+  // from a different native viewer into a handoff.
+  SessionWindowLaunch reconnected(int id, {int? epoch}) => SessionWindowLaunch(
+    viewer: id,
+    address: address,
+    port: port,
+    origin: origin,
+    settings: settings,
+    saved: saved,
+    preferences: preferences,
+    permissions: permissions,
+    identity: identity,
+    preset: preset,
+    displayName: displayName,
+    controlPaused: controlPaused,
+    syncClipboard: syncClipboard,
+    imeModeOverride: imeModeOverride,
+    tabEpoch: epoch ?? tabEpoch,
+    videoEnabled: videoEnabled,
+  );
+
   TransportEnginePreference get transportEngine =>
       preferences.configuredTransportEngine ?? settings.transportEngine;
 
@@ -251,6 +272,8 @@ abstract final class SessionWindow {
   static Future<bool> close([SessionTabReturn? tab]) =>
       _operation('close', tab?.encode());
   static Future<bool> pinToWall(int viewer) => _operation('pinToWall', viewer);
+  static Future<bool> replaceViewer(int previousViewer, int viewer) =>
+      _operation('replaceViewer', [previousViewer, viewer]);
   static Future<bool> removeTab(int viewer) => _operation('removeTab', viewer);
   static Future<bool> viewerEnded(int viewer) =>
       _operation('viewerEnded', viewer);
@@ -297,10 +320,13 @@ abstract final class SessionWindow {
     }
   }
 
-  static void onClosed(
+  static const onClosed = listen;
+
+  static void listen(
     void Function(SessionTabReturn)? callback, {
     Future<bool> Function(int)? pinToWall,
     void Function(int)? viewerEnded,
+    void Function(int previousViewer, int viewer)? replaceViewer,
     Future<Map<String, Object?>?> Function(Map<Object?, Object?>)?
     displayPreferences,
     Future<void> Function(int)? onQuickConnect,
@@ -319,6 +345,17 @@ abstract final class SessionWindow {
                 if (SessionTabReturn.decode(call.arguments) case final tab?) {
                   callback(tab);
                 }
+              }
+              if (call.method == 'replaceViewer') {
+                if (call.arguments case [final int previous, final int viewer]
+                    when previous > 0 &&
+                        viewer > 0 &&
+                        previous != viewer &&
+                        replaceViewer != null) {
+                  replaceViewer(previous, viewer);
+                  return true;
+                }
+                return false;
               }
               if ((call.method, call.arguments) case (
                 'pinToWall',

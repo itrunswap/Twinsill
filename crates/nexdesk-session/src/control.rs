@@ -152,6 +152,33 @@ pub struct DisplayRate {
     pub requested: u32,
     #[prost(uint32, tag = "2")]
     pub effective: u32,
+    #[prost(enumeration = "DisplayRateCapReason", optional, tag = "3")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_rate_cap"
+    )]
+    pub cap_reason: Option<i32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Enumeration, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(i32)]
+pub enum DisplayRateCapReason {
+    None = 0,
+    MonitorRefresh = 1,
+    LowPowerMode = 2,
+    BandwidthLimit = 3,
+    PlatformLimit = 4,
+    UnknownRefresh = 5,
+}
+
+fn serialize_rate_cap<S: serde::Serializer>(
+    value: &Option<i32>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    value
+        .and_then(|v| DisplayRateCapReason::try_from(v).ok())
+        .serialize(serializer)
 }
 
 #[derive(Clone, PartialEq, Message, Serialize)]
@@ -214,6 +241,39 @@ pub struct SessionSecurity {
     #[prost(bool, optional, tag = "14")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_mode_hint: Option<bool>,
+    /// Explanations only. The capability bits remain authoritative for RPCs.
+    #[prost(enumeration = "PrivacyAvailabilityReason", optional, tag = "15")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_privacy_reason"
+    )]
+    pub privacy_screen_reason: Option<i32>,
+    #[prost(enumeration = "PrivacyAvailabilityReason", optional, tag = "16")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_privacy_reason"
+    )]
+    pub local_mute_reason: Option<i32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Enumeration, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(i32)]
+pub enum PrivacyAvailabilityReason {
+    Unsupported = 0,
+    DeniedByHost = 1,
+    EscapedLocally = 2,
+    CaptureUnfiltered = 3,
+    Available = 4,
+}
+
+fn serialize_privacy_reason<S: serde::Serializer>(
+    value: &Option<i32>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    value
+        .and_then(|v| PrivacyAvailabilityReason::try_from(v).ok())
+        .serialize(serializer)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Enumeration, Serialize)]
@@ -371,12 +431,15 @@ mod tests {
         state.display_rate = Some(DisplayRate {
             requested: 120,
             effective: 60,
+            cap_reason: Some(DisplayRateCapReason::LowPowerMode as i32),
         });
         for lock_on_disconnect in [None, Some(false), Some(true)] {
             state.security = Some(Box::new(SessionSecurity {
                 lock_on_disconnect,
                 privacy_capabilities: Some(7),
                 privacy_active: Some(5),
+                privacy_screen_reason: Some(PrivacyAvailabilityReason::Available as i32),
+                local_mute_reason: Some(PrivacyAvailabilityReason::DeniedByHost as i32),
                 clipboard_sync: Some(true),
                 clipboard_media: Some(true),
                 clipboard_text_variant: Some(true),
@@ -453,6 +516,84 @@ mod tests {
             "missing_driver"
         );
         assert_eq!(SessionSecurity::decode(bytes.as_slice()).unwrap(), state);
+    }
+
+    #[test]
+    fn optional_reasons_keep_legacy_rates_and_security_wire_compatible() {
+        #[derive(Clone, PartialEq, Message)]
+        struct OldRate {
+            #[prost(uint32, tag = "1")]
+            requested: u32,
+            #[prost(uint32, tag = "2")]
+            effective: u32,
+        }
+        #[derive(Clone, PartialEq, Message)]
+        struct OldSecurity {
+            #[prost(bool, optional, tag = "14")]
+            display_mode_hint: Option<bool>,
+        }
+        let old = OldRate {
+            requested: 120,
+            effective: 60,
+        };
+        let mut rate = DisplayRate::decode(old.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(rate.cap_reason, None);
+        assert!(
+            serde_json::to_value(rate)
+                .unwrap()
+                .get("cap_reason")
+                .is_none()
+        );
+        for (id, name) in [
+            "none",
+            "monitor_refresh",
+            "low_power_mode",
+            "bandwidth_limit",
+            "platform_limit",
+            "unknown_refresh",
+        ]
+        .iter()
+        .enumerate()
+        {
+            rate.cap_reason = Some(id as i32);
+            let bytes = rate.encode_to_vec();
+            assert_eq!(bytes, [8, 120, 16, 60, 24, id as u8]);
+            assert_eq!(OldRate::decode(bytes.as_slice()).unwrap(), old);
+            assert_eq!(DisplayRate::decode(bytes.as_slice()).unwrap(), rate);
+            assert_eq!(serde_json::to_value(rate).unwrap()["cap_reason"], *name);
+        }
+        let legacy = OldSecurity {
+            display_mode_hint: Some(true),
+        };
+        let mut security = SessionSecurity::decode(legacy.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(
+            (security.privacy_screen_reason, security.local_mute_reason),
+            (None, None)
+        );
+        for (id, name) in [
+            "unsupported",
+            "denied_by_host",
+            "escaped_locally",
+            "capture_unfiltered",
+            "available",
+        ]
+        .iter()
+        .enumerate()
+        {
+            security.privacy_screen_reason = Some(id as i32);
+            security.local_mute_reason = Some(0);
+            let bytes = security.encode_to_vec();
+            assert_eq!(bytes, [0x70, 1, 0x78, id as u8, 0x80, 1, 0]);
+            assert_eq!(OldSecurity::decode(bytes.as_slice()).unwrap(), legacy);
+            assert_eq!(SessionSecurity::decode(bytes.as_slice()).unwrap(), security);
+            let value = serde_json::to_value(&security).unwrap();
+            assert_eq!(value["privacy_screen_reason"], *name);
+            assert_eq!(value["local_mute_reason"], "unsupported");
+        }
+        security.local_mute_reason = Some(99);
+        rate.cap_reason = Some(99);
+        assert!(serde_json::to_value(security).unwrap()["local_mute_reason"].is_null());
+        assert!(serde_json::to_value(rate).unwrap()["cap_reason"].is_null());
     }
 
     #[test]

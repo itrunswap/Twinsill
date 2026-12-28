@@ -3,8 +3,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nexdesk_media::{HostPeer, Quality};
-use nexdesk_session::collaboration::{Problem, Reply};
+use nexdesk_media::{CaptureRateLimit, HostPeer, Quality};
+use nexdesk_session::{collaboration::Problem, control::DisplayRateCapReason};
 
 use tokio::sync::{Mutex, watch};
 
@@ -35,6 +35,16 @@ pub(super) struct Probe {
 
 fn follows_display(quality: Quality) -> bool {
     quality.fps == 0 || quality.fps > 60
+}
+
+fn cap_reason(limit: CaptureRateLimit) -> DisplayRateCapReason {
+    match limit {
+        CaptureRateLimit::MonitorRefresh => DisplayRateCapReason::MonitorRefresh,
+        CaptureRateLimit::LowPowerMode => DisplayRateCapReason::LowPowerMode,
+        CaptureRateLimit::BandwidthLimit => DisplayRateCapReason::BandwidthLimit,
+        CaptureRateLimit::PlatformLimit => DisplayRateCapReason::PlatformLimit,
+        CaptureRateLimit::UnknownRefresh => DisplayRateCapReason::UnknownRefresh,
+    }
 }
 
 impl DisplayQuality {
@@ -151,7 +161,7 @@ impl Probe {
         worker: Arc<ResolutionWorker>,
         peer: Arc<HostPeer>,
         alive: SessionAlive,
-    ) -> Result<Reply, Problem> {
+    ) -> Result<(Quality, Option<DisplayRateCapReason>), Problem> {
         if Instant::now() >= self.deadline {
             return Err(Problem::Expired);
         }
@@ -167,10 +177,10 @@ impl Probe {
                 if Instant::now() >= self.deadline {
                     return Err(Problem::Expired);
                 }
-                let quality = peer
-                    .set_quality_for_display(self.quality, rate)
+                let (quality, limit) = peer
+                    .set_quality_with_limit(self.quality, rate)
                     .map_err(|_| Problem::Unavailable)?;
-                Ok(Reply::Quality { quality })
+                Ok((quality, limit.map(cap_reason)))
             })
             .await?
     }
@@ -180,6 +190,20 @@ impl Probe {
 mod tests {
     use super::*;
     use nexdesk_media::Preset;
+
+    #[test]
+    fn capture_limits_have_distinct_wire_reasons() {
+        use CaptureRateLimit::*;
+        for (limit, tag) in [
+            (MonitorRefresh, 1),
+            (LowPowerMode, 2),
+            (BandwidthLimit, 3),
+            (PlatformLimit, 4),
+            (UnknownRefresh, 5),
+        ] {
+            assert_eq!(cap_reason(limit) as i32, tag);
+        }
+    }
 
     #[test]
     fn waiting_for_display_does_not_extend_the_request_deadline() {

@@ -22,9 +22,9 @@ use nexdesk_session::{
     DesktopAnswer, DesktopOffer, FileTransferPeer,
     collaboration::{Capabilities, Problem},
     control::{
-        Action, ActionKind, ControlMessage, DesktopState, Display, DisplayRate, EndReason, Grant,
-        INPUT_SILENCE, LEGACY_DESKTOP_DIMENSION, MAX_DESKTOP_DIMENSION, RECOVERY_GRACE,
-        SessionSecurity,
+        Action, ActionKind, ControlMessage, DesktopState, Display, DisplayRate,
+        DisplayRateCapReason, EndReason, Grant, INPUT_SILENCE, LEGACY_DESKTOP_DIMENSION,
+        MAX_DESKTOP_DIMENSION, RECOVERY_GRACE, SessionSecurity,
     },
     ice_options,
     native_ice::{NativeDiagnostics, PendingNative},
@@ -1073,6 +1073,8 @@ async fn run(session: DesktopSession) {
         display_mode_hint: capabilities.includes(Capabilities::DISPLAY).then_some(true),
         privacy_capabilities: Some(0),
         privacy_active: Some(0),
+        privacy_screen_reason: None,
+        local_mute_reason: None,
         power_actions: video_enabled.then_some(true),
         quick_files: quick.as_ref().and_then(|q| q.advertised()),
         clipboard_sync: clipboard.then_some(true),
@@ -1094,7 +1096,7 @@ async fn run(session: DesktopSession) {
     let mut desktop = RemoteDesktop::new(target, input, can_switch_displays, dimension_limit);
     if video_enabled {
         let fps = peer.fps();
-        desktop.report_display_rate(fps, fps);
+        desktop.report_display_rate(fps, fps, None);
     }
     if video_enabled && let Some(notice) = owner.input_notice(is_screen(target), input_restriction)
     {

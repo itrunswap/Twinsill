@@ -3,6 +3,7 @@ use std::{
     collections::{BTreeMap, BinaryHeap},
     io,
     path::{Component, Path, PathBuf},
+    sync::OnceLock,
     time::UNIX_EPOCH,
 };
 
@@ -212,10 +213,33 @@ fn json_len(value: &impl Serialize, scratch: &mut Vec<u8>) -> Result<usize, File
 struct Mount {
     label: String,
     path: PathBuf,
-    directory: Dir,
+    volume: Dir,
+    shortcut: Option<Shortcut>,
+}
+
+struct Shortcut {
+    segments: Vec<String>,
+    directory: OnceLock<Dir>,
 }
 
 impl Mount {
+    // Opening even an empty protected directory can request macOS consent.
+    // Resolve only the selected mount, always relative to the pinned volume.
+    fn directory(&self) -> Result<&Dir, FileError> {
+        let Some(shortcut) = &self.shortcut else {
+            return Ok(&self.volume);
+        };
+        if let Some(directory) = shortcut.directory.get() {
+            return Ok(directory);
+        }
+        let mut directory = self.volume.try_clone()?;
+        for name in &shortcut.segments {
+            directory = open_child(&directory, name)?;
+        }
+        // Concurrent opens share the first successful handle. Failures are retryable.
+        Ok(shortcut.directory.get_or_init(|| directory))
+    }
+
     fn entry(&self, name: &str) -> Entry {
         Entry {
             name: name.to_owned(),
@@ -239,7 +263,11 @@ pub struct Root(Scope);
 // clipboard's absolute path or rely on case folding to grant access. Open a
 // candidate relative to the trusted common ancestor, rejecting redirects, and
 // require its handle to identify the same directory as the original root.
-fn clipboard_suffix<'a>(absolute: &'a Path, base: &Path, pinned: &Dir) -> Option<&'a Path> {
+fn clipboard_suffix<'a, 'b>(
+    absolute: &'a Path,
+    base: &Path,
+    pinned: impl FnOnce() -> Option<&'b Dir>,
+) -> Option<&'a Path> {
     if let Ok(rest) = absolute.strip_prefix(base) {
         return Some(rest);
     }
@@ -265,8 +293,9 @@ fn clipboard_suffix<'a>(absolute: &'a Path, base: &Path, pinned: &Dir) -> Option
     for name in variant {
         directory = open_child(&directory, name).ok()?;
     }
-    (file_identity(&directory.dir_metadata().ok()?) == file_identity(&pinned.dir_metadata().ok()?))
-        .then_some(actual.as_path())
+    (file_identity(&directory.dir_metadata().ok()?)
+        == file_identity(&pinned()?.dir_metadata().ok()?))
+    .then_some(actual.as_path())
 }
 
 impl Root {
@@ -306,7 +335,7 @@ impl Root {
         let (mut path, rest) = match &self.0 {
             Scope::Shared { path, directory } => (
                 RelativePath::default(),
-                clipboard_suffix(absolute, path, directory).ok_or(FileError::Denied)?,
+                clipboard_suffix(absolute, path, || Some(directory)).ok_or(FileError::Denied)?,
             ),
             Scope::System(mounts) => {
                 // Prefer the closest existing shortcut to exposing parent
@@ -314,7 +343,8 @@ impl Root {
                 let (id, _, rest) = mounts
                     .iter()
                     .filter_map(|(id, mount)| {
-                        let rest = clipboard_suffix(absolute, &mount.path, &mount.directory)?;
+                        let rest =
+                            clipboard_suffix(absolute, &mount.path, || mount.directory().ok())?;
                         Some((id, mount.path.components().count(), rest))
                     })
                     .max_by_key(|(_, depth, _)| *depth)
@@ -443,7 +473,8 @@ impl Root {
                     Mount {
                         label,
                         path,
-                        directory,
+                        volume: directory,
+                        shortcut: None,
                     },
                 );
             }
@@ -453,17 +484,17 @@ impl Root {
         }
         for (id, label, path) in shortcuts {
             if let Some(path) = path
-                && let Some(directory) = roots.iter().find_map(|(volume, root)| {
+                && let Some((volume, segments)) = roots.iter().find_map(|(volume, root)| {
                     let relative = path.strip_prefix(volume).ok()?;
-                    let mut directory = root.try_clone().ok()?;
+                    let mut segments = Vec::new();
                     for part in relative.components() {
                         let Component::Normal(name) = part else {
                             return None;
                         };
                         let name = name.to_str().filter(|name| valid_name(name))?;
-                        directory = open_child(&directory, name).ok()?;
+                        segments.push(name.to_owned());
                     }
-                    Some(directory)
+                    Some((root.try_clone().ok()?, segments))
                 })
             {
                 mounts.insert(
@@ -471,7 +502,11 @@ impl Root {
                     Mount {
                         label: label.into(),
                         path: path.to_owned(),
-                        directory,
+                        volume,
+                        shortcut: Some(Shortcut {
+                            segments,
+                            directory: OnceLock::new(),
+                        }),
                     },
                 );
             }
@@ -808,7 +843,7 @@ impl Root {
             Scope::System(mounts) => {
                 let (id, rest) = names.split_first().ok_or(FileError::Denied)?;
                 let mount = mounts.get(id).ok_or(FileError::Missing)?;
-                (mount.directory.try_clone()?, rest)
+                (mount.directory()?.try_clone()?, rest)
             }
         };
         for name in names {
@@ -1033,6 +1068,22 @@ mod tests {
             assert!(junction.status.success(), "{junction:?}");
         }
         assert_eq!(link.canonicalize()?, other.canonicalize()?);
+        let system = Root::full_system_with_shortcuts(
+            vec![temp.path().to_owned()],
+            [("documents", "文档", Some(link.as_path()))],
+        )?;
+        assert_eq!(
+            system.stat(&path(&["documents"]))?.kind,
+            EntryKind::Directory
+        );
+        assert!(matches!(
+            system.page(&path(&["documents"]), None),
+            Err(FileError::Denied)
+        ));
+        assert!(matches!(
+            system.stat(&path(&["documents", "file"])),
+            Err(FileError::Denied)
+        ));
         assert!(Root::inbox_under(Some(temp.path()), None).is_err());
         assert!(matches!(Root::open(&link), Err(FileError::Denied)));
         assert!(Root::open_inbox(link.to_str().unwrap()).is_err());
@@ -1095,7 +1146,9 @@ mod tests {
         let Scope::Shared { directory, .. } = &unrelated.0 else {
             return Err(FileError::Invalid.into());
         };
-        assert!(clipboard_suffix(&folder.join("one.txt"), &alternate, directory).is_none());
+        assert!(
+            clipboard_suffix(&folder.join("one.txt"), &alternate, || Some(directory)).is_none()
+        );
         Ok(())
     }
 
@@ -1273,7 +1326,8 @@ mod tests {
             Mount {
                 label: "下载".into(),
                 path: directory.path().to_owned(),
-                directory: Dir::open_ambient_dir(directory.path(), ambient_authority())?,
+                volume: Dir::open_ambient_dir(directory.path(), ambient_authority())?,
+                shortcut: None,
             },
         )])));
         let page = root.page(&path(&[]), None)?;
@@ -1345,7 +1399,8 @@ mod tests {
                 Mount {
                     label: name.to_owned(),
                     path,
-                    directory: Dir::open_ambient_dir(directory.path(), ambient_authority())?,
+                    volume: Dir::open_ambient_dir(directory.path(), ambient_authority())?,
+                    shortcut: None,
                 },
             );
         }
@@ -1394,14 +1449,16 @@ mod tests {
     }
 
     #[test]
-    fn user_media_shortcuts_require_an_existing_directory_on_an_accessible_volume()
+    fn shortcut_metadata_never_opens_a_directory_and_access_pins_only_the_selection()
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let volume = directory.path().join("volume");
         let pictures = volume.join("Pictures");
         let videos = volume.join("Videos");
+        let invalid = volume.join("..").join("Music");
         let outside = directory.path().join("Music");
         std::fs::create_dir_all(&pictures)?;
+        std::fs::create_dir(&videos)?;
         std::fs::create_dir(&outside)?;
         std::fs::write(pictures.join("photo.jpg"), b"image")?;
 
@@ -1411,9 +1468,25 @@ mod tests {
                 ("pictures", "图片", Some(pictures.as_path())),
                 ("videos", "视频", Some(videos.as_path())),
                 ("music", "音乐", Some(outside.as_path())),
+                ("desktop", "桌面", Some(invalid.as_path())),
             ],
         )?;
+        let Scope::System(mounts) = &root.0 else {
+            unreachable!()
+        };
+        let opened = |id: &str| {
+            mounts[id]
+                .shortcut
+                .as_ref()
+                .unwrap()
+                .directory
+                .get()
+                .is_some()
+        };
+        assert!(!opened("pictures") && !opened("videos"));
         let page = root.page(&path(&[]), None)?;
+        assert_eq!(root.stat(&path(&["pictures"]))?.kind, EntryKind::Directory);
+        assert!(!opened("pictures") && !opened("videos"));
         assert!(
             page.entries.iter().any(|entry| {
                 entry.name == "pictures" && entry.label.as_deref() == Some("图片")
@@ -1423,12 +1496,55 @@ mod tests {
             !page
                 .entries
                 .iter()
-                .any(|entry| { matches!(entry.name.as_str(), "videos" | "music") })
+                .any(|entry| matches!(entry.name.as_str(), "desktop" | "music"))
         );
+        assert!(matches!(
+            root.page(&path(&["pictures", ".."]), None),
+            Err(FileError::Invalid)
+        ));
+        assert!(!opened("pictures"));
         assert_eq!(
             root.page(&path(&["pictures"]), None)?.entries[0].name,
             "photo.jpg"
         );
+        assert!(opened("pictures") && !opened("videos"));
+        assert_eq!(
+            root.clipboard_path(&pictures.join("photo.jpg"))?,
+            path(&["pictures", "photo.jpg"])
+        );
+        assert!(!opened("videos"));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_shortcut_can_be_retried_without_reopening_the_system()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let folder = temp.path().join("user").join("Documents");
+        let root = Root::full_system_with_shortcuts(
+            vec![temp.path().to_owned()],
+            [
+                ("documents", "文档", Some(folder.as_path())),
+                ("home", "主目录", Some(temp.path())),
+            ],
+        )?;
+        let documents = path(&["documents"]);
+        assert!(
+            root.page(&path(&[]), None)?
+                .entries
+                .iter()
+                .any(|item| item.name == "documents")
+        );
+        assert_eq!(root.stat(&documents)?.label.as_deref(), Some("文档"));
+        assert!(matches!(
+            root.page(&documents, None),
+            Err(FileError::Missing)
+        ));
+        assert!(root.page(&path(&["home"]), None)?.entries.is_empty());
+        std::fs::create_dir_all(&folder)?;
+        std::fs::write(folder.join("note.txt"), b"ok")?;
+        assert_eq!(root.stat(&path(&["documents", "note.txt"]))?.size, 2);
+        assert_eq!(root.page(&documents, None)?.entries[0].name, "note.txt");
         Ok(())
     }
 

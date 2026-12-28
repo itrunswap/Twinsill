@@ -91,7 +91,7 @@ pub use peer::{ControllerOffer, View};
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub use pixels::VideoColorSpace;
 pub use pixels::{FramePixels, PixelFrame};
-pub use quality::{FrameSize, Preset, Quality, ResolutionLimit};
+pub use quality::{CaptureRateLimit, FrameSize, Preset, Quality, ResolutionLimit};
 pub use sound::{ReceivedSound, SoundStatus};
 #[cfg(target_os = "windows")]
 pub use windows_decode::{Windows444Texture, WindowsCodec, WindowsDecoder, WindowsTexture};

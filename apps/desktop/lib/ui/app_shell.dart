@@ -128,7 +128,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     widget.desktop,
     onEnded: _sessionEnded,
     onDeckChanged: _publishDeck,
-    onConnectionLost: _endViewer,
+    onConnectionLost: _connectionLost,
     appearance: () => _appearance.value,
   );
   final _joiningWall = <int>{};
@@ -217,9 +217,10 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         fromRemote: _requestFiles,
         openSender: _openSender,
       );
-      SessionWindow.onClosed(
+      SessionWindow.listen(
         _wall.windowClosed,
         viewerEnded: _endViewer,
+        replaceViewer: _replaceViewer,
         pinToWall: _pinToWall,
         displayPreferences: _sessionDisplayPreferences,
         onQuickConnect: _quickConnectFromDeck,
@@ -264,7 +265,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     WallWindow.onHomeEvents();
     _wall.dispose();
     if (widget.desktop != null) {
-      SessionWindow.onClosed(null);
+      SessionWindow.listen(null);
       FileTransferWindow.onHomeEvents();
     }
     _host?.removeListener(_hostChanged);
@@ -319,13 +320,13 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       _windowIdentityPoll ??= Timer.periodic(const Duration(seconds: 1), (_) {
         // Also cover an engine that missed a terminal viewer notification.
         for (final session in _wall.sessions.toList()) {
-          if ((session.inDeck || session.externalWall) &&
+          if (session.externalWall &&
               WallController.sessionIssue(
                     desktop.preview.inspect(session.viewer).status,
                     session,
                   ) !=
                   null) {
-            _endViewer(session.viewer);
+            _connectionLost(session.viewer);
           }
         }
         _syncLiveIdentities();

@@ -14,6 +14,7 @@ use nexdesk_session::collaboration::{
     CLIPBOARD_PNG_WINDOW, Capabilities, PowerAction, Problem, Reply, Request, decode, encode,
     valid_text,
 };
+use nexdesk_session::control::DisplayRateCapReason;
 use tokio::sync::watch;
 
 use crate::{
@@ -121,7 +122,7 @@ pub(crate) struct Completed {
 
 enum Update {
     None,
-    Quality,
+    Quality(Option<DisplayRateCapReason>),
     Clipboard,
     Virtual(Option<virtual_display::Change>),
     Display(Option<(Choice, &'static str)>),
@@ -232,10 +233,14 @@ impl Collaboration {
         );
         self.jobs.push(
             async move {
+                let (reply, reason) = match work.await {
+                    Ok((quality, reason)) => (Ok(Reply::Quality { quality }), reason),
+                    Err(problem) => (Err(problem), None),
+                };
                 Completed {
                     id,
-                    reply: work.await,
-                    update: Update::Quality,
+                    reply,
+                    update: Update::Quality(reason),
                 }
             }
             .boxed(),
@@ -290,7 +295,7 @@ impl Collaboration {
             Event::Complete(Completed { id, reply, update }) => {
                 match update {
                     Update::None => {}
-                    Update::Quality => {
+                    Update::Quality(reason) => {
                         let current = self.quality.finish(reply.is_ok(), Instant::now());
                         self.refresh_quality(peer, desktop);
                         if !current {
@@ -299,7 +304,7 @@ impl Collaboration {
                         if let (Some(requested), Ok(Reply::Quality { quality })) =
                             (self.quality.requested, &reply)
                         {
-                            desktop.report_display_rate(requested.fps, quality.fps);
+                            desktop.report_display_rate(requested.fps, quality.fps, reason);
                         }
                     }
                     Update::Clipboard => {

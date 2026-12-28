@@ -243,6 +243,48 @@ void main() {
     variant: const TargetPlatformVariant({TargetPlatform.macOS}),
   );
 
+  testWidgets('target rate shows only the reason for the current request', (
+    tester,
+  ) async {
+    final session = _DiagnosticSession()
+      ..preferredQuality = SessionQualityPreset.ultra.at(120);
+    await _showPopovers(tester, session);
+    await _tap(tester, '打开诊断');
+    await _tap(tester, '展开');
+    const confirmed = '120 FPS · 被控端确认 60 FPS';
+    expect(find.text(confirmed), findsOneWidget);
+    for (final (requested, effective, reason, text) in [
+      (120, 60, 'monitor_refresh', '$confirmed（受限于显示器刷新率）'),
+      (120, 60, 'low_power_mode', '$confirmed（被控端低电量模式）'),
+      (120, 60, 'bandwidth_limit', '$confirmed（手动带宽限制）'),
+      (120, 60, 'platform_limit', '$confirmed（平台或编码上限）'),
+      (120, 60, 'unknown_refresh', '$confirmed（未读取到刷新率）'),
+      (120, 60, 'unrecognized', confirmed),
+      (120, 60, null, confirmed),
+      (120, 60, 'none', confirmed),
+      (90, 45, 'monitor_refresh', confirmed),
+      (120, 120, 'low_power_mode', '120 FPS'),
+    ]) {
+      session.info = DesktopInfo.fromJson({
+        'desktop': {
+          'display_rate': {
+            'requested': requested,
+            'effective': effective,
+            'cap_reason': reason,
+          },
+        },
+      });
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump();
+      expect(
+        find.text(text),
+        findsOneWidget,
+        reason: '$requested/$effective/$reason',
+      );
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('diagnostics uses only the fields reported by older peers', (
     tester,
   ) async {
@@ -600,7 +642,7 @@ class _DiagnosticSession extends Fake implements SessionDisplayController {
   @override
   final changingQuality = false;
   @override
-  final preferredQuality = SessionQualityPreset.ultra.at(60);
+  VideoQuality preferredQuality = SessionQualityPreset.ultra.at(60);
   @override
   VideoQuality appliedQuality = SessionQualityPreset.ultra.at(60);
   @override

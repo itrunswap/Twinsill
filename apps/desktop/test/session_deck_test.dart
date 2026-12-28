@@ -1405,6 +1405,93 @@ void main() {
     });
   }
 
+  testWidgets('reconnect moves the same tab, pin and close to the new viewer', (
+    tester,
+  ) async {
+    final native = _LivePrefsDeck()..nextViewer = 8;
+    final calls = <MethodCall>[];
+    await _open(tester, native, calls);
+    await _reconnect(tester, native);
+    await _confirmPassword(tester);
+    await _poll(tester);
+    expect(calls.singleWhere((c) => c.method == 'replaceViewer').arguments, [
+      7,
+      8,
+    ]);
+    expect(calls.where((c) => c.method == 'viewerEnded'), isEmpty);
+    expect(_tab(7), findsNothing);
+    expect(_tab(8), findsOneWidget);
+    expect(_visibleViewer(tester), 8);
+    expect(native.preview.attached, [7, 8]);
+    expect(native.preview.released, [7]);
+    await _command(tester, 'removeTab', 7);
+    await _tap(tester, find.byTooltip('独立窗口悬浮控制菜单'));
+    await _tap(tester, find.text('在屏幕墙中显示'));
+    expect(calls.singleWhere((c) => c.method == 'pinToWall').arguments, 8);
+    native.preview.retain(8);
+    await _command(tester, 'removeTab', 8);
+    await tester.pumpAndSettle();
+    expect(SessionTabReturn.decode(calls.last.arguments)?.viewer, 8);
+    expect(calls.last.method, 'tabClosed');
+    expect(_tab(8), findsNothing);
+    expect(native.preview.released, [7, 8]);
+    expect(native.preview.detached, [7, 8]);
+    expect(native.preview.refs[8], 1);
+  });
+
+  testWidgets('closing during viewer registration waits for the new route', (
+    tester,
+  ) async {
+    final native = _LivePrefsDeck()..nextViewer = 8;
+    final registered = Completer<bool>();
+    final calls = <MethodCall>[];
+    await _open(
+      tester,
+      native,
+      calls,
+      reply: (call) =>
+          call.method == 'replaceViewer' ? registered.future : true,
+    );
+    await _reconnect(tester, native);
+    await _confirmPassword(tester);
+    final closing = _command(tester, 'removeTab', 7);
+    await tester.pump();
+    expect(calls.where((c) => c.method == 'tabClosed'), isEmpty);
+    registered.complete(true);
+    await tester.pumpAndSettle();
+    await closing;
+    final closed = calls.singleWhere((c) => c.method == 'tabClosed');
+    expect(SessionTabReturn.decode(closed.arguments)?.viewer, 8);
+    expect(native.preview.released, [7, 8]);
+    expect(native.preview.refs[8], 0);
+    expect(_tab(7), findsNothing);
+    expect(_tab(8), findsNothing);
+  });
+
+  testWidgets(
+    'a legacy runner keeps the old route and releases a rejected reconnect',
+    (tester) async {
+      final native = _LivePrefsDeck()..nextViewer = 8;
+      final calls = <MethodCall>[];
+      await _open(
+        tester,
+        native,
+        calls,
+        reply: (call) => call.method != 'replaceViewer',
+      );
+      await _reconnect(tester, native);
+      await _confirmPassword(tester);
+      expect(native.preview.released, [7, 8]);
+      expect(native.preview.attached, [7]);
+      expect(_tab(7), findsOneWidget);
+      expect(find.textContaining('当前窗口无法更新会话'), findsOneWidget);
+      await _command(tester, 'removeTab', 7);
+      await tester.pumpAndSettle();
+      expect(SessionTabReturn.decode(calls.last.arguments)?.viewer, 7);
+      expect(native.preview.released, [7, 8]);
+    },
+  );
+
   testWidgets('ending remote control explicitly disconnects a shared viewer', (
     tester,
   ) async {
@@ -1577,6 +1664,7 @@ Future<void> _confirmPassword(WidgetTester tester) async {
 }
 
 class _LivePrefsDeck extends _DeckDesktop {
+  int nextViewer = 0;
   bool save = true;
   Future<bool>? pending;
   final requested = <ConnectionPassword>[];
@@ -1601,7 +1689,10 @@ class _LivePrefsDeck extends _DeckDesktop {
     List<(String, int?)> delivery = const [],
   }) {
     requested.add(password);
-    return 0;
+    if (nextViewer != 0) {
+      preview.state = const PreviewState(status: 2, width: 1920, height: 1080);
+    }
+    return nextViewer;
   }
 }
 

@@ -1,4 +1,16 @@
 {
+  "desktop": {
+    "security": {
+      "privacy_capabilities": 0,
+      "privacy_screen_reason": "capture_unfiltered",
+      "local_mute_reason": "denied_by_host"
+    },
+    "display_rate": {
+      "requested": 120,
+      "effective": 60,
+      "cap_reason": "monitor_refresh"
+    }
+  },
   "capabilities": {
     "audio": 1,
     "clipboard": 2,

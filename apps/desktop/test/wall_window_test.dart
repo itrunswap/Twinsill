@@ -26,6 +26,7 @@ import 'package:twinsill_desktop/ui/window_title_bar.dart';
 import 'package:twinsill_desktop/ui/workspace_sidebar.dart';
 import 'package:twinsill_desktop/wall/focus_session_view.dart';
 import 'package:twinsill_desktop/wall/screen_tile.dart';
+import 'package:twinsill_desktop/wall/wall_controller.dart';
 import 'package:twinsill_desktop/wall/wall_page.dart';
 import 'package:twinsill_desktop/wall/wall_window.dart';
 import 'package:twinsill_desktop/wall/wall_window_screen.dart';
@@ -1270,7 +1271,7 @@ void main() {
   }
 
   testWidgets(
-    'terminal status removes both views and stale wall reports cannot revive them',
+    'terminal status removes the stale tile but keeps the reconnectable tab until close',
     (tester) async {
       final native = _ConnectionDesktop();
       final deck = <MethodCall>[], wall = <MethodCall>[];
@@ -1306,9 +1307,11 @@ void main() {
       native.preview.status[7] = 3;
       await tester.pump(const Duration(seconds: 1));
       await tester.pumpAndSettle();
-      expect(deck.singleWhere((c) => c.method == 'removeTab').arguments, 7);
+      expect(deck.where((c) => c.method == 'removeTab'), isEmpty);
       expect(wall.singleWhere((c) => c.method == 'removeSession').arguments, 7);
-      expect(native.preview.forced, [7]);
+      expect(native.preview.forced, isEmpty);
+      expect(await _event(tester, 'focusDeckTab', 7), isTrue);
+      await _event(tester, 'closed', 7, _deck);
       await _event(tester, 'wallCountChanged', snapshot);
       await tester.pumpAndSettle();
       expect(_sidebar(tester).sessions, 0);
@@ -1319,6 +1322,124 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  testWidgets(
+    'replacement releases only an embedded tile and preserves tab ownership',
+    (tester) async {
+      final native = _ConnectionDesktop();
+      final wall = WallController(native, onEnded: (_) {});
+      addTearDown(wall.dispose);
+      final old = wall.add(_launch(7), inDeck: true)!;
+      old.tabEpoch = 31;
+      native.preview.retain(7);
+      native.preview.release(7); // The reconnecting tab releases its old view.
+      expect(wall.replaceViewer(7, 7), isFalse);
+      expect(wall.replaceViewer(7, 8), isTrue);
+      expect(wall.byViewer(7), isNull);
+      expect(wall.byViewer(8)?.tabEpoch, 31);
+      expect(wall.byViewer(8)?.inDeck, isTrue);
+      expect(wall.tiles, isEmpty);
+      expect(native.preview.released, [7, 7]);
+      expect(native.preview.detached, [7]);
+      expect(native.preview.stopped, [7]);
+      expect(
+        wall.windowClosed(const SessionTabReturn(7, tabEpoch: 31)),
+        isFalse,
+      );
+      expect(
+        wall.windowClosed(const SessionTabReturn(8, tabEpoch: 30)),
+        isFalse,
+      );
+      expect(
+        wall.windowClosed(const SessionTabReturn(8, tabEpoch: 31)),
+        isTrue,
+      );
+      expect(native.preview.released, [7, 7]);
+      expect(wall.count, 0);
+    },
+  );
+
+  for (final stillShared in [true, false]) {
+    testWidgets(
+      'a reconnected deck pins its new viewer and retires the old route, shared=$stillShared',
+      (tester) async {
+        final native = _ConnectionDesktop();
+        final deck = <MethodCall>[], wall = <MethodCall>[];
+        final messenger = tester.binding.defaultBinaryMessenger;
+        for (final (channel, calls) in [(_deck, deck), (_wall, wall)]) {
+          messenger.setMockMethodCallHandler(channel, (call) async {
+            calls.add(call);
+            return true;
+          });
+        }
+        await _mount(
+          tester,
+          AppShell(
+            desktop: native,
+            validator: _Validator(),
+            defaultDirectory: '',
+          ),
+        );
+        final launch = _launch(7).encode();
+        final old = {
+          'count': 1,
+          'targets': [launch],
+        };
+        await _event(tester, 'wallCountChanged', old);
+        expect(
+          await _event(tester, 'popOutSession', _wallSnapshot(launch)),
+          isTrue,
+        );
+        final epoch = SessionWindowLaunch.decode(
+          deck.singleWhere((c) => c.method == 'open').arguments['launch'],
+        ).tabEpoch;
+        expect(native.preview.refs[7], 2);
+        if (!stillShared) {
+          native.preview.release(7);
+          await _event(tester, 'wallClosed');
+        }
+        native.preview.release(7); // The failed deck connection.
+        expect(await _event(tester, 'replaceViewer', [7, 0], _deck), isFalse);
+        expect(await _event(tester, 'replaceViewer', [7, 8], _deck), isTrue);
+        expect(native.preview.refs[7], stillShared ? 1 : 0);
+        expect(
+          wall
+              .where((c) => c.method == 'removeSession')
+              .map((c) => c.arguments),
+          stillShared ? [7] : <int>[],
+        );
+        if (stillShared) native.preview.release(7);
+        expect(await _event(tester, 'pinToWall', 7, _deck), isFalse);
+        expect(await _event(tester, 'pinToWall', 8, _deck), isTrue);
+        final added = SessionWindowLaunch.decode(
+          wall.singleWhere((c) => c.method == 'addSession').arguments,
+        );
+        expect(added.viewer, 8);
+        expect(added.tabEpoch, epoch);
+        expect(native.preview.refs[8], 2);
+        await _event(tester, 'wallCountChanged', old);
+        await _event(tester, 'viewerEnded', 7, _deck);
+        await _event(tester, 'closed', 7, _deck);
+        expect(await _event(tester, 'focusDeckTab', 8), isTrue);
+        native.preview.release(8);
+        await _event(
+          tester,
+          'closed',
+          SessionTabReturn(8, tabEpoch: epoch).encode(),
+          _deck,
+        );
+        expect(await _event(tester, 'focusDeckTab', 8), isFalse);
+        expect(native.preview.refs[8], 1);
+        expect(native.preview.forced, isEmpty);
+        expect(native.preview.stopped, [7]);
+        native.preview.release(8);
+        await _event(tester, 'wallClosed');
+        await tester.pumpAndSettle();
+        expect(_sidebar(tester).sessions, 0);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
 
   testWidgets('a reply from a closed wall cannot remove a newer shared tile', (
     tester,

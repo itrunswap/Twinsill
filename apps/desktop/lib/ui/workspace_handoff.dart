@@ -14,9 +14,14 @@ extension _WorkspaceHandoff on _AppShellState {
   void _updateExternalWall(int count, List<SessionWindowLaunch> targets) {
     if (!mounted) return;
     final viewers = {for (final launch in targets) launch.viewer};
+    final reportedTargets = {
+      for (final launch in targets)
+        sessionTarget(launch.origin, launch.address, launch.port),
+    };
     for (final session in _wall.sessions.toList()) {
       if (session.externalWall &&
           !viewers.contains(session.viewer) &&
+          !reportedTargets.contains(session.target) &&
           (!_joiningWall.contains(session.viewer) ||
               count >= WallController.maxSessions)) {
         _wall.externalClosed(session);
@@ -35,8 +40,41 @@ extension _WorkspaceHandoff on _AppShellState {
         }
         _wall.add(launch, activate: false, external: true);
       } else if (session.viewer == launch.viewer && !session.inWall) {
-        _wall.setWall(session, external: true);
+        final status = widget.desktop?.preview.inspect(launch.viewer).status;
+        if (status != null &&
+            WallController.sessionIssue(status, session) == null) {
+          _wall.setWall(session, external: true);
+        } else {
+          unawaited(WallWindow.removeSession(launch.viewer));
+        }
       }
+    }
+    _publishDeck();
+  }
+
+  void _connectionLost(int viewer) {
+    final session = _wall.byViewer(viewer);
+    if (session == null) return;
+    if (!session.inDeck) {
+      _endViewer(viewer);
+    } else if (session.externalWall) {
+      // The remote wall releases its own reference. Keep the deck route
+      // until the tab closes or registers a replacement.
+      _wall.externalClosed(session);
+      unawaited(WallWindow.removeSession(viewer));
+    } else if (session.localTile) {
+      unawaited(_wall.disconnect(session));
+    }
+  }
+
+  void _replaceViewer(int previousViewer, int viewer) {
+    final previous = _wall.byViewer(previousViewer);
+    if (previous == null || !_wall.replaceViewer(previousViewer, viewer)) {
+      return;
+    }
+    _joiningWall.remove(previousViewer);
+    if (previous.externalWall) {
+      unawaited(WallWindow.removeSession(previousViewer));
     }
     _publishDeck();
   }

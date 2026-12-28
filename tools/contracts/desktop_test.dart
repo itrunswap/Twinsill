@@ -14,6 +14,21 @@ void main() {
     File('../../tools/contracts/protocol.json').readAsStringSync(),
   ) as Map;
 
+  test('desktop reads the native privacy and display rate reasons', () {
+    final info = DesktopInfo.fromJson({'desktop': samples['desktop']});
+    expect(info.privacyCapabilities, 0);
+    expect(
+      info.privacyScreenReason,
+      PrivacyAvailabilityReason.captureUnfiltered,
+    );
+    expect(info.localMuteReason, PrivacyAvailabilityReason.deniedByHost);
+    expect(info.displayRate, (
+      requested: 120,
+      effective: 60,
+      capReason: DisplayRateCapReason.monitorRefresh,
+    ));
+  });
+
   test('desktop grants and actions implement their public subset', () {
     // Shell sessions, shutdown and heartbeat use separate native APIs.
     final bits = Map<String, int>.from(samples['capabilities'] as Map)
