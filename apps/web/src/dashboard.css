@@ -48,8 +48,14 @@
 .sidebar-end {
   margin-top: auto;
   display: grid;
-  gap: 20px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
   padding-top: 32px;
+}
+.sidebar-end::before {
+  content: "";
+  grid-row: 2;
+  border-top: 1px solid var(--edge);
 }
 .plan {
   background: linear-gradient(140deg, var(--selected), var(--hover));
@@ -83,14 +89,19 @@ progress::-webkit-progress-value {
   border-radius: 6px;
 }
 button.owner {
+  width: 100%;
+  max-width: 100%;
   justify-content: flex-start;
   gap: 11px;
   text-align: start;
-  border-top: 1px solid var(--edge);
-  border-radius: 0;
-  padding: 18px 4px 2px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  padding: 10px 8px;
   overflow: hidden;
-  max-width: 195px;
+}
+button.owner:hover:enabled {
+  background: var(--hover);
+  color: var(--ink);
 }
 .owner div,
 .device-id,
@@ -133,7 +144,14 @@ button.owner {
 .desk {
   min-width: 0;
 }
+.topbar,
+.content {
+  --content-max: 1680px;
+  --content-inset: 0px;
+  padding-inline: calc(var(--content-inset) + clamp(22px, 3.1vw, 58px));
+}
 .topbar {
+  --content-inset: max(0px, (100% - var(--content-max)) / 2);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -141,7 +159,6 @@ button.owner {
   background: var(--panel);
   border-bottom: 1px solid var(--edge);
   height: 84px;
-  padding-inline: clamp(22px, 3.1vw, 58px);
 }
 .topbar .connectivity {
   font-size: 12px;
@@ -152,12 +169,12 @@ button.owner {
   margin-left: 5px;
 }
 .content {
-  padding: 32px clamp(22px, 3.1vw, 58px) 48px;
-  max-width: 1680px;
+  padding-block: 32px 48px;
+  max-width: var(--content-max);
   margin-inline: auto;
 }
 .guest-files {
-  max-width: 1240px;
+  --content-max: 1240px;
 }
 .quick {
   display: grid;
@@ -462,7 +479,6 @@ button.copy-id svg,
   display: grid;
   grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
   gap: 20px;
-  max-width: 1120px;
   align-items: start;
 }
 .profile {
@@ -672,9 +688,6 @@ button.scan-link {
     width: 30px;
     height: 30px;
   }
-  button.owner {
-    max-width: 170px;
-  }
   .quick-fields {
     grid-template-columns: 1fr 1fr;
   }
@@ -724,8 +737,16 @@ button.scan-link {
   gap: 5px;
   padding: 7px 2px;
 }
+.mobile-client .topbar,
+.mobile-client .content {
+  --content-max: 800px;
+  padding-inline: calc(
+      var(--content-inset) + max(15px, env(safe-area-inset-left))
+    )
+    calc(var(--content-inset) + max(15px, env(safe-area-inset-right)));
+}
 .mobile-client .topbar {
-  padding: calc(12px + env(safe-area-inset-top)) 16px 12px;
+  padding-block: calc(12px + env(safe-area-inset-top)) 12px;
   height: auto;
 }
 .mobile-client .topbar .connectivity,
@@ -776,10 +797,7 @@ button.scan-link {
   font-weight: 700;
 }
 .mobile-client .content {
-  padding: 18px max(15px, env(safe-area-inset-right))
-    calc(108px + env(safe-area-inset-bottom))
-    max(15px, env(safe-area-inset-left));
-  max-width: 800px;
+  padding-block: 18px calc(108px + env(safe-area-inset-bottom));
 }
 .mobile-client .card {
   padding: 18px;

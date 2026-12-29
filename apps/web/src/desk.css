@@ -134,12 +134,15 @@ button.primary {
     inset 0 1px #ffffff25,
     0 2px 4px #1d4ed815;
 }
-button.plain,
-.plain:hover:enabled {
+button.plain {
   background: transparent;
   border-color: transparent;
   min-height: 0;
   padding: 0;
+}
+button.plain:hover:enabled {
+  background: transparent;
+  border-color: transparent;
 }
 .plain:hover:enabled,
 button.link-btn {

@@ -7,10 +7,8 @@ import {
   CloudOff,
   FolderOpen,
   LayoutGrid,
-  LockKeyhole,
   Monitor,
   ScanLine,
-  ShieldCheck,
   Zap,
 } from "lucide-react";
 import { AccountPage } from "./account";
@@ -150,14 +148,6 @@ function Dashboard({
               {account.live ? <Cloud /> : <CloudOff />}
               <span>{account.live ? "实时同步" : "正在重连"}</span>
             </span>
-            <button
-              className="square"
-              title={account.avk ? "金库已解锁" : "解锁金库"}
-              aria-label={account.avk ? "金库已解锁" : "解锁金库"}
-              onClick={() => go("/account")}
-            >
-              {account.avk ? <ShieldCheck /> : <LockKeyhole />}
-            </button>
             {theme}
             <button
               className="primary header-scan"
