@@ -12,6 +12,9 @@ import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../account/account_card.dart';
+import '../account/account_controller.dart';
+import '../account/device_actions.dart';
 import '../assist/assist_page.dart';
 import '../assist/mac_permission_panel.dart';
 import '../assist/enrollment_dialog.dart';
@@ -107,6 +110,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   final _connecting = ValueNotifier(false);
   WorkspacePreferences _preferences = const WorkspacePreferences();
   HostController? _host;
+  AccountController? _account;
   late final _hostNotices = HostTransferNoticeController(
     enabled: false,
     abort: (session) => _host?.abortFileTransfer(session),
@@ -166,6 +170,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   ({bool id, bool lan})? _receiverModes;
   ({String origin, Completer<bool> result})? _directoryRequest;
   late final _devicesUpdates = Listenable.merge([
+    _account,
     _settingsChanges,
     _liveIdentities,
     _host,
@@ -233,6 +238,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         onFileSessionEnded: _hostNotices.sessionEnded,
       );
       _host = host;
+      _account = AccountController(desktop.local, notice: _notice);
       host.addListener(_hostChanged);
       _history.addListener(_syncPresenceTimer);
       _presenceVisible = _visible(WidgetsBinding.instance.lifecycleState);
@@ -252,6 +258,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _directoryRequest?.result.complete(false);
     WidgetsBinding.instance.removeObserver(this);
     _history.dispose();
+    _account?.dispose();
     _discovery.dispose();
     _devicePresenceTimer?.cancel();
     _metadataReload?.cancel();
@@ -380,6 +387,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     final host = _host;
     if (_presenceOrigin != host?.directoryOrigin) {
       _presenceOrigin = host?.directoryOrigin;
+      unawaited(_account?.selectOrigin(_presenceOrigin));
       _history.cancelChecks(clear: true);
     }
     _syncPresenceTimer();
@@ -702,7 +710,31 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         (recent?.remembered ?? _history.remembered(target));
     final ConnectionPassword? password;
     final supplied = input?.code.isNotEmpty ?? false;
-    if (supplied || saved) {
+    final cloud =
+        byIp || source != null || sending || mode == DeviceConnectionMode.wall
+        ? null
+        : _account?.device(origin, address);
+    int? ticket;
+    if (!supplied && cloud != null && cloud.hasVault) {
+      try {
+        ticket = await _account!.resolve(cloud);
+      } on AccountFailure catch (error) {
+        if (!mounted) return null;
+        notice(error.message);
+        if (error.code == 'identity_changed' ||
+            error.code == 'session_changed') {
+          return null;
+        }
+      }
+      if (!mounted || origin != host?.directoryOrigin) return null;
+    }
+    if (ticket != null) {
+      password = ConnectionPassword.request(
+        permissions: permissions,
+        offersCollaboration: collaboration,
+        cloudTicket: ticket,
+      );
+    } else if (supplied || saved && cloud?.hasVault != true) {
       password = ConnectionPassword.request(
         permissions: permissions,
         offersCollaboration: collaboration,
@@ -736,7 +768,32 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       notice('ID 服务已切换，请重新选择设备。');
       return null;
     }
+    String? entered;
     final dialog = ConnectDialog(
+      onManualSuccess: cloud == null ? null : (code) => entered = code,
+      renewCloudCredential: cloud == null
+          ? null
+          : () async {
+              if (!mounted || origin != host?.directoryOrigin) return null;
+              final current = _account?.device(origin, address);
+              if (current == null ||
+                  !current.hasVault ||
+                  current.userId != cloud.userId ||
+                  current.fingerprint != cloud.fingerprint) {
+                notice('云设备已变更，请重新选择设备。');
+                return null;
+              }
+              try {
+                return ConnectionPassword.request(
+                  permissions: permissions,
+                  offersCollaboration: collaboration,
+                  cloudTicket: await _account!.resolve(current),
+                );
+              } on AccountFailure catch (error) {
+                if (mounted) notice(error.message);
+                return null;
+              }
+            },
       delivery: delivery,
       native: desktop,
       address: address,
@@ -762,6 +819,30 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     if (!mounted || source?.active() == false) {
       await desktop.preview.stop(launch.viewer);
       return null;
+    }
+    if (cloud != null &&
+        entered != null &&
+        launch.identity == cloud.fingerprint &&
+        _account?.userId == cloud.userId &&
+        _account?.origin == origin) {
+      final update = await confirmAccountAction(
+        context,
+        '更新云金库',
+        '已连接到 $label。要加密保存本次输入的密码，供其他设备免密连接吗？',
+        '加密保存',
+      );
+      if (update && mounted) {
+        try {
+          await _account!.updatePassword(cloud, entered!);
+        } on AccountFailure catch (error) {
+          if (mounted) notice(error.message);
+        }
+      }
+      entered = null;
+      if (!mounted) {
+        await desktop.preview.stop(launch.viewer);
+        return null;
+      }
     }
     if (fileOnly) {
       final file = await _files.add(launch, delivery: sending);
@@ -1233,6 +1314,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         _host?.syncTransportEngine(_preferences.transportEngine);
         if (reloadProxy) {
           _host?.reloadDirectoryProxy();
+          unawaited(
+            _account?.selectOrigin(_host?.directoryOrigin, force: true),
+          );
           _history.cancelChecks(clear: true);
           unawaited(_history.refresh());
         }
@@ -1739,6 +1823,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                     ListenableBuilder(
                       listenable: _sidebarUpdates,
                       builder: (context, _) => WorkspaceSidebar(
+                        accountCard: _account == null
+                            ? null
+                            : AccountCard(_account!, compact: compactSidebar()),
                         destination: _page,
                         onSelect: _selectPage,
                         compact: compactSidebar(),
@@ -1812,6 +1899,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
             child: ListenableBuilder(
               listenable: _devicesUpdates,
               builder: (context, _) => AssistPage(
+                account: _account,
                 layout: _preferences.assistLayout,
                 active: _page == WorkspaceDestination.assist,
                 rememberPasswords: _preferences.savePasswords,
@@ -1870,6 +1958,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
             WorkspaceDestination.devices => ListenableBuilder(
               listenable: _devicesUpdates,
               builder: (context, _) => DevicesPage(
+                account: _account,
                 layout: _preferences.devicesLayout,
                 host: _host,
                 devices: _history.devices,

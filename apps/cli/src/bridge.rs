@@ -26,7 +26,10 @@ const VERSION: u16 = 1;
 enum Command {
     Start {
         version: u16,
+        #[serde(default)]
         code: String,
+        #[serde(default)]
+        use_vault: bool,
         cols: u16,
         rows: u16,
     },
@@ -53,13 +56,24 @@ enum Command {
     Close,
 }
 
-pub(crate) async fn run(target: Target) -> Result<()> {
+pub(crate) async fn run(
+    mut target: Target<'_>,
+    account: bool,
+    mut terminal: impl BufRead + Send + 'static,
+    output: &mut dyn Write,
+) -> Result<()> {
+    let output = std::cell::RefCell::new(output);
+    let emit = |value: Value| -> io::Result<()> {
+        let mut output = output.borrow_mut();
+        serde_json::to_writer(&mut **output, &value)?;
+        output.write_all(b"\n")?;
+        output.flush()
+    };
     let (send, mut commands) = mpsc::channel(32);
     let (closed, cancel) = tokio::sync::oneshot::channel();
     thread::Builder::new()
         .name("nexdesk-bridge-input".into())
         .spawn(move || {
-            let mut terminal = io::stdin().lock();
             let mut bytes = Zeroizing::new(Vec::with_capacity(INPUT_LIMIT as usize));
             while let Some(command) = read_command(&mut terminal, &mut bytes).transpose() {
                 if matches!(command, Ok(Command::Close)) {
@@ -76,17 +90,26 @@ pub(crate) async fn run(target: Target) -> Result<()> {
     let start = tokio::time::timeout(Duration::from_secs(30), commands.recv())
         .await?
         .transpose()?;
-    let (code, mut cols, mut rows) = match start {
+    let (code, use_vault, mut cols, mut rows) = match start {
         Some(Command::Start {
             version: VERSION,
             code,
+            use_vault,
             cols,
             rows,
-        }) => (Zeroizing::new(code), cols, rows),
+        }) => (Zeroizing::new(code), use_vault, cols, rows),
         None | Some(Command::Close) => return Ok(()),
         _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid bridge start").into()),
     };
-    let secret = crate::parse_password(&code)?;
+    let secret = if use_vault {
+        if !account || !code.is_empty() {
+            return Err(crate::invalid("vault start requires --account and no password").into());
+        }
+        target.vault_secret().await?
+    } else {
+        target.vault_fingerprint = None;
+        Zeroizing::new(crate::parse_password(&code)?)
+    };
     drop(code);
     let mut trust_error = None;
     let connected = tokio::select! {
@@ -231,13 +254,6 @@ async fn wait_for_trust(
     tokio::time::timeout(Duration::from_secs(25), wait)
         .await
         .unwrap_or(Ok(false))
-}
-
-fn emit(value: Value) -> io::Result<()> {
-    let mut output = io::stdout().lock();
-    serde_json::to_writer(&mut output, &value)?;
-    output.write_all(b"\n")?;
-    output.flush()
 }
 
 #[cfg(test)]

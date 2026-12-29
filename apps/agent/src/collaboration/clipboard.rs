@@ -958,8 +958,8 @@ mod tests {
     #[test]
     fn probe_is_cheap_and_fetch_has_utf8_boundaries_and_a_stable_version() {
         let body = "a".repeat(TEXT_LIMIT - 1);
-        let mut host = session(&format!("{body}你\r\n💻\r"));
-        let length = (body.len() + "你\n💻\n".len()) as i32;
+        let mut host = session(&format!("{body}你\r\n\u{1f4bb}\r"));
+        let length = (body.len() + "你\n\u{1f4bb}\n".len()) as i32;
         let version = host.probe(length);
         assert_eq!(host.probe(length), version);
         let fetch = |offset| Request::ClipboardFetch { version, offset };
@@ -967,7 +967,7 @@ mod tests {
             matches!(host.run(fetch(0)), Ok(Reply::ClipboardChunk { text, .. }) if text == body)
         );
         assert!(
-            matches!(host.run(fetch(body.len())), Ok(Reply::ClipboardChunk { text, .. }) if text == "你\n💻\n")
+            matches!(host.run(fetch(body.len())), Ok(Reply::ClipboardChunk { text, .. }) if text == "你\n\u{1f4bb}\n")
         );
         for offset in [TEXT_LIMIT, length as usize, usize::MAX] {
             assert!(matches!(host.run(fetch(offset)), Err(Problem::Invalid)));

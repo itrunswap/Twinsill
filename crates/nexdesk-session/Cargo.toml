@@ -11,7 +11,7 @@ publish.workspace = true
 default = ["native", "webrtc"]
 webrtc = ["native", "nexdesk-media/webrtc"]
 preferences = ["dep:nexdesk-media"]
-native = ["preferences", "dep:log", "dep:nexdesk-directory", "dep:nexdesk-platform", "dep:nexdesk-transport", "dep:reqwest", "dep:tokio", "dep:webrtc-ice", "dep:webrtc-util"]
+native = ["preferences", "dep:log", "dep:nexdesk-directory", "dep:nexdesk-files", "dep:nexdesk-platform", "dep:nexdesk-transport", "dep:reqwest", "dep:tokio", "dep:webrtc-ice", "dep:webrtc-util"]
 browser = ["ring/wasm32_unknown_unknown_js"]
 
 [dependencies]
@@ -21,6 +21,7 @@ argon2.workspace = true
 base64.workspace = true
 nexdesk-core.workspace = true
 nexdesk-directory = { workspace = true, optional = true }
+nexdesk-files = { workspace = true, optional = true }
 nexdesk-media = { workspace = true, optional = true }
 nexdesk-platform = { workspace = true, optional = true }
 nexdesk-transport = { workspace = true, optional = true }

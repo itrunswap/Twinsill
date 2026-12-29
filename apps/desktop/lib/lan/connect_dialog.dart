@@ -33,6 +33,8 @@ class ConnectDialog extends StatefulWidget {
     this.videoEnabled = true,
     this.joinWall = false,
     this.onAllocationFailed,
+    this.onManualSuccess,
+    this.renewCloudCredential,
   });
 
   final NativeDesktop native;
@@ -47,6 +49,8 @@ class ConnectDialog extends StatefulWidget {
   final bool videoEnabled;
   final bool joinWall;
   final ValueChanged<String>? onAllocationFailed;
+  final ValueChanged<String>? onManualSuccess;
+  final Future<ConnectionPassword?> Function()? renewCloudCredential;
 
   int _startViewer(ConnectionPassword password) => native.connectTarget(
     address,
@@ -318,6 +322,9 @@ class _ConnectDialogState extends State<ConnectDialog> {
       return;
     }
     // Transfer the live viewer to the caller before this route is disposed.
+    if (_credential.code.isNotEmpty) {
+      widget.onManualSuccess?.call(_credential.code);
+    }
     _viewer = 0;
     final route = ModalRoute.of<SessionWindowLaunch>(context)!;
     if (route.isCurrent) {
@@ -362,6 +369,8 @@ class _ConnectDialogState extends State<ConnectDialog> {
               permissions: widget.permissions ?? widget.settings.permissions,
               allowRemember: widget.preferences.savePasswords,
             )
+          : _credential.cloudTicket != null
+          ? await widget.renewCloudCredential?.call()
           : _credential;
       if (mounted && route?.isCurrent != false && password != null) {
         _start(password);

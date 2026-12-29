@@ -174,10 +174,13 @@ cargo build --locked --release -p nexdesk-signaling
 打开 `http://127.0.0.1:54000` 调试。Windows PowerShell 可运行 `.\tools\m4\build-web.ps1`，若 WASM 已在 WSL 构建，传入 `-WasmBinary <文件路径>`。Web 输出在 `apps/web/dist`。目录二进制与同版本 Web 输出可通过下列命令打包为自托管资产，Windows 上将文件名换成 `twinsill-signaling.exe`。
 
 ```sh
+npm --prefix apps/ops-web ci --no-audit --no-fund
+npm --prefix apps/ops-web run build
+npm --prefix apps/ops-web test
 python3 tools/release/package-server.py target/release/twinsill-signaling
 ```
 
-`package-server.py` 把 Vite 输出、第三方声明和部署样例一起打包。通过[自托管部署](deployment.md)配置 HTTPS 和 TURN，将页面和目录接口挂在同一来源。
+`package-server.py` 将两套 Vite 输出分别放入 `web/` 和 `ops-web/`，同时收集两套前端的生产依赖许可证与服务端声明。两个目录各自只与对应的 API 同源。参见[自托管部署](deployment.md)和[平台端独立入口](../deploy/control-plane.md)。
 
 ## CLI 与 Pi 扩展
 
@@ -205,7 +208,7 @@ macOS 预览包使用 ad hoc 签名。遇到辅助功能或录屏授权失效时
 
 ## GitHub 发行
 
-更新 Rust 工作区、Flutter、Web 和 Pi 的版本及锁文件。Flutter 构建号须递增。创建 GitHub 草稿发行后，运行 `Package Twinsill release` 并传入对应标签（如 `v1.0.3`）。默认构建已有标签的提交。若先验证草稿再创建公开标签，请用完整提交 SHA 作为草稿的 `--target`，从指向该提交的分支运行工作流并启用 `draft_commit`。工作流会核对草稿状态和提交，所有平台共用同一 SHA。
+更新 Rust 工作区、Flutter、Web、平台控制台和 Pi 的版本及锁文件。Flutter 构建号须递增。创建 GitHub 草稿发行后，运行 `Package Twinsill release` 并传入对应标签（如 `v1.0.0`）。默认构建已有标签的提交。若先验证草稿再创建公开标签，请用完整提交 SHA 作为草稿的 `--target`，从指向该提交的分支运行工作流并启用 `draft_commit`。工作流会核对草稿状态和提交，所有平台共用同一 SHA。
 
 构建包含 Android 的草稿发行前，请在 GitHub Actions 中配置以下四项 Secrets。固定使用同一把发布密钥，单独备份原始 keystore 和口令，不要把它们提交到仓库。
 
@@ -220,7 +223,7 @@ macOS 预览包使用 ad hoc 签名。遇到辅助功能或录屏授权失效时
 
 四种桌面目标各提供便携包和安装包。Windows 使用 Inno Setup 6 打包并以 `/CURRENTUSER` 在临时目录静默安装、逐文件校验和卸载。安装范围只影响文件和快捷方式。[服务状态工具](unattended-service.md)只查询本机状态。macOS 使用 `pkgbuild`，Linux 使用 `dpkg-deb`，两者都解开安装包与原始便携版比对并运行 CLI 检查。Windows 和 Linux 另有自托管包。
 
-汇总任务会校验十四个包并生成 `SHA256SUMS.txt`。仅重建 Linux、单独更新 macOS 或跳过 Windows 时，清单会同时覆盖草稿中保留的平台包。各平台构建任务保持只读。版本检查和汇总任务使用 `contents: write` 读取草稿，只有最终上传任务会更新草稿。公开发布前仍需核对[发行资产清单](releases/1.0.3.md#发行资产)和工作流结果。macOS 脚本另外生成两个 ZIP 的校验文件。Windows 用户可用 `Get-FileHash -Algorithm SHA256 -LiteralPath <下载文件>` 核对所下载的归档。发布后从公开发行页复查下载地址和校验文件。
+汇总任务会校验十四个包并生成 `SHA256SUMS.txt`。仅重建 Linux、单独更新 macOS 或跳过 Windows 时，清单会同时覆盖草稿中保留的平台包。各平台构建任务保持只读。版本检查和汇总任务使用 `contents: write` 读取草稿，只有最终上传任务会更新草稿。公开发布前仍需核对[发行资产清单](releases/1.0.0.md#发行资产)和工作流结果。macOS 脚本另外生成两个 ZIP 的校验文件。Windows 用户可用 `Get-FileHash -Algorithm SHA256 -LiteralPath <下载文件>` 核对所下载的归档。发布后从公开发行页复查下载地址和校验文件。
 
 ## 同批构建与校验
 
@@ -231,4 +234,4 @@ python tools/release/build_record.py target/check-build
 python tools/release/build_record.py target/check-build --verify-only
 ```
 
-每次使用不同的输出目录。[脚本](../tools/release/build_record.py)只复制 Git 列出的构建输入，包含工作区中尚未提交的修改。若源码目录含未跟踪文件，先核对需要纳入的文件。使用全新 Cargo 输出、锁定的 Flutter 与 npm 依赖、独立用户目录，构建默认特性的 Agent、FFI 和网页核心，运行 Web、偏好读写及本机文件会话测试。最后生成 `verification.json`，记录提交、工作区改动标志、源码摘要、目标、特性、工具版本以及六个文件的 SHA-256。校验范围为 `artifacts` 中的两份原生程序与四个网页核心文件。校验值用于检查混用或损坏，发行签名和平台验收仍按原流程执行。
+每次使用不同的输出目录。[脚本](../tools/release/build_record.py)只复制 Git 列出的构建输入，包含工作区中尚未提交的修改。若源码目录含未跟踪文件，先核对需要纳入的文件。使用全新 Cargo 输出、锁定的 Flutter 与 npm 依赖、独立用户目录，构建默认特性的 Agent、FFI、网页核心及两套前端，运行 Web、平台控制台、偏好读写及本机文件会话测试。最后生成 `verification.json`，记录提交、工作区改动标志、源码摘要、目标、特性、工具版本以及各产物的 SHA-256。校验范围为 `artifacts` 中的两份原生程序、四个网页核心文件和 `web/`、`ops-web/` 的全部静态文件。校验值用于检查混用或损坏，发行签名和平台验收仍按原流程执行。

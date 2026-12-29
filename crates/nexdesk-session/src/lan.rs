@@ -224,7 +224,7 @@ impl DesktopOffer {
     }
 
     pub fn supports_approval_errors(&self) -> bool {
-        self.video_enabled
+        (self.video_enabled || self.capabilities == Some(Capabilities::SHELL))
             && self
                 .sdp
                 .lines()
@@ -476,7 +476,7 @@ mod file_profile_tests {
     }
 
     #[test]
-    fn desktop_approval_errors_only_opt_in_for_video() {
+    fn desktop_approval_errors_apply_to_video_and_standalone_shell() {
         let mut offer: DesktopOffer = serde_json::from_str(
             r#"{"sdp":"v=0\r\nm=video\r\n","request_input":false,"resume":null}"#,
         )
@@ -486,6 +486,10 @@ mod file_profile_tests {
         assert!(offer.supports_approval_errors());
         assert!(!offer.supports_file_errors());
         offer.video_enabled = false;
+        assert!(!offer.supports_approval_errors());
+        offer.capabilities = Some(Capabilities::SHELL);
+        assert!(offer.supports_approval_errors());
+        offer.capabilities = Some(Capabilities::SHELL.with(Capabilities::FILE_READ));
         assert!(!offer.supports_approval_errors());
     }
 

@@ -56,16 +56,16 @@
 
       <!-- Window Switcher / Restore Dock -->
       <div class="flex items-center gap-1 bg-[var(--card)] border border-[var(--border)] rounded-lg p-1">
-        <button id="dock-main" onclick="focusOrOpenWindow('main')" class="px-2.5 py-1 rounded-md font-medium transition-colors">🏠 主窗口</button>
-        <button id="dock-remote" onclick="focusOrOpenWindow('remote')" class="px-2.5 py-1 rounded-md font-medium transition-colors">🖥 远控窗口</button>
+        <button id="dock-main" onclick="focusOrOpenWindow('main')" class="px-2.5 py-1 rounded-md font-medium transition-colors">主窗口</button>
+        <button id="dock-remote" onclick="focusOrOpenWindow('remote')" class="px-2.5 py-1 rounded-md font-medium transition-colors">远控窗口</button>
         <button id="dock-transfer" onclick="focusOrOpenWindow('transfer')" class="px-2.5 py-1 rounded-md font-medium transition-colors">⇄ 文件传输窗口</button>
       </div>
 
       <!-- Host-Side Notification Demo Triggers -->
       <div class="flex items-center gap-1 bg-[var(--card)] border border-[var(--border)] rounded-lg p-1">
         <span class="px-1.5 text-[var(--muted-foreground)]">被控端通知：</span>
-        <button onclick="demoHostNotify('incoming')" class="px-2 py-1 rounded hover:bg-[var(--sidebar)] font-medium">⬇ 传入中</button>
-        <button onclick="demoHostNotify('outgoing')" class="px-2 py-1 rounded hover:bg-[var(--sidebar)] font-medium">⬆ 传出中</button>
+        <button onclick="demoHostNotify('incoming')" class="px-2 py-1 rounded hover:bg-[var(--sidebar)] font-medium">↓ 传入中</button>
+        <button onclick="demoHostNotify('outgoing')" class="px-2 py-1 rounded hover:bg-[var(--sidebar)] font-medium">↑ 传出中</button>
         <button onclick="demoHostNotify('received')" class="px-2 py-1 rounded hover:bg-[var(--sidebar)] font-medium text-[var(--success)]">✓ 接收完成</button>
       </div>
     </div>
@@ -98,10 +98,10 @@
         <aside class="w-44 bg-[var(--sidebar)] border-r border-[var(--border)] p-2.5 flex flex-col justify-between shrink-0">
           <div class="space-y-1">
             <button id="nav-assist" onclick="switchMainNav('assist')" class="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-left transition-colors">
-              <span>🔗</span><span>远程协助</span>
+              <span><svg class="inline-block align-middle" aria-hidden="true" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="M10 14l4-4M9 7l2-2a5 5 0 017 7l-2 2M15 17l-2 2a5 5 0 01-7-7l2-2"/></svg></span><span>远程协助</span>
             </button>
             <button id="nav-devices" onclick="switchMainNav('devices')" class="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-left transition-colors">
-              <span>💻</span><span>设备列表</span>
+              <span><svg class="inline-block align-middle" aria-hidden="true" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="M4 17V5h16v12M2 17h20v2H2z"/></svg></span><span>设备列表</span>
               <span class="ml-auto px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--border)] tabular-nums">3</span>
             </button>
             <button id="nav-filecenter" onclick="switchMainNav('filecenter')" class="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-left transition-colors">
@@ -139,7 +139,7 @@
               </div>
               <div class="flex flex-wrap gap-2.5">
                 <button onclick="connectFromAssist('remote')" class="px-4 py-2 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] font-medium">
-                  🖥 发起远程控制
+                  发起远程控制
                 </button>
                 <button onclick="connectFromAssist('file')" class="px-4 py-2 rounded-lg border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--background)] font-medium">
                   ⇄ 仅文件传输（独立窗口）
@@ -166,13 +166,13 @@
           <div id="main-page-filecenter" class="flex-1 flex min-h-0">
             <!-- Sub-Sidebar (图 3 左侧) -->
             <div class="w-52 border-r border-[var(--border)] bg-[var(--sidebar)]/50 p-3 flex flex-col gap-2.5 shrink-0 min-h-0">
-              <input id="fc-dev-search" oninput="renderFileCenter()" placeholder="🔍 搜索设备" class="w-full bg-[var(--card)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 focus:outline-none" />
+              <input id="fc-dev-search" oninput="renderFileCenter()" placeholder="搜索设备" class="w-full bg-[var(--card)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 focus:outline-none" />
               <div class="space-y-0.5">
                 <button id="fc-tab-send" onclick="switchFcTab('send')" class="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left font-medium">
-                  <span>📤</span><span>发送文件</span>
+                  <span><svg class="inline-block align-middle" aria-hidden="true" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="M12 15V3m-5 5 5-5 5 5M4 14v6h16v-6"/></svg></span><span>发送文件</span>
                 </button>
                 <button id="fc-tab-history" onclick="switchFcTab('history')" class="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-left font-medium">
-                  <span>🕒</span><span>传输记录</span>
+                  <span><svg class="inline-block align-middle" aria-hidden="true" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="M21 12a9 9 0 11-18 0 9 9 0 1118 0M12 6v6l4 2"/></svg></span><span>传输记录</span>
                   <span id="fc-history-cnt" class="ml-auto text-[var(--muted-foreground)] tabular-nums">3</span>
                 </button>
               </div>
@@ -189,12 +189,12 @@
             <div id="fc-view-send" class="flex-1 p-5 overflow-y-auto nd-scroll flex flex-col gap-4">
               <div class="flex items-center justify-between">
                 <div class="font-semibold text-sm">发送本机文件给其他设备</div>
-                <button onclick="switchFcTab('history')" class="text-[var(--muted-foreground)] hover:text-[var(--foreground)]">🕒 查看发送记录 →</button>
+                <button onclick="switchFcTab('history')" class="text-[var(--muted-foreground)] hover:text-[var(--foreground)]">查看发送记录 →</button>
               </div>
 
               <!-- Dashed Drop Zone -->
               <div class="rounded-xl border-2 border-dashed border-[var(--border)] bg-[var(--sidebar)]/50 p-5 text-center space-y-2.5">
-                <div class="text-2xl opacity-70">☁️</div>
+                <div class="text-2xl opacity-70"><svg class="inline-block align-middle" aria-hidden="true" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="M6 18a4 4 0 010-8 6 6 0 0112 0 4 4 0 010 8z"/></svg></div>
                 <div class="text-[var(--muted-foreground)]">拖放文件或文件夹到此区域，或点击下方按钮添加</div>
                 <div class="flex flex-wrap items-center justify-center gap-2">
                   <button onclick="fcAddMockFiles('file')" class="px-4 py-1.5 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] font-medium">+ 添加文件</button>
@@ -239,7 +239,7 @@
             <div id="fc-view-history" class="hidden flex-1 p-5 overflow-y-auto nd-scroll space-y-3">
               <div class="flex items-center justify-between">
                 <div class="font-semibold text-sm">全局传输记录（跨会话持久化）</div>
-                <button onclick="openDownloadDirToast()" class="px-2.5 py-1 rounded-lg border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--sidebar)]">📂 打开本地下载目录</button>
+                <button onclick="openDownloadDirToast()" class="px-2.5 py-1 rounded-lg border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--sidebar)]">打开本地下载目录</button>
               </div>
               <div class="border border-[var(--border)] rounded-xl overflow-hidden">
                 <div class="grid grid-cols-12 px-3 py-2 bg-[var(--sidebar)] border-b border-[var(--border)] text-[var(--muted-foreground)] font-medium">
@@ -283,7 +283,7 @@
         <div class="max-w-md mx-auto w-full bg-[var(--card)]/90 border border-[var(--border)] rounded-xl p-4 space-y-2 text-center">
           <div class="text-sm font-semibold">实时远控画面模拟区</div>
           <p class="text-[var(--muted-foreground)] leading-relaxed">
-            点击右侧 <strong>⚡ 悬浮球 → 文件传输</strong>，将拉起<strong>独立的文件传输连接与窗口</strong>。<br/>
+            点击右侧 <strong>悬浮球 → 文件传输</strong>，将拉起<strong>独立的文件传输连接与窗口</strong>。<br/>
             你可以随时点右上角 <strong>✕ 关闭本远控窗口</strong>，验证文件传输窗口完全不受影响！
           </p>
           <div class="flex justify-center gap-2 pt-1">
@@ -300,11 +300,11 @@
 
         <!-- Floating Ball -->
         <div class="absolute right-4 top-14 z-20 flex flex-col items-end gap-1.5">
-          <button onclick="toggleRdBall()" class="w-10 h-10 rounded-full bg-[var(--primary)] text-[var(--primary-foreground)] shadow-lg flex items-center justify-center text-sm font-bold hover:scale-105 transition-transform" title="悬浮球">⚡</button>
+          <button onclick="toggleRdBall()" class="w-10 h-10 rounded-full bg-[var(--primary)] text-[var(--primary-foreground)] shadow-lg flex items-center justify-center text-sm font-bold hover:scale-105 transition-transform" title="悬浮球"><svg class="inline-block align-middle" aria-hidden="true" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="M14 2 4 14h7l-1 8 10-13h-7z"/></svg></button>
           <div id="rd-ball-menu" class="hidden w-44 bg-[var(--card)] border border-[var(--border)] rounded-xl shadow-lg p-1.5 space-y-0.5">
-            <div class="px-2.5 py-1.5 rounded text-[var(--muted-foreground)]">🛡 安全与隐私</div>
-            <div class="px-2.5 py-1.5 rounded text-[var(--muted-foreground)]">🎮 控制与电源</div>
-            <div class="px-2.5 py-1.5 rounded text-[var(--muted-foreground)]">🖥 显示与画质</div>
+            <div class="px-2.5 py-1.5 rounded text-[var(--muted-foreground)]">安全与隐私</div>
+            <div class="px-2.5 py-1.5 rounded text-[var(--muted-foreground)]">控制与电源</div>
+            <div class="px-2.5 py-1.5 rounded text-[var(--muted-foreground)]">显示与画质</div>
             <button onclick="toggleRdBall(false); openFileTransferFromRemote()" class="w-full text-left px-2.5 py-1.5 rounded bg-[var(--primary)]/15 text-[var(--primary)] font-medium">⇄ 文件传输（独立窗）</button>
             <div class="border-t border-[var(--border)] my-1"></div>
             <button onclick="toggleRdBall(false); closeActiveRemoteTab()" class="w-full text-left px-2.5 py-1.5 rounded text-[var(--error)] hover:bg-[var(--error)]/10">⏻ 结束当前远控</button>
@@ -360,7 +360,7 @@
           <div class="px-3 py-1.5 border-b border-[var(--border)] flex items-center justify-between gap-2 shrink-0">
             <div class="flex items-center gap-1.5 flex-1 min-w-0">
               <button onclick="openMkdirModal('local')" title="新建文件夹" class="px-2 h-7 rounded border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--sidebar)]">+ 文件夹</button>
-              <input id="ft-local-search" oninput="renderTransferWindow()" placeholder="🔍 搜索本机文件" class="flex-1 min-w-0 h-7 bg-[var(--background)] border border-[var(--border)] rounded px-2 focus:outline-none" />
+              <input id="ft-local-search" oninput="renderTransferWindow()" placeholder="搜索本机文件" class="flex-1 min-w-0 h-7 bg-[var(--background)] border border-[var(--border)] rounded px-2 focus:outline-none" />
             </div>
             <button id="ft-btn-send-right" onclick="ftStartTransfer('upload')" class="px-3.5 h-7 rounded-md bg-[var(--primary)] text-[var(--primary-foreground)] font-medium disabled:opacity-40 shrink-0">
               发送 →
@@ -417,7 +417,7 @@
               ← 发送
             </button>
             <div class="flex items-center gap-1.5 flex-1 min-w-0 justify-end">
-              <input id="ft-remote-search" oninput="renderTransferWindow()" placeholder="🔍 搜索远端文件" class="flex-1 min-w-0 h-7 bg-[var(--background)] border border-[var(--border)] rounded px-2 focus:outline-none" />
+              <input id="ft-remote-search" oninput="renderTransferWindow()" placeholder="搜索远端文件" class="flex-1 min-w-0 h-7 bg-[var(--background)] border border-[var(--border)] rounded px-2 focus:outline-none" />
               <button id="ft-remote-mkdir-btn" onclick="openMkdirModal('remote')" title="在远端新建文件夹" class="px-2 h-7 rounded border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--sidebar)]">+ 文件夹</button>
             </div>
           </div>
@@ -914,7 +914,7 @@
               <div class="text-[var(--muted-foreground)]">${d.os} · ${d.scope}</div>
             </div>
             <div class="flex items-center gap-2">
-              <button onclick="openRemoteTab('${d.id}')" class="px-3 py-1.5 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] font-medium">🖥 ${rdOn ? '聚焦远控' : '远程控制'}</button>
+              <button onclick="openRemoteTab('${d.id}')" class="px-3 py-1.5 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] font-medium">${rdOn ? '聚焦远控' : '远程控制'}</button>
               <button onclick="openTransferTab('${d.id}')" class="px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--background)] font-medium">⇄ ${ftOn ? '聚焦文件窗' : '文件传输'}</button>
             </div>
           </div>`;
@@ -1012,7 +1012,7 @@
 
       document.getElementById('fc-staged-files').innerHTML = app.fcStaged.map(f => `
         <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--card)] border border-[var(--border)]">
-          <span>${f.endsWith('/') ? '📁' : '📄'} ${f}</span>
+          <span>${f.endsWith('/') ? '<svg class="inline-block align-middle" aria-hidden="true" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="M2 5h8l2 3h10v12H2z"/></svg>' : '<svg class="inline-block align-middle" aria-hidden="true" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="M5 3h9l5 5v13H5zM14 3v6h5M9 13h6M9 17h5"/></svg>'} ${f}</span>
           <button onclick="fcRemoveStaged('${f}')" class="text-[var(--muted-foreground)] hover:text-[var(--error)]">×</button>
         </span>`).join('');
 
@@ -1157,15 +1157,15 @@
       const el = document.getElementById(`ft-${side}-list`);
 
       if (items.length === 0) {
-        el.innerHTML = `<div class="py-14 text-center text-[var(--muted-foreground)]">📂 当前目录为空</div>`;
+        el.innerHTML = `<div class="py-14 text-center text-[var(--muted-foreground)]">当前目录为空</div>`;
       } else {
         el.innerHTML = items.map((e, idx) => {
           const isSel = selected.has(e.name);
-          const icon = e.kind === 'dir' ? '📁' : (e.name.endsWith('.zip') || e.name.endsWith('.dmg') ? '📦' : '📄');
+          const icon = e.kind === 'dir' ? '<svg class="inline-block align-middle" aria-hidden="true" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="M2 5h8l2 3h10v12H2z"/></svg>' : (e.name.endsWith('.zip') || e.name.endsWith('.dmg') ? '<svg class="inline-block align-middle" aria-hidden="true" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="M3 7l9-4 9 4v10l-9 4-9-4zM3 7l9 4 9-4M12 11v10"/></svg>' : '<svg class="inline-block align-middle" aria-hidden="true" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="M5 3h9l5 5v13H5zM14 3v6h5M9 13h6M9 17h5"/></svg>');
           const manageBtns = (side === 'remote' && dev.writable)
             ? `<span class="opacity-0 group-hover:opacity-100 inline-flex items-center gap-1 ml-1">
                  <button onclick="event.stopPropagation(); openRenameModal('${e.name}')" title="重命名" class="hover:text-[var(--primary)]">✎</button>
-                 <button onclick="event.stopPropagation(); openDeleteModal('${e.name}')" title="删除" class="hover:text-[var(--error)]">🗑</button>
+                 <button onclick="event.stopPropagation(); openDeleteModal('${e.name}')" title="删除" class="hover:text-[var(--error)]">删除</button>
                </span>`
             : '';
           return `
@@ -1639,7 +1639,7 @@
       if (prog) {
         const isIncoming = prog.dir === 'incoming';
         const verb = isIncoming ? '正在传入' : '正在传出';
-        const icon = prog.name.endsWith('.zip') ? '📦' : '📄';
+        const icon = prog.name.endsWith('.zip') ? '<svg class="inline-block align-middle" aria-hidden="true" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="M3 7l9-4 9 4v10l-9 4-9-4zM3 7l9 4 9-4M12 11v10"/></svg>' : '<svg class="inline-block align-middle" aria-hidden="true" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="M5 3h9l5 5v13H5zM14 3v6h5M9 13h6M9 17h5"/></svg>';
         const barColor = isIncoming ? 'bg-[var(--primary)]' : 'bg-[var(--warning)]';
         cards.push(`
           <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl win-shadow p-3 space-y-2">
@@ -1697,7 +1697,7 @@
               <button onclick="hostDismissReceived()" class="w-5 h-5 rounded hover:bg-[var(--sidebar)] text-[var(--muted-foreground)] flex items-center justify-center">✕</button>
             </div>
             <div class="flex items-start gap-3">
-              <div class="w-12 h-12 rounded-xl bg-[var(--success)]/15 text-[var(--success)] flex items-center justify-center text-2xl shrink-0">📥</div>
+              <div class="w-12 h-12 rounded-xl bg-[var(--success)]/15 text-[var(--success)] flex items-center justify-center text-2xl shrink-0"><svg class="inline-block align-middle" aria-hidden="true" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="M12 3v12m-5-5 5 5 5-5M4 14v6h16v-6"/></svg></div>
               <div class="flex-1 min-w-0 space-y-1">
                 <div class="text-sm font-semibold">已接收 ${c.count} 个文件</div>
                 <div class="text-[var(--muted-foreground)] truncate">文件来源：${c.sourceName}</div>

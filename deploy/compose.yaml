@@ -10,7 +10,17 @@ services:
     environment:
       NEXDESK_SIGNAL_ORIGIN: ${NEXDESK_SIGNAL_ORIGIN:-https://${NEXDESK_HOST:?set NEXDESK_HOST}}
       NEXDESK_TRUSTED_PROXY: 172.30.88.2
-      # Self-hosted TURN requires NEXDESK_ENROLLMENT_KEY (at least 32 random bytes).
+      # SaaS starts with invitation-only registration. Set private_key for shared-key enrollment.
+      NEXDESK_AUTH_MODE: ${NEXDESK_AUTH_MODE:-saas}
+      NEXDESK_MAX_ONLINE: ${NEXDESK_MAX_ONLINE:-1024}
+      NEXDESK_MAX_DEVICES: ${NEXDESK_MAX_DEVICES:-10000}
+      # Empty disables the separate management listener. Never publish it here.
+      NEXDESK_OPS_LISTEN: ${NEXDESK_OPS_LISTEN:-}
+      NEXDESK_OPS_ORIGIN: ${NEXDESK_OPS_ORIGIN:-}
+      # Set /srv/nexdesk-ops explicitly to serve the bundled management UI.
+      NEXDESK_OPS_WEB_ROOT: ${NEXDESK_OPS_WEB_ROOT:-}
+      NEXDESK_OPS_TOKEN_SECRET: ${NEXDESK_OPS_TOKEN_SECRET:-}
+      # Private TURN requires NEXDESK_ENROLLMENT_KEY (at least 32 random bytes).
       NEXDESK_ALLOW_OPEN_ENROLLMENT: ${NEXDESK_ALLOW_OPEN_ENROLLMENT:-0}
       NEXDESK_ENROLLMENT_KEY: ${NEXDESK_ENROLLMENT_KEY:-}
       NEXDESK_STUN_URLS: ${NEXDESK_STUN_URLS:-}
@@ -36,6 +46,7 @@ services:
     security_opt: [no-new-privileges:true]
     environment:
       NEXDESK_HOST: ${NEXDESK_HOST:?set NEXDESK_HOST}
+      NEXDESK_OPS_HOST: ${NEXDESK_OPS_HOST:-}
     ports:
       - "${NEXDESK_HTTPS_BIND:-0.0.0.0}:${NEXDESK_HTTPS_PORT:-443}:443"
     volumes:

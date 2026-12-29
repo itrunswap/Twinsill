@@ -7,6 +7,18 @@ import 'package:twinsill_desktop/preview/native_preview.dart';
 import 'package:twinsill_desktop/settings/workspace_preferences.dart';
 
 void main() {
+  // The direct Flutter invocation uses the same disposable profile and
+  // explicit library selection as the matrix. Never open the user's profile.
+  if (!const bool.hasEnvironment('NEXDESK_CORE_LIBRARY')) {
+    test('exercise the local core in an isolated profile', () async {
+      final result = await Process.run(
+        Platform.isWindows ? 'python' : 'python3',
+        ['../../tools/contracts/ffi_matrix.py'],
+      );
+      expect(result.exitCode, 0, reason: '${result.stdout}\n${result.stderr}');
+    });
+    return;
+  }
   test(
     'desktop reads and persists settings through the selected core',
     () async {
@@ -24,6 +36,51 @@ void main() {
       expect(FileSystemEntity.identicalSync(preview.libraryPath, path), isTrue);
       final desktop = NativeDesktop.tryLoad(preview)!;
       expect(desktop.collaboration, isNotNull);
+      if (const bool.fromEnvironment(
+        'NEXDESK_TEST_ACCOUNT',
+        defaultValue: true,
+      )) {
+        const origin = 'https://account-contract.example';
+        expect(
+          await desktop.local({
+            'operation': 'account_status',
+            'origin': origin,
+          }),
+          isNull,
+        );
+        for (final operation in [
+          'account_refresh_snapshot',
+          'account_watch_start',
+          'account_bind_current_host',
+          'account_unbind_device',
+          'account_patch_device',
+          'account_resolve_device_secret',
+          'account_update_device_secret',
+          'account_sync_current_host',
+          'account_flow_lookup',
+          'account_flow_approve',
+        ]) {
+          await expectLater(
+            desktop.local({'operation': operation, 'origin': origin}),
+            throwsA(
+              isA<LocalSettingsIssue>().having(
+                (e) => e.code,
+                'code',
+                'unauthorized',
+              ),
+            ),
+            reason: operation,
+          );
+        }
+        expect(
+          await desktop.local({
+            'operation': 'account_watch_stop',
+            'origin': origin,
+            'subscription': 1,
+          }),
+          isTrue,
+        );
+      }
       Future<WorkspacePreferences> read() async =>
           WorkspacePreferences.fromJson(
             await desktop.local({'operation': 'workspace_preferences'}),

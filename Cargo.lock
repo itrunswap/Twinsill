@@ -1991,7 +1991,7 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-agent"
-version = "1.0.3"
+version = "1.0.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2005,6 +2005,7 @@ dependencies = [
  "nexdesk-session",
  "nexdesk-store",
  "portable-pty",
+ "reqwest",
  "ring",
  "serde",
  "serde_json",
@@ -2018,7 +2019,7 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-browser-core"
-version = "1.0.3"
+version = "1.0.0"
 dependencies = [
  "nexdesk-session",
  "serde_json",
@@ -2028,51 +2029,60 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-cli"
-version = "1.0.3"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "crossterm",
  "futures-util",
  "nexdesk-core",
  "nexdesk-directory",
+ "nexdesk-files",
  "nexdesk-media",
  "nexdesk-platform",
  "nexdesk-session",
+ "nexdesk-store",
  "png",
+ "reqwest",
+ "ring",
  "rpassword",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
+ "tokio-tungstenite",
  "vte",
  "zeroize",
 ]
 
 [[package]]
 name = "nexdesk-core"
-version = "1.0.3"
+version = "1.0.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "nexdesk-directory"
-version = "1.0.3"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
+ "futures-util",
  "hyper-util",
  "nexdesk-core",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite",
  "tower-service",
  "zeroize",
 ]
 
 [[package]]
 name = "nexdesk-ffi"
-version = "1.0.3"
+version = "1.0.0"
 dependencies = [
  "futures-util",
  "nexdesk-core",
@@ -2093,7 +2103,7 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-files"
-version = "1.0.3"
+version = "1.0.0"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -2113,7 +2123,7 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-media"
-version = "1.0.3"
+version = "1.0.0"
 dependencies = [
  "cc",
  "cxx",
@@ -2137,7 +2147,7 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-platform"
-version = "1.0.3"
+version = "1.0.0"
 dependencies = [
  "arboard",
  "block2",
@@ -2163,14 +2173,14 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-service"
-version = "1.0.3"
+version = "1.0.0"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "nexdesk-session"
-version = "1.0.3"
+version = "1.0.0"
 dependencies = [
  "argon2",
  "async-trait",
@@ -2178,6 +2188,7 @@ dependencies = [
  "log",
  "nexdesk-core",
  "nexdesk-directory",
+ "nexdesk-files",
  "nexdesk-media",
  "nexdesk-platform",
  "nexdesk-transport",
@@ -2200,8 +2211,9 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-signaling"
-version = "1.0.3"
+version = "1.0.0"
 dependencies = [
+ "argon2",
  "axum",
  "base64 0.22.1",
  "futures-util",
@@ -2211,6 +2223,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "subtle",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -2218,8 +2231,9 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-store"
-version = "1.0.3"
+version = "1.0.0"
 dependencies = [
+ "base64 0.22.1",
  "directories",
  "keyring",
  "libc",
@@ -2240,7 +2254,7 @@ dependencies = [
 
 [[package]]
 name = "nexdesk-transport"
-version = "1.0.3"
+version = "1.0.0"
 dependencies = [
  "rand 0.8.8",
  "reed-solomon-simd",

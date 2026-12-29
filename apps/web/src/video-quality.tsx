@@ -59,6 +59,20 @@ async function send(session: RemoteSession, next: Quality) {
   return applied;
 }
 
+// Limit the single on-demand preview without changing the user's desktop profile.
+export function previewQuality(session: RemoteSession) {
+  return session.collaboration.onOpen(() => {
+    void send(session, {
+      preset: "auto",
+      resolution: "hd",
+      fps: 10,
+      max_mbps: 1,
+    }).catch(() => {
+      // Older hosts keep their negotiated default.
+    });
+  });
+}
+
 export function VideoQualityControls({ session }: { session: RemoteSession }) {
   const [current, setCurrent] = useState<Quality>(initial);
   const [busy, setBusy] = useState(true);

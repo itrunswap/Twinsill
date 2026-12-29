@@ -56,6 +56,7 @@ export function fileError(error: unknown) {
 }
 
 export function FileView({
+  standalone = false,
   session,
   intent,
   cancels,
@@ -63,6 +64,7 @@ export function FileView({
 }: {
   session: RemoteSession;
   intent: FileIntent;
+  standalone?: boolean;
   cancels: Set<number>;
   cancel: () => void;
 }) {
@@ -86,6 +88,7 @@ export function FileView({
           <p role="status">对方只允许浏览和下载文件。</p>
         )}
       <FileContent
+        standalone={standalone}
         session={session}
         pendingCancels={cancels}
         batch={intent.batch}
@@ -170,6 +173,7 @@ function Companion({
     try {
       const remote = await RemoteSession.connect({
         device: desktop.device,
+        accountSession: desktop.accountSession,
         expectedIdentity: desktop.verifiedIdentity,
         purpose,
         capabilities: resume?.capabilities ?? capabilities,

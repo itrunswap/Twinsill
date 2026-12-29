@@ -15,7 +15,7 @@ use ring::hmac;
 use ring::{aead, digest, hkdf, rand::SecureRandom};
 use serde::{Deserialize, Serialize};
 use sha2::Sha512;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 const CREDENTIAL: &[u8] = b"nexdesk/lan/viewer";
 const SECURITY_CREDENTIAL: &[u8] = b"nexdesk/security-password/v1";
@@ -125,6 +125,15 @@ impl AccessCode {
 pub enum ConnectionSecret {
     Temporary(AccessCode),
     Security(Zeroizing<Vec<u8>>),
+}
+
+impl Zeroize for ConnectionSecret {
+    fn zeroize(&mut self) {
+        match self {
+            Self::Temporary(code) => code.0.zeroize(),
+            Self::Security(password) => password.zeroize(),
+        }
+    }
 }
 
 impl ConnectionSecret {

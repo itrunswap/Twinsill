@@ -7,7 +7,10 @@ use nexdesk_core::DeviceId;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
+pub mod account;
 mod proxy;
+pub mod vault_crypto;
+pub use account::AccountClient;
 pub use proxy::DirectoryProxy;
 
 pub const PROTOCOL_VERSION: u16 = 1;

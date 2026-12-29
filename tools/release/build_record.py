@@ -1,4 +1,4 @@
-"""Build and smoke-test the native pair and Web core from one fresh snapshot."""
+"""Build and test the native pair, Web core and both sites from one fresh snapshot."""
 
 import argparse
 import hashlib
@@ -13,6 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 INPUTS = ("Cargo.toml", "Cargo.lock", "apps", "crates", "native", "tools")
 WEB = ("nexdesk_core.js", "nexdesk_core.d.ts", "nexdesk_core_bg.wasm", "nexdesk_core_bg.wasm.d.ts")
+SITES = ("web", "ops-web")
 
 
 def digest(path):
@@ -60,7 +61,17 @@ def components():
 
 def hashes(folder):
     result = {}
-    for name in (*components(), *WEB):
+    names = [*components(), *WEB]
+    for site in SITES:
+        root = folder / site
+        if root.is_symlink() or not (root / "index.html").is_file():
+            raise ValueError(f"Missing or invalid site: {site}")
+        for path in sorted(root.rglob("*")):
+            if path.is_symlink():
+                raise ValueError(f"Unexpected link in {site}: {path}")
+            if path.is_file():
+                names.append(path.relative_to(folder).as_posix())
+    for name in names:
         path = folder / name
         if path.is_symlink() or not path.is_file() or not path.stat().st_size:
             raise ValueError(f"Missing or invalid artifact: {name}")
@@ -121,10 +132,13 @@ def build(output, offline):
         "nexdesk_core", target / "wasm32-unknown-unknown/release/nexdesk_browser_core.wasm")
     for name in WEB:
         shutil.copy2(web / "public/core" / name, artifacts / name)
-    run(npm, "ci", "--no-audit", "--no-fund", *locked, cwd=web)
-    run(npm, "run", "build", cwd=web)
-    run(npm, "test", cwd=web)
-    run("node", "--experimental-transform-types", "tools/contracts/check.mjs")
+    for site in SITES:
+        directory = src / "apps" / site
+        run(npm, "ci", "--no-audit", "--no-fund", *locked, cwd=directory)
+        run(npm, "run", "build", cwd=directory)
+        run(npm, "test", cwd=directory)
+        shutil.copytree(directory / "dist", artifacts / site, symlinks=True)
+    run("node", "tools/contracts/check.mjs")
 
     desktop = src / "apps/desktop"
     run(flutter, "--no-version-check", "pub", "get", "--enforce-lockfile", *locked, cwd=desktop)
@@ -139,7 +153,7 @@ def build(output, offline):
             f"--dart-define=NEXDESK_CORE_LIBRARY={artifacts / library}",
             "--dart-define=NEXDESK_TEST_ACCESS_REVIEW=true", test, cwd=desktop)
     manifest["sha256"] = hashes(artifacts)
-    (output / "verification.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    (output / "verification.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
     verify(output)
 
 

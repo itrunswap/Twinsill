@@ -1,4 +1,4 @@
-// Run with Node 24 and --experimental-transform-types. No package install.
+// Run directly on Node 24 or 26. No package install.
 import { checkReply } from "../../apps/web/src/replies.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -81,9 +81,9 @@ for (const status of [...Object.values(registration), ...localStatuses]) {
   assert.ok(agent.includes(JSON.stringify(status)), status);
 }
 
-// Shell is a separate feature. The Web peer names fileDrop "Delivery" and
+// The Web peer names fileDrop "Delivery" and
 // handles complete/canceled as file-channel replies, not desktop job phases.
-const { shell, ...client } = capabilities;
+const client = capabilities;
 const { Delivery, ...web } = Capability;
 const lowerFirst = (name) => name[0].toLowerCase() + name.slice(1);
 assert.deepEqual(
@@ -130,7 +130,12 @@ target(client.fileRead | client.fileWrite, "browse");
 target(client.text, "desktop", true);
 assert.throws(() => target(client.fileDrop | client.fileRead, "deliver"));
 assert.throws(() => target(client.text, "desktop"));
-assert.throws(() => target(shell, "desktop"));
+target(client.shell, "shell");
+assert.throws(() => target(client.shell, "shell", true));
+assert.throws(() => target(client.shell | client.fileRead, "shell"));
+assert.throws(() => target(client.shell, "desktop"));
+assert.throws(() => target(client.shell | client.fileRead, "browse"));
+assert.throws(() => target(client.shell | client.fileDrop, "deliver"));
 assert.throws(() => target(bits.all + 1, "desktop"));
 console.log(
   "Rust declarations, Agent statuses and Web protocol checks passed.",

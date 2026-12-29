@@ -69,6 +69,11 @@ final class LocalRequests {
 
   Future<Object?> request(Map<String, Object?> request) {
     final operation = request['operation'];
+    // A blocking WebSocket read must never queue ahead of stop, local
+    // settings, LAN discovery, or identity/presence probes.
+    if (operation is String && operation.startsWith('account_')) {
+      return _send(operation == 'account_watch_next' ? 5 : 4, request);
+    }
     if (operation == 'discover_lan' || operation == 'directory_health') {
       return _send(3, request);
     }

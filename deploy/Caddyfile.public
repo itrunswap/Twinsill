@@ -3,6 +3,8 @@
 }
 
 https://{$NEXDESK_HOST} {
+	@management path /ops /ops/*
+	respond @management 404
 	header {
 		>Strict-Transport-Security "max-age=31536000"
 		>X-Content-Type-Options nosniff
@@ -13,3 +15,20 @@ https://{$NEXDESK_HOST} {
 		header_up X-NexDesk-Source {remote_host}
 	}
 }
+
+# Optional separate site. Enable only behind an administrative access
+# boundary, with an independent hostname and matching NEXDESK_OPS_ORIGIN.
+# NEXDESK_OPS_LISTEN=0.0.0.0:54002 inside Compose. Configure a distinct
+# NEXDESK_OPS_TOKEN_SECRET and optional NEXDESK_OPS_WEB_ROOT on directory.
+# NEXDESK_AUTH_MODE, NEXDESK_MAX_ONLINE and NEXDESK_MAX_DEVICES stay there.
+# https://{$NEXDESK_OPS_HOST} {
+# 	header {
+# 		>Strict-Transport-Security "max-age=31536000"
+# 		>X-Content-Type-Options nosniff
+# 		>X-Frame-Options DENY
+# 		>Referrer-Policy no-referrer
+# 	}
+# 	reverse_proxy directory:54002 {
+# 		header_up X-NexDesk-Source {remote_host}
+# 	}
+# }

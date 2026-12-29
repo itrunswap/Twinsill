@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64.workspace = true
 nexdesk-files.workspace = true
 directories = "6.0.0"
 nexdesk-core.workspace = true

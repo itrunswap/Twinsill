@@ -304,6 +304,7 @@ struct ConnectOptions {
     credential_token: u64,
     target: Target,
     code: Option<ConnectionSecret>,
+    cloud_pin: Option<HostIdentity>,
     remember: bool,
     control: bool,
     capabilities: Option<Capabilities>,
@@ -380,6 +381,7 @@ fn connect_companion_files(source: u64, request_access: bool) -> u64 {
             file_parent: companion.file_parent,
             target: companion.target,
             code: Some(companion.code),
+            cloud_pin: None,
             remember: false,
             control: false,
             capabilities: Some(requested),
@@ -566,6 +568,7 @@ struct DirectoryConnect<'a> {
     origin: &'a str,
     device: &'a str,
     code: &'a str,
+    cloud_ticket: Option<u64>,
     flags: u32,
     capabilities: u32,
     #[serde(default)]
@@ -613,6 +616,7 @@ pub unsafe extern "C" fn nexdesk_m4_connect(request: *const u8, length: usize) -
             Some(capabilities),
             options.force_relay,
             options.delivery,
+            options.cloud_ticket,
         )
     })
 }
@@ -634,6 +638,7 @@ fn connect_viewer(
         capabilities,
         false,
         Vec::new(),
+        None,
     )
 }
 
@@ -644,6 +649,7 @@ fn start_viewer(
     capabilities: Option<Capabilities>,
     force_relay: bool,
     delivery: Vec<(String, Option<u64>)>,
+    cloud_ticket: Option<u64>,
 ) -> u64 {
     if capabilities == Some(Capabilities::FILE_DROP) {
         if !nexdesk_files::TransferStore::valid_delivery(&delivery) {
@@ -675,7 +681,17 @@ fn start_viewer(
         WEBRTC_ONLY => Some(TransportPreference::WebRtc),
         _ => return 0,
     };
-    let manual = if code.is_empty() && flags & 4 != 0 {
+    let mut cloud_pin = None;
+    let manual = if let Some(ticket) = cloud_ticket {
+        if !code.is_empty() || flags & 6 != 0 {
+            return 0;
+        }
+        let Some((pin, secret)) = crate::account::consume(ticket, &target) else {
+            return 0;
+        };
+        cloud_pin = Some(pin);
+        Some(secret)
+    } else if code.is_empty() && flags & 4 != 0 {
         None
     } else {
         let parsed = if flags & SECURITY_PASSWORD == 0 {
@@ -694,6 +710,7 @@ fn start_viewer(
         credential_token: credential_write_token(),
         target,
         code: manual,
+        cloud_pin,
         remember: flags & 2 != 0,
         control: flags & 1 != 0,
         capabilities,
@@ -982,11 +999,17 @@ fn prepare_connection(
         None
     };
     let saved_identity = stored.as_ref().ok().map(|store| options.target.pin(store));
+    if let Some(pin) = options.cloud_pin
+        && !matches!(saved_identity,Some(Ok(local)) if local.is_none_or(|identity|identity==pin))
+    {
+        return Err(CREDENTIALS);
+    }
     let confirm_first = options.auto_confirm_identity && matches!(saved_identity, Some(Ok(None)));
     let pin = options
         .approved_host
         .as_ref()
         .map(|(identity, _)| *identity)
+        .or(options.cloud_pin)
         .or_else(|| saved_identity.and_then(Result::ok).flatten());
     let (code, pin) = if let Some(code) = options.code.take() {
         (code, pin)
@@ -2068,12 +2091,8 @@ pub unsafe extern "C" fn nexdesk_m2_local(
 ) -> usize {
     crate::ffi_guard(0, || {
         // SAFETY: The caller supplies a stable readable input for this call.
-        let Some(operation) = (unsafe { parse_local(request, length) }) else {
+        let Some(result) = (unsafe { parse_local(request, length) }) else {
             return 0;
-        };
-        let result = match local_operation(operation) {
-            Ok(value) => json!({"ok":value}),
-            Err(_) => json!({"error":"storage_unavailable"}),
         };
         // SAFETY: `output` remains caller-owned and cannot alias `request`.
         unsafe { write_json(&result, output, capacity) }
@@ -2089,23 +2108,27 @@ pub unsafe extern "C" fn nexdesk_m2_local_snapshot(
 ) -> *mut JsonSnapshot {
     crate::ffi_guard(std::ptr::null_mut(), || {
         // SAFETY: The input remains caller-owned and is parsed during this call.
-        let result = match unsafe { parse_local(request, length) } {
-            Some(operation) => match local_operation(operation) {
-                Ok(value) => json!({"ok": value}),
-                Err(error) => json!({"error": store_error_code(&error)}),
-            },
-            None => json!({"error": "invalid_request"}),
-        };
+        let result = unsafe { parse_local(request, length) }
+            .unwrap_or_else(|| json!({"error":"invalid_request"}));
         JsonSnapshot::new(&result)
     })
 }
 
-unsafe fn parse_local(request: *const u8, length: usize) -> Option<LocalOperation> {
+unsafe fn parse_local(request: *const u8, length: usize) -> Option<Value> {
     if request.is_null() || !(1..=12 * 1024).contains(&length) {
         return None;
     }
     // SAFETY: The caller supplies a bounded readable buffer.
-    serde_json::from_slice(unsafe { std::slice::from_raw_parts(request, length) }).ok()
+    let bytes = unsafe { std::slice::from_raw_parts(request, length) };
+    if let Ok(operation) = serde_json::from_slice::<LocalOperation>(bytes) {
+        return Some(match local_operation(operation) {
+            Ok(value) => json!({"ok":value}),
+            Err(error) => json!({"error":store_error_code(&error)}),
+        });
+    }
+    serde_json::from_slice(bytes)
+        .ok()
+        .map(crate::account::execute)
 }
 
 fn store_error_code(error: &StoreError) -> &'static str {
@@ -2525,6 +2548,7 @@ mod tests {
             video_enabled: true,
             file_parent: None,
             approved_host: None,
+            cloud_pin: None,
         };
         let profile = |enabled| -> Result<Store, StoreError> {
             let store = Store::open_in_memory()?;

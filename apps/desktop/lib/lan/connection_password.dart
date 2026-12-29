@@ -17,6 +17,7 @@ final class ConnectionPassword {
     required this.remember,
     required this.stored,
     required this.capabilities,
+    this.cloudTicket,
     this.deviceAuthorization = false,
   });
 
@@ -26,7 +27,9 @@ final class ConnectionPassword {
     String code = '',
     bool remember = false,
     bool stored = false,
+    int? cloudTicket,
   }) => ConnectionPassword(
+    cloudTicket: cloudTicket,
     code: stored ? '' : code,
     control: permissions.outgoing.control,
     remember: remember || stored,
@@ -42,6 +45,7 @@ final class ConnectionPassword {
   );
 
   final String code;
+  final int? cloudTicket;
   final bool control, remember, stored;
   final bool deviceAuthorization;
   final int capabilities;

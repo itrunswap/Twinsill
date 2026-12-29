@@ -12,7 +12,7 @@ use std::{
 
 use portable_pty::{CommandBuilder, PtySize};
 use windows_sys::Win32::{
-    Foundation::WAIT_TIMEOUT,
+    Foundation::{INVALID_HANDLE_VALUE, WAIT_TIMEOUT},
     Security::{
         GetTokenInformation, IsValidSid, IsWellKnownSid, SID_AND_ATTRIBUTES, TOKEN_ELEVATION,
         TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, TokenElevation,
@@ -35,8 +35,9 @@ use windows_sys::Win32::{
             CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
             DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
             InitializeProcThreadAttributeList, OpenProcessToken,
-            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, ResumeThread, STARTUPINFOEXW,
-            TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, ResumeThread,
+            STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+            WaitForSingleObject,
         },
     },
 };
@@ -278,6 +279,12 @@ impl Console {
             .map(|path| path.encode_wide().chain([0]).collect::<Vec<_>>());
         let mut info = STARTUPINFOEXW::default();
         info.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        // As in portable-pty, prevent redirected Agent IPC handles from
+        // becoming the shell's stdio. ConPTY supplies all three handles.
+        info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        info.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
+        info.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
+        info.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
         let mut child = PROCESS_INFORMATION::default();
         let mut bytes = 0;
         // SAFETY: A null list queries the required size without initializing a list.
@@ -521,6 +528,31 @@ mod tests {
         );
         drop(master);
         let _ = drain.join();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn command_output_returns_through_conpty_when_agent_stdio_is_redirected()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if !ordinary_user() {
+            return Ok(());
+        }
+        use super::super::{Pty, Size};
+        let mut pty = Pty::start(Size { cols: 80, rows: 24 })?;
+        // cmd removes the caret. The echoed keystrokes alone cannot satisfy the check.
+        pty.input.send(b"echo Twin^sillConPTY\r".to_vec()).await?;
+        let expected = b"TwinsillConPTY";
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut output = Vec::new();
+            while let Some(bytes) = pty.output.recv().await {
+                output.extend_from_slice(&bytes);
+                if output.windows(expected.len()).any(|part| part == expected) {
+                    return;
+                }
+            }
+            panic!("ConPTY closed before returning the command output");
+        })
+        .await?;
         Ok(())
     }
 }

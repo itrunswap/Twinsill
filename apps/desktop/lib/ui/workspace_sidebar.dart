@@ -37,6 +37,7 @@ class WorkspaceSidebar extends StatelessWidget {
     required this.onReceiverChanged,
     this.identity,
     this.version,
+    this.accountCard,
   });
 
   final WorkspaceDestination destination;
@@ -46,6 +47,7 @@ class WorkspaceSidebar extends StatelessWidget {
   final String status;
   final int sessions, onlineDevices, transfers;
   final String? identity, version;
+  final Widget? accountCard;
   final ValueChanged<bool>? onReceiverChanged;
 
   static String commandKey(TargetPlatform platform) =>
@@ -92,6 +94,10 @@ class WorkspaceSidebar extends StatelessWidget {
             ),
           ),
           const SizedBox(height: NdSpace.xs),
+          if (accountCard != null) ...[
+            accountCard!,
+            const SizedBox(height: NdSpace.sm),
+          ],
           _commandButton(context),
           const SizedBox(height: NdSpace.md),
           Expanded(

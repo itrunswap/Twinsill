@@ -27,6 +27,7 @@ target
 **/*.obj
 **/*.pdb
 apps/web/dist
+apps/ops-web/dist
 apps/web/public/core
 **/.env
 **/.env.*

@@ -1,4 +1,4 @@
-"""Package the native device directory and the matching browser build."""
+"""Package the directory with isolated user and operations browser builds."""
 
 import argparse
 import re
@@ -32,22 +32,28 @@ def package(binary):
     if not version:
         raise ValueError("expected a release version in apps/desktop/pubspec.yaml")
 
-    web = ROOT / "apps/web/dist"
-    if not (web / "index.html").is_file() or not (web / "core/nexdesk_core_bg.wasm").is_file():
+    if not (ROOT / "apps/web/dist/core/nexdesk_core_bg.wasm").is_file():
         raise ValueError("build the browser with tools/m4/build-web before packaging")
 
     deploy = ROOT / "deploy"
     files = {
         entry: binary,
         "DEPLOYMENT.md": ROOT / "docs/deployment.md",
+        "control-plane.md": deploy / "control-plane.md",
         "nginx/nexdesk.conf.example": deploy / "nginx/nexdesk.conf.example",
         "nginx/nexdesk-signaling.service": deploy / "nginx/nexdesk-signaling.service",
         "turn/turnserver.conf": deploy / "turnserver.conf",
         "turn/turn-entrypoint.sh": deploy / "turn-entrypoint.sh",
     }
-    for path in sorted(web.rglob("*")):
-        if path.is_file():
-            files[f"web/{path.relative_to(web).as_posix()}"] = path
+    for app in ("web", "ops-web"):
+        dist = ROOT / "apps" / app / "dist"
+        if not (dist / "index.html").is_file():
+            raise ValueError(f"build apps/{app} before packaging")
+        for path in sorted(dist.rglob("*")):
+            if path.is_symlink():
+                raise ValueError(f"unexpected link in {app} build: {path}")
+            if path.is_file():
+                files[f"{app}/{path.relative_to(dist).as_posix()}"] = path
 
     output = ROOT / f"target/release-{version[1]}/Twinsill-{version[1]}-SelfHost-{os_name}-x64{suffix}"
     if output.exists():
@@ -58,7 +64,7 @@ def package(binary):
         notice = Path(temporary) / "THIRD-PARTY-NOTICES.txt"
         subprocess.run(
             [sys.executable, str(ROOT / "tools/release/notices.py"), str(notice),
-             "--rust-target", target, "--web"],
+             "--rust-target", target, "--web", "--ops-web"],
             cwd=ROOT,
             check=True,
         )

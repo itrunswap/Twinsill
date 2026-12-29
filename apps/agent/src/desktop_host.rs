@@ -84,7 +84,7 @@ pub(crate) struct DesktopHost {
     approval_policy: watch::Sender<ApprovalPolicy>,
     trust_changes: Arc<Mutex<()>>,
     desktop_slot: Arc<Semaphore>,
-    file_slots: Arc<Semaphore>,
+    data_slots: Arc<Semaphore>,
     next_request: AtomicU64,
     local: Mutex<LocalState>,
     revoked: [watch::Sender<u64>; 2],
@@ -441,7 +441,7 @@ impl DesktopHost {
             approval_policy: watch::channel(ApprovalPolicy::Manual).0,
             trust_changes: Arc::new(Mutex::new(())),
             desktop_slot: Arc::new(Semaphore::new(1)),
-            file_slots: Arc::new(Semaphore::new(4)),
+            data_slots: Arc::new(Semaphore::new(4)),
             next_request: AtomicU64::new(1),
             local: Mutex::new(LocalState::default()),
             revoked: std::array::from_fn(|_| watch::channel(0).0),
@@ -493,7 +493,7 @@ impl DesktopHost {
         let slots = if video_enabled {
             &self.desktop_slot
         } else {
-            &self.file_slots
+            &self.data_slots
         };
         let permit = slots
             .clone()
@@ -3145,6 +3145,68 @@ mod tests {
                 .is_err()
         );
         assert!(host.local.lock().unwrap().pending.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn web_terminal_uses_its_own_slot_and_never_inherits_consent() -> Result<(), StatusCode> {
+        let host = DesktopHost::new(CaptureTarget::Pattern, false, None);
+        host.configure_approval(ApprovalPolicy::Password);
+        let _screen = host.reserve(true)?;
+        let _terminal = host.reserve(false)?;
+        let request = || Incoming {
+            remote: Some(RemoteIdentity {
+                origin: "https://directory.test".into(),
+                device: "162534897".into(),
+            }),
+            ..incoming(false, Capabilities::SHELL)
+        };
+        for invalid in [
+            incoming(false, Capabilities::SHELL),
+            Incoming {
+                request_input: true,
+                ..request()
+            },
+            Incoming {
+                capabilities: Capabilities::SHELL.with(Capabilities::FILE_READ),
+                ..request()
+            },
+        ] {
+            assert_eq!(
+                host.authorize(invalid, None).await.err(),
+                Some(StatusCode::FORBIDDEN)
+            );
+        }
+        assert_eq!(
+            host.authorize(request(), Some(&"x".repeat(43))).await.err(),
+            Some(StatusCode::FORBIDDEN)
+        );
+        for granted in [Capabilities::default(), Capabilities::SHELL] {
+            let approval = host.authorize(request(), None);
+            tokio::pin!(approval);
+            assert!(futures_util::poll!(&mut approval).is_pending());
+            let pending = {
+                let mut local = host.local.lock().unwrap();
+                let id = *local.pending.keys().next().unwrap();
+                local.pending.remove(&id).unwrap()
+            };
+            assert!(pending.directory && !pending.file_manager && !pending.delivery_only);
+            let _ = pending.send.send(Approval {
+                save_to: None,
+                decision: Decision::View,
+                capabilities: granted,
+                quick_files: QuickFiles::Off,
+                remember_controller: false,
+            });
+            if granted == Capabilities::SHELL {
+                let (_, access) = approval.await?;
+                assert_eq!(access.capabilities, Capabilities::SHELL);
+                assert_eq!(access.input, Grant::View);
+                assert!(!access.video_enabled && access.files.is_none());
+            } else {
+                assert_eq!(approval.await.err(), Some(StatusCode::FORBIDDEN));
+            }
+        }
         Ok(())
     }
 

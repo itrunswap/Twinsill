@@ -18,12 +18,20 @@ COPY apps/web ./
 COPY --from=rust /web-core ./public/core
 RUN npm run build
 
+FROM node:24-bookworm-slim AS ops-web
+WORKDIR /ops-web
+COPY apps/ops-web/package.json apps/ops-web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY apps/ops-web ./
+RUN npm run build
+
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -o 10001 -g 10001 /var/lib/nexdesk
 COPY --from=rust /src/target/release/twinsill-signaling /usr/local/bin/twinsill-signaling
 COPY --from=web /web/dist /srv/nexdesk
+COPY --from=ops-web /ops-web/dist /srv/nexdesk-ops
 ENV NEXDESK_SIGNAL_LISTEN=0.0.0.0:54000 \
     NEXDESK_SIGNAL_DB=/var/lib/nexdesk/directory.sqlite3 \
     NEXDESK_WEB_ROOT=/srv/nexdesk

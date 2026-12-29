@@ -29,5 +29,7 @@ pub mod preferences;
 pub use native_ice_diagnostics::NativeIceLog;
 #[cfg(feature = "native")]
 pub mod pointer;
+#[cfg(feature = "native")]
+pub mod rpc;
 pub mod terminal;
 pub mod transport;

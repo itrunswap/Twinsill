@@ -4,6 +4,7 @@
 **/node_modules/
 **/__pycache__/
 /apps/web/dist/
+/apps/ops-web/dist/
 /apps/web/public/core/
 **/.idea/
 **/.vscode/

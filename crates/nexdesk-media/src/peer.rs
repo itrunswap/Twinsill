@@ -724,7 +724,8 @@ impl HostMedia {
             let routed = ice.routed();
             let offer = checked_description(offer, SdpType::Offer, true, routed, false)?;
             let peer = Peer::new(&self.factory, ice)?;
-            let pipes = DesktopPipes::new(&peer.connection, true, false, false)?;
+            // A data-only Shell needs only control and its dedicated PTY.
+            let pipes = DesktopPipes::new(&peer.connection, !shell, shell, false)?;
             peer.connection.set_remote_description(offer).await?;
             let answer = peer
                 .connection

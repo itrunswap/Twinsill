@@ -6,7 +6,9 @@ import plistlib
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
+import tomllib
 import unittest
 import zipfile
 from contextlib import closing
@@ -51,7 +53,12 @@ class BuildRecordTest(unittest.TestCase):
             artifacts.mkdir()
             for name in (*build_record.components(), *build_record.WEB):
                 (artifacts / name).write_bytes(name.encode())
+            for site in ("web", "ops-web"):
+                (artifacts / site).mkdir()
+                (artifacts / site / "index.html").write_text(site, encoding="utf-8")
+                (artifacts / site / "app.js").write_bytes(b"script")
             record = {"sha256": build_record.hashes(artifacts)}
+            self.assertIn("ops-web/app.js", record["sha256"])
             (root / "verification.json").write_text(json.dumps(record), encoding="utf-8")
             build_record.verify(root)
             for name in record["sha256"]:
@@ -77,6 +84,99 @@ class ReleaseTest(unittest.TestCase):
         self.addCleanup(self.scratch.cleanup)
         self.root = Path(self.scratch.name)
 
+    def test_release_versions_match_manifests_locks_and_new_directory(self):
+        root = notices.ROOT
+        workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+        version = workspace["package"]["version"]
+        self.assertEqual(version, "1.0.0")
+        lock = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf-8"))
+        local = {p["name"]: p["version"] for p in lock["package"] if "source" not in p}
+        for member in workspace["members"]:
+            manifest = tomllib.loads((root / member / "Cargo.toml").read_text(encoding="utf-8"))
+            self.assertEqual(local[manifest["package"]["name"]], version, member)
+        flutter = (root / "apps/desktop/pubspec.yaml").read_text(encoding="utf-8")
+        self.assertIn(f"version: {version}+1", flutter.splitlines())
+        for app in ("apps/web", "apps/ops-web", "extensions/pi"):
+            package = json.loads((root / app / "package.json").read_text(encoding="utf-8"))
+            npm = json.loads((root / app / "package-lock.json").read_text(encoding="utf-8"))
+            for data in (package, npm, npm["packages"][""]):
+                self.assertEqual(data["version"], version, app)
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript((root / "apps/signaling/src/store/control.sql").read_text(encoding="utf-8"))
+            settings = dict(db.execute("SELECT key,value FROM platform_settings"))
+        self.assertEqual(settings["latest_client_ver"], version)
+        self.assertEqual(settings["min_client_ver"], version)
+        self.assertEqual(settings["registration_mode"], "invite")
+
+    def test_notices_separate_the_two_production_dependency_trees(self):
+        for site in ("web", "ops-web"):
+            app = self.root / "apps" / site
+            packages = {"": {"name": site}}
+            for name in ("shared", "dev-tool"):
+                key = "node_modules/" + name
+                directory = app / key
+                directory.mkdir(parents=True)
+                packages[key] = {"version": "1.0.0", "dev": name == "dev-tool"}
+                (directory / "package.json").write_text(
+                    json.dumps({"name": name, "license": "MIT"}), encoding="utf-8")
+                (directory / "LICENSE").write_text(f"{site}/{name} terms", encoding="utf-8")
+            (app / "package-lock.json").write_text(json.dumps({"packages": packages}), encoding="utf-8")
+        for flags in (["--ops-web"], ["--web"], ["--web", "--ops-web"]):
+            output = self.root / ("".join(flags) + ".txt")
+            with patch.object(notices, "ROOT", self.root), patch.object(sys, "argv", [
+                "notices.py", str(output), *flags,
+            ]):
+                notices.main()
+            text = output.read_text(encoding="utf-8")
+            self.assertEqual("ops-web/shared terms" in text, "--ops-web" in flags)
+            self.assertEqual("\nweb/shared terms" in text, "--web" in flags)
+            self.assertIn("Declared license: MIT", text)
+            self.assertNotIn("dev-tool", text)
+
+    def test_server_archives_require_and_isolate_both_web_roots(self):
+        script = Path(__file__).with_name("package-server.py")
+        spec = importlib.util.spec_from_file_location("server_package", script)
+        server = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {"notices": notices}):
+            spec.loader.exec_module(server)
+        server.ROOT = self.root
+        for name in ("docs/deployment.md", "deploy/control-plane.md", "deploy/turnserver.conf",
+                     "deploy/turn-entrypoint.sh", "deploy/nginx/nexdesk.conf.example",
+                     "deploy/nginx/nexdesk-signaling.service", "apps/web/dist/core/nexdesk_core_bg.wasm",
+                     "apps/web/dist/index.html", "apps/web/dist/assets/app.js",
+                     "apps/ops-web/dist/assets/app.js"):
+            path = self.root / name
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_bytes(name.encode())
+        desktop = self.root / "apps/desktop"
+        desktop.mkdir()
+        (desktop / "pubspec.yaml").write_text("version: 1.0.0+1\n", encoding="utf-8")
+        binary = self.root / "twinsill-signaling"
+        binary.write_bytes(b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0\x64\x86")
+        with self.assertRaisesRegex(ValueError, "ops-web"):
+            server.package(binary)
+        (self.root / "apps/ops-web/dist/index.html").write_bytes(b"operations")
+
+        def inventory(args, cwd, check):
+            self.assertIn("--web", args)
+            self.assertIn("--ops-web", args)
+            Path(args[2]).write_bytes(b"licenses")
+
+        def check_archive(read):
+            self.assertEqual(read("web/index.html"), b"apps/web/dist/index.html")
+            self.assertEqual(read("ops-web/index.html"), b"operations")
+            for site in ("web", "ops-web"):
+                self.assertEqual(read(f"{site}/assets/app.js"), f"apps/{site}/dist/assets/app.js".encode())
+            self.assertEqual(read("THIRD-PARTY-NOTICES.txt"), b"licenses")
+
+        with patch.object(server.subprocess, "run", side_effect=inventory):
+            with zipfile.ZipFile(server.package(binary)) as archive:
+                self.assertFalse(any(name.startswith("web/ops-web/") for name in archive.namelist()))
+                check_archive(archive.read)
+            binary.write_bytes(b"\x7fELF\x02\x01" + bytes(12) + b"\x3e\x00")
+            with tarfile.open(server.package(binary)) as archive:
+                check_archive(lambda name: archive.extractfile(name).read())
+
     def test_notices_include_vendored_crates_and_exclude_workspace_packages(self):
         packages = [
             {"name": name, "version": "1", "source": None, "license": "Apache-2.0",
@@ -99,7 +199,7 @@ class ReleaseTest(unittest.TestCase):
         desktop.ROOT = self.root
         manifest = self.root / "apps/desktop/pubspec.yaml"
         manifest.parent.mkdir(parents=True)
-        manifest.write_text("version: 1.0.3+20\n", encoding="utf-8")
+        manifest.write_text("version: 1.0.0+1\n", encoding="utf-8")
         bundle = self.root / "bundle"
         (bundle / "data").mkdir(parents=True)
         for name in ("twinsill_desktop.exe", "twinsill-agent.exe", "twinsill-cli.exe",
@@ -179,7 +279,7 @@ class ReleaseTest(unittest.TestCase):
             "ANDROID_KEYSTORE_PASSWORD": " store\\pass",
             "ANDROID_KEY_ALIAS": "邻窗",
             "ANDROID_KEY_PASSWORD": "key=pass",
-            "GITHUB_REF": "refs/tags/v1.0.3",
+            "GITHUB_REF": "refs/tags/v1.0.0",
         }
         android_signing.prepare(self.root, env)
         self.assertEqual((self.root / "twinsill.jks").read_bytes(), b"test")
@@ -202,7 +302,7 @@ class ReleaseTest(unittest.TestCase):
     def test_only_explicit_branch_previews_can_fall_back_to_an_ephemeral_key(self):
         preview = {"PREVIEW_ONLY": "true", "GITHUB_EVENT_NAME": "workflow_dispatch",
                    "GITHUB_REF": "refs/heads/test"}
-        for change in ({"GITHUB_REF": "refs/tags/v1.0.3"}, {"GITHUB_EVENT_NAME": "push"},
+        for change in ({"GITHUB_REF": "refs/tags/v1.0.0"}, {"GITHUB_EVENT_NAME": "push"},
                        {"PREVIEW_ONLY": "false"}, {"ANDROID_KEY_ALIAS": "incomplete"},
                        {"ANDROID_KEYSTORE_BASE64": "not a key"}):
             with self.subTest(change=change), self.assertRaises(ValueError):
@@ -218,14 +318,14 @@ class ReleaseTest(unittest.TestCase):
         previous = self.root / "previous"
         dist = self.root / "dist"
         incoming.mkdir()
-        prefix = "Twinsill-1.0.3-"
+        prefix = "Twinsill-1.0.0-"
         for name in checksums.ALL:
             path = incoming / (prefix + name)
             path.write_bytes(name.encode())
             if "macOS" in name and name.endswith(".zip"):
                 (incoming / (path.name + ".sha256")).write_text(
                     f"{checksums.digest(path)}  {path.name}\n", encoding="ascii")
-        checksums.collect("v1.0.3", "all", incoming, previous, dist)
+        checksums.collect("v1.0.0", "all", incoming, previous, dist)
         manifest = (dist / "SHA256SUMS.txt").read_text(encoding="ascii").splitlines()
         self.assertEqual(len(manifest), 14)
         self.assertEqual(manifest, [
@@ -236,7 +336,7 @@ class ReleaseTest(unittest.TestCase):
         rebuild.mkdir()
         for name in checksums.PACKAGES["linux"]:
             (rebuild / (prefix + name)).write_bytes(b"updated")
-        checksums.collect("v1.0.3", "linux", rebuild, previous, dist)
+        checksums.collect("v1.0.0", "linux", rebuild, previous, dist)
         updated = (dist / "SHA256SUMS.txt").read_text(encoding="ascii").splitlines()
         self.assertEqual(len(updated), 14)
         self.assertEqual(len(set(updated) - set(manifest)), 3)
@@ -244,10 +344,10 @@ class ReleaseTest(unittest.TestCase):
         broken = incoming / (prefix + "Desktop-macOS-arm64.zip")
         broken.write_bytes(b"tampered")
         with self.assertRaisesRegex(ValueError, "Invalid macOS checksum"):
-            checksums.collect("v1.0.3", "all", incoming, previous, self.root / "bad")
+            checksums.collect("v1.0.0", "all", incoming, previous, self.root / "bad")
         broken.unlink()
         with self.assertRaisesRegex(ValueError, "Missing release assets"):
-            checksums.collect("v1.0.3", "all", incoming, previous, self.root / "bad")
+            checksums.collect("v1.0.0", "all", incoming, previous, self.root / "bad")
 
     def test_two_signed_releases_reject_tampering_and_roll_back(self):
         private = self.root / "private.pem"

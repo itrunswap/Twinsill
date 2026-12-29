@@ -207,6 +207,7 @@ jobs:
           cache: npm
           cache-dependency-path: |
             apps/web/package-lock.json
+            apps/ops-web/package-lock.json
             extensions/pi/package-lock.json
       - name: Build WebAssembly and Web client
         run: |
@@ -220,16 +221,23 @@ jobs:
           npm run format
       - name: Test Web client and touch controls
         run: |
-          node --experimental-transform-types tools/contracts/check.mjs
+          node tools/contracts/check.mjs
           npm --prefix apps/web test
           node --test tools/m6/touch.test.mjs
+      - name: Build and check the isolated operations console
+        working-directory: apps/ops-web
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          npm run lint
+          npm run format
+          npm test
       - name: Check Pi extension
         working-directory: extensions/pi
         run: |
           npm ci --no-audit --no-fund
           npm run check
-      - name: Test Pi fingerprints
-        run: node --experimental-transform-types --test extensions/pi/fingerprint.test.mjs
+          node --test *.test.mjs
 
   container:
     runs-on: ubuntu-24.04

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Version to package (e.g. v1.0.3), also required for an artifact-only preview
+        description: Version to package (e.g. v1.0.0), also required for an artifact-only preview
         required: true
         type: string
       preview_only:
@@ -150,7 +150,7 @@ jobs:
         run: |
           npm --prefix extensions/pi ci --no-audit --no-fund
           npm --prefix extensions/pi run check
-          node --experimental-transform-types --test extensions/pi/fingerprint.test.mjs
+          node --test extensions/pi/*.test.mjs
           mkdir -p dist
           python3 tools/release/notices.py apps/web/dist/THIRD-PARTY-NOTICES.txt --web
           (cd apps/web/dist && zip -qr "$GITHUB_WORKSPACE/dist/Twinsill-$VERSION-Web.zip" .)
@@ -188,7 +188,9 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: apps/web/package-lock.json
+          cache-dependency-path: |
+            apps/web/package-lock.json
+            apps/ops-web/package-lock.json
       - name: Install Linux build tools and libraries
         run: |
           curl --fail --silent --show-error https://apt.llvm.org/llvm-snapshot.gpg.key |
@@ -209,6 +211,9 @@ jobs:
           target/release/twinsill-agent --version
           target/release/twinsill-signaling --version
           npm --prefix apps/web ci --no-audit --no-fund
+          npm --prefix apps/ops-web ci --no-audit --no-fund
+          npm --prefix apps/ops-web run build
+          npm --prefix apps/ops-web test
           (cd apps/desktop && flutter --suppress-analytics pub get --enforce-lockfile && flutter build linux --release --no-pub)
           python3 tools/release/package-desktop.py apps/desktop/build/linux/x64/release/bundle target/release
           python3 tools/release/package-server.py target/release/twinsill-signaling
@@ -248,7 +253,9 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: apps/web/package-lock.json
+          cache-dependency-path: |
+            apps/web/package-lock.json
+            apps/ops-web/package-lock.json
       - name: Install toolchains
         run: |
           rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
@@ -270,6 +277,12 @@ jobs:
           cargo build --locked --release -p nexdesk-agent -p nexdesk-ffi -p nexdesk-cli -p nexdesk-signaling -p nexdesk-service
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           npm.cmd --prefix apps/web ci --no-audit --no-fund
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm.cmd --prefix apps/ops-web ci --no-audit --no-fund
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm.cmd --prefix apps/ops-web run build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm.cmd --prefix apps/ops-web test
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $flutter = "$env:RUNNER_TEMP/flutter"
           & "$flutter/bin/flutter.bat" --suppress-analytics --no-version-check precache --windows

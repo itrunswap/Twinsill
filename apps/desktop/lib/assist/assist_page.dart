@@ -6,6 +6,8 @@ import 'package:flutter/services.dart';
 
 import '../connection/desktop_settings.dart';
 import '../connection/device_id.dart';
+import '../account/account_controller.dart';
+import '../account/device_actions.dart';
 import '../connection/password_policy.dart';
 import '../connection/target_validator.dart';
 import '../devices/device_history.dart' show recentTarget;
@@ -42,6 +44,7 @@ class AssistPage extends StatefulWidget {
 
   const AssistPage({
     super.key,
+    this.account,
     required this.validator,
     required this.host,
     required this.connecting,
@@ -61,6 +64,7 @@ class AssistPage extends StatefulWidget {
   });
 
   final AssistLayout layout;
+  final AccountController? account;
   final TargetValidator? validator;
   final HostController? host;
   final bool connecting, active, rememberPasswords;
@@ -314,6 +318,25 @@ class _AssistPageState extends State<AssistPage> {
                   _local(width),
                   _remote(width),
                 ],
+                if (!_lan &&
+                    widget.account?.signedIn == true &&
+                    widget.account?.origin == widget.host?.directoryOrigin &&
+                    RegExp(r'^[0-9]{9}$')
+                        .hasMatch(widget.host?.directoryDevice ?? ''))
+                  HostBindingBar(
+                    key: ValueKey((
+                      widget.account!.origin,
+                      widget.account!.userId,
+                      widget.host!.directoryDevice,
+                    )),
+                    account: widget.account!,
+                    onSecurity: widget.onSecurity,
+                    deviceId: widget.host!.directoryDevice!,
+                    security:
+                        widget.host!.hasSecurityPassword(true) &&
+                        widget.host!.passwordMode(true) !=
+                            ConnectionPasswordMode.temporary,
+                  ),
                 _recent(),
               ],
             );

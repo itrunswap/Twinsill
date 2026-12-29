@@ -76,6 +76,15 @@ impl Store {
                 self.db
                     .query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?;
             vault.write_secret(&account(directory, &slot), &encoded)?;
+            // The OPAQUE record cannot be used to recover the password. Keep a
+            // separate encrypted ID-only entry under the same staged slot.
+            if directory
+                && let ConnectionSecret::Security(bytes) = password
+                && let Err(error) = vault.write_secret(&sync_slot(&slot), bytes)
+            {
+                let _ = vault.delete_secret(&account(true, &slot));
+                return Err(error);
+            }
             (Some(security), Some(slot))
         } else {
             (
@@ -94,16 +103,16 @@ impl Store {
         );
         if saved.is_err() {
             if let Some(staged) = staged {
-                let _ = vault.delete_secret(&account(directory, &staged));
+                retire(&vault, directory, &staged);
             }
         } else if let (Some(_), Some(previous)) = (staged, previous) {
-            let _ = vault.delete_secret(&account(directory, &previous));
+            retire(&vault, directory, &previous);
         }
         saved?;
         Ok(HostAuthentication { mode, security })
     }
 
-    fn authentication_metadata(
+    pub(super) fn authentication_metadata(
         &self,
         directory: bool,
     ) -> Result<(PasswordMode, Option<String>), StoreError> {
@@ -124,6 +133,34 @@ impl Store {
             return Err(StoreError::Invalid);
         }
         Ok((PasswordMode::parse(&mode)?, slot))
+    }
+}
+
+fn sync_slot(slot: &str) -> String {
+    format!("id-vault-sync:{slot}")
+}
+
+fn retire(vault: &LockedVault<'_>, directory: bool, slot: &str) {
+    let _ = vault.delete_secret(&account(directory, slot));
+    if directory {
+        let _ = vault.delete_secret(&sync_slot(slot));
+    }
+}
+
+impl Store {
+    pub(super) fn directory_password_for_sync(
+        &self,
+        vault: &LockedVault<'_>,
+        temporary: &HostPairing,
+    ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, StoreError> {
+        let (mode, slot) = self.authentication_metadata(true)?;
+        let Some(slot) = slot else { return Ok(None) };
+        if !mode.allows(CredentialKind::Security)
+            || read_record(vault, true, Some(&slot), temporary)?.is_none()
+        {
+            return Ok(None);
+        }
+        vault.read_encrypted(&sync_slot(&slot))
     }
 }
 

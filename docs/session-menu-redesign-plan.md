@@ -72,7 +72,7 @@ apps/desktop/lib/
 
 ### 4.1 屏幕墙专注顶栏（`apps/desktop/lib/wall/focus_session_view.dart`）
 - 将原本并排的两个按钮 `FpsQualityPopover` + `DisplayScalePopover` 合并为一个清爽的锚定按钮：
-  - **`🖥 显示 | 28 fps · 26 ms ⌄`** → 点击打开 `SessionDisplayMenu`（同时在打开菜单前调用 `_release()` 释放按键）。
+  - **`显示 | 28 fps · 26 ms ⌄`** → 点击打开 `SessionDisplayMenu`（同时在打开菜单前调用 `_release()` 释放按键）。
 - 保留右侧快捷按钮：显示器切换、只读观看、群控同步、传文件、全屏、弹出独立窗口、断开连接。
 - 15 秒分辨率回滚确认条（`_previewBar`）保持不变。
 

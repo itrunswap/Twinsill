@@ -116,6 +116,17 @@ impl DesktopHost {
             controller,
             video_enabled,
         } = incoming;
+        let shell_only = !video_enabled && capabilities.includes(Capabilities::SHELL);
+        if shell_only
+            && (capabilities != Capabilities::SHELL
+                || request_input
+                || can_input
+                || remote.is_none()
+                || token.is_some()
+                || !delivery.is_empty())
+        {
+            return Err(StatusCode::FORBIDDEN.into());
+        }
         let revision = self.file_policy.subscribe();
         let file_policy = revision.borrow().clone();
         let managed = file_policy.is_some();
@@ -125,7 +136,7 @@ impl DesktopHost {
             capabilities
         };
         let deny = |issue| {
-            if video_enabled {
+            if video_enabled || shell_only {
                 match issue {
                     FileSessionIssue::ApprovalTimeout => ApprovalError::ApprovalTimeout,
                     FileSessionIssue::Declined => ApprovalError::UserDeclined,
@@ -234,13 +245,13 @@ impl DesktopHost {
             }
             return Ok((id, access));
         }
-        if !video_enabled && !capabilities.any_files() {
+        if !video_enabled && !shell_only && !capabilities.any_files() {
             return Err(ApprovalError::Files(FileSessionIssue::Disabled));
         }
         // The authenticated offer was checked before this point. Delivery
         // remains manifest-only even on a password-authorized connection.
         let delivery_only = capabilities.includes(Capabilities::FILE_DROP);
-        let file_manager = managed && !video_enabled && !delivery_only;
+        let file_manager = managed && !video_enabled && !delivery_only && !shell_only;
         if file_manager && matches!(file_policy, Some(FilePolicy::Unavailable)) {
             return Err(deny(FileSessionIssue::ShareUnavailable));
         }
@@ -363,6 +374,7 @@ impl DesktopHost {
         if self.persistent
             && !file_manager
             && !delivery_only
+            && !capabilities.includes(Capabilities::SHELL)
             && (trust_devices || trusted_only)
             && let Some(identity) = controller.clone()
         {
@@ -458,7 +470,10 @@ impl DesktopHost {
             event["share"] = json!(files.label());
             event["ask_file_access"] = json!(ask_file_access);
             event["can_remember_files"] = json!(can_remember_files && controller.is_some());
-        } else if !video_enabled && let Some(root) = self.share() {
+        } else if !video_enabled
+            && !shell_only
+            && let Some(root) = self.share()
+        {
             // This label is local only. An empty display path represents all mounts.
             event["share"] = json!(root.display_path(&Default::default()));
         }
@@ -481,7 +496,7 @@ impl DesktopHost {
         if input != Grant::Control {
             accepted = accepted.without(Capabilities::TEXT);
         }
-        if !video_enabled && !accepted.any_files() {
+        if !video_enabled && !accepted.any_files() && accepted != Capabilities::SHELL {
             return Err(deny(FileSessionIssue::Declined));
         }
         let quick_files = if input == Grant::Control {

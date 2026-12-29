@@ -248,7 +248,7 @@ mod tests {
         }
         input.send(REGION, key(true)).unwrap();
         input.send(REGION, key(false)).unwrap();
-        let (lease, result) = worker.write("你好🌍", || Ok(()));
+        let (lease, result) = worker.write("你好\u{1f30d}", || Ok(()));
         assert_eq!(result, Ok(()));
         input.finish_text(lease, 0, Some(REGION), || true).unwrap();
         drop(input);
@@ -257,7 +257,7 @@ mod tests {
             [
                 edge(true),
                 edge(false),
-                Event::Text("你好🌍".into()),
+                Event::Text("你好\u{1f30d}".into()),
                 Event::Input(Input::Move { x: 3, y: 0 }),
                 Event::Input(Input::Move { x: 0, y: 0 }),
                 Event::Input(Input::Button {
@@ -337,7 +337,7 @@ mod tests {
         let mut input = SessionInput::new(Some(Recorder(&mut events)));
         let worker = input.begin_text().unwrap();
         let active = Cell::new(true);
-        let prefix = "🌍".repeat(TEXT_BATCH_CHARS);
+        let prefix = "\u{1f30d}".repeat(TEXT_BATCH_CHARS);
         let (lease, result) = worker.write(&format!("{prefix}后续"), || {
             active
                 .replace(false)

@@ -4,6 +4,8 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../account/account_controller.dart';
+import '../account/device_actions.dart';
 import '../connection/device_id.dart';
 import '../connection/password_policy.dart';
 import '../lan/host_controller.dart';
@@ -36,6 +38,7 @@ enum _DeviceFilter {
 class DevicesPage extends StatefulWidget {
   const DevicesPage({
     super.key,
+    this.account,
     required this.host,
     required this.devices,
     required this.presence,
@@ -54,6 +57,7 @@ class DevicesPage extends StatefulWidget {
   });
 
   final DevicesLayout layout;
+  final AccountController? account;
   final HostController? host;
   final List<RecentDevice> devices;
   final List<DiscoveredLanDevice> discovered;
@@ -113,7 +117,10 @@ class _DevicesPageState extends State<DevicesPage> {
         if (item.endpoint != widget.host?.endpoint) item.target: item,
     };
     final recent = <SessionTarget, _DeviceEntry>{};
-    for (final device in widget.devices) {
+    final account = widget.account;
+    final devices = account?.merge(widget.devices) ?? widget.devices;
+    final local = {for (final d in widget.devices) recentTarget(d)};
+    for (final device in devices) {
       final target = recentTarget(device);
       if (widget.host?.isLocalDevice(device) == true) {
         nearby.remove(target);
@@ -124,7 +131,8 @@ class _DevicesPageState extends State<DevicesPage> {
         () => _DeviceEntry(
           device,
           nearby.remove(target),
-          recorded: true,
+          recorded: local.contains(target),
+          cloud: account?.device(device.origin, device.address),
           live: widget.liveIdentities[target],
         ),
       );
@@ -181,7 +189,7 @@ class _DevicesPageState extends State<DevicesPage> {
         _fileConnected(entry)) {
       return '在线';
     }
-    return switch (widget.presence(entry.device)) {
+    return switch (entry.cloud?.online ?? widget.presence(entry.device)) {
       true => '在线',
       false => '离线',
       _ => '未知',
@@ -341,7 +349,7 @@ class _DevicesPageState extends State<DevicesPage> {
     final recent = <_DeviceEntry>[];
     final mine = <_DeviceEntry>[];
     for (final entry in entries) {
-      if (entry.trusted || entry.nearby != null) {
+      if (entry.cloud != null || entry.trusted || entry.nearby != null) {
         mine.add(entry);
       } else if (entry.recorded) {
         recent.add(entry);
@@ -463,6 +471,7 @@ class _DevicesPageState extends State<DevicesPage> {
       listenable: session ?? const AlwaysStoppedAnimation(null),
       builder: (context, _) => _DeviceListItem(
         name: entry.name,
+        cloud: entry.cloud,
         icon: entry.icon,
         subtitle: entry.display.subtitleCode ?? entry.display.channel,
         online: _status(entry, session) == '在线',
@@ -649,6 +658,7 @@ class _DevicesPageState extends State<DevicesPage> {
                 ),
                 if (entry.trusted)
                   const NdBadge('已信任', tone: NdBadgeTone.green),
+                if (entry.cloud case final cloud?) CloudTags(cloud),
                 ?_sessionBadge(entry, session),
                 if (_fileConnected(entry))
                   const NdBadge('文件已连', tone: NdBadgeTone.blue),
@@ -683,6 +693,8 @@ class _DevicesPageState extends State<DevicesPage> {
             canRequestFiles: !widget.connecting && widget.canRequestFiles,
             onConnect: (mode) => widget.onConnect(device, mode),
           ),
+          if (entry.cloud case final cloud?)
+            CloudActions(widget.account!, cloud),
           _DeviceProperties([
             if (widget.presenceDetail?.call(device) case final detail?)
               _PropertyRow('目录查询', detail),
@@ -795,6 +807,7 @@ final class _DeviceEntry {
   _DeviceEntry(
     this.device,
     this.nearby, {
+    this.cloud,
     required this.recorded,
     LiveDeviceIdentity? live,
   }) : display = DeviceDisplayInfo.resolve(
@@ -808,6 +821,7 @@ final class _DeviceEntry {
   final DeviceDisplayInfo display;
   final DiscoveredLanDevice? nearby;
   final bool recorded;
+  final CloudDevice? cloud;
 
   SessionTarget get target => recentTarget(device);
   bool get trusted => device.identity?.isNotEmpty == true;

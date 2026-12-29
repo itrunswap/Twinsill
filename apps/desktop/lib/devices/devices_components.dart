@@ -87,6 +87,7 @@ class _DeviceAvatar extends StatelessWidget {
 class _DeviceListItem extends StatefulWidget {
   const _DeviceListItem({
     super.key,
+    this.cloud,
     required this.name,
     required this.icon,
     required this.subtitle,
@@ -103,6 +104,7 @@ class _DeviceListItem extends StatefulWidget {
   final NdGlyph icon;
   final String? subtitle;
   final bool online, selected, local, fileConnected;
+  final CloudDevice? cloud;
   final Widget? sessionBadge;
   final VoidCallback onSelect;
   final VoidCallback? onQuickConnect;
@@ -154,6 +156,7 @@ class _DeviceListItemState extends State<_DeviceListItem> {
             ],
           ),
         ),
+        if (widget.cloud case final cloud?) CloudTags(cloud, compact: true),
         if (quick != null)
           SizedBox(width: NdButtonSize.sm.height)
         else if (widget.local)
@@ -393,6 +396,7 @@ class _WorkbenchDevice extends StatelessWidget {
         ].join(' · '),
         badges: [
           NdBadge(status, tone: tone),
+          if (entry.cloud case final cloud?) CloudTags(cloud),
           if (entry.device.group.isNotEmpty) NdBadge(entry.device.group),
           if (entry.trusted) const NdBadge('已信任', tone: NdBadgeTone.green),
           ?sessionBadge,
@@ -443,7 +447,14 @@ class _WorkbenchDevice extends StatelessWidget {
               color: p.bgCard.withValues(alpha: .84),
               borderRadius: BorderRadius.circular(NdRadius.sm),
             ),
-            child: NdDeviceActivation.shortcut(_more()),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (entry.cloud case final cloud?)
+                  CloudTags(cloud, compact: true),
+                NdDeviceActivation.shortcut(_more()),
+              ],
+            ),
           ),
         ),
         actions: _shortcuts(

@@ -18,7 +18,7 @@ use futures_util::{
 };
 use nexdesk_files::{
     Conflict, Entry, EntryKind, FileError, FileReply, FileRequest, Incoming, MAX_DIRECTORY_ENTRIES,
-    MAX_ITEMS, MAX_TRANSFER_TASKS, Opened, Outgoing, Page, RelativePath, Root, Stamp, TransferMode,
+    MAX_ITEMS, MAX_TRANSFER_TASKS, Opened, Outgoing, Page, RelativePath, Root, Stamp,
 };
 use nexdesk_session::collaboration::Capabilities;
 use nexdesk_store::{Store, TransferHistoryRecord};
@@ -40,16 +40,10 @@ const RECONNECT: Duration = Duration::from_secs(22);
 pub(crate) const METADATA_REQUEST: Duration = Duration::from_secs(15);
 const TRANSFER_REQUEST: Duration = Duration::from_secs(120);
 const MAX_PORTS: usize = 16;
-pub(crate) const PIPELINE_DEPTH: usize = 16;
-pub(crate) fn window(mode: TransferMode) -> usize {
-    match mode {
-        TransferMode::Legacy => PIPELINE_DEPTH,
-        TransferMode::NativeV3 => 64.min(8 * 1024 * 1024 / nexdesk_core::NATIVE_FILE_PACKET_LIMIT),
-    }
-}
+pub(crate) use nexdesk_session::rpc::{PIPELINE_DEPTH, window};
 
 #[cfg(test)]
-use nexdesk_files::BLOCK;
+use nexdesk_files::{BLOCK, TransferMode};
 
 type Ports = Mutex<Vec<(i64, Post)>>;
 static DOWNLOAD_PORTS: Ports = Mutex::new(Vec::new());

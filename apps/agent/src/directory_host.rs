@@ -151,7 +151,8 @@ pub(crate) async fn run(
             },
             result = async {
                 crate::desktop_host::events::ready().await;
-                connect(&host, &mut registration).await
+                let proxy=tokio::task::spawn_blocking(|| Store::shared()?.directory_proxy()).await??;
+                connect(&host, &mut registration,proxy).await
             } => result,
         };
         let status = match outcome {
@@ -247,12 +248,79 @@ fn registration_reply(
     Ok(RegistrationReply::Exit(reason))
 }
 
-async fn connect(host: &Arc<Host>, registration: &mut ReceiverRegistration) -> Result<LinkExit> {
+fn os_version() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+        release
+            .lines()
+            .find_map(|line| line.strip_prefix("PRETTY_NAME="))
+            .unwrap_or_default()
+            .trim_matches('"')
+            .to_owned()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        use std::process::Command;
+        #[cfg(windows)]
+        let output = {
+            use std::os::windows::process::CommandExt;
+            let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+            Command::new(std::path::PathBuf::from(root).join(r"System32\cmd.exe"))
+                .creation_flags(0x08000000)
+                .args(["/d", "/c", "ver"])
+                .output()
+        };
+        #[cfg(target_os = "macos")]
+        let output = Command::new("/usr/bin/sw_vers")
+            .arg("-productVersion")
+            .output();
+        output
+            .ok()
+            .filter(|r| r.status.success())
+            .map(|r| String::from_utf8_lossy(&r.stdout).trim().to_owned())
+            .unwrap_or_default()
+    }
+}
+
+fn host_metadata(hostname: &str, version: &str) -> Option<String> {
+    let clean = |s: &str| {
+        s.chars()
+            .filter(|c| !c.is_control())
+            .take(96)
+            .collect::<String>()
+    };
+    let bytes = serde_json::to_vec(&json!({
+        "hostname": clean(hostname),
+        "os_family": nexdesk_platform::system_name(),
+        "os_version": clean(version),
+        "app_version": env!("CARGO_PKG_VERSION"),
+    }))
+    .ok()?;
+    (bytes.len() <= 1024).then(|| URL_SAFE_NO_PAD.encode(bytes))
+}
+
+async fn connect(
+    host: &Arc<Host>,
+    registration: &mut ReceiverRegistration,
+    proxy: Option<nexdesk_directory::DirectoryProxy>,
+) -> Result<LinkExit> {
     let origin = &registration.origin;
     let config = WebSocketConfig::default()
         .max_message_size(Some(SOCKET_LIMIT))
         .max_frame_size(Some(SOCKET_LIMIT));
     let mut request = origin.websocket().into_client_request()?;
+    static META: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    if let Some(meta) = META.get_or_init(|| {
+        host_metadata(
+            nexdesk_platform::host_name().unwrap_or_default(),
+            &os_version(),
+        )
+    }) {
+        request
+            .headers_mut()
+            .insert("x-nexdesk-host-meta", meta.parse()?);
+    }
     request
         .headers_mut()
         .insert(PAIRING_HEADER, SCOPED_PAIRING_VERSION.to_string().parse()?);
@@ -260,7 +328,6 @@ async fn connect(host: &Arc<Host>, registration: &mut ReceiverRegistration) -> R
         .headers_mut()
         .insert(ENROLLMENT_HEADER, ENROLLMENT_VERSION.parse()?);
     let upgrade = timeout(Duration::from_secs(10), async {
-        let proxy = tokio::task::spawn_blocking(|| Store::shared()?.directory_proxy()).await??;
         if let Some(proxy) = proxy {
             let stream = proxy.tunnel(origin).await?;
             stream.set_nodelay(true)?;
@@ -478,6 +545,23 @@ fn reply(call: u64, status: StatusCode, body: Value) -> FromHost {
         status: status.as_u16(),
         body,
     }
+}
+
+#[test]
+fn host_metadata_is_bounded_and_printable() {
+    let encoded = host_metadata(&"a\n\r\0树".repeat(300), &"版\t本".repeat(200)).unwrap();
+    let bytes = URL_SAFE_NO_PAD.decode(encoded).unwrap();
+    assert!(bytes.len() <= 1024);
+    let fields: Value = serde_json::from_slice(&bytes).unwrap();
+    for field in fields.as_object().unwrap().values() {
+        assert!(!field.as_str().unwrap().chars().any(char::is_control));
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn test_receiver(host: Arc<Host>, origin: ServerOrigin) {
+    let mut registration = ReceiverRegistration::new(origin, None, || None);
+    connect(&host, &mut registration, None).await.unwrap();
 }
 
 #[cfg(test)]

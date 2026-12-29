@@ -1,3 +1,5 @@
+import { File, Folder as FolderIcon, FolderPlus, Upload } from "lucide-react";
+import { Queue, sizeLabel } from "./file-queue";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ChangeEvent, DragEvent } from "react";
 import { embeddedClient, saveOnDevice } from "./mobile-save";
@@ -50,6 +52,25 @@ function permittedName(name: string): string {
   return name;
 }
 
+async function makeDirectory(
+  session: RemoteSession,
+  parent: string[],
+  name: string,
+  signal: AbortSignal,
+) {
+  const { value } = await session.files.request<{ name: string | null }>(
+    {
+      kind: "directory",
+      id: ++serial,
+      path: [...parent, name],
+      conflict: "keep_both",
+    },
+    undefined,
+    signal,
+  );
+  if (!value.name) throw new Error("远端目录未创建。");
+  return [...parent, permittedName(value.name)];
+}
 async function uploadFolder(
   session: RemoteSession,
   pendingCancels: Set<number>,
@@ -65,18 +86,7 @@ async function uploadFolder(
     if (++items > itemLimit || parent.length >= 32)
       throw new Error("目录深度或文件数超过单次传输上限。");
     const name = permittedName(folder.name);
-    const { value } = await session.files.request<{ name: string | null }>(
-      {
-        kind: "directory",
-        id: ++serial,
-        path: [...parent, name],
-        conflict: "keep_both",
-      },
-      undefined,
-      signal,
-    );
-    if (!value.name) throw new Error("远端目录未创建。");
-    const path = [...parent, permittedName(value.name)];
+    const path = await makeDirectory(session, parent, name, signal);
     for await (const entry of folder.values()) {
       signal.throwIfAborted();
       if (entry.kind === "directory") {
@@ -627,6 +637,7 @@ function Delivery({
   pendingCancels: Set<number>;
 }) {
   const [message, setMessage] = useState("正在连接对方接收文件夹…");
+  const [fraction, progress] = useState<number>();
   const [running, setRunning] = useState(false);
   const [retry, setRetry] = useState(0);
   const [retryable, setRetryable] = useState(false);
@@ -670,6 +681,7 @@ function Delivery({
             batch.entries.length +
             " · " +
             item.file.name;
+          if (active) progress(undefined);
           show(label + " · 正在校验");
           await pushFile(
             session,
@@ -677,8 +689,10 @@ function Delivery({
             [item.file.name],
             item.file,
             signal,
-            (done) =>
-              show(label + " · " + done + " / " + item.file.size + " B"),
+            (done) => {
+              if (active) progress(done / Math.max(1, item.file.size));
+              show(label + " · " + done + " / " + item.file.size + " B");
+            },
             item.id,
           );
           batch.completed++;
@@ -715,6 +729,7 @@ function Delivery({
   return (
     <section className="settings delivery">
       <h3>发送到对方接收文件夹</h3>
+      {running && <progress aria-label="投送进度" value={fraction} max={1} />}
       <div className="bar">
         <output role="status">{message}</output>
         {running ? (
@@ -737,6 +752,7 @@ function Delivery({
 }
 
 export function FileContent({
+  standalone = false,
   session,
   pendingCancels,
   batch,
@@ -744,6 +760,7 @@ export function FileContent({
   session: RemoteSession;
   pendingCancels: Set<number>;
   batch?: DeliveryBatch;
+  standalone?: boolean;
 }) {
   const [ready, setReady] = useState<RemoteSession>();
   useEffect(() => session.files.onOpen(() => setReady(session)), [session]);
@@ -751,27 +768,50 @@ export function FileContent({
     return <output role="status">正在打开文件连接…</output>;
   if (session.purpose.kind === "deliver" && batch)
     return (
-      <Delivery
-        session={session}
-        pendingCancels={pendingCancels}
-        batch={batch}
-      />
+      <>
+        {standalone && (
+          <section className="settings">
+            <h3>本次投送 · {batch.entries.length} 个文件</h3>
+            <Queue files={batch.entries.map((item) => item.file)} />
+          </section>
+        )}
+        <Delivery
+          session={session}
+          pendingCancels={pendingCancels}
+          batch={batch}
+        />
+      </>
     );
   if (
     session.purpose.kind === "browse" &&
     session.capabilities & Capability.FileRead
   )
-    return <Files session={session} pendingCancels={pendingCancels} />;
+    return (
+      <Files
+        standalone={standalone}
+        session={session}
+        pendingCancels={pendingCancels}
+      />
+    );
   return <output role="status">这次连接没有获得文件权限。</output>;
 }
 
 export function Files({
+  standalone = false,
   session,
   pendingCancels,
 }: {
   session: RemoteSession;
   pendingCancels: Set<number>;
+  standalone?: boolean;
 }) {
+  const [queue, setQueue] = useState<File[]>([]);
+  const [folder, setFolder] = useState<string>();
+  const [fraction, progress] = useState<number>();
+  function report(name: string, done: number, total: number) {
+    progress(done / Math.max(1, total));
+    setMessage(name + " · " + done + " / " + total + " B");
+  }
   const read = Boolean(session.capabilities & Capability.FileRead);
   const write = Boolean(session.capabilities & Capability.FileWrite);
   const [location, setLocation] = useState<{
@@ -844,6 +884,8 @@ export function Files({
   );
 
   useEffect(() => {
+    setQueue([]);
+    setFolder(undefined);
     setPage(null);
     setLocation(undefined);
     setLocal([]);
@@ -900,6 +942,7 @@ export function Files({
     const controller = new AbortController();
     task.current = controller;
     setPending(true);
+    progress(undefined);
     setMessage("");
     try {
       const result = await operation(controller.signal);
@@ -949,7 +992,7 @@ export function Files({
     });
   };
 
-  const upload = (files: File[]) => {
+  const upload = (files: File[], queued = false) => {
     if (!write || files.length === 0) return;
     startUpload(async (signal, saved) => {
       for (const file of files) {
@@ -961,9 +1004,10 @@ export function Files({
           [...path, name],
           file,
           signal,
-          (count) => setMessage(`${name} · ${count} / ${file.size} B`),
+          (count) => report(name, count, file.size),
         );
         saved();
+        if (queued) setQueue((items) => items.slice(1));
       }
     });
   };
@@ -981,7 +1025,7 @@ export function Files({
         [...path, name],
         handle,
         signal,
-        (bytes, total) => setMessage(`${name} · ${bytes} / ${total} B`),
+        (bytes, total) => report(name, bytes, total),
       );
       if (result.kind === "saved") return "文件已保存，SHA-256 已校验。";
       signal.throwIfAborted();
@@ -1003,7 +1047,7 @@ export function Files({
         path,
         signal,
         saved,
-        (name, done, total) => setMessage(`${name} · ${done} / ${total} B`),
+        report,
       ),
     );
   };
@@ -1018,7 +1062,7 @@ export function Files({
           [...path, entry.name],
           folder,
           signal,
-          (name, done, total) => setMessage(`${name} · ${done} / ${total} B`),
+          report,
         );
       if (canceled)
         return savedFiles
@@ -1048,20 +1092,40 @@ export function Files({
       setMessage("拖入文件夹暂不可用，请选择本机目录或分批上传文件。");
       return;
     }
-    if (write && !blocked) upload(Array.from(event.dataTransfer.files));
+    if (write && !blocked) {
+      const files = Array.from(event.dataTransfer.files);
+      if (standalone) setQueue((prev) => [...prev, ...files]);
+      else upload(files);
+    }
   }
 
   return (
     <div
-      className="files"
+      className={standalone ? "files split-files" : "files"}
       onDragOver={(event) => event.preventDefault()}
       onDrop={drop}
     >
-      {write && (
+      {(write || standalone) && (
         <section>
-          <h3>本机文件</h3>
+          <h3>{standalone ? "本地待发送 · " + queue.length : "本机文件"}</h3>
+          {standalone &&
+            (write ? (
+              <>
+                <Queue files={queue} choose={setQueue} disabled={blocked} />
+                <button
+                  className="primary wide"
+                  disabled={blocked || !queue.length}
+                  onClick={() => upload(queue, true)}
+                >
+                  <Upload />
+                  上传至当前目录
+                </button>
+              </>
+            ) : (
+              <p>当前为只读连接。请重新连接并申请读写权限后上传。</p>
+            ))}
           <div className="bar">
-            {write && (
+            {write && !standalone && (
               <label>
                 选文件上传{" "}
                 <input
@@ -1137,6 +1201,88 @@ export function Files({
       )}
       <section aria-busy={navigating}>
         <h3>远端共享目录</h3>
+        {standalone && (
+          <>
+            <nav aria-label="远端路径" className="crumbs">
+              {["根目录", ...path].map((name, index) => (
+                <button
+                  key={index}
+                  className="plain"
+                  disabled={pending}
+                  onClick={() => void list(path.slice(0, index))}
+                >
+                  {index > 0 && "/ "}
+                  {name}
+                </button>
+              ))}
+            </nav>
+            <details className="tree" open>
+              <summary>目录树</summary>
+              {[
+                ...["共享目录", ...path].map((name, i) => ({
+                  name,
+                  target: path.slice(0, i),
+                })),
+                ...(page?.entries ?? [])
+                  .filter((entry) => entry.kind === "directory")
+                  .map(({ name }) => ({ name, target: [...path, name] })),
+              ].map(({ name, target }) => (
+                <button
+                  key={JSON.stringify(target)}
+                  className="plain"
+                  disabled={pending}
+                  style={{
+                    paddingInlineStart: 12 + Math.min(7, target.length) * 16,
+                  }}
+                  onClick={() => void list(target)}
+                >
+                  <FolderIcon />
+                  {name}
+                </button>
+              ))}
+            </details>
+            {write &&
+              (folder === undefined ? (
+                <button disabled={blocked} onClick={() => setFolder("")}>
+                  <FolderPlus />
+                  新建文件夹
+                </button>
+              ) : (
+                <form
+                  className="bar"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    startUpload(async (signal) => {
+                      await makeDirectory(
+                        session,
+                        path,
+                        permittedName(folder),
+                        signal,
+                      );
+                      setFolder(undefined);
+                    });
+                  }}
+                >
+                  <input
+                    value={folder}
+                    required
+                    disabled={blocked}
+                    onChange={(e) => setFolder(e.target.value)}
+                    aria-label="文件夹名称"
+                    placeholder="文件夹名称"
+                  />
+                  <button disabled={blocked}>创建</button>
+                  <button
+                    type="button"
+                    disabled={blocked}
+                    onClick={() => setFolder(undefined)}
+                  >
+                    取消
+                  </button>
+                </form>
+              ))}
+          </>
+        )}
         <div className="bar">
           <button
             disabled={pending || path.length === 0}
@@ -1147,7 +1293,9 @@ export function Files({
           <button disabled={pending} onClick={() => void list(path)}>
             刷新
           </button>
-          <span>{path.length === 0 ? "/" : path.join(" / ")}</span>
+          {!standalone && (
+            <span>{path.length === 0 ? "/" : path.join(" / ")}</span>
+          )}
         </div>
         {!pickers.showDirectoryPicker && (
           <small>可逐个下载文件，当前环境暂不支持保存整个文件夹。</small>
@@ -1173,9 +1321,19 @@ export function Files({
             )}
           </p>
         )}
+        {standalone && !navigating && page?.entries.length === 0 && (
+          <p>当前目录为空</p>
+        )}
         {page?.entries.map((entry) => (
           <div className="entry" key={entry.name}>
-            <span>{entry.name}</span>
+            <span>
+              {standalone &&
+                (entry.kind === "directory" ? <FolderIcon /> : <File />)}
+              {entry.name}
+              {standalone && entry.kind === "file" && (
+                <small>{sizeLabel(entry.size)}</small>
+              )}
+            </span>
             {entry.kind === "directory" ? (
               <div className="bar">
                 <button
@@ -1209,6 +1367,9 @@ export function Files({
         )}
       </section>
       <div className="file-status bar">
+        {pending && (
+          <progress value={fraction} max={1} aria-label="文件传输进度" />
+        )}
         <output role="status">
           {navigating ? "正在读取远端目录…" : message}
         </output>

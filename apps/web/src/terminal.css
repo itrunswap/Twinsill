@@ -1,0 +1,188 @@
+.terminal-page {
+  height: 100vh;
+  height: 100dvh;
+  padding-top: env(safe-area-inset-top);
+  background: var(--panel);
+}
+.terminal-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+  border-radius: inherit;
+  container-type: inline-size;
+  background: var(--panel);
+}
+.terminal-bar,
+.terminal-id,
+.terminal-actions,
+.terminal-state {
+  display: flex;
+  align-items: center;
+}
+.terminal-bar {
+  justify-content: space-between;
+  padding: 11px max(16px, env(safe-area-inset-right)) 11px
+    max(16px, env(safe-area-inset-left));
+  gap: 10px;
+  border-bottom: 1px solid var(--edge);
+}
+.terminal-id {
+  gap: 12px;
+  min-width: 0;
+  white-space: nowrap;
+}
+.terminal-id > svg {
+  color: var(--accent);
+  width: 22px;
+  height: 22px;
+}
+.terminal-id strong {
+  font-size: 15px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.terminal-state {
+  font-size: 12px;
+  gap: 7px;
+  color: var(--muted);
+}
+.terminal-id small {
+  font-variant-numeric: tabular-nums;
+}
+.terminal-actions {
+  gap: 6px;
+}
+.terminal-actions button,
+.terminal-actions select {
+  font-size: 13px;
+  min-height: 34px;
+  height: 34px;
+  padding: 4px 8px;
+}
+.terminal-actions .square {
+  width: 34px;
+}
+.terminal-actions .terminal-exit {
+  color: var(--danger);
+  margin-left: 4px;
+}
+.terminal-body {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+  background: white;
+  padding: 14px max(8px, env(safe-area-inset-right))
+    max(8px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+}
+:root[data-theme="obsidian"] .terminal-body {
+  background: var(--canvas);
+}
+.terminal-screen {
+  height: 100%;
+}
+.terminal-screen .xterm-viewport {
+  background-color: transparent;
+}
+.terminal-screen .xterm-helper-textarea:focus {
+  outline: none;
+}
+.terminal-message {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: safe center;
+  overflow: auto;
+  padding: 20px;
+  gap: 13px;
+  background: var(--canvas);
+  text-align: center;
+}
+.terminal-message h2 {
+  max-width: 32em;
+  overflow-wrap: anywhere;
+}
+.terminal-message p {
+  font-size: 13px;
+}
+.terminal-message .row {
+  margin-top: 8px;
+}
+.terminal-hint {
+  position: absolute;
+  bottom: 12px;
+  right: 12px;
+  max-width: calc(100% - 24px);
+  padding: 8px 14px;
+  color: var(--ink);
+  background: var(--field);
+  border: 1px solid var(--edge);
+  border-radius: 9px;
+  font-size: 13px;
+}
+.terminal-keys {
+  display: none;
+  gap: 4px;
+  padding: 6px max(6px, env(safe-area-inset-right))
+    max(6px, env(safe-area-inset-bottom)) max(6px, env(safe-area-inset-left));
+  border-top: 1px solid var(--edge);
+}
+.terminal-keys button {
+  flex: 1;
+  min-width: 0;
+  padding: 3px;
+  font-size: 13px;
+  background: var(--field);
+  touch-action: manipulation;
+}
+.mobile-client .terminal-keys {
+  display: flex;
+}
+@container (max-width: 730px) {
+  .terminal-bar {
+    flex-wrap: wrap;
+    padding: 9px 12px;
+    gap: 8px;
+  }
+  .terminal-id {
+    width: 100%;
+    gap: 9px;
+  }
+  .terminal-id small {
+    margin-left: auto;
+  }
+  .terminal-actions {
+    width: 100%;
+  }
+  .terminal-actions .terminal-exit {
+    margin-left: auto;
+  }
+}
+@container (max-width: 520px) {
+  .terminal-keys {
+    display: flex;
+  }
+  .terminal-body {
+    padding: 9px 3px 9px 9px;
+  }
+  .terminal-id small {
+    font-size: 11px;
+  }
+  .terminal-id strong {
+    font-size: 13px;
+  }
+}
+@container (max-width: 358px) {
+  .terminal-exit span {
+    display: none;
+  }
+  .terminal-actions {
+    gap: 3px;
+  }
+  .terminal-keys button {
+    font-size: 11px;
+  }
+}

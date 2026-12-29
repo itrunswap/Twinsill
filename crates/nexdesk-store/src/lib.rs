@@ -1,6 +1,7 @@
 //! SQLite metadata and authenticated encryption for local credentials.
 #![forbid(unsafe_code)]
 
+mod account;
 mod directory;
 mod host_authentication;
 mod preferences;
@@ -8,6 +9,7 @@ mod transfer_history;
 mod trusted;
 mod vault;
 mod workspace;
+pub use account::{AccountSession, directory_key};
 pub use directory::RecentDirectory;
 pub use host_authentication::{HostAuthentication, PasswordMode};
 pub use nexdesk_files::FileAccessScope;
@@ -46,7 +48,7 @@ use zeroize::Zeroizing;
 const HOST_ACCOUNT: &str = "local-host-v2";
 const DIRECTORY_HOST_ACCOUNT: &str = "local-id-host-v1";
 const PROFILE_VERSION: u8 = 1;
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 // Keep successive connections to a profile ordered even when no Store is open
 // between callbacks. In-memory databases each get their own order book.
@@ -985,6 +987,9 @@ impl Store {
              CREATE TABLE IF NOT EXISTS id_host_preferences (
                 id INTEGER PRIMARY KEY CHECK (id=1), origin TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS cli_preferences (
+                id INTEGER PRIMARY KEY CHECK (id=1), origin TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS id_recent (
                 origin TEXT NOT NULL, device TEXT NOT NULL, label TEXT NOT NULL,
                 identity TEXT NOT NULL, remembered INTEGER NOT NULL, connected_at INTEGER NOT NULL,
@@ -1626,29 +1631,38 @@ impl Store {
 }
 
 pub fn local_host() -> Result<(AccessCode, HostPairing), StoreError> {
-    host_credential(HOST_ACCOUNT)
+    host_credential(&Store::open()?, HOST_ACCOUNT)
 }
 
 pub fn directory_host() -> Result<(AccessCode, HostPairing), StoreError> {
-    host_credential(DIRECTORY_HOST_ACCOUNT)
+    Store::open()?.directory_host()
 }
 
-fn host_credential(account: &str) -> Result<(AccessCode, HostPairing), StoreError> {
-    let store = Store::open()?;
+impl Store {
+    pub fn directory_host(&self) -> Result<(AccessCode, HostPairing), StoreError> {
+        host_credential(self, DIRECTORY_HOST_ACCOUNT)
+    }
+}
+
+fn host_credential(store: &Store, account: &str) -> Result<(AccessCode, HostPairing), StoreError> {
     let vault = store.lock_credentials()?;
     if let Some(bytes) = vault.read_secret(account)? {
-        let (version, payload) = bytes.split_first().ok_or(StoreError::Invalid)?;
-        if *version != PROFILE_VERSION || payload.len() <= 6 {
-            return Err(StoreError::Invalid);
-        }
-        let (code, setup) = payload.split_at(6);
-        let code = AccessCode::parse(code)?;
-        let pairing = HostPairing::from_setup(&code, setup)?;
-        return Ok((code, pairing));
+        return decode_host(&bytes);
     }
     let code = AccessCode::generate()?;
     let pairing = HostPairing::enroll(&code)?;
     save_host_credential(&vault, account, &code, &pairing)?;
+    Ok((code, pairing))
+}
+
+fn decode_host(bytes: &[u8]) -> Result<(AccessCode, HostPairing), StoreError> {
+    let (version, payload) = bytes.split_first().ok_or(StoreError::Invalid)?;
+    if *version != PROFILE_VERSION || payload.len() <= 6 {
+        return Err(StoreError::Invalid);
+    }
+    let (code, setup) = payload.split_at(6);
+    let code = AccessCode::parse(code)?;
+    let pairing = HostPairing::from_setup(&code, setup)?;
     Ok((code, pairing))
 }
 

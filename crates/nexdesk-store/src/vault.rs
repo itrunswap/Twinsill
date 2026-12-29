@@ -92,6 +92,20 @@ impl<'a> LockedVault<'a> {
         &self,
         account: &str,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+        let secret = self.read_encrypted(account)?;
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        if secret.is_none() && matches!(self.store.vault.storage, KeyStorage::Keyring) {
+            return self.migrate_legacy_secret(account);
+        }
+        Ok(secret)
+    }
+
+    // New account namespaces never had legacy system keyring entries. A
+    // signed-out status check must not prompt to unlock the system keyring.
+    pub(super) fn read_encrypted(
+        &self,
+        account: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
         check_account(account)?;
         let service = &self.store.vault.service;
         let encrypted: Option<(Vec<u8>, Vec<u8>)> = self
@@ -115,10 +129,6 @@ impl<'a> LockedVault<'a> {
             bytes.truncate(length);
             return Ok(Some(bytes));
         }
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
-        if matches!(self.store.vault.storage, KeyStorage::Keyring) {
-            return self.migrate_legacy_secret(account);
-        }
         Ok(None)
     }
 
@@ -127,7 +137,10 @@ impl<'a> LockedVault<'a> {
         let service = &self.store.vault.service;
         let mut nonce = [0; aead::NONCE_LEN];
         fill_random(&mut nonce)?;
-        let mut bytes = Zeroizing::new(secret.to_vec());
+        let mut bytes = Zeroizing::new(Vec::with_capacity(
+            secret.len() + aead::AES_256_GCM.tag_len(),
+        ));
+        bytes.extend_from_slice(secret);
         self.cipher()?
             .seal_in_place_append_tag(
                 Nonce::assume_unique_for_key(nonce),

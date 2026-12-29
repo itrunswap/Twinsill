@@ -52,8 +52,8 @@ def flutter():
         yield label, "", license_files(directory)
 
 
-def npm():
-    root = ROOT / "apps/web"
+def npm(app="web"):
+    root = ROOT / "apps" / app
     lock = json.loads((root / "package-lock.json").read_text(encoding="utf-8"))
     for path, package in lock["packages"].items():
         if not path or package.get("dev"):
@@ -69,9 +69,10 @@ def main():
     parser.add_argument("--rust-target")
     parser.add_argument("--flutter", action="store_true")
     parser.add_argument("--web", action="store_true")
+    parser.add_argument("--ops-web", action="store_true")
     parser.add_argument("--extra", action="append", nargs=2, default=[], metavar=("COMPONENT", "FILE"))
     args = parser.parse_args()
-    if not (args.rust_target or args.flutter or args.web or args.extra):
+    if not (args.rust_target or args.flutter or args.web or args.ops_web or args.extra):
         parser.error("choose at least one input to collect")
     try:
         notices = []
@@ -79,8 +80,10 @@ def main():
             notices.extend(cargo(args.rust_target))
         if args.flutter:
             notices.extend(flutter())
-        if args.web:
-            notices.extend(npm())
+        for app, enabled in (("web", args.web), ("ops-web", args.ops_web)):
+            if enabled:
+                notices.extend((f"{label} ({app})", license_id, paths)
+                               for label, license_id, paths in npm(app))
         for label, path in args.extra:
             notices.append((label, "", [Path(path)]))
         with args.output.open("x", encoding="utf-8", newline="\n") as output:

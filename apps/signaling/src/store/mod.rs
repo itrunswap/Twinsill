@@ -1,8 +1,15 @@
+mod accounts;
+mod devices;
+mod migrations;
+mod ops;
+#[cfg(test)]
+mod transaction_tests;
+mod users;
+
 use std::{
     collections::HashMap,
     error::Error,
     io,
-    net::IpAddr,
     path::Path,
     sync::{
         Mutex, RwLock,
@@ -12,9 +19,20 @@ use std::{
 };
 
 use super::HEARTBEAT;
-use nexdesk_core::{DeviceId, rate_limit_key};
-use ring::rand::{SecureRandom, SystemRandom};
-use rusqlite::{Connection, OptionalExtension, params};
+use crate::api::{Api, Fault};
+pub(crate) use accounts::{
+    ACCESS_SECONDS, Client, NewAccount, Principal, REFRESH_SECONDS, Session, Wrapped,
+};
+pub(crate) use devices::HostMeta;
+pub(crate) use ops::{Admin, Filter, Invite, Plan};
+use serde_json::Value;
+use std::sync::Arc;
+use tokio::sync::Semaphore;
+pub(crate) use users::{BindProof, Binding, VaultItem};
+
+use nexdesk_core::DeviceId;
+
+use rusqlite::Connection;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -23,6 +41,8 @@ const NEW_DEVICES_PER_HOUR: u32 = 10;
 pub(crate) struct Registry {
     database: Mutex<Connection>,
     cache: RwLock<DeviceCache>,
+    pub max_devices: u32,
+    slots: Arc<Semaphore>,
     refresh_failures: AtomicU64,
 }
 
@@ -32,19 +52,30 @@ struct DeviceCache {
     checked_at: SystemTime,
     // Keep active IDs too so a revoked row pruned between polls stays denied.
     revoked: HashMap<DeviceId, bool>,
+    owners: HashMap<DeviceId, String>,
 }
 
 impl DeviceCache {
     fn load(database: &Connection, version: i64) -> Result<Self> {
-        let mut statement = database.prepare("SELECT id, revoked FROM device")?;
+        let mut statement = database.prepare(
+            "SELECT d.id, d.revoked OR COALESCE(u.status='banned',0), b.user_id
+             FROM device d LEFT JOIN user_device_bindings b ON b.device_id=d.id
+             LEFT JOIN users u ON u.id=b.user_id",
+        )?;
         let mut rows = statement.query([])?;
         let mut revoked = HashMap::new();
+        let mut owners = HashMap::new();
         while let Some(row) = rows.next()? {
-            revoked.insert(row.get::<_, String>(0)?.parse()?, row.get(1)?);
+            let id: DeviceId = row.get::<_, String>(0)?.parse()?;
+            if let Some(owner) = row.get(2)? {
+                owners.insert(id.clone(), owner);
+            }
+            revoked.insert(id, row.get(1)?);
         }
         Ok(Self {
             version,
             revoked,
+            owners,
             checked: Instant::now(),
             checked_at: SystemTime::now(),
         })
@@ -75,127 +106,15 @@ impl Registry {
     pub fn open(path: &Path) -> Result<Self> {
         let mut database = Connection::open(path)?;
         database.busy_timeout(std::time::Duration::from_secs(4))?;
-        database.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             CREATE TABLE IF NOT EXISTS device (
-                id TEXT PRIMARY KEY,
-                registration_key TEXT NOT NULL UNIQUE,
-                fingerprint TEXT NOT NULL,
-                revoked INTEGER NOT NULL DEFAULT 0
-             );
-             CREATE TABLE IF NOT EXISTS enrollment_log (
-                source TEXT NOT NULL,
-                created_at INTEGER NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS enrollment_source ON enrollment_log(source, created_at);
-             CREATE INDEX IF NOT EXISTS enrollment_time ON enrollment_log(created_at);",
-        )?;
-        let transaction =
-            database.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if !transaction.column_exists(None, "device", "revoked_at")? {
-            // Existing revocations have no reliable date. Start their retention period now.
-            transaction.execute_batch(
-                "ALTER TABLE device ADD COLUMN revoked_at INTEGER;
-                 UPDATE device SET revoked_at=unixepoch() WHERE revoked != 0;",
-            )?;
-        }
-        transaction.commit()?;
+        migrations::apply(&mut database)?;
         let cache = DeviceCache::load(&database, DeviceCache::version(&database)?)?;
         Ok(Self {
             database: Mutex::new(database),
             cache: RwLock::new(cache),
+            slots: Arc::new(Semaphore::new(64)),
+            max_devices: 10_000,
             refresh_failures: AtomicU64::new(0),
         })
-    }
-
-    pub fn register(
-        &self,
-        key: &str,
-        identity: &str,
-        can_enroll: bool,
-        source: IpAddr,
-    ) -> Result<Enrollment> {
-        let mut database = self
-            .database
-            .lock()
-            .map_err(|_| io::Error::other("registry unavailable"))?;
-        let transaction =
-            database.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let saved = transaction
-            .query_row(
-                "SELECT id, fingerprint, revoked FROM device WHERE registration_key = ?1",
-                [key],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, bool>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-        if let Some((device, fingerprint, revoked)) = saved {
-            return if fingerprint == identity && !revoked {
-                self.mark_registered(device.parse()?)
-            } else {
-                Ok(Enrollment::Denied)
-            };
-        }
-        let size: u32 =
-            transaction.query_row("SELECT COUNT(*) FROM device", [], |row| row.get(0))?;
-        if size >= 10_000 {
-            return Ok(Enrollment::Limited);
-        }
-        // Charge only new identities, atomically with insertion, even across restarts.
-        let source = rate_limit_key(source).to_string();
-        // Return the quota even on the keyless retry after a lost reply.
-        // Do not request a new one-shot key until a slot is available.
-        let recent: u32 = transaction.query_row(
-            "SELECT COUNT(*) FROM enrollment_log WHERE source=?1 AND created_at > unixepoch()-3600",
-            [&source],
-            |row| row.get(0),
-        )?;
-        if recent >= NEW_DEVICES_PER_HOUR {
-            return Ok(Enrollment::Limited);
-        }
-        if !can_enroll {
-            return Ok(Enrollment::KeyRequired);
-        }
-        transaction.execute(
-            "DELETE FROM enrollment_log WHERE created_at <= unixepoch()-3600",
-            [],
-        )?;
-        let random = SystemRandom::new();
-        for _ in 0..16 {
-            let mut bytes = [0; 8];
-            random
-                .fill(&mut bytes)
-                .map_err(|_| io::Error::other("randomness unavailable"))?;
-            let id = format!("{:09}", u64::from_le_bytes(bytes) % 1_000_000_000);
-            let inserted = transaction.execute(
-                "INSERT INTO device (id, registration_key, fingerprint) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(id) DO NOTHING",
-                params![id, key, identity],
-            )?;
-            if inserted == 1 {
-                transaction.execute(
-                    "INSERT INTO enrollment_log(source, created_at) VALUES (?1, unixepoch())",
-                    [&source],
-                )?;
-                transaction.commit()?;
-                return self.mark_registered(id.parse()?);
-            }
-        }
-        Err(io::Error::other("failed to allocate a device ID").into())
-    }
-
-    fn mark_registered(&self, device: DeviceId) -> Result<Enrollment> {
-        self.cache
-            .write()
-            .map_err(|_| io::Error::other("cache unavailable"))?
-            .revoked
-            .insert(device.clone(), false);
-        Ok(Enrollment::Registered(device))
     }
 
     pub fn ready(&self) -> bool {
@@ -287,38 +206,6 @@ impl Registry {
         Ok(())
     }
 
-    pub fn revoke(&self, device: &DeviceId) -> Result<bool> {
-        let database = self
-            .database
-            .lock()
-            .map_err(|_| io::Error::other("registry unavailable"))?;
-        let changed = database.execute(
-            "UPDATE device SET revoked = 1, revoked_at = COALESCE(revoked_at, unixepoch()) WHERE id = ?1",
-            [device.to_string()],
-        )?;
-        if changed == 1 {
-            self.cache
-                .write()
-                .map_err(|_| io::Error::other("cache unavailable"))?
-                .revoked
-                .insert(device.clone(), true);
-        }
-        Ok(changed == 1)
-    }
-
-    pub fn prune_revoked(&self, days: u32) -> Result<usize> {
-        let database = self
-            .database
-            .lock()
-            .map_err(|_| io::Error::other("registry unavailable"))?;
-        let count = database.execute(
-            "DELETE FROM device WHERE revoked != 0 AND revoked_at <= unixepoch() - ?1 * 86400",
-            [days],
-        )?;
-        self.reload(&database, DeviceCache::version(&database)?)?;
-        Ok(count)
-    }
-
     pub fn backup(&self, to: &Path) -> Result<()> {
         let path = to
             .to_str()
@@ -337,6 +224,87 @@ impl Registry {
         }
         Ok(())
     }
+}
+
+pub(crate) trait Store: accounts::Accounts + users::Users + ops::Governance {}
+impl Store for Connection {}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Operation {
+    Read,
+    Write,
+    // Changes to binding or ban state must be visible to the signaling fast path.
+    Directory,
+}
+
+impl Registry {
+    pub fn owner(&self, id: &DeviceId) -> Option<String> {
+        self.cache.read().ok()?.owners.get(id).cloned()
+    }
+
+    // One application operation per transaction. Never hold this mutex over
+    // password hashing, network I/O or an await point.
+    pub async fn run<T: Send + 'static>(
+        self: &Arc<Self>,
+        operation: Operation,
+        task: impl FnOnce(&dyn Store) -> Api<T> + Send + 'static,
+    ) -> Api<T> {
+        self.run_then(operation, task, |_| {}).await
+    }
+
+    // The HTTP future may be cancelled while SQLite commits. Publish bounded
+    // in-memory changes in commit order from that same worker, even then.
+    pub async fn run_then<T: Send + 'static>(
+        self: &Arc<Self>,
+        operation: Operation,
+        task: impl FnOnce(&dyn Store) -> Api<T> + Send + 'static,
+        publish: impl FnOnce(&T) + Send + 'static,
+    ) -> Api<T> {
+        let slot = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Fault::busy())?;
+        let registry = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let mut database = registry.database.lock().map_err(|_| Fault::busy())?;
+            let behavior = match operation {
+                Operation::Read => rusqlite::TransactionBehavior::Deferred,
+                _ => rusqlite::TransactionBehavior::Immediate,
+            };
+            let tx = database.transaction_with_behavior(behavior)?;
+            let result = task(&*tx)?;
+            let cache = if matches!(operation, Operation::Directory) {
+                Some(
+                    DeviceCache::load(&tx, DeviceCache::version(&tx)?)
+                        .map_err(|_| Fault::busy())?,
+                )
+            } else {
+                None
+            };
+            tx.commit()?;
+            if let Some(cache) = cache {
+                *registry.cache.write().map_err(|_| Fault::busy())? = cache;
+            }
+            publish(&result);
+            Ok(result)
+        })
+        .await
+        .map_err(|_| Fault::busy())?
+    }
+}
+
+fn rows(
+    db: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+    map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<Value>,
+) -> Api<Vec<Value>> {
+    Ok(db
+        .prepare(sql)?
+        .query_map(params, map)?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 #[cfg(test)]

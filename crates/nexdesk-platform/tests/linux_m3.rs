@@ -21,7 +21,7 @@ fn x11_text_and_display_modes() -> Result<(), Box<dyn std::error::Error>> {
     assert!(std::env::var_os("WAYLAND_DISPLAY").is_none());
     let mut writer = Clipboard::open()?;
     let mut reader = Clipboard::open()?;
-    let text = "NexDesk 中文\n第二行 🙂";
+    let text = "NexDesk 中文\n第二行 \u{1f642}";
     writer.write(text.to_owned())?;
     assert_eq!(reader.read()?, text);
     writer.write(String::new())?;

@@ -1,0 +1,208 @@
+.session-tools {
+  right: auto;
+  left: 50%;
+  transform: translateX(-50%);
+  align-items: center;
+  max-width: calc(100% - 24px);
+}
+.session-tools.folded {
+  left: auto;
+  right: max(14px, env(safe-area-inset-right));
+  transform: none;
+}
+.capsule,
+button.unfold {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  background: #111d31d9;
+  border: 1px solid #e8f1ff33;
+  backdrop-filter: blur(22px);
+  border-radius: 32px;
+  color: #f0f6ff;
+  padding: 6px;
+  box-shadow: 0 6px 22px #03091845;
+}
+.session-name {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding-inline: 10px;
+  border-right: 1px solid #8998b452;
+  margin-right: 3px;
+}
+.session-name strong {
+  max-width: 160px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.session-name small {
+  color: #c1cedf;
+  white-space: nowrap;
+}
+.capsule button,
+.capsule .chord-picker {
+  background: none;
+  border: none;
+  box-shadow: none;
+  color: inherit;
+  padding: 8px;
+  min-width: 38px;
+  min-height: 38px;
+  width: auto;
+  height: 38px;
+  font-size: 13px;
+  border-radius: 22px;
+  display: inline-flex;
+}
+.capsule button.session-trigger {
+  padding-inline: 12px;
+}
+.capsule button:hover:enabled,
+.capsule button[aria-expanded="true"],
+.chord-picker:hover,
+.chord-picker:focus-within,
+button.unfold:hover:enabled {
+  background: #345b9c;
+  color: white;
+}
+.capsule .disconnect {
+  background: #e13b50;
+  color: white;
+}
+.capsule .disconnect:hover:enabled {
+  background: #c7243e;
+}
+.chord-picker {
+  position: relative;
+}
+.chord-picker select {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  cursor: pointer;
+  width: 100%;
+  height: 100%;
+}
+button.unfold {
+  border-radius: 50%;
+  width: 44px;
+  height: 44px;
+}
+.workspace-aux.file-drawer {
+  position: absolute;
+  z-index: 3;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  max-height: none;
+  width: min(560px, 100%);
+  padding: calc(74px + env(safe-area-inset-top)) 16px
+    calc(16px + env(safe-area-inset-bottom));
+  box-shadow: -8px 0 24px #0914262a;
+}
+.terminal-drawer {
+  position: absolute;
+  z-index: 4;
+  inset: calc(72px + env(safe-area-inset-top)) 0 0 auto;
+  max-width: 100%;
+  border-radius: 14px 0 0;
+  background: var(--panel);
+  box-shadow: -10px 0 36px #02071645;
+  border: 1px solid var(--edge);
+  border-width: 1px 0 0 1px;
+  animation: terminal-in 180ms ease-out;
+}
+@keyframes terminal-in {
+  from {
+    transform: translateX(100%);
+  }
+}
+.terminal-grip {
+  position: absolute;
+  inset: 0 auto 0 -6px;
+  width: 12px;
+  cursor: ew-resize;
+  touch-action: none;
+  z-index: 1;
+}
+.terminal-grip::after {
+  content: "";
+  position: absolute;
+  top: calc(50% - 24px);
+  left: 4px;
+  width: 4px;
+  height: 48px;
+  background: var(--muted);
+  border-radius: 6px;
+}
+.terminal-grip:hover::after,
+.terminal-grip:focus-visible::after {
+  background: var(--accent);
+}
+@media (max-width: 599px) {
+  .terminal-drawer {
+    min-width: 100%;
+    border-radius: 0;
+    border: 0;
+  }
+  .terminal-grip {
+    display: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .terminal-drawer {
+    animation: none;
+  }
+}
+.file-drawer .spread {
+  margin-bottom: 14px;
+}
+.file-drawer .files {
+  grid-template-columns: 1fr;
+}
+.file-drawer .files section {
+  max-height: 48dvh;
+}
+.mobile-chords {
+  display: flex;
+  padding: 5px 8px calc(6px + env(safe-area-inset-bottom));
+  gap: 6px;
+  background: #111b2c;
+  overflow-x: auto;
+}
+.mobile-chords button {
+  color: #ecf3ff;
+  background: #22314a;
+  border-color: #394862;
+  font-size: 12px;
+}
+.mobile-client .capsule button {
+  min-width: 38px;
+  min-height: 38px;
+  padding: 6px;
+}
+.mobile-client .session-name,
+.mobile-client .capsule button span {
+  display: none;
+}
+@media (orientation: landscape) {
+  .mobile-chords {
+    display: none;
+  }
+  .mobile-client .session-tools {
+    left: auto;
+    right: max(12px, env(safe-area-inset-right));
+    transform: none;
+    align-items: flex-end;
+  }
+}
+@media (max-width: 840px) {
+  .session-name strong {
+    max-width: 110px;
+  }
+  .session-name small {
+    display: none;
+  }
+}

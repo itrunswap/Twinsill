@@ -198,6 +198,13 @@ pub(crate) async fn finish_session(
     }
     let video_enabled = offer.video_enabled;
     let file_parent = offer.file_parent().map_err(|_| StatusCode::BAD_REQUEST)?;
+    // A Web PTY must coexist with the single video slot. It has its own
+    // authenticated directory route, with no desktop or file grant to inherit.
+    let shell_only = !video_enabled && offer.capabilities == Some(Capabilities::SHELL);
+    let files_only = !video_enabled && !shell_only;
+    if shell_only && (remote.is_none() || file_parent.is_some() || offer.resume.is_some()) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let drop_only = offer.capabilities == Some(Capabilities::FILE_DROP);
     if (drop_only
         && (file_parent.is_some()
@@ -210,11 +217,11 @@ pub(crate) async fn finish_session(
         && offer
             .capabilities
             .is_some_and(|caps| caps.includes(Capabilities::FILE_DROP)))
-        || (!video_enabled
-            && (offer.request_input
-                || !offer
-                    .capabilities
-                    .is_some_and(Capabilities::is_file_request)))
+        || (!video_enabled && offer.request_input)
+        || (files_only
+            && !offer
+                .capabilities
+                .is_some_and(Capabilities::is_file_request))
     {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -225,6 +232,12 @@ pub(crate) async fn finish_session(
     let Some(engine) = TransportCapabilities::offered_engine(&offer.sdp, extension.as_ref()) else {
         return Err(StatusCode::BAD_REQUEST);
     };
+    if shell_only && engine != TransportPreference::WebRtc {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if shell_only && !host.allow_shell.load(Ordering::Acquire) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     if host
         .forced_transport()
         .await?
@@ -313,7 +326,7 @@ pub(crate) async fn finish_session(
     };
     // Check policy before touching either directory. A disabled file operation
     // must not trigger a picker, reveal directory availability or prompt.
-    if !video_enabled && !desktop.allows_files(offer.capabilities.unwrap_or_default()) {
+    if files_only && !desktop.allows_files(offer.capabilities.unwrap_or_default()) {
         return reject_file(key, remote, &offer, FileSessionIssue::Disabled);
     }
     let wants_input =
@@ -342,7 +355,7 @@ pub(crate) async fn finish_session(
     }
     if drop_only {
         available = Capabilities::FILE_DROP;
-    } else if desktop.offers_file_manager(video_enabled) {
+    } else if !shell_only && desktop.offers_file_manager(video_enabled) {
         available = available
             .with(Capabilities::FILE_READ)
             .with(Capabilities::FILE_WRITE);
@@ -353,14 +366,15 @@ pub(crate) async fn finish_session(
     if input.is_some() && cfg!(any(windows, target_os = "macos")) {
         available = available.with(Capabilities::TEXT);
     }
-    if video_enabled && remote.is_some() && host.allow_shell.load(Ordering::Acquire) {
+    if (video_enabled || shell_only) && remote.is_some() && host.allow_shell.load(Ordering::Acquire)
+    {
         available = available.with(Capabilities::SHELL);
     }
     let requested = offer
         .capabilities
         .unwrap_or_default()
         .intersection(available);
-    if !video_enabled && !requested.any_files() {
+    if files_only && !requested.any_files() {
         let issue = if drop_only {
             FileSessionIssue::ReceiveUnavailable
         } else {
@@ -394,7 +408,12 @@ pub(crate) async fn finish_session(
             Err(ApprovalError::Files(issue)) => return reject_file(key, remote, &offer, issue),
         },
     };
-    if !video_enabled && !access.capabilities.any_files() {
+    if shell_only
+        && (access.capabilities != Capabilities::SHELL || !host.allow_shell.load(Ordering::Acquire))
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if files_only && !access.capabilities.any_files() {
         return reject_file(key, remote, &offer, FileSessionIssue::Declined);
     }
     desktop.bind_manager(&mut access, file_parent, ip)?;
@@ -1331,7 +1350,7 @@ async fn run(session: DesktopSession) {
     owner
         .end(
             id,
-            resumable,
+            resumable && (video_enabled || capabilities != Capabilities::SHELL),
             directory,
             lock,
             slot,

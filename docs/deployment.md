@@ -8,9 +8,14 @@ Tailscale、ZeroTier 等虚拟网卡可在局域网监听地址中选择 `100.64
 
 ## 先在本机运行
 
-从 [发行页](https://github.com/itrunswap/Twinsill/releases/latest) 下载与服务器操作系统对应的 `SelfHost` 包。Windows 解压后进入该目录，在 PowerShell 执行 `.\twinsill-signaling.exe`。Linux 解压后执行以下命令。
+1.0.0 的 Compose 模板预设 `saas`，新数据库默认使用邀请码注册。原生服务未传 `NEXDESK_AUTH_MODE` 时仍使用 `private_key`。自托管归档的 `web/` 提供用户工作台，`ops-web/` 提供平台控制台。请保持两个目录隔离。管理端口默认关闭，只有显式设置 `NEXDESK_OPS_LISTEN` 才会监听。
+
+单机管理员可将 `NEXDESK_OPS_LISTEN` 设为 `127.0.0.1:54002`，`NEXDESK_OPS_WEB_ROOT` 指向解压后的 `ops-web` 绝对路径，并设置独立的 `NEXDESK_OPS_TOKEN_SECRET`。创建初始管理员、双域名部署及签发邀请码和密码重置码的步骤见[控制面说明](../deploy/control-plane.md)。自托管压缩包内的 `control-plane.md` 与本文件同级。
+
+从 [发行页](https://github.com/itrunswap/Twinsill/releases/latest) 下载与服务器操作系统对应的 `SelfHost` 包。Windows 解压后进入该目录，在 PowerShell 先执行 `$env:NEXDESK_AUTH_MODE="saas"`，再执行 `.\twinsill-signaling.exe`。Linux 解压后执行以下命令。
 
 ```sh
+export NEXDESK_AUTH_MODE=saas
 export NEXDESK_WEB_ROOT="$PWD/web"
 ./bin/twinsill-signaling
 ```
@@ -72,6 +77,7 @@ sudoedit /etc/nexdesk/signaling.env
 NEXDESK_SIGNAL_LISTEN=127.0.0.1:54000
 NEXDESK_SIGNAL_ORIGIN=https://desk.example.com
 NEXDESK_SIGNAL_DB=/var/lib/nexdesk/directory.sqlite3
+NEXDESK_AUTH_MODE=saas
 NEXDESK_WEB_ROOT=/opt/nexdesk/current/web
 NEXDESK_TRUSTED_PROXY=127.0.0.1
 NEXDESK_METRICS_LISTEN=127.0.0.1:54001
@@ -120,12 +126,13 @@ sudo journalctl -u nexdesk-signaling -n 50 --no-pager
 被控端和主控端没有可用的 ICE 直连路径时，需要一个两端都能访问的 TURN 服务。Compose 可以使用附带的 coturn。在 `deploy/.env` 或目录进程环境里配置下面三个变量。
 
 ```dotenv
-NEXDESK_ENROLLMENT_KEY=填写独立生成的至少32字节随机注册密钥
+# 仅 private_key 模式需要配置以下注册密钥
+# NEXDESK_ENROLLMENT_KEY=填写独立生成的至少32字节随机注册密钥
 NEXDESK_TURN_URLS="turn:desk.example.com:3478?transport=udp turn:desk.example.com:3478?transport=tcp"
 NEXDESK_TURN_SECRET=填写与coturn相同的至少32字节随机值
 ```
 
-分别运行 `openssl rand -hex 32` 生成两个独立密钥。云防火墙和系统防火墙开放 3478 TCP/UDP，以及 49160–53255 UDP。该端口池含 4096 个端口。如果服务器在静态 NAT 后，按本机地址和公网地址设置 `NEXDESK_TURN_BIND_IP` 与 `NEXDESK_TURN_EXTERNAL_IP`，后者接受 `公网IP/内网IP`。独立 coturn 使用同一共享密钥和附带的 `deploy/turnserver.conf` 作为基线。
+运行 `openssl rand -hex 32` 生成中继密钥。私有模式另行生成独立的注册密钥。云防火墙和系统防火墙开放 3478 TCP/UDP，以及 49160–53255 UDP。该端口池含 4096 个端口。如果服务器在静态 NAT 后，按本机地址和公网地址设置 `NEXDESK_TURN_BIND_IP` 与 `NEXDESK_TURN_EXTERNAL_IP`，后者接受 `公网IP/内网IP`。独立 coturn 使用同一共享密钥和附带的 `deploy/turnserver.conf` 作为基线。
 
 默认允许客户端通过 TCP 3478 连接 coturn。若出口仅允许 TLS，请移除 `deploy/turnserver.conf` 中的 `no-tls`，启用 `tls-listening-port=5349`、`cert` 和 `pkey`。将域名匹配的完整证书链和私钥以只读方式挂载到配置指定的位置，授予容器用户 65534 读取权限。开放 TCP 5349 并在 `NEXDESK_TURN_URLS` 追加 `turns:turn.example.com:5349?transport=tcp`，替换为实际域名。需要 TCP 443 时可将外部 443 转发到 5349，并同步修改 URL。请使用独立公网地址以免与 Caddy 冲突。若直接绑定 443，需确保进程有绑定低端口的权限。
 
@@ -141,7 +148,7 @@ Windows 的「连接与媒体统计」显示最近的 Native UDP 故障。主控
 docker compose --env-file deploy/.env -f deploy/compose.yaml --profile turn up -d --build
 ```
 
-新版目录在被控端核验配对证明后才发放临时 TURN 凭据。启用中继时应同时更新目录（含 Web 页面）、主控端和被控端。涉及旧客户端的会话在常规模式下仍可使用 ICE 直连。配置 TURN 后，未提供至少 32 字节的 `NEXDESK_ENROLLMENT_KEY` 时目录拒绝启动。仅在公开测试中可清空注册密钥并显式设置 `NEXDESK_ALLOW_OPEN_ENROLLMENT=1`。
+新版目录在被控端核验配对证明后才发放临时 TURN 凭据。启用中继时应同时更新目录（含 Web 页面）、主控端和被控端。涉及旧客户端的会话在常规模式下仍可使用 ICE 直连。SaaS 模式根据账号及访客策略发放 TURN 凭据。`private_key` 模式配置 TURN 后，需提供至少 32 字节的 `NEXDESK_ENROLLMENT_KEY`。仅在公开测试中可清空注册密钥并显式设置 `NEXDESK_ALLOW_OPEN_ENROLLMENT=1`。
 
 HTTPS 目录下发的 ICE 地址在原生主控和被控端都会校验。默认拒绝回环、未指定、多播、链路本地和内网 IP 字面量。仅在信任的内网部署中，可在两端进程环境设置 `NEXDESK_ALLOW_PRIVATE_ICE=1`。本机回环 HTTP 调试自动允许。此检查不解析 DNS，部署时仍需限制出站访问。
 
@@ -164,7 +171,7 @@ HTTPS 目录下发的 ICE 地址在原生主控和被控端都会校验。默认
 主窗口底栏的「本机可被控 · ID 在线」表示本机已登记。远程设备是否在线可单独通过 `GET /api/v1/devices/<设备ID>/presence` 确认。若目录健康而目标离线，请检查被控电脑是否已唤醒、邻窗 Twinsill 是否运行，以及两端是否使用同一服务。被控端在连续 45 秒没有收到信令消息后会重新注册，可从休眠或网络切换后残留的无响应连接中恢复。
 
 1. 使用自托管目录时，在被控电脑的「设置 → 网络与代理」启用自托管，填写域名和 HTTPS 端口。主控桌面使用同一地址，浏览器或移动端打开同一 HTTPS 服务。
-2. 启用 TURN 或限制注册时，管理员在服务器配置 `NEXDESK_ENROLLMENT_KEY`，通过安全渠道提供给设备管理员。新设备首次注册时核对弹框中的 ID 服务地址，再输入密钥。选择「稍后设置」后，可在「设置 → 网络与代理 → 自托管 ID 服务 → 注册密钥」点击「填写密钥」。默认服务也使用这一入口。密钥只随本次注册提交，已有设备保留本机身份即可重连。
+2. 在 `private_key` 模式下启用 TURN 或限制注册时，管理员在服务器配置 `NEXDESK_ENROLLMENT_KEY`，通过安全渠道提供给设备管理员。新设备首次注册时核对弹框中的 ID 服务地址，再输入密钥。选择「稍后设置」后，可在「设置 → 网络与代理 → 自托管 ID 服务 → 注册密钥」点击「填写密钥」。默认服务也使用这一入口。密钥只随本次注册提交，已有设备保留本机身份即可重连。
    - 桌面应用启动受管接收程序时会过滤该环境变量，`host --managed` 也会忽略环境中的登记值。此前通过环境变量配置桌面应用的部署，首次注册时请改用上述入口。切换 ID 服务后，如新服务要求注册，请重新核对地址并填写。
    - 非受管命令行部署使用 `twinsill-agent host --directory <服务地址>`，仍可在启动该进程时单独提供同名环境变量。仅在首次注册需要时提供，避免设置在系统或用户的全局环境中。
 3. 确认设备 ID 在线，输入该 ID 和被控端显示的连接密码完成连接。注册密钥不用于远控登录。单独测试局域网 IP 直连时使用被控端 IP、监听端口和 IP 模式密码。

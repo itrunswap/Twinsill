@@ -6,9 +6,9 @@
 
 ## 下载
 
-当前源码版本为 **1.0.3+20**。请在 [GitHub 发行页](https://github.com/itrunswap/Twinsill/releases) 选择已公开的版本，主控端和被控端尽量使用同一版本。下载前可查看 [1.0.3 测试版说明](docs/releases/1.0.3.md)。
+当前源码版本为 **1.0.0**，桌面构建号为 `1.0.0+1`。请查看 [1.0.0 发行说明](docs/releases/1.0.0.md)，从 [GitHub 发行页](https://github.com/itrunswap/Twinsill/releases) 选择已公开的版本。主控端和被控端尽量使用同一版本。
 
-桌面端升级前请先从托盘或菜单栏退出旧版。安装包和便携包任选其一，便携包需要完整解压。下表列出 1.0.3 的文件类型，实际下载项以发行页为准。
+桌面端安装包和便携包任选其一，便携包需要完整解压。下表列出 1.0.0 的文件类型，实际下载项以发行页为准。
 
 | 平台 | 安装包或发行文件 | 便携包与使用方式 |
 | --- | --- | --- |
@@ -19,7 +19,7 @@
 | iOS / iPadOS | `iOS-Unsigned.zip` | 原生应用须由 Apple 开发团队签名，也可使用 Safari 访问 HTTPS 服务 |
 | Web | `Web.zip` | 与目录接口部署在同一个 HTTPS 来源 |
 | 终端与 Pi | 桌面包附带 `twinsill-cli`，扩展为 `Pi-Extension.tgz` | 使用 `twinsill-cli view` 或在 Pi 内运行 `/twinsill` |
-| 自托管 | `SelfHost-Linux-x64.tar.gz` 或 `SelfHost-Windows-x64.zip` | 目录服务与 Web 界面随包附带 |
+| 自托管 | `SelfHost-Linux-x64.tar.gz` 或 `SelfHost-Windows-x64.zip` | 内含用户工作台和独立的[平台控制台](deploy/control-plane.md)，管理端口默认关闭 |
 
 下载后可在发行页获取 `SHA256SUMS.txt`，按完整文件名核对哈希。Windows 使用 `Get-FileHash -Algorithm SHA256 <文件>`，macOS 使用 `shasum -a 256 <文件>`，Linux 使用 `sha256sum <文件>`。
 

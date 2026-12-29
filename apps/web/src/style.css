@@ -1,43 +1,7 @@
 :root {
-  font-family: system-ui, "Microsoft YaHei UI", sans-serif;
   color: var(--ink);
   background: var(--canvas);
-  color-scheme: light;
   line-height: 1.5;
-  --canvas: #f3f5fa;
-  --panel: #fff;
-  --field: #edf1f8;
-  --edge: #d3dcea;
-  --ink: #161b29;
-  --muted: #526079;
-  --accent: #294ed8;
-  --primary: #1677ff;
-  --primary-hover: #0958d9;
-  --primary-active: #0849b3;
-  --selected: #e4ebff;
-  --hover: #f0f4ff;
-  --danger: #9d2637;
-  --scrim: #131d36a3;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    color-scheme: dark;
-    --canvas: #121620;
-    --panel: #1a1f2c;
-    --field: #222b3d;
-    --edge: #354158;
-    --ink: #edf1fa;
-    --muted: #aab6cd;
-    --accent: #9db3ff;
-    --primary: #2563eb;
-    --primary-hover: #1d4ed8;
-    --primary-active: #1e40af;
-    --selected: #283a70;
-    --hover: #222e4a;
-    --danger: #ffb2bc;
-    --scrim: #080c17c9;
-  }
 }
 
 * {
@@ -47,57 +11,6 @@
 body {
   margin: 0;
   font-size: 14px;
-}
-
-.shell {
-  max-width: 822px;
-  margin-inline: auto;
-  padding: max(17px, env(safe-area-inset-top))
-    max(18px, env(safe-area-inset-right))
-    calc(22px + env(safe-area-inset-bottom))
-    max(18px, env(safe-area-inset-left));
-}
-
-.shell.shell-session {
-  max-width: none;
-  padding: 0;
-}
-
-.brandbar,
-.brandbar h1 {
-  display: flex;
-  align-items: center;
-}
-
-.brandbar {
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 16px;
-}
-
-.brandbar h1 {
-  gap: 9px;
-  margin: 0;
-  font-size: 21px;
-  letter-spacing: -0.02em;
-}
-
-.desk-mark {
-  width: 34px;
-  height: 34px;
-  flex-shrink: 0;
-}
-
-.edition,
-.service-label {
-  font-size: 12px;
-  color: var(--muted);
-}
-
-.connection-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
 }
 
 h2 {
@@ -110,8 +23,6 @@ h3 {
   font-size: 14px;
 }
 
-.connection-info,
-.connect,
 .dialog,
 .settings,
 .files section {
@@ -121,73 +32,6 @@ h3 {
   background: var(--panel);
 }
 
-.connection-info p {
-  margin: 12px 0 0;
-  color: var(--muted);
-  font-size: 13px;
-  max-width: 38ch;
-}
-
-.service-address {
-  display: grid;
-  gap: 3px;
-  margin-top: 14px;
-  border: 1px solid var(--edge);
-  border-radius: 7px;
-  padding: 10px 11px;
-  background: var(--field);
-}
-
-.service-address strong {
-  overflow-wrap: anywhere;
-}
-
-.connect {
-  display: grid;
-  align-content: start;
-  gap: 11px;
-}
-
-.connect > label:not(.check) {
-  display: grid;
-  gap: 5px;
-  font-size: 12px;
-  font-weight: 650;
-  color: var(--muted);
-}
-
-.connect input:not([type="checkbox"]) {
-  width: 100%;
-  min-width: 0;
-  min-height: 42px;
-  padding-inline: 11px;
-  font-size: 14px;
-  font-weight: 400;
-  background: var(--field);
-}
-
-.connect-heading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 9px;
-}
-
-.connection-actions {
-  display: grid;
-  grid-template-columns: 1fr 1fr 1.3fr;
-  gap: 3px;
-  border-radius: 9px;
-  background: var(--field);
-  padding: 4px;
-}
-.connection-actions button {
-  padding-inline: 3px;
-  min-width: 0;
-  background: transparent;
-  border-color: transparent;
-}
-.connection-actions button[aria-pressed="true"],
 .settings button[aria-pressed="true"] {
   color: var(--accent);
   background: var(--panel);
@@ -214,9 +58,6 @@ h3 {
   margin-block: 8px;
   color: var(--muted);
 }
-.shell > .file-view .files section {
-  max-height: 68dvh;
-}
 .file-request label:not(.check) {
   display: grid;
   gap: 4px;
@@ -242,10 +83,6 @@ h3 {
 .bar {
   flex-wrap: wrap;
   gap: 8px;
-}
-
-.connect-actions > :first-child {
-  flex: 1;
 }
 
 button,
@@ -581,26 +418,18 @@ input[type="file"] {
   overflow-wrap: anywhere;
 }
 
-.embedded-client .connection-grid {
-  grid-template-columns: minmax(0, 1fr);
-}
-
-.embedded-client:not(.shell-session) {
-  max-width: 500px;
-}
-
 .mobile-client button,
 .mobile-client input:not([type="checkbox"], [type="range"]),
 .mobile-client select {
   min-height: 44px;
 }
 
-.mobile-client .connect input:not([type="checkbox"]) {
-  font-size: 16px;
-}
-
 .mobile-client .check {
   min-height: 28px;
+}
+
+.check input[type="checkbox"] {
+  flex-shrink: 0;
 }
 
 .touch-surface {
@@ -638,19 +467,7 @@ input[type="file"] {
 }
 
 @media (max-width: 630px) {
-  .shell {
-    padding: max(12px, env(safe-area-inset-top))
-      max(12px, env(safe-area-inset-right))
-      calc(16px + env(safe-area-inset-bottom))
-      max(12px, env(safe-area-inset-left));
-  }
-
-  .connection-grid,
   .files {
     grid-template-columns: minmax(0, 1fr);
-  }
-
-  .connection-info {
-    order: 1;
   }
 }

@@ -294,7 +294,7 @@ void main() {
   test('UTF8 transfers round trip, reject stale versions, empty, invalid and oversized text', () async {
     final peer = _Peer();
     final wire = ClipboardTransfer(peer, 7, () => true);
-    final value = 'a' * 4095 + '😀中文' * 1100;
+    final value = 'a' * 4095 + '\u{1f600}中文' * 1100;
     final initial = await wire.probe();
     final revision = await wire.push(initial, value);
     expect(peer.text, value);
@@ -329,15 +329,15 @@ void main() {
       await tester.pump(_tick);
       expect(h.peer.uploads, 1);
       expect(h.writes, 0);
-      h.peer.copy('来自远端🎈');
+      h.peer.copy('来自远端\u{1f388}');
       await tester.pump(_tick);
-      expect(h.local, '来自远端🎈');
+      expect(h.local, '来自远端\u{1f388}');
       await tester.pump(_tick);
       expect(h.peer.uploads, 1);
       expect(h.writes, 1);
       h.local = '';
       await tester.pump(_tick);
-      expect(h.peer.text, '来自远端🎈');
+      expect(h.peer.text, '来自远端\u{1f388}');
       h.local = 'preserve';
       await tester.pump(_tick);
       h.peer.copy('');

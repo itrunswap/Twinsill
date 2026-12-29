@@ -656,13 +656,7 @@ impl Host {
         origin: &ServerOrigin,
     ) -> Option<(ring::signature::Ed25519KeyPair, String)> {
         let pairing = self.directory_pairing.as_ref()?.lock().ok()?;
-        let setup = pairing.temporary.export_setup();
-        let purpose = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &setup);
-        let seed = ring::hmac::sign(
-            &purpose,
-            format!("nexdesk/directory/identity/v1\n{origin}").as_bytes(),
-        );
-        let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(seed.as_ref()).ok()?;
+        let key = nexdesk_store::directory_key(&pairing.temporary, origin).ok()?;
         Some((key, pairing.temporary.identity().to_string()))
     }
 
@@ -893,6 +887,7 @@ async fn browser_icon(State(host): State<Arc<Host>>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod account;
     use nexdesk_session::pairing::ClientPairing;
     use std::{net::Ipv4Addr, sync::mpsc, thread};
 

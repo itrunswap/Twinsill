@@ -1,15 +1,20 @@
 {
   "name": "@twinsill/pi-remote-desktop",
-  "version": "1.0.3",
+  "version": "1.0.0",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
-  "files": ["index.ts"],
+  "allowScripts": {
+    "@google/genai": false,
+    "protobufjs": false
+  },
+  "files": ["index.ts", "account.ts", "policy.ts"],
   "pi": {
     "extensions": ["./index.ts"]
   },
   "scripts": {
-    "check": "tsc --noEmit"
+    "check": "tsc --noEmit",
+    "test": "node --test *.test.mjs"
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.6.0",

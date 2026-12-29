@@ -4,6 +4,7 @@ import {
   validMode,
   type DisplayMode,
 } from "./replies.ts";
+import { createShellChannel, ShellStream, unavailable } from "./shell.ts";
 export type { DisplayMode } from "./replies.ts";
 
 type BrowserCore = typeof import("../public/core/nexdesk_core.js");
@@ -58,6 +59,7 @@ export const Capability = {
   FileWrite: 8,
   Display: 16,
   Text: 32,
+  Shell: 64,
   Delivery: 128,
 } as const;
 
@@ -70,6 +72,7 @@ const managerMask = Capability.FileRead | Capability.FileWrite;
 
 export type Purpose =
   | { kind: "desktop" }
+  | { kind: "shell" }
   | { kind: "browse" }
   | {
       kind: "deliver";
@@ -89,6 +92,8 @@ function validRequest(kind: Purpose["kind"], input: boolean, bits: number) {
       );
     case "deliver":
       return !input && bits === Capability.Delivery;
+    case "shell":
+      return !input && bits === Capability.Shell;
     case "browse":
       return (
         !input &&
@@ -99,6 +104,12 @@ function validRequest(kind: Purpose["kind"], input: boolean, bits: number) {
       return false;
   }
 }
+
+export const shellRequest = {
+  purpose: { kind: "shell" },
+  input: false,
+  capabilities: Capability.Shell,
+} as const;
 
 type Target = Pick<
   ConnectionOptions,
@@ -135,16 +146,17 @@ export function checkTarget(target: Target) {
   }
 }
 
-export enum ActionKind {
-  Move = 1,
-  Button,
-  Wheel,
-  Key,
-  Release,
-  Select,
-  Close,
-  Heartbeat,
-}
+export const ActionKind = {
+  Move: 1,
+  Button: 2,
+  Wheel: 3,
+  Key: 4,
+  Release: 5,
+  Select: 6,
+  Close: 7,
+  Heartbeat: 8,
+} as const;
+export type ActionKind = (typeof ActionKind)[keyof typeof ActionKind];
 
 type Action = {
   kind: ActionKind;
@@ -176,11 +188,18 @@ class Channel {
   private outgoing = new Map<number, Uint8Array<ArrayBuffer>>();
   private serial = 0;
 
+  private readonly channel: RTCDataChannel;
+  private readonly core: BrowserCore;
+  private readonly sessionClosed: () => boolean;
+
   constructor(
-    private readonly channel: RTCDataChannel,
-    private readonly core: BrowserCore,
-    private readonly sessionClosed: () => boolean,
+    channel: RTCDataChannel,
+    core: BrowserCore,
+    sessionClosed: () => boolean,
   ) {
+    this.channel = channel;
+    this.core = core;
+    this.sessionClosed = sessionClosed;
     channel.binaryType = "arraybuffer";
     channel.bufferedAmountLowThreshold = channelHighWater;
     channel.addEventListener("message", this.receive);
@@ -340,6 +359,9 @@ export type ConnectionOptions = {
   capabilities: number;
   resume?: ResumeGrant;
   expectedIdentity?: string;
+  // A directory identity is an extra constraint, never a substitute for local trust.
+  boundIdentity?: string;
+  accountSession?: boolean;
   signal: AbortSignal;
   trust: (identity: string) => Promise<boolean>;
   status: (text: string) => void;
@@ -427,7 +449,9 @@ export function checkAnswer(target: Target, origin: string, answer: Answer) {
     answer.sdp.length > 48 * 1024
   )
     throw invalid();
-  checkRejection(answer.sdp, desktop);
+  checkRejection(answer.sdp, desktop || target.purpose.kind === "shell");
+  if (target.purpose.kind === "shell" && !answer.capabilities)
+    throw new Error(unavailable);
   const video =
     answer.video_enabled === undefined ? true : answer.video_enabled;
   if (
@@ -459,6 +483,7 @@ async function post<T>(
   parent: AbortSignal,
   timeout: number,
   purpose?: Purpose["kind"],
+  accountSession = false,
 ): Promise<T> {
   const controller = new AbortController();
   const cancel = () => controller.abort(parent.reason);
@@ -472,7 +497,7 @@ async function post<T>(
     const response = await fetch(url, {
       method: "POST",
       cache: "no-store",
-      credentials: "omit",
+      credentials: accountSession ? "same-origin" : "omit",
       redirect: "error",
       headers: { "Content-Type": "application/json", "X-NexDesk-Pairing": "2" },
       body: JSON.stringify(body),
@@ -483,6 +508,10 @@ async function post<T>(
         throw new StartUnsupported("对方暂不支持当前连接方式，请更新邻窗。");
       if (response.status === 400 && purpose === "deliver")
         throw new Error("对方未确认支持单独收件，请更新对方的邻窗后重试。");
+      if (response.status === 400 && purpose === "shell")
+        throw new Error("被控端暂不支持独立终端通道，请更新被控端后重试。");
+      if (response.status === 403 && purpose === "shell")
+        throw new Error(unavailable);
       const messages: Record<number, string> = {
         401: "无法验证连接密码，请核对密码和大小写。",
         403: "这次连接没有获得允许，请和对方确认是否收到请求。",
@@ -617,6 +646,7 @@ export async function startPairing(
   device: string,
   code: Uint8Array,
   signal: AbortSignal,
+  accountSession = false,
 ) {
   try {
     for (const initial of [true, false]) {
@@ -625,6 +655,8 @@ export async function startPairing(
         { version: 1 },
         signal,
         10_000,
+        undefined,
+        accountSession,
       );
       if (
         typeof route?.id !== "string" ||
@@ -667,9 +699,11 @@ export function buildOffer(
   checkTarget(target);
   const { device, capabilities } = target;
   const desktop = target.purpose.kind === "desktop";
+  const shell = target.purpose.kind === "shell";
   if (
     !/^m=application /mu.test(sdp) ||
-    (!desktop && /^m=(?!application )/mu.test(sdp))
+    (!desktop && /^m=(?!application )/mu.test(sdp)) ||
+    (shell && resume)
   )
     throw new Error("当前浏览器无法单独打开此连接，请更新浏览器。");
   const engines = btoa(JSON.stringify({ transport_engines: ["webrtc"] }))
@@ -680,7 +714,7 @@ export function buildOffer(
   return JSON.stringify({
     sdp: sdp.replace(
       "\nm=",
-      `\na=x-nexdesk-transport:${engines}\r\na=x-nexdesk-${desktop ? "approval" : "file"}-errors:1\r\nm=`,
+      `\na=x-nexdesk-transport:${engines}\r\na=x-nexdesk-${desktop || shell ? "approval" : "file"}-errors:1\r\nm=`,
     ),
     request_input: target.input,
     video_enabled: desktop ? undefined : false,
@@ -694,8 +728,9 @@ export function buildOffer(
 
 export class RemoteSession {
   readonly stream = new MediaStream();
-  readonly collaboration: Channel;
-  readonly files: Channel;
+  private readonly collaborationChannel?: Channel;
+  private readonly fileChannel?: Channel;
+  readonly shell?: ShellStream;
   private latest?: DesktopState;
   private heartbeat?: number;
   private openTimer?: number;
@@ -709,27 +744,54 @@ export class RemoteSession {
   private inputRelease?: "pending" | "sent";
   private resetInput?: () => void;
 
+  private readonly peer: RTCPeerConnection;
+  private readonly control: RTCDataChannel;
+  private readonly core: BrowserCore;
+  private readonly options: ConnectionOptions;
+  readonly capabilities: number;
+  readonly cancelReportsCommit: boolean;
+  readonly grant: "view" | "control";
+  private readonly identity: string;
+  private readonly resumeToken: string;
+
   private constructor(
-    private readonly peer: RTCPeerConnection,
-    private readonly control: RTCDataChannel,
-    private readonly core: BrowserCore,
-    private readonly options: ConnectionOptions,
-    readonly capabilities: number,
-    readonly cancelReportsCommit: boolean,
-    readonly grant: "view" | "control",
-    private readonly identity: string,
-    private readonly resumeToken: string,
-    collaboration: RTCDataChannel,
-    files: RTCDataChannel,
+    peer: RTCPeerConnection,
+    control: RTCDataChannel,
+    core: BrowserCore,
+    options: ConnectionOptions,
+    capabilities: number,
+    cancelReportsCommit: boolean,
+    grant: "view" | "control",
+    identity: string,
+    resumeToken: string,
+    collaboration: RTCDataChannel | undefined,
+    files: RTCDataChannel | undefined,
     stream: MediaStream,
+    shell?: RTCDataChannel,
   ) {
+    this.peer = peer;
+    this.control = control;
+    this.core = core;
+    this.options = options;
+    this.capabilities = capabilities;
+    this.cancelReportsCommit = cancelReportsCommit;
+    this.grant = grant;
+    this.identity = identity;
+    this.resumeToken = resumeToken;
     this.stream = stream;
     const sessionClosed = () => this.closed;
-    this.collaboration = new Channel(collaboration, core, sessionClosed);
-    this.files = new Channel(files, core, sessionClosed);
+    if (collaboration)
+      this.collaborationChannel = new Channel(
+        collaboration,
+        core,
+        sessionClosed,
+      );
+    if (files) this.fileChannel = new Channel(files, core, sessionClosed);
     control.binaryType = "arraybuffer";
     const desktop = options.purpose.kind === "desktop";
-    if (!desktop) {
+    if (shell) {
+      this.shell = new ShellStream(shell, core, (reason) => this.close(reason));
+    } else if (files && !desktop) {
       files.addEventListener("close", () =>
         this.close("文件连接已中断。", true),
       );
@@ -740,7 +802,7 @@ export class RemoteSession {
     }
     control.addEventListener("open", () => {
       if (this.closed) return;
-      if (desktop) clearTimeout(this.openTimer);
+      if (desktop || shell) clearTimeout(this.openTimer);
       this.send(ActionKind.Heartbeat);
       this.heartbeat = window.setInterval(
         () => this.send(ActionKind.Heartbeat),
@@ -817,7 +879,7 @@ export class RemoteSession {
   static async connect(options: ConnectionOptions): Promise<RemoteSession> {
     const { device, code, capabilities, signal } = options;
     const origin = location.origin;
-    const desktop = options.purpose.kind === "desktop";
+    const shell = options.purpose.kind === "shell";
     let core: BrowserCore;
     try {
       checkTarget(options);
@@ -832,6 +894,7 @@ export class RemoteSession {
       device,
       code,
       signal,
+      options.accountSession,
     );
     let peer: RTCPeerConnection | undefined;
     try {
@@ -847,6 +910,9 @@ export class RemoteSession {
         identity: string;
         proof: unknown;
       };
+      if (options.boundIdentity && options.boundIdentity !== proof.identity) {
+        throw new Error("设备指纹与绑定记录不匹配，已停止连接。");
+      }
       if (!previous && !(await options.trust(proof.identity))) {
         throw new Error("未确认被控设备指纹。");
       }
@@ -876,8 +942,9 @@ export class RemoteSession {
         }
         stream.addTrack(track);
       });
-      if (desktop) peer.addTransceiver("video", { direction: "recvonly" });
-      if (desktop && capabilities & Capability.Audio) {
+      if (options.purpose.kind === "desktop")
+        peer.addTransceiver("video", { direction: "recvonly" });
+      if (capabilities & Capability.Audio) {
         peer.addTransceiver("audio", { direction: "recvonly" });
       }
       const channels = [
@@ -886,17 +953,22 @@ export class RemoteSession {
           id: 0,
           protocol: "nexdesk.control.v2",
         }),
-        peer.createDataChannel("nexdesk-collaboration", {
-          negotiated: true,
-          id: 2,
-          protocol: "nexdesk.collaboration.v1",
-        }),
-        peer.createDataChannel("nexdesk-files", {
-          negotiated: true,
-          id: 4,
-          protocol: "nexdesk.files.v1",
-        }),
+        shell
+          ? undefined
+          : peer.createDataChannel("nexdesk-collaboration", {
+              negotiated: true,
+              id: 2,
+              protocol: "nexdesk.collaboration.v1",
+            }),
+        shell
+          ? undefined
+          : peer.createDataChannel("nexdesk-files", {
+              negotiated: true,
+              id: 4,
+              protocol: "nexdesk.files.v1",
+            }),
       ] as const;
+      const pty = shell ? createShellChannel(peer) : undefined;
       await peer.setLocalDescription(await peer.createOffer());
       await gather(peer, signal);
       const sdp = peer.localDescription?.sdp;
@@ -923,11 +995,13 @@ export class RemoteSession {
       const answer = JSON.parse(context.answer(reply.answer)) as Answer;
       checkAnswer(options, origin, answer);
       options.status(
-        desktop
-          ? "正在打开画面"
-          : options.purpose.kind === "deliver"
-            ? "正在连接对方接收文件夹"
-            : "正在打开对方文件夹",
+        shell
+          ? "正在打开远端终端"
+          : options.purpose.kind === "desktop"
+            ? "正在打开画面"
+            : options.purpose.kind === "deliver"
+              ? "正在连接对方接收文件夹"
+              : "正在打开对方文件夹",
       );
       const session = new RemoteSession(
         peer,
@@ -942,6 +1016,7 @@ export class RemoteSession {
         channels[1],
         channels[2],
         stream,
+        pty,
       );
       peer = undefined;
       try {
@@ -972,8 +1047,22 @@ export class RemoteSession {
     return this.options.device;
   }
 
+  get collaboration() {
+    if (!this.collaborationChannel) throw new Error("此会话不支持桌面协作。");
+    return this.collaborationChannel;
+  }
+
+  get files() {
+    if (!this.fileChannel) throw new Error("此会话不支持文件操作。");
+    return this.fileChannel;
+  }
+
   get verifiedIdentity() {
     return this.identity;
+  }
+
+  get accountSession() {
+    return this.options.accountSession;
   }
 
   get purpose() {
@@ -1140,6 +1229,7 @@ export class RemoteSession {
         typeof pair.currentRoundTripTime === "number"
           ? ` · 延迟 ${Math.round(pair.currentRoundTripTime * 1000)} ms`
           : "";
+      if (this.shell) return (relay ? "中转" : "直连") + rtt;
       const source =
         this.latest?.width && this.latest.height
           ? `远端桌面 ${this.latest.width} × ${this.latest.height}`
@@ -1153,7 +1243,7 @@ export class RemoteSession {
         .filter(Boolean)
         .join(" · ");
     }
-    return decoded;
+    return this.shell ? "" : decoded;
   }
 
   get qualityKey() {
@@ -1206,6 +1296,7 @@ export class RemoteSession {
 
   close(reason = "", recover = false) {
     if (this.closed) return;
+    this.shell?.close();
     this.send(ActionKind.Release);
     if (!recover) this.send(ActionKind.Close);
     this.closed = true;
@@ -1215,8 +1306,8 @@ export class RemoteSession {
     clearTimeout(this.disconnectTimer);
     window.setTimeout(() => {
       this.control.close();
-      this.collaboration.close();
-      this.files.close();
+      this.collaborationChannel?.close();
+      this.fileChannel?.close();
       for (const track of this.stream.getTracks()) track.stop();
       this.peer.close();
     }, 60);

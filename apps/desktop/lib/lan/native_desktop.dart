@@ -307,6 +307,7 @@ interface class NativeDesktop {
           address,
           password.code,
           lanPort: origin == null ? port : null,
+          cloudTicket: password.cloudTicket,
           delivery: delivery,
           control: password.control,
           remember: password.remember,
@@ -324,6 +325,7 @@ interface class NativeDesktop {
     String device,
     String code, {
     int? lanPort,
+    int? cloudTicket,
     List<(String, int?)> delivery = const [],
     required bool control,
     required bool remember,
@@ -336,7 +338,8 @@ interface class NativeDesktop {
     bool videoEnabled = true,
   }) {
     final connect = _directory;
-    if (connect == null || (!stored && !isConnectionPassword(code))) {
+    if (connect == null ||
+        (cloudTicket == null && !stored && !isConnectionPassword(code))) {
       return 0;
     }
     final data = utf8.encode(
@@ -344,6 +347,7 @@ interface class NativeDesktop {
         'origin': origin,
         'device': device,
         'lan_port': ?lanPort,
+        'cloud_ticket': ?cloudTicket,
         if (delivery.isNotEmpty)
           'delivery': [
             for (final item in delivery) [item.$1, item.$2],
