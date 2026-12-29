@@ -192,15 +192,41 @@ impl Client {
         if !self.origin.is_empty() {
             headers.push_str(&format!("Origin: {}\r\n", self.origin));
         }
-        write!(stream,"{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n{headers}{extra}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{data}",self.addr,data.len()).unwrap();
-        let mut reply = String::new();
-        stream.read_to_string(&mut reply).unwrap();
-        let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
+        // Bodyless handlers may reply before a separate body write. Send the
+        // whole request together and don't wait for EOF after a framed reply.
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\
+             {headers}{extra}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{data}",
+            self.addr,
+            data.len()
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert_ne!(
+                reader.read_line(&mut headers).unwrap(),
+                0,
+                "short HTTP headers"
+            );
+        }
         let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let length = headers.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().unwrap())
+        });
+        let mut body = Vec::new();
+        if let Some(length) = length {
+            body.resize(length, 0);
+            reader.read_exact(&mut body).unwrap();
+        } else {
+            reader.read_to_end(&mut body).unwrap();
+        }
         Response {
             status,
-            headers: headers.to_owned(),
-            body: body.to_owned(),
+            headers,
+            body: String::from_utf8(body).unwrap(),
         }
     }
     pub fn request(&self, method: &str, path: &str, body: Value) -> Response {
