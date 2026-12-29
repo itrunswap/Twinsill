@@ -88,14 +88,14 @@ class ReleaseTest(unittest.TestCase):
         root = notices.ROOT
         workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
         version = workspace["package"]["version"]
-        self.assertEqual(version, "1.0.0")
+        self.assertEqual(version, "1.0.1")
         lock = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf-8"))
         local = {p["name"]: p["version"] for p in lock["package"] if "source" not in p}
         for member in workspace["members"]:
             manifest = tomllib.loads((root / member / "Cargo.toml").read_text(encoding="utf-8"))
             self.assertEqual(local[manifest["package"]["name"]], version, member)
         flutter = (root / "apps/desktop/pubspec.yaml").read_text(encoding="utf-8")
-        self.assertIn(f"version: {version}+1", flutter.splitlines())
+        self.assertIn(f"version: {version}+2", flutter.splitlines())
         for app in ("apps/web", "apps/ops-web", "extensions/pi"):
             package = json.loads((root / app / "package.json").read_text(encoding="utf-8"))
             npm = json.loads((root / app / "package-lock.json").read_text(encoding="utf-8"))
@@ -105,7 +105,7 @@ class ReleaseTest(unittest.TestCase):
             db.executescript((root / "apps/signaling/src/store/control.sql").read_text(encoding="utf-8"))
             settings = dict(db.execute("SELECT key,value FROM platform_settings"))
         self.assertEqual(settings["latest_client_ver"], version)
-        self.assertEqual(settings["min_client_ver"], version)
+        self.assertEqual(settings["min_client_ver"], "1.0.0")
         self.assertEqual(settings["registration_mode"], "invite")
 
     def test_notices_separate_the_two_production_dependency_trees(self):
@@ -199,20 +199,36 @@ class ReleaseTest(unittest.TestCase):
         desktop.ROOT = self.root
         manifest = self.root / "apps/desktop/pubspec.yaml"
         manifest.parent.mkdir(parents=True)
-        manifest.write_text("version: 1.0.0+1\n", encoding="utf-8")
+        manifest.write_text("version: 1.0.1+2\n", encoding="utf-8")
+        (self.root / "LICENSE").write_bytes(b"license")
         bundle = self.root / "bundle"
         (bundle / "data").mkdir(parents=True)
         for name in ("twinsill_desktop.exe", "twinsill-agent.exe", "twinsill-cli.exe",
                      "nexdesk_ffi.dll", "flutter_windows.dll", "msvcp140.dll",
                      "vcruntime140.dll", "vcruntime140_1.dll"):
             (bundle / name).touch()
-        with patch.object(desktop.sys, "platform", "win32"), patch.object(desktop.subprocess, "run") as run:
+        (bundle / "twinsill-cli.exe").write_bytes(b"cli")
+
+        def inventory(args, cwd, check):
+            Path(args[2]).write_bytes(b"notices")
+
+        with patch.object(desktop.sys, "platform", "win32"), patch.object(
+            desktop.subprocess, "run", side_effect=inventory
+        ) as run:
             with self.assertRaises(FileNotFoundError):
                 desktop.package(bundle, bundle, bundle)
             (bundle / "twinsill-service.exe").write_bytes(b"diagnostics")
             output = desktop.package(bundle, bundle, bundle)
         with zipfile.ZipFile(output) as archive:
             self.assertEqual(archive.read("twinsill-service.exe"), b"diagnostics")
+            self.assertEqual(archive.read("twinsill-cli.exe"), b"cli")
+        with zipfile.ZipFile(output.with_name("Twinsill-1.0.1-CLI-Windows-x64.zip")) as archive:
+            self.assertEqual(set(archive.namelist()), {
+                "twinsill-cli.exe", "LICENSE", "THIRD-PARTY-NOTICES.txt",
+                "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll",
+            })
+            self.assertEqual(archive.read("twinsill-cli.exe"), b"cli")
+            self.assertEqual(archive.read("THIRD-PARTY-NOTICES.txt"), b"notices")
         command = run.call_args.args[0]
         self.assertEqual(command[-3:], [
             "--extra", "twinsill-service.exe (nexdesk-service, Apache-2.0)",
@@ -318,16 +334,18 @@ class ReleaseTest(unittest.TestCase):
         previous = self.root / "previous"
         dist = self.root / "dist"
         incoming.mkdir()
-        prefix = "Twinsill-1.0.0-"
+        prefix = "Twinsill-1.0.1-"
+        self.assertIn("CLI-Windows-x64.zip", checksums.PACKAGES["windows"])
+        self.assertIn("CLI-Linux-x64.tar.gz", checksums.PACKAGES["linux"])
         for name in checksums.ALL:
             path = incoming / (prefix + name)
             path.write_bytes(name.encode())
             if "macOS" in name and name.endswith(".zip"):
                 (incoming / (path.name + ".sha256")).write_text(
                     f"{checksums.digest(path)}  {path.name}\n", encoding="ascii")
-        checksums.collect("v1.0.0", "all", incoming, previous, dist)
+        checksums.collect("v1.0.1", "all", incoming, previous, dist)
         manifest = (dist / "SHA256SUMS.txt").read_text(encoding="ascii").splitlines()
-        self.assertEqual(len(manifest), 14)
+        self.assertEqual(len(manifest), 16)
         self.assertEqual(manifest, [
             f"{checksums.digest(dist / (prefix + name))}  {prefix}{name}" for name in sorted(checksums.ALL)
         ])
@@ -336,18 +354,18 @@ class ReleaseTest(unittest.TestCase):
         rebuild.mkdir()
         for name in checksums.PACKAGES["linux"]:
             (rebuild / (prefix + name)).write_bytes(b"updated")
-        checksums.collect("v1.0.0", "linux", rebuild, previous, dist)
+        checksums.collect("v1.0.1", "linux", rebuild, previous, dist)
         updated = (dist / "SHA256SUMS.txt").read_text(encoding="ascii").splitlines()
-        self.assertEqual(len(updated), 14)
-        self.assertEqual(len(set(updated) - set(manifest)), 3)
-        self.assertEqual(len(list(dist.iterdir())), 4)
+        self.assertEqual(len(updated), 16)
+        self.assertEqual(len(set(updated) - set(manifest)), 4)
+        self.assertEqual(len(list(dist.iterdir())), 5)
         broken = incoming / (prefix + "Desktop-macOS-arm64.zip")
         broken.write_bytes(b"tampered")
         with self.assertRaisesRegex(ValueError, "Invalid macOS checksum"):
-            checksums.collect("v1.0.0", "all", incoming, previous, self.root / "bad")
+            checksums.collect("v1.0.1", "all", incoming, previous, self.root / "bad")
         broken.unlink()
         with self.assertRaisesRegex(ValueError, "Missing release assets"):
-            checksums.collect("v1.0.0", "all", incoming, previous, self.root / "bad")
+            checksums.collect("v1.0.1", "all", incoming, previous, self.root / "bad")
 
     def test_two_signed_releases_reject_tampering_and_roll_back(self):
         private = self.root / "private.pem"

@@ -8,8 +8,8 @@ from pathlib import Path
 
 
 PACKAGES = {
-    "linux": {"Desktop-Linux-x64.tar.gz", "Desktop-Linux-x64.deb", "SelfHost-Linux-x64.tar.gz"},
-    "windows": {"Desktop-Windows-x64.zip", "Desktop-Windows-x64-Setup.exe", "SelfHost-Windows-x64.zip"},
+    "linux": {"CLI-Linux-x64.tar.gz", "Desktop-Linux-x64.tar.gz", "Desktop-Linux-x64.deb", "SelfHost-Linux-x64.tar.gz"},
+    "windows": {"CLI-Windows-x64.zip", "Desktop-Windows-x64.zip", "Desktop-Windows-x64-Setup.exe", "SelfHost-Windows-x64.zip"},
     "macos-arm64": {"Desktop-macOS-arm64.zip", "Desktop-macOS-arm64.pkg"},
     "macos-x64": {"Desktop-macOS-x64.zip", "Desktop-macOS-x64.pkg"},
     "mobile": {"Android-ARM64-Preview.apk", "iOS-Unsigned.zip"},

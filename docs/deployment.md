@@ -8,7 +8,7 @@ Tailscale、ZeroTier 等虚拟网卡可在局域网监听地址中选择 `100.64
 
 ## 先在本机运行
 
-1.0.0 的 Compose 模板预设 `saas`，新数据库默认使用邀请码注册。原生服务未传 `NEXDESK_AUTH_MODE` 时仍使用 `private_key`。自托管归档的 `web/` 提供用户工作台，`ops-web/` 提供平台控制台。请保持两个目录隔离。管理端口默认关闭，只有显式设置 `NEXDESK_OPS_LISTEN` 才会监听。
+1.0.1 的 Compose 模板预设 `saas`，新数据库默认使用邀请码注册。原生服务未传 `NEXDESK_AUTH_MODE` 时仍使用 `private_key`。自托管归档的 `web/` 提供用户工作台，`ops-web/` 提供平台控制台。请保持两个目录隔离。管理端口默认关闭，只有显式设置 `NEXDESK_OPS_LISTEN` 才会监听。
 
 单机管理员可将 `NEXDESK_OPS_LISTEN` 设为 `127.0.0.1:54002`，`NEXDESK_OPS_WEB_ROOT` 指向解压后的 `ops-web` 绝对路径，并设置独立的 `NEXDESK_OPS_TOKEN_SECRET`。创建初始管理员、双域名部署及签发邀请码和密码重置码的步骤见[控制面说明](../deploy/control-plane.md)。自托管压缩包内的 `control-plane.md` 与本文件同级。
 
@@ -59,7 +59,7 @@ curl -fsS https://desk.example.com/readyz
 适用于已有 Nginx 的服务器。下载并校验对应版本的 `Twinsill-<版本号>-SelfHost-Linux-x64.tar.gz`，放到当前目录。以下命令适用于 Debian/Ubuntu 上的首次部署。已有同名服务、目录或 Nginx 站点时，在复制前核对现有配置。
 
 ```sh
-version=1.0.0
+version=1.0.1
 sudo apt-get install nginx certbot
 getent passwd nexdesk >/dev/null || sudo useradd --system --no-create-home --user-group --shell /usr/sbin/nologin nexdesk
 sudo install -d -m 755 "/opt/nexdesk/releases/$version" /var/lib/nexdesk-acme

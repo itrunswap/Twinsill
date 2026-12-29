@@ -6,18 +6,19 @@
 
 ## 下载
 
-当前源码版本为 **1.0.0**，桌面构建号为 `1.0.0+1`。请查看 [1.0.0 发行说明](docs/releases/1.0.0.md)，从 [GitHub 发行页](https://github.com/itrunswap/Twinsill/releases) 选择已公开的版本。主控端和被控端尽量使用同一版本。
+当前源码版本为 **1.0.1**，桌面构建号为 `1.0.1+2`。请查看 [1.0.1 发行说明](docs/releases/1.0.1.md)，从 [GitHub 发行页](https://github.com/itrunswap/Twinsill/releases) 选择已公开的版本。主控端和被控端尽量使用同一版本。
 
-桌面端安装包和便携包任选其一，便携包需要完整解压。下表列出 1.0.0 的文件类型，实际下载项以发行页为准。
+桌面端安装包和便携包任选其一，便携包需要完整解压。下表列出 1.0.1 的文件类型，实际下载项以发行页为准。
 
 | 平台 | 安装包或发行文件 | 便携包与使用方式 |
 | --- | --- | --- |
-| Windows x64 | `Windows-x64-Setup.exe` | 解压 `Windows-x64.zip`，运行 `twinsill_desktop.exe` |
+| Windows x64 | `Desktop-Windows-x64-Setup.exe` | 解压 `Desktop-Windows-x64.zip`，运行 `twinsill_desktop.exe` |
 | macOS Apple Silicon / Intel | 对应架构的 `.pkg` | M 系列选 `macOS-arm64.zip`，Intel 选 `macOS-x64.zip`，打开 `Twinsill.app`。参见[系统权限与签名](docs/build.md#macos) |
-| Linux x64 | `Linux-x64.deb` | 解压 `Linux-x64.tar.gz`，运行 `./twinsill_desktop` |
+| Linux x64 | `Desktop-Linux-x64.deb` | 解压 `Desktop-Linux-x64.tar.gz`，运行 `./twinsill_desktop` |
 | Android ARM64 | `Android-ARM64-Preview.apk` | 覆盖安装需要相同签名 |
 | iOS / iPadOS | `iOS-Unsigned.zip` | 原生应用须由 Apple 开发团队签名，也可使用 Safari 访问 HTTPS 服务 |
 | Web | `Web.zip` | 与目录接口部署在同一个 HTTPS 来源 |
+| 独立 CLI | [Windows x64 ZIP](https://github.com/itrunswap/Twinsill/releases/download/v1.0.1/Twinsill-1.0.1-CLI-Windows-x64.zip) 或 [Linux x64 tar.gz](https://github.com/itrunswap/Twinsill/releases/download/v1.0.1/Twinsill-1.0.1-CLI-Linux-x64.tar.gz) | 解压后运行 `twinsill-cli doctor`，Linux 使用 `./twinsill-cli doctor` |
 | 终端与 Pi | 桌面包附带 `twinsill-cli`，扩展为 `Pi-Extension.tgz` | 使用 `twinsill-cli view` 或在 Pi 内运行 `/twinsill` |
 | 自托管 | `SelfHost-Linux-x64.tar.gz` 或 `SelfHost-Windows-x64.zip` | 内含用户工作台和独立的[平台控制台](deploy/control-plane.md)，管理端口默认关闭 |
 

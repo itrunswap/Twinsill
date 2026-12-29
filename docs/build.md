@@ -208,7 +208,7 @@ macOS 预览包使用 ad hoc 签名。遇到辅助功能或录屏授权失效时
 
 ## GitHub 发行
 
-更新 Rust 工作区、Flutter、Web、平台控制台和 Pi 的版本及锁文件。Flutter 构建号须递增。创建 GitHub 草稿发行后，运行 `Package Twinsill release` 并传入对应标签（如 `v1.0.0`）。默认构建已有标签的提交。若先验证草稿再创建公开标签，请用完整提交 SHA 作为草稿的 `--target`，从指向该提交的分支运行工作流并启用 `draft_commit`。工作流会核对草稿状态和提交，所有平台共用同一 SHA。
+更新 Rust 工作区、Flutter、Web、平台控制台和 Pi 的版本及锁文件。Flutter 构建号须递增。创建 GitHub 草稿发行后，运行 `Package Twinsill release` 并传入对应标签（如 `v1.0.1`）。默认构建已有标签的提交。若先验证草稿再创建公开标签，请用完整提交 SHA 作为草稿的 `--target`，从指向该提交的分支运行工作流并启用 `draft_commit`。工作流会核对草稿状态和提交，所有平台共用同一 SHA。
 
 构建包含 Android 的草稿发行前，请在 GitHub Actions 中配置以下四项 Secrets。固定使用同一把发布密钥，单独备份原始 keystore 和口令，不要把它们提交到仓库。
 
@@ -221,9 +221,9 @@ macOS 预览包使用 ad hoc 签名。遇到辅助功能或录屏授权失效时
 
 正式标签构建和 `draft_commit` 都要求完整签名配置。只想验证分支时，手动运行工作流，选择分支，填写与源码一致的版本号并勾选 `preview_only`。此模式仅保存 Actions 产物，不需要草稿，也不上传到发行页。四项 Secrets 均为空时才会使用一次性测试密钥。部分配置缺失时工作流会报错。
 
-四种桌面目标各提供便携包和安装包。Windows 使用 Inno Setup 6 打包并以 `/CURRENTUSER` 在临时目录静默安装、逐文件校验和卸载。安装范围只影响文件和快捷方式。[服务状态工具](unattended-service.md)只查询本机状态。macOS 使用 `pkgbuild`，Linux 使用 `dpkg-deb`，两者都解开安装包与原始便携版比对并运行 CLI 检查。Windows 和 Linux 另有自托管包。
+四种桌面目标各提供便携包和安装包。Windows 使用 Inno Setup 6 打包并以 `/CURRENTUSER` 在临时目录静默安装、逐文件校验和卸载。安装范围只影响文件和快捷方式。[服务状态工具](unattended-service.md)只查询本机状态。macOS 使用 `pkgbuild`，Linux 使用 `dpkg-deb`，两者都解开安装包与原始便携版比对并运行 CLI 检查。Windows 和 Linux 另有自托管包及独立 CLI 包。独立包和桌面包中的 CLI 使用同一份二进制文件，打包时核对文件和版本。
 
-汇总任务会校验十四个包并生成 `SHA256SUMS.txt`。仅重建 Linux、单独更新 macOS 或跳过 Windows 时，清单会同时覆盖草稿中保留的平台包。各平台构建任务保持只读。版本检查和汇总任务使用 `contents: write` 读取草稿，只有最终上传任务会更新草稿。公开发布前仍需核对[发行资产清单](releases/1.0.0.md#发行资产)和工作流结果。macOS 脚本另外生成两个 ZIP 的校验文件。Windows 用户可用 `Get-FileHash -Algorithm SHA256 -LiteralPath <下载文件>` 核对所下载的归档。发布后从公开发行页复查下载地址和校验文件。
+汇总任务会校验十六个包并生成 `SHA256SUMS.txt`。仅重建 Linux、单独更新 macOS 或跳过 Windows 时，清单会同时覆盖草稿中保留的平台包。各平台构建任务保持只读。版本检查和汇总任务使用 `contents: write` 读取草稿，只有最终上传任务会更新草稿。公开发布前仍需核对[发行资产清单](releases/1.0.1.md#发行资产)和工作流结果。macOS 脚本另外生成两个 ZIP 的校验文件。Windows 用户可用 `Get-FileHash -Algorithm SHA256 -LiteralPath <下载文件>` 核对所下载的归档。发布后从公开发行页复查下载地址和校验文件。
 
 ## 同批构建与校验
 

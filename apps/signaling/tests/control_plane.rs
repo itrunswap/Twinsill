@@ -20,7 +20,7 @@ fn registration_invite_rotation_and_flow() {
     let config = s.user.get("/auth/config");
     assert_eq!(
         config,
-        json!({"auth_mode":"saas","registration_mode":"invite","latest_client_ver":"1.0.0","min_client_ver":"1.0.0"})
+        json!({"auth_mode":"saas","registration_mode":"invite","latest_client_ver":"1.0.1","min_client_ver":"1.0.0"})
     );
     let admin = s.admin();
     let pass = random();

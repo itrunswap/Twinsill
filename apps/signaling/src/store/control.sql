@@ -100,7 +100,7 @@ CREATE TABLE IF NOT EXISTS platform_settings (
 INSERT OR IGNORE INTO platform_settings(key,value,updated_at) VALUES
     ('registration_mode','invite',unixepoch()),
     ('guest_turn_policy','limited',unixepoch()),
-    ('latest_client_ver','1.0.0',unixepoch()),
+    ('latest_client_ver','1.0.1',unixepoch()),
     ('min_client_ver','1.0.0',unixepoch());
 CREATE TABLE IF NOT EXISTS ops_admins (
     id TEXT PRIMARY KEY,

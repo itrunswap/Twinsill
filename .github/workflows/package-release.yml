@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Version to package (e.g. v1.0.0), also required for an artifact-only preview
+        description: Version to package (e.g. v1.0.1), also required for an artifact-only preview
         required: true
         type: string
       preview_only:
@@ -118,6 +118,7 @@ jobs:
     with:
       tag: ${{ inputs.tag }}
       source_sha: ${{ needs.version.outputs.sha }}
+      arm_runner: macos-15
 
   web:
     needs: version
@@ -220,6 +221,11 @@ jobs:
           install -d "$RUNNER_TEMP/check"
           tar -xzf "target/release-$VERSION/Twinsill-$VERSION-Desktop-Linux-x64.tar.gz" -C "$RUNNER_TEMP/check"
           "$RUNNER_TEMP/check/twinsill-cli" check-id 012345678
+          install -d "$RUNNER_TEMP/cli"
+          tar -xzf "target/release-$VERSION/Twinsill-$VERSION-CLI-Linux-x64.tar.gz" -C "$RUNNER_TEMP/cli"
+          cmp "$RUNNER_TEMP/check/twinsill-cli" "$RUNNER_TEMP/cli/twinsill-cli"
+          "$RUNNER_TEMP/cli/twinsill-cli" doctor | grep -F "Twinsill CLI $VERSION (linux-x86_64)"
+          "$RUNNER_TEMP/cli/twinsill-cli" --help | grep -F -- '--browser'
           ldd "$RUNNER_TEMP/check/twinsill_desktop" | tee "$RUNNER_TEMP/linkage"
           if grep -q 'not found' "$RUNNER_TEMP/linkage"; then exit 1; fi
       - name: Build and verify Debian installer
@@ -301,6 +307,11 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & "$env:RUNNER_TEMP/check/twinsill-cli.exe" check-id 012345678
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Expand-Archive -LiteralPath "target/release-$env:VERSION/Twinsill-$env:VERSION-CLI-Windows-x64.zip" -DestinationPath "$env:RUNNER_TEMP/cli"
+          $cli = "$env:RUNNER_TEMP/cli/twinsill-cli.exe"
+          if ((Get-FileHash $cli).Hash -ne (Get-FileHash "$env:RUNNER_TEMP/check/twinsill-cli.exe").Hash) { throw 'CLI binary mismatch' }
+          if ((& $cli doctor) -notcontains "Twinsill CLI $env:VERSION (windows-x86_64)") { throw 'Unexpected CLI version' }
+          if (-not (& $cli --help | Select-String -SimpleMatch '--browser')) { throw 'Missing browser mode' }
       - name: Build, install and verify Windows setup
         run: |
           $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
@@ -345,7 +356,7 @@ jobs:
           - platform: android
             runner: ubuntu-24.04
           - platform: ios
-            runner: macos-26
+            runner: macos-15-intel
     runs-on: ${{ matrix.runner }}
     env:
       VERSION: ${{ needs.version.outputs.name }}

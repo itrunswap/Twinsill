@@ -4,7 +4,7 @@
 
 升级前用原程序执行 `twinsill-signaling backup DATABASE NEW_FILE`，在受控位置保留快照。新程序打开数据库时会在事务内补列、建表并登记迁移版本。原注册公钥、设备 ID、指纹、撤销时间和来源限额保留。旧记录无法追溯的创建时间允许为空。数据库和新快照包含账号密码摘要、管理员 TOTP 密钥和加密数据，应限制文件权限。
 
-1.0.0 的 Compose 模板默认 `NEXDESK_AUTH_MODE=saas`，新库默认邀请注册。直接启动原生二进制时请显式设置 `NEXDESK_AUTH_MODE=saas`。省略该变量时原生程序采用 `private_key` 模式，适用于共享注册密钥的私有部署。设备仍可省略 `x-nexdesk-host-meta`。新主机可提交 URL-safe Base64 编码的 JSON，字段为 `hostname`、`os_family`、`os_version`、`app_version`，解码后最多 1024 字节。元数据由主机自报，仅用于展示。管理员在设备列表中可看到已去除控制字符的完整主机名，所有者邮箱仍然脱敏。
+1.0.1 的 Compose 模板默认 `NEXDESK_AUTH_MODE=saas`，新库默认邀请注册。直接启动原生二进制时请显式设置 `NEXDESK_AUTH_MODE=saas`。省略该变量时原生程序采用 `private_key` 模式，适用于共享注册密钥的私有部署。设备仍可省略 `x-nexdesk-host-meta`。新主机可提交 URL-safe Base64 编码的 JSON，字段为 `hostname`、`os_family`、`os_version`、`app_version`，解码后最多 1024 字节。元数据由主机自报，仅用于展示。管理员在设备列表中可看到已去除控制字符的完整主机名，所有者邮箱仍然脱敏。
 
 | 可选配置 | 默认行为 |
 | --- | --- |
@@ -68,4 +68,4 @@
 
 设置 `NEXDESK_AUTH_MODE=saas` 后，设备登记仍需主机签名和来源限额，免共享注册口令。只有主机确认分步配对后才签发 TURN。有效未封禁用户或绑定活跃账号的目标设备使用 900 秒凭据。其余访客按 `guest_turn_policy` 处理，`deny` 不发 TURN，`limited` 默认签发 120 秒凭据，`allow` 签发 900 秒凭据。强制中继下拒绝访客时返回 403。凭据时长不代表实际媒体吞吐量或会话时长。
 
-向 `POST /ops/api/v1/relays/drain` 提交 `{"draining":true}` 可暂停新配对，已有路由继续完成。提交 `{"draining":false}` 可恢复，重启后默认恢复。节点状态和并发数以当前进程未过期的信令路由为准。1.0.0 主机在配对完成后不持续上报点对点媒体会话生命周期，目录无法据此统计仍在通话的实际连接数。
+向 `POST /ops/api/v1/relays/drain` 提交 `{"draining":true}` 可暂停新配对，已有路由继续完成。提交 `{"draining":false}` 可恢复，重启后默认恢复。节点状态和并发数以当前进程未过期的信令路由为准。1.0.1 主机在配对完成后不持续上报点对点媒体会话生命周期，目录无法据此统计仍在通话的实际连接数。
