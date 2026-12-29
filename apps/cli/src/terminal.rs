@@ -7,45 +7,58 @@ use crossterm::{
         KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
-    terminal::{
-        EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
-        supports_keyboard_enhancement,
-    },
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 
 pub(crate) struct Terminal {
     mouse: bool,
+    pixels: bool,
     viewer: bool,
     enhanced: bool,
 }
 
 impl Terminal {
-    pub(crate) fn open(viewer: bool, mouse: bool) -> io::Result<Self> {
-        let mut terminal = Self {
-            mouse,
-            viewer,
+    pub(crate) fn open() -> io::Result<Self> {
+        enable_raw_mode()?;
+        let terminal = Self {
+            mouse: false,
+            pixels: false,
+            viewer: false,
             enhanced: false,
         };
-        enable_raw_mode()?;
+        execute!(io::stdout(), EnterAlternateScreen)?;
+        Ok(terminal)
+    }
+
+    pub(crate) fn enable_viewer(
+        &mut self,
+        mouse: bool,
+        enhanced: bool,
+        pixels: bool,
+    ) -> io::Result<()> {
         let mut out = io::stdout();
-        execute!(out, EnterAlternateScreen)?;
-        if viewer {
-            terminal.enhanced = cfg!(unix) && supports_keyboard_enhancement().unwrap_or(false);
-            if terminal.enhanced {
-                execute!(
-                    out,
-                    PushKeyboardEnhancementFlags(
-                        KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                            | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
-                    )
-                )?;
-            }
-            execute!(out, Hide, EnableFocusChange)?;
-            if mouse {
-                execute!(out, EnableMouseCapture)?;
+        self.viewer = true;
+        self.mouse = mouse;
+        self.enhanced = enhanced;
+        if enhanced {
+            execute!(
+                out,
+                PushKeyboardEnhancementFlags(
+                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                )
+            )?;
+        }
+        execute!(out, Hide, EnableFocusChange)?;
+        if mouse {
+            execute!(out, EnableMouseCapture)?;
+            if pixels {
+                self.pixels = true;
+                out.write_all(b"\x1b[?1016h")?;
+                out.flush()?;
             }
         }
-        Ok(terminal)
+        Ok(())
     }
 
     pub(crate) fn key_releases(&self) -> bool {
@@ -56,6 +69,9 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         let mut out = io::stdout();
+        if self.pixels {
+            let _ = out.write_all(b"\x1b[?1016l");
+        }
         if self.mouse {
             let _ = execute!(out, DisableMouseCapture);
         }

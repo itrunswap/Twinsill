@@ -16,9 +16,11 @@ default = ["webrtc"]
 webrtc = ["nexdesk-media/webrtc", "nexdesk-session/webrtc"]
 
 [dependencies]
+axum = { workspace = true, features = ["ws"] }
 base64.workspace = true
 crossterm = { version = "0.29.0", features = ["event-stream"] }
 futures-util.workspace = true
+jpeg-encoder = { version = "0.7", features = ["simd"] }
 nexdesk-core.workspace = true
 nexdesk-directory.workspace = true
 nexdesk-files.workspace = true
@@ -27,16 +29,20 @@ nexdesk-platform.workspace = true
 nexdesk-session = { workspace = true, features = ["native"] }
 nexdesk-store.workspace = true
 png = "0.18.0"
+ring.workspace = true
 rpassword = "7.4.0"
 serde.workspace = true
 serde_json.workspace = true
+subtle.workspace = true
 tokio.workspace = true
 vte = "0.15.0"
 zeroize.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 reqwest.workspace = true
-ring.workspace = true
 tempfile.workspace = true
 tokio-tungstenite.workspace = true
 

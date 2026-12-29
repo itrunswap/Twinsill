@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { createServer } from "vite";
 import init, * as core from "../public/core/nexdesk_core.js";
+import { buttonChanges, buttons, hid } from "../src/hid.js";
 import { ActionKind as Kind, RemoteSession } from "../src/protocol.ts";
 import { TouchInput } from "../src/touch.ts";
 
@@ -28,6 +29,31 @@ await vite.close();
 const limit = 32 * 1024;
 const shift = 0x700e1;
 const ctrl = 0x700e0;
+
+test("shared HID mapping preserves mouse chords and releases every held button", () => {
+  assert.equal(hid("ControlLeft"), ctrl);
+  assert.equal(hid("KeyA"), 0x70004);
+  assert.equal(hid("Unidentified"), undefined);
+  for (const [button, mask] of [1, 4, 2, 8, 16].entries()) {
+    assert.deepEqual(buttonChanges(0, mask), [
+      { code: buttons[button], down: true },
+    ]);
+  }
+  const sequence = [0, 1, 3, 3, 2, 0];
+  assert.deepEqual(
+    sequence.slice(1).flatMap((mask, i) => buttonChanges(sequence[i], mask)),
+    [
+      { code: 1, down: true },
+      { code: 2, down: true },
+      { code: 1, down: false },
+      { code: 2, down: false },
+    ],
+  );
+  assert.deepEqual(buttonChanges(3, 0), [
+    { code: 1, down: false },
+    { code: 2, down: false },
+  ]);
+});
 
 // Drive the real session listeners and WASM encoder. Only packets accepted
 // by the ordered channel can change the simulated receiver's held inputs.

@@ -17,9 +17,11 @@ use zeroize::Zeroizing;
 mod account;
 mod args;
 mod bridge;
+mod browser;
 mod desktop;
 mod files;
 mod input;
+mod probe;
 mod render;
 mod shell;
 mod terminal;
@@ -28,6 +30,15 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub fn renderer() -> &'static str {
     render::Backend::detect().name()
+}
+
+pub fn terminal_report() -> io::Result<String> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(invalid("an interactive terminal is required (use ssh -t)"));
+    }
+    let _terminal = terminal::Terminal::open()?;
+    let size = crossterm::terminal::size()?;
+    Ok(probe::Display::detect(None, size)?.report(size))
 }
 
 fn engine(value: &str) -> io::Result<Option<TransportPreference>> {
@@ -152,6 +163,9 @@ pub async fn run(
         return result;
     }
     let options = args::parse(command, args)?;
+    if let Some(host) = options.ssh {
+        return browser::via_ssh(host, &options, out);
+    }
     let origin = account::origin(store, options.server)?;
     let bridge = command == "bridge";
     let alias = options.target.parse::<DeviceId>().is_err();
@@ -209,7 +223,6 @@ pub async fn run(
         .into_iter()
         .find(|d| d.device_id == device.to_string() && d.has_vault && !d.revoked)
         .map(|d| d.fingerprint);
-    let backend = options.backend.unwrap_or_else(render::Backend::detect);
     let mut target = Target {
         store,
         engine: options.engine,
@@ -226,7 +239,8 @@ pub async fn run(
             _ => Capabilities::default(),
         },
         input: options.input,
-        start_chroma_444: command == "view" && backend != render::Backend::Ansi,
+        start_chroma_444: command == "view"
+            && (options.browser || options.backend != Some(render::Backend::Ansi)),
         video_enabled: options.transfer.is_none(),
     };
     nexdesk_platform::initialize();
@@ -236,6 +250,12 @@ pub async fn run(
     if options.transfer.is_none() && (!io::stdin().is_terminal() || !io::stdout().is_terminal()) {
         return Err(invalid("an interactive terminal is required").into());
     }
+    // Fail before prompting or requesting host approval if the tunnel port is occupied.
+    let browser = if options.browser {
+        Some(browser::Viewer::bind(options.browser_port).await?)
+    } else {
+        None
+    };
     let code = if target.vault_fingerprint.is_some() {
         target.vault_secret().await?
     } else {
@@ -262,12 +282,14 @@ pub async fn run(
             || eprintln!("Waiting for local authorization on the host."),
         )
         .await?;
-    if let Some(transfer) = options.transfer {
+    if let Some(viewer) = browser {
+        viewer.run(connected, options.input, out).await
+    } else if let Some(transfer) = options.transfer {
         transfer.run(connected).await
     } else if command == "shell" {
         shell::run(connected).await
     } else {
-        desktop::run(connected, backend).await
+        desktop::run(connected, options.backend).await
     }
 }
 

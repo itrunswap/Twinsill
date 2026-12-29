@@ -194,7 +194,7 @@ cargo build --locked --release -p nexdesk-cli
 
 终端的 `view`、`shell` 和 `bridge` 均支持 `--engine auto|native|webrtc`。默认使用 `auto`。Windows、macOS 默认先使用 Native UDP，Linux 使用 WebRTC。自动选择仅在已验证身份且明确存在引擎不匹配或中继传输不兼容时允许改用 WebRTC 一次。强制指定引擎、用户取消和普通拒绝不会自动改用另一种传输方式。纯 Native 构建不提供 WebRTC。Pi 可用 `/twinsill native`、`/twinsill webrtc` 或 `/twinsill auto`，显式选择需要配套的新版 CLI。
 
-Pi 扩展用 `pi -e "$PWD/extensions/pi/index.ts"` 加载。扩展通过 PATH 或 `TWINSILL_CLI` 调用 CLI。在 Pi 内输入 `/twinsill` 后选择连接。单独检查扩展的 TypeScript 可在 `extensions/pi` 执行 `npm ci` 和 `npm run check`。会话快捷键和本地命令见[终端使用手册](m4-m5.md#独立终端主控)。
+Pi 扩展用 `pi -e "$PWD/extensions/pi/index.ts"` 加载。扩展通过 PATH 或 `TWINSILL_CLI` 调用 CLI。在 Pi 内输入 `/twinsill` 后选择连接。单独检查扩展的 TypeScript 可在 `extensions/pi` 执行 `npm ci` 和 `npm run check`。会话快捷键和本地命令见[终端使用手册](m4-m5.md#终端主控)。无图形界面的服务器可以使用 [CLI 浏览器模式](m4-m5.md#通过-ssh-在本地浏览器查看桌面)。
 
 ## 从 NexDesk 升级
 

@@ -37,7 +37,7 @@ pub(crate) async fn run(connected: ConnectedDesktop) -> Result<()> {
         .shell
         .take()
         .ok_or_else(|| io::Error::other("Shell channel unavailable"))?;
-    let _terminal = Terminal::open(false, false)?;
+    let _terminal = Terminal::open()?;
     let mut out = io::stdout();
     let mut keys = EventStream::new();
     let mut parser = Parser::new();

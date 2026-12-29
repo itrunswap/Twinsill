@@ -12,7 +12,7 @@ use nexdesk_store::Store;
 const USAGE: &str = "Twinsill CLI
 
 Usage:
-  twinsill-cli doctor
+  twinsill-cli doctor [--terminal]
   twinsill-cli check-id DEVICE_ID
   twinsill-cli check-lan IP PORT
   twinsill-cli login [DIRECTORY] [--email EMAIL]
@@ -21,6 +21,9 @@ Usage:
   twinsill-cli logout [--server DIRECTORY]
   twinsill-cli view [DIRECTORY] TARGET [--server DIRECTORY] [--control] [--audio]
                   [--render auto|ansi|kitty|sixel] [--pin FINGERPRINT]
+                  [--engine auto|native|webrtc]
+  twinsill-cli view [DIRECTORY] TARGET --browser [--control] [--server DIRECTORY]
+                  [--browser-port PORT] [--ssh [USER@]HOST] [--pin FINGERPRINT]
                   [--engine auto|native|webrtc]
   twinsill-cli shell [DIRECTORY] TARGET [--server DIRECTORY] [--pin FINGERPRINT] [--engine auto|native|webrtc]
   twinsill-cli bridge [DIRECTORY] TARGET [--server DIRECTORY] [--control]
@@ -35,6 +38,13 @@ Choose either a positional DIRECTORY or --server. Login remembers the server.
 
 The password prompt has no echo. Desktop viewing starts muted.
 Use Ctrl+G to enter the local command prompt and Ctrl+Q to disconnect.
+Type control after approval to send keyboard and mouse input.
+Use doctor --terminal in the viewing window to check graphics support.
+Unconfirmed graphics modes fall back to an ANSI preview.
+--browser accepts one viewer on 127.0.0.1:54110. Open the link within 120s. No audio.
+On a local computer, --ssh runs the remote CLI and opens an SSH tunnel and browser.
+For an existing SSH tunnel, forward the same port and open the printed URL.
+Close the tab or press Ctrl+C to disconnect. Keep the one-time URL private.
 ";
 
 #[tokio::main(worker_threads = 2)]
@@ -44,6 +54,18 @@ async fn main() -> ExitCode {
     match args.as_slice() {
         [] => show_help(),
         [help] if help == "--help" || help == "-h" => show_help(),
+        [doctor, flag] if doctor == "doctor" && flag == "--terminal" => {
+            match nexdesk_cli::terminal_report() {
+                Ok(report) => {
+                    println!("{report}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("Twinsill CLI: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         [doctor] if doctor == "doctor" => {
             println!(
                 "Twinsill CLI {} ({}-{})",
