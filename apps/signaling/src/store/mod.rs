@@ -24,7 +24,7 @@ pub(crate) use accounts::{
     ACCESS_SECONDS, Client, NewAccount, Principal, REFRESH_SECONDS, Session, Wrapped,
 };
 pub(crate) use devices::HostMeta;
-pub(crate) use ops::{Admin, Filter, Invite, Plan};
+pub(crate) use ops::{Admin, AdminLogin, Filter, Invite, Plan};
 use serde_json::Value;
 use std::sync::Arc;
 use tokio::sync::Semaphore;

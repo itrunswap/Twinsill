@@ -5,6 +5,27 @@ export interface Admin {
   id: string;
   username: string;
   role: string;
+  totp_enabled: boolean;
+}
+
+export interface AdminRecord extends Admin {
+  created_at: number;
+}
+
+export type LoginResult =
+  | { admin: Admin }
+  | {
+      totp_required: true;
+      challenge_token: string;
+      username: string;
+      expires_in: number;
+    };
+
+export interface TotpSetup {
+  secret: string;
+  otpauth_uri: string;
+  setup_token: string;
+  expires_in: number;
 }
 
 export interface Plan {

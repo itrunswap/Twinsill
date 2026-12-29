@@ -20,6 +20,52 @@ pub struct Admin {
     pub id: String,
     pub username: String,
     pub role: String,
+    pub totp_enabled: bool,
+}
+
+pub struct AdminChallenge {
+    pub admin_id: String,
+    pub username: String,
+    pub password_hash: String,
+    pub totp_secret: String,
+    pub attempts: u32,
+    pub last_step: Option<u64>,
+}
+
+fn login_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AdminLogin> {
+    Ok(AdminLogin {
+        id: row.get(0)?,
+        hash: row.get(1)?,
+        secret: row.get(2)?,
+    })
+}
+
+fn admin_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Admin> {
+    Ok(Admin {
+        id: row.get(0)?,
+        username: row.get(1)?,
+        role: row.get(2)?,
+        totp_enabled: row.get(3)?,
+    })
+}
+
+fn admin_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let mut admin = json!(admin_row(row)?);
+    admin["created_at"] = row.get::<_, i64>(4)?.into();
+    Ok(admin)
+}
+
+fn admin_name(db: &Connection, id: &str) -> Api<String> {
+    db.query_row("SELECT username FROM ops_admins WHERE id=?1", [id], |r| {
+        r.get(0)
+    })
+    .optional()?
+    .ok_or_else(Fault::missing)
+}
+
+fn clear_challenges(db: &Connection, id: &str) -> Api<()> {
+    db.execute("DELETE FROM ops_login_challenges WHERE admin_id=?1", [id])?;
+    Ok(())
 }
 
 #[derive(Deserialize, Default)]
@@ -68,6 +114,43 @@ pub trait Governance {
     fn admin_issue(&self, login: &AdminLogin, step: Option<u64>, digest: &str) -> Api<Admin>;
     fn admin(&self, digest: &str) -> Api<Admin>;
     fn admin_logout(&self, digest: &str) -> Api<()>;
+    fn admin_secret(&self, id: &str) -> Api<AdminLogin>;
+    fn admin_challenge_create(&self, login: &AdminLogin, digest: &str) -> Api<()>;
+    fn admin_challenge_lookup(&self, digest: &str) -> Api<Option<AdminChallenge>>;
+    fn admin_challenge_fail(&self, digest: &str) -> Api<bool>;
+    fn admin_challenge_consume(
+        &self,
+        challenge_digest: &str,
+        login: &AdminLogin,
+        step: u64,
+        session_digest: &str,
+    ) -> Api<Admin>;
+    fn change_admin_password(
+        &self,
+        id: &str,
+        expected_hash: &str,
+        new_hash: &str,
+        keep_session_digest: &str,
+    ) -> Api<()>;
+    fn enable_admin_totp(
+        &self,
+        id: &str,
+        expected_hash: &str,
+        secret: &str,
+        step: u64,
+    ) -> Api<Admin>;
+    fn disable_admin_totp(
+        &self,
+        id: &str,
+        expected_hash: &str,
+        expected_secret: &str,
+        step: u64,
+    ) -> Api<()>;
+    fn list_admins(&self) -> Api<Vec<Value>>;
+    fn create_ops_admin(&self, actor_id: &str, username: &str, password_hash: &str) -> Api<Value>;
+    fn reset_admin_password(&self, actor_id: &str, target_id: &str, new_hash: &str) -> Api<()>;
+    fn reset_admin_totp(&self, actor_id: &str, target_id: &str) -> Api<()>;
+    fn delete_admin(&self, actor_id: &str, target_id: &str) -> Api<()>;
     fn overview(&self) -> Api<Value>;
     fn list_users(&self, filter: Filter) -> Api<(Vec<Value>, i64)>;
     fn plan(&self, id: &str, plan: Plan) -> Api<()>;
@@ -105,15 +188,246 @@ impl Governance for Connection {
             .query_row(
                 "SELECT id,password_hash,totp_secret FROM ops_admins WHERE username=?1",
                 [name],
-                |r| {
-                    Ok(AdminLogin {
-                        id: r.get(0)?,
-                        hash: r.get(1)?,
-                        secret: r.get(2)?,
-                    })
-                },
+                login_row,
             )
             .optional()?)
+    }
+
+    fn admin_secret(&self, id: &str) -> Api<AdminLogin> {
+        self.query_row(
+            "SELECT id,password_hash,totp_secret FROM ops_admins WHERE id=?1",
+            [id],
+            login_row,
+        )
+        .optional()?
+        .ok_or_else(Fault::unauthorized)
+    }
+
+    fn admin_challenge_create(&self, login: &AdminLogin, digest: &str) -> Api<()> {
+        self.execute(
+            "DELETE FROM ops_login_challenges WHERE expires_at<=unixepoch()",
+            [],
+        )?;
+        let created = self.execute(
+            "INSERT INTO ops_login_challenges(token_hash,admin_id,password_hash,attempts,expires_at)
+             SELECT ?1,id,password_hash,0,unixepoch()+300 FROM ops_admins
+             WHERE id=?2 AND password_hash=?3 AND totp_secret=?4 AND role='superadmin'",
+            params![digest, login.id, login.hash, login.secret],
+        )?;
+        if created == 0 {
+            return Err(Fault::unauthorized());
+        }
+        Ok(())
+    }
+
+    fn admin_challenge_lookup(&self, digest: &str) -> Api<Option<AdminChallenge>> {
+        Ok(self.query_row(
+            "SELECT a.id,a.username,a.password_hash,a.totp_secret,c.attempts,a.last_totp_step
+             FROM ops_login_challenges c JOIN ops_admins a ON c.admin_id=a.id
+             WHERE c.token_hash=?1 AND c.expires_at>unixepoch() AND c.attempts<5
+             AND c.password_hash=a.password_hash AND a.totp_secret IS NOT NULL AND a.role='superadmin'",
+            [digest],
+            |r| Ok(AdminChallenge {
+                admin_id: r.get(0)?,
+                username: r.get(1)?,
+                password_hash: r.get(2)?,
+                totp_secret: r.get(3)?,
+                attempts: r.get(4)?,
+                last_step: r.get(5)?,
+            }),
+        ).optional()?)
+    }
+
+    fn admin_challenge_fail(&self, digest: &str) -> Api<bool> {
+        let attempts: Option<u32> = self
+            .query_row(
+                "UPDATE ops_login_challenges SET attempts=attempts+1
+             WHERE token_hash=?1 AND expires_at>unixepoch() RETURNING attempts",
+                [digest],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if attempts.is_some_and(|n| n < 5) {
+            return Ok(false);
+        }
+        self.execute(
+            "DELETE FROM ops_login_challenges WHERE token_hash=?1",
+            [digest],
+        )?;
+        Ok(true)
+    }
+
+    fn admin_challenge_consume(
+        &self,
+        challenge_digest: &str,
+        login: &AdminLogin,
+        step: u64,
+        session_digest: &str,
+    ) -> Api<Admin> {
+        if login.secret.is_none()
+            || self.execute(
+                "DELETE FROM ops_login_challenges WHERE token_hash=?1 AND admin_id=?2
+             AND password_hash=?3 AND expires_at>unixepoch() AND attempts<5",
+                params![challenge_digest, login.id, login.hash],
+            )? == 0
+        {
+            return Err(Fault::unauthorized());
+        }
+        // Called inside Registry::run(Write) with the same transaction as admin_issue.
+        self.admin_issue(login, Some(step), session_digest)
+    }
+
+    fn change_admin_password(
+        &self,
+        id: &str,
+        expected_hash: &str,
+        new_hash: &str,
+        keep_session_digest: &str,
+    ) -> Api<()> {
+        if self.execute(
+            "UPDATE ops_admins SET password_hash=?3 WHERE id=?1 AND password_hash=?2",
+            params![id, expected_hash, new_hash],
+        )? == 0
+        {
+            return Err(Fault::unauthorized_with("invalid_password"));
+        }
+        self.execute(
+            "DELETE FROM ops_sessions WHERE admin_id=?1 AND token_hash<>?2",
+            [id, keep_session_digest],
+        )?;
+        clear_challenges(self, id)?;
+        self.audit(id, "admin.password", id, &json!({}))
+    }
+
+    fn enable_admin_totp(
+        &self,
+        id: &str,
+        expected_hash: &str,
+        secret: &str,
+        step: u64,
+    ) -> Api<Admin> {
+        let admin = self
+            .query_row(
+                "UPDATE ops_admins SET totp_secret=?3,last_totp_step=?4
+             WHERE id=?1 AND password_hash=?2 AND totp_secret IS NULL
+             RETURNING id,username,role,totp_secret IS NOT NULL",
+                params![id, expected_hash, secret, step],
+                admin_row,
+            )
+            .optional()?;
+        let Some(admin) = admin else {
+            if self.admin_secret(id)?.secret.is_some() {
+                return Err(Fault::conflict("totp_already_enabled"));
+            }
+            return Err(Fault::unauthorized_with("invalid_password"));
+        };
+        clear_challenges(self, id)?;
+        self.audit(id, "admin.totp.enable", id, &json!({}))?;
+        Ok(admin)
+    }
+
+    fn disable_admin_totp(
+        &self,
+        id: &str,
+        expected_hash: &str,
+        expected_secret: &str,
+        step: u64,
+    ) -> Api<()> {
+        if self.execute(
+            "UPDATE ops_admins SET totp_secret=NULL,last_totp_step=NULL
+             WHERE id=?1 AND password_hash=?2 AND totp_secret=?3 AND COALESCE(last_totp_step,-1)<?4",
+            params![id, expected_hash, expected_secret, step],
+        )? == 0 {
+            return Err(Fault::unauthorized_with("invalid_totp"));
+        }
+        clear_challenges(self, id)?;
+        self.audit(id, "admin.totp.disable", id, &json!({}))
+    }
+
+    fn list_admins(&self) -> Api<Vec<Value>> {
+        rows(
+            self,
+            "SELECT id,username,role,totp_secret IS NOT NULL,created_at
+             FROM ops_admins ORDER BY created_at ASC,id ASC",
+            [],
+            admin_summary,
+        )
+    }
+
+    fn create_ops_admin(&self, actor_id: &str, username: &str, password_hash: &str) -> Api<Value> {
+        let id = token()?;
+        let admin = self
+            .query_row(
+                "INSERT INTO ops_admins(id,username,role,password_hash,created_at)
+             VALUES(?1,?2,'superadmin',?3,unixepoch()) ON CONFLICT(username) DO NOTHING
+             RETURNING id,username,role,totp_secret IS NOT NULL,created_at",
+                params![id, username, password_hash],
+                admin_summary,
+            )
+            .optional()?
+            .ok_or_else(|| Fault::conflict("admin_exists"))?;
+        self.audit(
+            actor_id,
+            "admin.create",
+            &id,
+            &json!({"username":username,"role":"superadmin"}),
+        )?;
+        Ok(admin)
+    }
+
+    fn reset_admin_password(&self, actor_id: &str, target_id: &str, new_hash: &str) -> Api<()> {
+        if actor_id == target_id {
+            return Err(Fault::invalid());
+        }
+        if self.execute(
+            "UPDATE ops_admins SET password_hash=?2 WHERE id=?1",
+            [target_id, new_hash],
+        )? == 0
+        {
+            return Err(Fault::missing());
+        }
+        self.execute("DELETE FROM ops_sessions WHERE admin_id=?1", [target_id])?;
+        clear_challenges(self, target_id)?;
+        self.audit(actor_id, "admin.password.reset", target_id, &json!({}))
+    }
+
+    fn reset_admin_totp(&self, actor_id: &str, target_id: &str) -> Api<()> {
+        if actor_id == target_id {
+            return Err(Fault::invalid());
+        }
+        if self.execute(
+            "UPDATE ops_admins SET totp_secret=NULL,last_totp_step=NULL
+            WHERE id=?1 AND totp_secret IS NOT NULL",
+            [target_id],
+        )? == 0
+        {
+            admin_name(self, target_id)?;
+            return Err(Fault::conflict("totp_not_enabled"));
+        }
+        clear_challenges(self, target_id)?;
+        self.audit(actor_id, "admin.totp.reset", target_id, &json!({}))
+    }
+
+    fn delete_admin(&self, actor_id: &str, target_id: &str) -> Api<()> {
+        if actor_id == target_id {
+            return Err(Fault::conflict("cannot_delete_self"));
+        }
+        let username = admin_name(self, target_id)?;
+        let count: i64 = self.query_row(
+            "SELECT count(*) FROM ops_admins WHERE role='superadmin'",
+            [],
+            |r| r.get(0),
+        )?;
+        if count <= 1 {
+            return Err(Fault::conflict("last_admin"));
+        }
+        self.execute("DELETE FROM ops_admins WHERE id=?1", [target_id])?;
+        self.audit(
+            actor_id,
+            "admin.delete",
+            target_id,
+            &json!({"username":username}),
+        )
     }
 
     fn admin_issue(&self, login: &AdminLogin, step: Option<u64>, digest: &str) -> Api<Admin> {
@@ -137,18 +451,12 @@ impl Governance for Connection {
     }
 
     fn admin(&self, digest: &str) -> Api<Admin> {
-        let lookup_admin = "SELECT a.id, a.username, a.role
+        let lookup_admin = "SELECT a.id, a.username, a.role, a.totp_secret IS NOT NULL
              FROM ops_admins a JOIN ops_sessions s ON s.admin_id=a.id
              WHERE token_hash=?1 AND s.expires_at>unixepoch() AND role='superadmin'";
-        self.query_row(lookup_admin, [digest], |r| {
-            Ok(Admin {
-                id: r.get(0)?,
-                username: r.get(1)?,
-                role: r.get(2)?,
-            })
-        })
-        .optional()?
-        .ok_or_else(Fault::unauthorized)
+        self.query_row(lookup_admin, [digest], admin_row)
+            .optional()?
+            .ok_or_else(Fault::unauthorized)
     }
 
     fn admin_logout(&self, digest: &str) -> Api<()> {

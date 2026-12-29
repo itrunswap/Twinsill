@@ -112,3 +112,135 @@ fn old_registry_upgrades_twice_without_overwriting_settings_or_revocations() {
         .unwrap()
     );
 }
+
+#[test]
+fn ops_credentials_challenges_and_admin_lifecycle() {
+    use super::ops::Governance;
+    let registry = Registry::open(Path::new(":memory:")).unwrap();
+    let db = registry.database.lock().unwrap();
+    db.create_admin("alice", "hash1", None).unwrap();
+    let alice = db.admin_login("alice").unwrap().unwrap();
+    assert!(!db.admin_issue(&alice, None, "stay").unwrap().totp_enabled);
+    db.admin_issue(&alice, None, "end").unwrap();
+    assert!(db.delete_admin(&alice.id, &alice.id).is_err());
+    assert!(db.delete_admin("other", &alice.id).is_err());
+    let secret = crate::credentials::secret().unwrap();
+    assert!(
+        db.enable_admin_totp(&alice.id, "hash1", &secret, 41)
+            .unwrap()
+            .totp_enabled
+    );
+    assert!(
+        db.enable_admin_totp(&alice.id, "hash1", &secret, 42)
+            .is_err()
+    );
+    assert!(db.admin_issue(&alice, None, "stale").is_err());
+    let login = db.admin_secret(&alice.id).unwrap();
+    assert!(db.admin_issue(&login, Some(41), "replayed").is_err());
+    db.admin_challenge_create(&login, "expired").unwrap();
+    db.execute("UPDATE ops_login_challenges SET expires_at=unixepoch()", [])
+        .unwrap();
+    assert!(db.admin_challenge_lookup("expired").unwrap().is_none());
+    db.admin_challenge_create(&login, "once").unwrap();
+    db.admin_challenge_create(&login, "other").unwrap();
+    assert_eq!(
+        db.admin_challenge_lookup("once").unwrap().unwrap().attempts,
+        0
+    );
+    db.admin_challenge_consume("once", &login, 42, "third")
+        .unwrap();
+    assert!(
+        db.admin_challenge_consume("once", &login, 43, "twice")
+            .is_err()
+    );
+    assert!(db.admin_issue(&login, Some(42), "repeat").is_err());
+    assert!(
+        db.disable_admin_totp(&alice.id, "hash1", &secret, 42)
+            .is_err()
+    );
+    assert!(
+        db.change_admin_password(&alice.id, "bad", "hash2", "stay")
+            .is_err()
+    );
+    db.change_admin_password(&alice.id, "hash1", "hash2", "stay")
+        .unwrap();
+    assert!(db.admin("stay").is_ok() && db.admin("end").is_err() && db.admin("third").is_err());
+    assert!(db.admin_challenge_lookup("other").unwrap().is_none());
+    assert!(db.admin_challenge_create(&login, "stale").is_err());
+    db.disable_admin_totp(&alice.id, "hash2", &secret, 43)
+        .unwrap();
+    assert!(!db.admin("stay").unwrap().totp_enabled);
+    assert!(
+        db.reset_admin_password(&alice.id, &alice.id, "bad")
+            .is_err()
+    );
+    assert!(db.reset_admin_totp(&alice.id, &alice.id).is_err());
+
+    let bob = db.create_ops_admin(&alice.id, "bob", "hash3").unwrap();
+    assert!(db.create_ops_admin(&alice.id, "bob", "hash4").is_err());
+    let id = bob["id"].as_str().unwrap();
+    assert_eq!(db.list_admins().unwrap().len(), 2);
+    assert!(db.reset_admin_totp(&alice.id, id).is_err());
+    db.enable_admin_totp(id, "hash3", &secret, 51).unwrap();
+    let login = db.admin_secret(id).unwrap();
+    db.admin_issue(&login, Some(52), "bob-session").unwrap();
+    db.admin_challenge_create(&login, "bob-login").unwrap();
+    db.reset_admin_password(&alice.id, id, "hash4").unwrap();
+    assert!(db.admin("bob-session").is_err());
+    assert!(db.admin_challenge_lookup("bob-login").unwrap().is_none());
+    db.admin_challenge_create(&db.admin_secret(id).unwrap(), "pending")
+        .unwrap();
+    db.reset_admin_totp(&alice.id, id).unwrap();
+    db.admin_issue(&db.admin_secret(id).unwrap(), None, "bob-new")
+        .unwrap();
+    db.enable_admin_totp(id, "hash4", &secret, 53).unwrap();
+    assert!(db.admin_challenge_lookup("pending").unwrap().is_none());
+    db.admin_challenge_create(&db.admin_secret(id).unwrap(), "cascade")
+        .unwrap();
+    db.delete_admin(&alice.id, id).unwrap();
+    assert!(db.admin("bob-new").is_err());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM ops_login_challenges", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(db.list_admins().unwrap().len(), 1);
+    for view in [db.list_admins().unwrap(), db.logs(0, 100).unwrap()] {
+        let text = json!(view).to_string();
+        assert!(!text.contains(&secret) && !text.contains("hash1") && !text.contains("hash3"));
+    }
+}
+
+#[tokio::test]
+async fn challenge_and_session_commit_together_and_only_one_login_wins() {
+    use super::ops::Governance;
+    let registry = Arc::new(Registry::open(Path::new(":memory:")).unwrap());
+    {
+        let db = registry.database.lock().unwrap();
+        db.create_admin("alice", "hash", Some("seed")).unwrap();
+        let a = db.admin_login("alice").unwrap().unwrap();
+        db.admin_issue(&a, Some(1), "existing").unwrap();
+        db.admin_challenge_create(&a, "single").unwrap();
+    }
+    let consume = |session: &'static str| {
+        registry.run(Operation::Write, move |db| {
+            let a = db.admin_login("alice")?.unwrap();
+            db.admin_challenge_consume("single", &a, 2, session)
+        })
+    };
+    // Force a session insert failure after DELETE and the step update.
+    assert!(consume("existing").await.is_err());
+    let (first, second) = tokio::join!(consume("left"), consume("right"));
+    assert_ne!(first.is_ok(), second.is_ok());
+    let db = registry.database.lock().unwrap();
+    assert!(db.admin_challenge_lookup("single").unwrap().is_none());
+    assert_eq!(
+        db.logs(0, 100)
+            .unwrap()
+            .iter()
+            .filter(|l| l["action"] == "admin.login")
+            .count(),
+        2
+    );
+}

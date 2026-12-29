@@ -11,16 +11,34 @@ const messages: Record<number, string> = {
   503: "服务暂时不可用，请稍后重试。",
 };
 
+const reasons: Record<string, string> = {
+  password_mismatch: "两次输入的密码不一致，请重新确认。",
+  password_length: "密码长度应为 8 至 1024 字节。",
+  invalid_password: "当前密码不正确，请重新输入。",
+  invalid_totp: "动态验证码错误或已过期，请重试。",
+  challenge_expired: "两步验证已超时或失败次数过多，请重新输入账号密码。",
+  setup_expired: "两步验证绑定已过期，请重新生成二维码。",
+  admin_exists: "该管理员用户名已存在。",
+  cannot_delete_self: "不能删除当前正在登录的管理员账号。",
+  last_admin: "至少需要保留一名平台管理员。",
+  totp_already_enabled: "当前账号已开启两步验证。",
+  totp_not_enabled: "该账号尚未开启两步验证。",
+};
+
 export class ApiError extends Error {
   readonly status: number;
-  constructor(status: number, login = false) {
+  readonly code: string;
+  constructor(status: number, login = false, code = "") {
     super(
-      status === 401 && login
-        ? "用户名、密码或动态验证码错误，请重新输入。"
-        : (messages[status] ?? `服务请求失败（HTTP ${status}），请稍后重试。`),
+      Object.hasOwn(reasons, code)
+        ? reasons[code]
+        : status === 401 && login
+          ? "用户名、密码或动态验证码错误，请重新输入。"
+          : (messages[status] ?? `服务请求失败（HTTP ${status}），请稍后重试。`),
     );
     this.name = "ApiError";
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -43,11 +61,13 @@ export async function request<T>(
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (!response.ok) {
-    const login = path === "/auth/login";
-    if (response.status === 401 && !login && !signal?.aborted) {
+    const login = path === "/auth/login" || path.startsWith("/auth/login/");
+    const payload = await response.json().catch(() => null);
+    const code = typeof payload?.code === "string" ? payload.code : "";
+    if (response.status === 401 && code === "unauthorized" && !login && !signal?.aborted) {
       window.dispatchEvent(new Event(unauthorized));
     }
-    throw new ApiError(response.status, login);
+    throw new ApiError(response.status, login, code);
   }
   return response.json() as Promise<T>;
 }

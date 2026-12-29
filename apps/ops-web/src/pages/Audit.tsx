@@ -22,6 +22,13 @@ import { Icon, Id, PageHead, Pagination, Table } from "../ui.tsx";
 
 const actions: Record<string, [string, LucideIcon, string]> = {
   "admin.init": ["初始化管理员", Terminal, "gold"],
+  "admin.create": ["添加管理员", ShieldCheck, "green"],
+  "admin.delete": ["删除管理员", ShieldBan, "red"],
+  "admin.password": ["修改管理员密码", KeyRound, "gold"],
+  "admin.password.reset": ["重置管理员密码", KeyRound, "gold"],
+  "admin.totp.enable": ["开启两步验证", ShieldCheck, "green"],
+  "admin.totp.disable": ["关闭两步验证", ShieldBan, "red"],
+  "admin.totp.reset": ["管理员重置两步验证", ShieldBan, "red"],
   "admin.login": ["管理员登录", LogIn, "green"],
   "admin.logout": ["管理员退出", LogOut, "muted"],
   "user.plan": ["调整用户配额", SlidersHorizontal, "violet"],

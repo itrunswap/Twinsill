@@ -1,17 +1,10 @@
 import { useState, type ReactNode } from "react";
-import {
-  ArrowRight,
-  Eye,
-  EyeOff,
-  KeyRound,
-  LoaderCircle,
-  LockKeyhole,
-  UserRound,
-} from "lucide-react";
-import { request } from "../api.ts";
+import { ArrowRight, LoaderCircle, UserRound } from "lucide-react";
+import { ApiError, request } from "../api.ts";
 import { Brand, WindowStack } from "../brand.tsx";
 import { useTask } from "../hooks.ts";
-import type { Admin } from "../types.ts";
+import { PasswordField, TotpField } from "../SecurityFields.tsx";
+import type { Admin, LoginResult } from "../types.ts";
 import { Alert, Icon } from "../ui.tsx";
 
 export function Login({
@@ -23,8 +16,41 @@ export function Login({
   tools: ReactNode;
   expired: boolean;
 }) {
-  const [show, setShow] = useState(false);
-  const { run, busy, error } = useTask();
+  const [challenge, setChallenge] = useState<Extract<LoginResult, { totp_required: true }>>();
+  const [username, setUsername] = useState("");
+  const { run, busy, error, clearError } = useTask();
+  async function submit(form: HTMLFormElement) {
+    const fields = new FormData(form);
+    if (challenge) {
+      try {
+        const { admin } = await request<{ admin: Admin }>("/auth/login/totp", "POST", {
+          challenge_token: challenge.challenge_token,
+          totp: fields.get("totp"),
+        });
+        onLogin(admin);
+      } catch (e) {
+        if (e instanceof ApiError && e.code === "challenge_expired") {
+          setChallenge(undefined);
+        } else {
+          form.reset();
+          form.querySelector("input")?.focus();
+        }
+        throw e;
+      }
+      return;
+    }
+    const result = await request<LoginResult>("/auth/login", "POST", {
+      username: username.trim(),
+      password: fields.get("password"),
+    });
+    if ("totp_required" in result) {
+      form.reset();
+      setChallenge(result);
+    } else {
+      onLogin(result.admin);
+    }
+  }
+
   return (
     <div className="login-page">
       <header>
@@ -38,82 +64,65 @@ export function Login({
           <span>TWINSILL OPERATIONS</span>
         </div>
         <form
+          key={challenge ? "totp" : "password"}
           method="post"
           className="login-form panel"
           onSubmit={(e) => {
             e.preventDefault();
-            const fields = new FormData(e.currentTarget);
-            const username = String(fields.get("username")).trim();
-            const password = String(fields.get("password"));
-            const totp = String(fields.get("totp")) || undefined;
-            void run(async () => {
-              const { admin } = await request<{ admin: Admin }>("/auth/login", "POST", {
-                username,
-                password,
-                totp,
-              });
-              onLogin(admin);
-            });
+            const form = e.currentTarget;
+            if (!busy) void run(() => submit(form));
           }}
         >
-          <h1>管理员登录</h1>
-          <p>请使用平台管理员账号登录</p>
-          <Alert message={error || (expired ? "会话已过期，请重新登录。" : "")} />
-          <label>
-            用户名
-            <span className="field-icon">
-              <Icon glyph={UserRound} />
-              <input
-                name="username"
-                autoComplete="username"
-                placeholder="输入管理员用户名"
-                required
-                maxLength={64}
-              />
-            </span>
-          </label>
-          <label>
-            密码
-            <span className="field-icon">
-              <Icon glyph={LockKeyhole} />
-              <input
-                name="password"
-                type={show ? "text" : "password"}
-                required
-                placeholder="输入登录密码"
-                autoComplete="current-password"
-              />
-              <button
-                className="icon-button"
-                type="button"
-                aria-label={show ? "隐藏密码" : "显示密码"}
-                onClick={() => setShow(!show)}
-              >
-                <Icon glyph={show ? EyeOff : Eye} />
-              </button>
-            </span>
-          </label>
-          <label>
-            <span>
-              动态验证码 <small>选填</small>
-            </span>
-            <span className="field-icon">
-              <Icon glyph={KeyRound} />
-              <input
-                name="totp"
-                placeholder="已开启两步验证时输入 6 位验证码"
-                pattern="[0-9]{6}"
-                title="请输入 6 位数字验证码"
-                inputMode="numeric"
-                maxLength={6}
-                autoComplete="one-time-code"
-              />
-            </span>
-          </label>
+          <h1>{challenge ? "两步验证" : "管理员登录"}</h1>
+          {challenge ? (
+            <p>
+              正在登录 <strong className="subject">{challenge.username}</strong>
+              ，请打开验证器获取动态验证码。
+            </p>
+          ) : (
+            <p>请使用平台管理员账号登录</p>
+          )}
+          <Alert message={error || (!challenge && expired ? "会话已过期，请重新登录。" : "")} />
+          {challenge ? (
+            <TotpField focus />
+          ) : (
+            <>
+              <label>
+                用户名
+                <span className="field-icon">
+                  <Icon glyph={UserRound} />
+                  <input
+                    name="username"
+                    autoComplete="username"
+                    placeholder="输入管理员用户名"
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    required
+                    maxLength={64}
+                  />
+                </span>
+              </label>
+              <PasswordField name="password" label="密码" />
+            </>
+          )}
           <button className="button primary" disabled={busy}>
-            {busy ? "正在登录" : "登录控制台"}
+            {busy ? "正在登录" : challenge ? "验证并登录" : "登录控制台"}
             <Icon glyph={busy ? LoaderCircle : ArrowRight} className={busy ? "spin" : ""} />
           </button>
+          {challenge && (
+            <button
+              type="button"
+              className="text-button login-back"
+              disabled={busy}
+              onClick={() => {
+                clearError();
+                setChallenge(undefined);
+                setUsername("");
+              }}
+            >
+              返回重新输入账号
+            </button>
+          )}
         </form>
       </main>
     </div>

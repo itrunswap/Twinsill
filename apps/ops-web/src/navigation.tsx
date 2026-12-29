@@ -1,5 +1,13 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { LayoutDashboard, UsersRound, Monitor, Network, Settings2, ScrollText } from "lucide-react";
+import {
+  LayoutDashboard,
+  UsersRound,
+  Monitor,
+  Network,
+  Settings2,
+  ShieldCheck,
+  ScrollText,
+} from "lucide-react";
 
 export const pages = {
   overview: { name: "运营概览", icon: LayoutDashboard },
@@ -7,6 +15,7 @@ export const pages = {
   devices: { name: "托管设备", icon: Monitor },
   relays: { name: "中继节点", icon: Network },
   settings: { name: "平台设置", icon: Settings2 },
+  admins: { name: "后台管理员", icon: ShieldCheck },
   audit: { name: "审计日志", icon: ScrollText },
 };
 export type Page = keyof typeof pages;

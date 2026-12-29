@@ -19,9 +19,17 @@
 
 1. 在受控终端把初始密码注入一次性命令的环境变量 `NEXDESK_OPS_ADMIN_PASSWORD`，执行 `twinsill-signaling init-ops-admin DATABASE USERNAME`。如需双因素认证，同时设置 `NEXDESK_OPS_ADMIN_TOTP=1`，立即将命令输出的 Base32 密钥录入验证器。使用 30 秒、六位、SHA-1 的 TOTP，允许相邻一步时钟偏差，同一时间步只能成功登录一次。使用后清除这两个环境变量，勿把初始密码写入 Compose 文件或服务常驻环境。
 2. Compose 中可从 `deploy/` 执行 `docker compose run --rm --no-deps -e NEXDESK_OPS_ADMIN_PASSWORD -e NEXDESK_OPS_ADMIN_TOTP directory init-ops-admin /var/lib/nexdesk/directory.sqlite3 USERNAME`。镜像默认关闭治理监听，宿主机不发布治理端口。要启用内置控制台，在 `.env` 中同时设置 `NEXDESK_OPS_LISTEN=0.0.0.0:54002` 和 `NEXDESK_OPS_WEB_ROOT=/srv/nexdesk-ops`，无需挂载前端目录。仅在管理网络或独立访问边界内启用 [Caddyfile.public](Caddyfile.public) 末尾的治理站点，并配置 `NEXDESK_OPS_HOST` 与对应的 `NEXDESK_OPS_ORIGIN`。默认单域名部署无需启用这些选项。
-3. 管理端仅使用 `/ops/api/v1/`。登录请求包含 `username`、`password` 和已启用时的字符串 `totp`。写请求包括登录必须带匹配的 `Origin`。使用独立 Bearer 或管理 Cookie，时长一小时。反向代理须覆盖 `X-NexDesk-Source`，仅信任明确配置的代理地址。
+3. 管理端仅使用 `/ops/api/v1/`。向 `POST /auth/login` 提交 `username` 和 `password`。收到 `totp_required: true` 时尚未登录，需向 `POST /auth/login/totp` 提交 `challenge_token` 和六位字符串 `totp`，挑战在 5 分钟后或第 5 次失败时作废。已有客户端仍可在首次登录请求中一并提交 `totp`。所有写请求都必须带匹配的 `Origin`。独立 Bearer 或管理 Cookie 有效期为一小时。反向代理须覆盖 `X-NexDesk-Source`，仅信任明确配置的代理地址。
 4. 封禁用户会吊销其会话、使已批准但未消费的登录挑战失效并断开名下设备。解封用户保留单独的设备封禁。治理端在线操作会立即通知本进程持有的连接。独立 CLI 的 `revoke DATABASE DEVICE_ID` 和 `unban DATABASE DEVICE_ID` 通过现有数据库刷新及心跳机制生效。执行 `prune-revoked` 前先备份，删除设备会级联清理绑定和对应密文。
 5. `GET /ops/api/v1/users` 的 `total` 是按 `q`、`tier` 和 `status` 筛选后的用户数。`GET /ops/api/v1/audit` 的 `total` 是审计日志总数。两者在当前页为空时仍返回总数。
+
+## 管理员账号安全
+
+在「系统管理 → 后台管理员」管理账号。修改自己的密码后只保留当前会话。新增管理员具有超级管理员权限，请通过可信渠道交付初始密码。
+
+开启两步验证时，使用验证器扫描本地生成的二维码，或手动录入密钥。在 10 分钟内用当前密码和验证码确认后才会生效。登录、开启和关闭两步验证时，同一时间步的验证码只能使用一次。若刚刚登录，请等待验证器刷新后再关闭。请勿将二维码、密钥、令牌或验证码记录到日志或工单。
+
+验证器丢失时，由另一名管理员核实身份后紧急关闭该账号的两步验证，再由本人重新绑定。若还需让该账号的所有会话立即失效，请重置其密码。无法删除当前登录账号或最后一名超级管理员。
 
 ## 平台前端构建与联调
 

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { ChevronRight, LogOut, Menu, PanelLeft, X } from "lucide-react";
+import { ChevronRight, KeyRound, LogOut, Menu, PanelLeft, X } from "lucide-react";
 import { ApiError, errorMessage, request, unauthorized } from "./api.ts";
 import { Brand, HeaderTools, type Theme } from "./brand.tsx";
 import { useTask } from "./hooks.ts";
@@ -13,10 +13,12 @@ import { Users } from "./pages/Users.tsx";
 import { Devices } from "./pages/Devices.tsx";
 import { Relays } from "./pages/Relays.tsx";
 import { SettingsPage } from "./pages/Settings.tsx";
+import { Admins } from "./pages/Admins.tsx";
 import { AuditPage } from "./pages/Audit.tsx";
 import "./styles/base.css";
 import "./styles/layout.css";
 import "./styles/dashboard.css";
+import "./styles/admins.css";
 
 function initialTheme(): Theme {
   try {
@@ -124,6 +126,7 @@ function App() {
     devices: <Devices />,
     relays: <Relays />,
     settings: <SettingsPage />,
+    admins: <Admins admin={admin} onAdminChange={setAdmin} />,
     audit: <AuditPage admin={admin} />,
   }[page];
   return (
@@ -175,6 +178,14 @@ function App() {
               <strong title={admin.username}>{admin.username}</strong>
               <small>{admin.role === "superadmin" ? "超级管理员" : admin.role}</small>
             </div>
+            <Link
+              className="icon-button"
+              title="账号安全"
+              to="admins"
+              onNavigate={() => setOpen(false)}
+            >
+              <Icon glyph={KeyRound} />
+            </Link>
             <button
               className="icon-button"
               aria-label="退出登录"

@@ -844,9 +844,23 @@ fn guest_turn_policy_only_after_pairing_proof() {
     assert!((895..=900).contains(&lifetime(pair(&mut ws, &s.user, id))));
 }
 
+fn rfc_test_seed_code() -> String {
+    use ring::hmac;
+    let step = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        / 30;
+    let k = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, b"12345678901234567890");
+    let tag = hmac::sign(&k, &step.to_be_bytes());
+    let b = tag.as_ref();
+    let start = (b[19] & 15) as usize;
+    let number = u32::from_be_bytes(b[start..start + 4].try_into().unwrap()) & 0x7fff_ffff;
+    format!("{:06}", number % 1_000_000)
+}
+
 #[test]
 fn optional_admin_totp_is_required_and_each_step_can_only_be_used_once() {
-    use ring::hmac;
     let s = Server::new();
     let pass = random();
     let init = Command::new(APP)
@@ -872,22 +886,137 @@ fn optional_admin_totp_is_required_and_each_step_can_only_be_used_once() {
             json!({"username":"secure","password":pass,"totp":code}),
         )
     };
-    assert_eq!(login(Value::Null).status, 401);
+    let challenge = login(Value::Null);
+    assert!(challenge.cookies().is_empty());
+    let challenge = challenge.json(200);
+    assert_eq!(challenge["totp_required"], true);
+    assert_eq!(challenge["expires_in"], 300);
+    assert!(challenge.get("access_token").is_none());
+    assert!(challenge.get("admin").is_none());
+    for n in 1..=5 {
+        let failed = s.ops.request(
+            "POST",
+            "/auth/login/totp",
+            json!({"challenge_token":challenge["challenge_token"],"totp":"wrong"}),
+        );
+        assert!(failed.cookies().is_empty());
+        assert_eq!(
+            failed.json(401)["code"],
+            if n == 5 {
+                "challenge_expired"
+            } else {
+                "invalid_totp"
+            }
+        );
+    }
+    assert_eq!(
+        s.db()
+            .query_row("SELECT count(*) FROM ops_login_challenges", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
     assert_eq!(login(json!("wrong")).status, 401);
     // Use the published RFC 6238 SHA-1 test seed to generate an independent
     // live code. The binary also checks the current time and persists its step.
     s.db().execute("UPDATE ops_admins SET totp_secret='GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ' WHERE username='secure'",[]).unwrap();
-    let step = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        / 30;
-    let k = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, b"12345678901234567890");
-    let tag = hmac::sign(&k, &step.to_be_bytes());
-    let b = tag.as_ref();
-    let start = (b[19] & 15) as usize;
-    let number = u32::from_be_bytes(b[start..start + 4].try_into().unwrap()) & 0x7fff_ffff;
-    let code = json!(format!("{:06}", number % 1_000_000));
+    let code = json!(rfc_test_seed_code());
     assert_eq!(login(code.clone()).status, 200);
     assert_eq!(login(code).status, 401);
+}
+
+#[test]
+fn ops_totp_setup_and_password_errors_preserve_the_session() {
+    let s = Server::new();
+    let current = s.admin();
+    let other = s.admin();
+    let setup = current.post("/auth/totp/setup", json!({}));
+    assert_eq!(setup["expires_in"], 600);
+    let token = setup["setup_token"].as_str().unwrap();
+    let enable = |ticket: &str, password: &str| {
+        current
+            .request(
+                "POST",
+                "/auth/totp/enable",
+                json!({"setup_token":ticket,"current_password":password,"totp":"invalid"}),
+            )
+            .json(401)
+    };
+    assert_eq!(
+        enable(&format!("{token}x"), &s.password)["code"],
+        "setup_expired"
+    );
+    assert_eq!(enable(token, "wrong")["code"], "invalid_password");
+    assert_eq!(enable(token, &s.password)["code"], "invalid_totp");
+    assert_eq!(current.get("/auth/me")["totp_enabled"], false);
+    let login = |password: &str| {
+        s.ops.request(
+            "POST",
+            "/auth/login",
+            json!({"username":"root","password":password}),
+        )
+    };
+    let next = random();
+    let form = |password: &str| json!({"current_password":password,"new_password":next});
+    let wrong = current
+        .request("POST", "/auth/password", form("wrong"))
+        .json(401);
+    assert_eq!(wrong["code"], "invalid_password");
+    assert_eq!(other.get("/auth/me")["username"], "root");
+    current.post("/auth/password", form(&s.password));
+    assert_eq!(current.get("/auth/me")["username"], "root");
+    assert_eq!(
+        other.request("GET", "/auth/me", Value::Null).json(401)["code"],
+        "unauthorized"
+    );
+    assert_eq!(login(&s.password).status, 401);
+    assert_eq!(login(&next).status, 200);
+}
+
+#[test]
+fn ops_second_factor_is_one_use_even_across_parallel_requests() {
+    let s = Server::new();
+    s.db().execute("UPDATE ops_admins SET totp_secret='GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ' WHERE username='root'",[]).unwrap();
+    let begin = || {
+        s.ops.post(
+            "/auth/login",
+            json!({"username":"root","password":s.password,"totp":"  "}),
+        )
+    };
+    let first = begin();
+    let second = begin();
+    let code = rfc_test_seed_code();
+    let finish = |challenge: &Value| {
+        s.ops.request(
+            "POST",
+            "/auth/login/totp",
+            json!({"challenge_token":challenge["challenge_token"],"totp":code}),
+        )
+    };
+    let (a, b) = std::thread::scope(|scope| {
+        let pending = scope.spawn(|| finish(&first));
+        (finish(&first), pending.join().unwrap())
+    });
+    let (accepted, rejected) = if a.status == 200 { (a, b) } else { (b, a) };
+    assert!(accepted.cookies().starts_with("nexdesk_ops="));
+    assert_eq!(accepted.json(200)["admin"]["totp_enabled"], true);
+    assert_eq!(rejected.json(401)["code"], "challenge_expired");
+    assert_eq!(finish(&second).json(401)["code"], "invalid_totp");
+    assert_eq!(
+        s.db()
+            .query_row("SELECT count(*) FROM ops_sessions", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        s.db()
+            .query_row(
+                "SELECT count(*) FROM audit_logs WHERE action='admin.login'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        1
+    );
 }

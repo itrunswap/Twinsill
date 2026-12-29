@@ -1,10 +1,12 @@
 //! This router is served only by the separate management listener.
+mod admins;
+
 use crate::{
     Engine, Service, URL_SAFE_NO_PAD,
     api::{self, Api, Fault, Input, hash, token},
     credentials, static_files,
     store::{
-        Admin, Filter, Invite,
+        Admin, AdminLogin, Filter, Invite,
         Operation::{self, *},
         Plan, Store,
     },
@@ -34,6 +36,15 @@ pub struct Ops {
 pub fn router(ops: Arc<Ops>) -> Router {
     let api = Router::new()
         .route("/auth/login", post(login))
+        .route("/auth/login/totp", post(login_totp))
+        .route("/auth/password", post(admins::change_password))
+        .route("/auth/totp/setup", post(admins::setup))
+        .route("/auth/totp/enable", post(admins::enable))
+        .route("/auth/totp/disable", post(admins::disable))
+        .route("/admins", get(admins::list).post(admins::create))
+        .route("/admins/{id}/password", post(admins::reset_password))
+        .route("/admins/{id}/totp/disable", post(admins::reset_totp))
+        .route("/admins/{id}", delete(admins::delete_admin))
         .route("/auth/logout", post(logout))
         .route("/auth/me", get(me))
         .route("/overview", get(overview))
@@ -155,37 +166,122 @@ struct Login {
     totp: Option<String>,
 }
 
+fn limit(ops: &Ops, peer: SocketAddr, headers: &HeaderMap) -> Api<()> {
+    let ip = crate::client_address(&ops.service, peer, headers).map_err(|_| Fault::invalid())?;
+    api::limit(&ops.service, ip, true)
+}
+
+fn signed(key: &hmac::Key, value: &str) -> String {
+    let tag = URL_SAFE_NO_PAD.encode(hmac::sign(key, value.as_bytes()).as_ref());
+    format!("{value}.{tag}")
+}
+
+fn authenticated(ops: &Ops, raw: &str, admin: Admin) -> Api<Response> {
+    response(
+        ops,
+        raw,
+        json!({"access_token":raw,"expires_in":3600,"admin":admin}),
+    )
+}
+
+fn credential_error(error: Fault, reason: &'static str) -> Fault {
+    if error.is_unauthorized() {
+        Fault::unauthorized_with(reason)
+    } else {
+        error
+    }
+}
+
 async fn login(
     State(ops): State<Arc<Ops>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Input(form): Input<Login>,
 ) -> Api<Response> {
-    let ip = crate::client_address(&ops.service, peer, &headers).map_err(|_| Fault::invalid())?;
-    api::limit(&ops.service, ip, true)?;
+    limit(&ops, peer, &headers)?;
     let registry = &ops.service.registry;
+    let username = form.username.clone();
     let login = registry
-        .run(Read, move |db| db.admin_login(&form.username))
+        .run(Read, move |db| db.admin_login(&username))
         .await?;
     credentials::verify(form.password, login.as_ref().map(|a| a.hash.clone())).await?;
     let login = login.ok_or_else(Fault::unauthorized)?;
+    let code = form.totp.as_deref().unwrap_or_default().trim();
+    if login.secret.is_some() && code.is_empty() {
+        let challenge = token()?;
+        let digest = hash(&challenge);
+        registry
+            .run(Write, move |db| db.admin_challenge_create(&login, &digest))
+            .await?;
+        return Ok(Json(json!({
+            "totp_required":true, "challenge_token":challenge, "expires_in":300,
+            "username":form.username
+        }))
+        .into_response());
+    }
     let step = login
         .secret
-        .as_ref()
-        .map(|secret| credentials::check_totp(secret, form.totp.as_deref().unwrap_or_default()))
-        .transpose()?;
-    let id = token()?;
-    let tag = URL_SAFE_NO_PAD.encode(hmac::sign(&ops.key, id.as_bytes()).as_ref());
-    let raw = format!("{id}.{tag}");
+        .as_deref()
+        .map(|secret| credentials::check_totp(secret, code))
+        .transpose()
+        .map_err(|e| credential_error(e, "invalid_totp"))?;
+    let raw = signed(&ops.key, &token()?);
     let digest = hash(&raw);
     let admin = registry
         .run(Write, move |db| db.admin_issue(&login, step, &digest))
         .await?;
-    response(
-        &ops,
-        &raw,
-        json!({"access_token":raw,"expires_in":3600,"admin":admin}),
-    )
+    authenticated(&ops, &raw, admin)
+}
+
+#[derive(Deserialize)]
+struct SecondFactor {
+    challenge_token: String,
+    totp: String,
+}
+
+async fn login_totp(
+    State(ops): State<Arc<Ops>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Input(form): Input<SecondFactor>,
+) -> Api<Response> {
+    limit(&ops, peer, &headers)?;
+    let challenge = hash(&form.challenge_token);
+    let raw = signed(&ops.key, &token()?);
+    let digest = hash(&raw);
+    let admin = ops
+        .service
+        .registry
+        .run(Write, move |db| {
+            let Some(c) = db.admin_challenge_lookup(&challenge)? else {
+                return Err(Fault::unauthorized_with("challenge_expired"));
+            };
+            let step = match credentials::check_totp(&c.totp_secret, form.totp.trim()) {
+                Ok(step) if c.last_step.is_none_or(|last| step > last) => step,
+                Err(error) if !error.is_unauthorized() => return Err(error),
+                _ => {
+                    // Return the business failure *after* committing the failed attempt.
+                    let expired = db.admin_challenge_fail(&challenge)?;
+                    debug_assert!(expired || c.attempts < 4);
+                    let reason = if expired {
+                        "challenge_expired"
+                    } else {
+                        "invalid_totp"
+                    };
+                    return Ok(Err(Fault::unauthorized_with(reason)));
+                }
+            };
+            let login = AdminLogin {
+                id: c.admin_id,
+                hash: c.password_hash,
+                secret: Some(c.totp_secret),
+            };
+            let admin = db.admin_challenge_consume(&challenge, &login, step, &digest)?;
+            debug_assert_eq!(admin.username, c.username);
+            Ok(Ok(admin))
+        })
+        .await??;
+    authenticated(&ops, &raw, admin)
 }
 
 async fn logout(op: Operator) -> Api<Response> {

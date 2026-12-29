@@ -141,7 +141,7 @@ export function Alert({ message, retry }: { message: string; retry?: () => void 
       <Icon glyph={CircleAlert} />
       <span>{message}</span>
       {retry && (
-        <button className="text-button" onClick={retry}>
+        <button type="button" className="text-button" onClick={retry}>
           重试
         </button>
       )}
@@ -363,7 +363,8 @@ interface DialogProps {
   title: string;
   children: ReactNode;
   submit: string;
-  onSubmit?: () => Promise<void>;
+  onSubmit?: (fields: FormData) => Promise<void>;
+  disabled?: boolean;
   onClose: () => void;
   danger?: boolean;
 }
@@ -375,6 +376,7 @@ export function Dialog({
   onSubmit,
   onClose,
   danger = false,
+  disabled = false,
 }: DialogProps) {
   const dialog = useRef<HTMLDialogElement>(null);
   const id = useId();
@@ -394,11 +396,14 @@ export function Dialog({
       }}
     >
       <form
+        method="post"
         onSubmit={(e) => {
           e.preventDefault();
+          if (disabled || busy) return;
           if (!onSubmit) return onClose();
+          const fields = new FormData(e.currentTarget);
           void run(async () => {
-            await onSubmit();
+            await onSubmit(fields);
             onClose();
           });
         }}
@@ -425,7 +430,10 @@ export function Dialog({
               取消
             </button>
           )}
-          <button className={danger ? "button danger" : "button primary"} disabled={busy}>
+          <button
+            className={danger ? "button danger" : "button primary"}
+            disabled={busy || disabled}
+          >
             {busy && <Icon glyph={LoaderCircle} className="spin" />}
             {submit}
           </button>

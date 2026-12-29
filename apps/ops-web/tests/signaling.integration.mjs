@@ -1,7 +1,7 @@
 // Exercise the release bundle through the real M1 listeners, using an isolated database.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -19,7 +19,7 @@ const secret = () => randomBytes(32).toString("base64url");
 
 test(
   "built SPA, listener isolation and cookie-authenticated governance",
-  { timeout: 30000 },
+  { timeout: 90000 },
   async (t) => {
     const dir = await mkdtemp(join(tmpdir(), "twinsill-ops-"));
     let child;
@@ -76,6 +76,7 @@ test(
       "/devices",
       "/overview",
       "/settings",
+      "/admins",
       "/audit",
       "/relays",
     ]) {
@@ -205,7 +206,179 @@ test(
     const audit = await call("/audit?page=1&page_size=1");
     assert.ok(audit.total > 1);
     assert.equal(audit.logs[0].action, "relay.drain");
-    await call("/auth/logout", "POST");
+    await verifyAdmins(api, ops, headers, password);
     assert.equal((await fetch(api + "/auth/me", { headers })).status, 401);
   },
 );
+
+// The server accepts adjacent 30-second windows and consumes each step once.
+function totp(base32, step) {
+  let buffer = 0,
+    bits = 0;
+  const key = [];
+  for (const letter of base32) {
+    const digit = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(letter);
+    assert.ok(digit >= 0);
+    buffer = (buffer << 5) | digit;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      key.push((buffer >>> bits) & 255);
+    }
+  }
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(step));
+  const mac = createHmac("sha1", Buffer.from(key)).update(counter).digest();
+  const number = mac.readUInt32BE(mac[19] & 15) & 0x7fffffff;
+  return String(number % 1000000).padStart(6, "0");
+}
+
+async function verifyAdmins(api, origin, session, password) {
+  const anonymous = { Origin: origin, "Content-Type": "application/json" };
+  async function send(headers, path, method = "GET", body, status = 200) {
+    const response = await fetch(api + path, { method, headers, body: JSON.stringify(body) });
+    assert.equal(response.status, status, path);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    return response;
+  }
+  const call = async (...args) => (await send(...args)).json();
+  const login = (username, password) =>
+    send(anonymous, "/auth/login", "POST", { username, password });
+  const cookie = (response) => {
+    const value = response.headers.get("set-cookie");
+    assert.ok(value?.includes("HttpOnly; SameSite=Strict"));
+    return { ...anonymous, Cookie: value.split(";")[0] };
+  };
+
+  assert.equal((await fetch(api + "/admins")).status, 401);
+  const [me] = (await call(session, "/admins")).admins;
+  assert.equal(me.totp_enabled, false);
+  assert.deepEqual(Object.keys(me).sort(), [
+    "created_at",
+    "id",
+    "role",
+    "totp_enabled",
+    "username",
+  ]);
+  const mePath = "/admins/" + me.id;
+  assert.equal((await call(session, mePath, "DELETE", undefined, 409)).code, "cannot_delete_self");
+  await send(session, mePath + "/password", "POST", { new_password: secret() }, 400);
+  await send(session, mePath + "/totp/disable", "POST", {}, 400);
+  await send(session, "/admins", "POST", { username: "bad name", password }, 400);
+  const helper = { username: "help.desk@example.test", password: secret() };
+  const { admin: second } = await call(session, "/admins", "POST", helper);
+  assert.equal(second.role, "superadmin");
+  assert.equal(second.totp_enabled, false);
+  assert.equal((await call(session, "/admins", "POST", helper, 409)).code, "admin_exists");
+  const path = "/admins/" + second.id;
+  assert.equal(
+    (await call(session, path + "/totp/disable", "POST", {}, 409)).code,
+    "totp_not_enabled",
+  );
+  assert.equal((await call(session, "/admins")).admins.length, 2);
+
+  const old = cookie(await login(me.username, password));
+  const changed = secret();
+  await call(session, "/auth/password", "POST", {
+    current_password: password,
+    new_password: changed,
+  });
+  await send(old, "/auth/me", "GET", undefined, 401);
+  assert.equal((await call(session, "/auth/me")).id, me.id);
+  const setup = await call(session, "/auth/totp/setup", "POST");
+  assert.equal(setup.expires_in, 600);
+  assert.ok(/^[A-Z2-7]{32}$/.test(setup.secret));
+  assert.ok(
+    setup.otpauth_uri ===
+      "otpauth://totp/Twinsill%20Ops:operator?secret=" + setup.secret + "&issuer=Twinsill%20Ops",
+  );
+  const remainder = 30000 - (Date.now() % 30000);
+  if (remainder < 4000) await new Promise((resolve) => setTimeout(resolve, remainder + 50));
+  const step = Math.floor(Date.now() / 30000);
+  const enabled = await call(session, "/auth/totp/enable", "POST", {
+    current_password: changed,
+    setup_token: setup.setup_token,
+    totp: totp(setup.secret, step - 1),
+  });
+  assert.equal(enabled.admin.totp_enabled, true);
+  assert.equal(
+    (await call(session, "/auth/totp/setup", "POST", {}, 409)).code,
+    "totp_already_enabled",
+  );
+  await call(session, "/auth/logout", "POST");
+  const first = await login(me.username, changed);
+  assert.ok(!first.headers.has("set-cookie"));
+  const challenge = await first.json();
+  assert.equal(challenge.totp_required, true);
+  assert.equal(challenge.expires_in, 300);
+  assert.equal(challenge.username, me.username);
+  assert.ok(!("access_token" in challenge) && !("admin" in challenge));
+  const completed = await send(anonymous, "/auth/login/totp", "POST", {
+    challenge_token: challenge.challenge_token,
+    totp: totp(setup.secret, step),
+  });
+  const verified = cookie(completed);
+  assert.equal((await completed.json()).admin.totp_enabled, true);
+  const disabled = await call(verified, "/auth/totp/disable", "POST", {
+    current_password: changed,
+    totp: totp(setup.secret, step + 1),
+  });
+  assert.equal(disabled.admin.totp_enabled, false);
+  await call(verified, "/auth/logout", "POST");
+  const direct = await login(me.username, changed);
+  assert.equal((await direct.json()).admin.totp_enabled, false);
+  const current = cookie(direct);
+
+  const other = cookie(await login(helper.username, helper.password));
+  const binding = await call(other, "/auth/totp/setup", "POST");
+  assert.ok(binding.otpauth_uri.includes("help.desk%40example.test?"));
+  await call(other, "/auth/totp/enable", "POST", {
+    current_password: helper.password,
+    setup_token: binding.setup_token,
+    totp: totp(binding.secret, Math.floor(Date.now() / 30000)),
+  });
+  const list = (await call(current, "/admins")).admins;
+  assert.equal(list.find((a) => a.id === second.id).totp_enabled, true);
+  await call(current, path + "/totp/disable", "POST");
+  assert.equal((await call(other, "/auth/me")).totp_enabled, false);
+  const replacement = secret();
+  await call(current, path + "/password", "POST", { new_password: replacement });
+  await send(other, "/auth/me", "GET", undefined, 401);
+  await call(current, path, "DELETE");
+  await send(current, path, "DELETE", undefined, 404);
+  assert.equal((await call(current, "/admins")).admins.length, 1);
+  assert.equal((await call(current, mePath, "DELETE", undefined, 409)).code, "cannot_delete_self");
+  const audit = await call(current, "/audit");
+  for (const action of [
+    "admin.create",
+    "admin.delete",
+    "admin.password",
+    "admin.password.reset",
+    "admin.totp.enable",
+    "admin.totp.disable",
+    "admin.totp.reset",
+  ]) {
+    assert.ok(
+      audit.logs.some((row) => row.action === action),
+      action,
+    );
+  }
+  const publicData = JSON.stringify([list, audit, enabled, disabled, second]);
+  for (const value of [
+    "password_hash",
+    "totp_secret",
+    "$argon2",
+    setup.secret,
+    setup.setup_token,
+    binding.secret,
+    challenge.challenge_token,
+    password,
+    changed,
+    helper.password,
+    replacement,
+  ]) {
+    assert.ok(!publicData.includes(value), "credential leaked to public projection");
+  }
+  await call(current, "/auth/logout", "POST");
+  await send(current, "/auth/me", "GET", undefined, 401);
+}

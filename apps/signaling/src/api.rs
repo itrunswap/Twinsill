@@ -30,7 +30,13 @@ impl Fault {
         Self(StatusCode::BAD_REQUEST, "invalid_request")
     }
     pub fn unauthorized() -> Self {
-        Self(StatusCode::UNAUTHORIZED, "unauthorized")
+        Self::unauthorized_with("unauthorized")
+    }
+    pub fn unauthorized_with(reason: &'static str) -> Self {
+        Self(StatusCode::UNAUTHORIZED, reason)
+    }
+    pub fn is_unauthorized(&self) -> bool {
+        self.0 == StatusCode::UNAUTHORIZED
     }
     pub fn denied(reason: &'static str) -> Self {
         Self(StatusCode::FORBIDDEN, reason)

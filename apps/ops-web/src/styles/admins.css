@@ -1,0 +1,141 @@
+.login-back {
+  width: 100%;
+  margin-top: 20px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .login-form {
+    animation: login-step 0.18s ease-out;
+  }
+  @keyframes login-step {
+    from {
+      opacity: 0;
+      transform: translateY(5px);
+    }
+  }
+}
+
+.account-security {
+  margin-bottom: 20px;
+}
+.security-body,
+.security-identity,
+.security-state {
+  display: flex;
+  align-items: center;
+}
+.security-body {
+  padding: 22px;
+  gap: 20px 36px;
+  flex-wrap: wrap;
+}
+.security-identity {
+  min-width: 0;
+  gap: 12px;
+}
+.security-identity .avatar {
+  height: 42px;
+  width: 42px;
+}
+.security-identity small {
+  display: block;
+  margin-top: 4px;
+}
+.security-state {
+  font-size: 13px;
+  color: var(--muted);
+  gap: 10px;
+}
+.security-body .actions {
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+.admin-list .account-cell strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 22ch;
+}
+.setup-qr {
+  margin: 0 auto;
+  background: #fff;
+  border-radius: 12px;
+  overflow: hidden;
+  line-height: 0;
+}
+.setup-secret code {
+  font-size: 13px;
+}
+.setup-expired {
+  text-align: center;
+}
+.setup-expired button {
+  margin-top: 16px;
+}
+.account .icon-button {
+  text-decoration: none;
+}
+@media (max-width: 640px) {
+  .security-body {
+    padding: 16px 14px;
+    gap: 18px;
+  }
+  .security-body .actions {
+    margin-left: 0;
+    justify-content: flex-start;
+    gap: 8px;
+  }
+  .security-body .button {
+    padding-inline: 10px;
+  }
+}
+
+@media (max-width: 760px) {
+  .admin-list thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .admin-list table,
+  .admin-list tbody {
+    display: block;
+  }
+  .admin-list tr {
+    display: grid;
+    gap: 9px;
+    padding: 15px;
+  }
+  .admin-list td {
+    padding: 0;
+    text-align: left;
+    min-width: 0;
+  }
+  .admin-list td[data-label] {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .admin-list td[data-label]::before {
+    content: attr(data-label);
+    color: var(--muted);
+  }
+  .admin-list .account-cell strong {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    max-width: none;
+    font-size: 14px;
+  }
+  .admin-list .account-cell {
+    max-width: 100%;
+  }
+  .admin-list .actions {
+    width: 100%;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 4px 18px;
+  }
+  .admin-list td .text-button {
+    min-height: 36px;
+    font-size: 13px;
+  }
+}
