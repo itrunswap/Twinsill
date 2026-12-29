@@ -1207,14 +1207,31 @@ mod tests {
                 // Some Windows CI images lack the optional Media Foundation codecs.
                 return;
             };
-            let DecodeOutput::Frame {
-                frame,
-                timestamp_us: 123,
-                consumed: true,
-                ..
-            } = decoder.push(IDR, 123, true).unwrap()
-            else {
-                panic!("the first access unit did not produce its frame");
+            // An asynchronous MFT can consume the first IDR and ask for more
+            // input before publishing it. Give each subsequent unit a distinct
+            // timestamp so a later picture cannot satisfy the first-frame check.
+            const FIRST: i64 = 123;
+            const INTERVAL: i64 = 1_000_000 / 60;
+            let mut input = FIRST;
+            let frame = loop {
+                match decoder.push(IDR, input, true).unwrap() {
+                    DecodeOutput::Frame {
+                        frame,
+                        timestamp_us,
+                        consumed,
+                        ..
+                    } => {
+                        assert_eq!(timestamp_us, FIRST);
+                        assert!(consumed || input > FIRST, "first IDR was not consumed");
+                        break frame;
+                    }
+                    DecodeOutput::MoreInput if input < FIRST + 3 * INTERVAL => {
+                        input += INTERVAL;
+                    }
+                    _ => {
+                        panic!("decoder did not deliver the first IDR (hardware={prefer_hardware})")
+                    }
+                }
             };
             let texture = frame.windows_texture().map(|view| view.texture);
             assert!(prefer_hardware || texture.is_none());
